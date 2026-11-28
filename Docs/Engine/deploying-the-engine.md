@@ -44,6 +44,9 @@ The CPU and RAM bands below describe current automatic profile selection **per E
 
     During standalone setup or redeployment, this profile fills in missing cluster infrastructure resource files under `Engine/Deploy`. Existing files retain the operator’s values. With Longhorn enabled, deployment also fills missing entries in its shared [CSI resource setting](managing-engine-clusters.md#set-storage-service-bounds). Existing component overrides are preserved and joining Engines use the effective cluster setting. Review the [controller and storage-process defaults](managing-engine-clusters.md#set-controller-resource-bounds) before enabling clustering.
 
+A fresh Longhorn installation on any Borealis profile waits 30 seconds for an outstanding V1 replica request and up to 60 seconds for the last active replica. Slow replicas can therefore hold up I/O longer when another healthy copy is available. Existing installations and explicit Longhorn settings keep their values. To tune an existing system, use Longhorn’s **Engine Replica Timeout** setting. A newly started engine picks up the value. [Longhorn setting reference](https://longhorn.io/docs/1.12.0/references/settings/#engine-replica-timeout)
+
+
 === "MSP / Production (Clustered)"
     | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
     | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |

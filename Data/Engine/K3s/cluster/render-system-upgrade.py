@@ -220,6 +220,24 @@ def infrastructure_csi_patch(setting):
     ])
 
 
+def initial_replica_timeout(setting):
+    """Seed only a new, manager-owned V1 setting using the observed resource version."""
+    meta = setting["metadata"]
+    if meta["name"] != "engine-replica-timeout":
+        raise ValueError("unexpected Longhorn setting")
+    values = json.loads(setting["value"], object_pairs_hook=unique_object)
+    if not isinstance(values, dict) or "v1" not in values:
+        raise ValueError("invalid data-engine-specific timeout")
+    owners = {entry["manager"] for entry in meta["managedFields"] if "f:value" in entry.get("fieldsV1", {})}
+    if meta["generation"] != 1 or owners != {"longhorn-manager"} or values.get("v1") != "8":
+        return ""
+    values["v1"] = "30"
+    return json.dumps([
+        {"op": "test", "path": "/metadata/resourceVersion", "value": meta["resourceVersion"]},
+        {"op": "replace", "path": "/value", "value": json.dumps(values, separators=(",", ":"))},
+    ])
+
+
 def main():
     try:
         if len(sys.argv) == 3 and sys.argv[1] in ("seed-infrastructure", "seed-small-business"):
@@ -227,6 +245,8 @@ def main():
             return 0
         if len(sys.argv) == 2 and sys.argv[1] in ("infrastructure-csi-patch", "small-business-csi-patch"):
             result = infrastructure_csi_patch(json.load(sys.stdin))
+        elif len(sys.argv) == 2 and sys.argv[1] == "initial-replica-timeout":
+            result = initial_replica_timeout(json.load(sys.stdin))
         elif len(sys.argv) == 3 and sys.argv[1] == "config":
             result = read_resources(sys.argv[2])
         elif len(sys.argv) == 4 and sys.argv[1] == "manifest":

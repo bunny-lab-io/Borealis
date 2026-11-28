@@ -3423,6 +3423,26 @@ ensure_borealis_longhorn_storage_class() {
   wait_for_k3s_storage_class "${storage_class}" "k3s-longhorn-storage"
 }
 
+seed_longhorn_replica_timeout() {
+  [[ "$(stored_k3s_config_hash "${K3S_LONGHORN_CONFIG_HASH_FILE}")" == "initial-longhorn-settings" ]] || return 0
+  local setting="settings.longhorn.io/engine-replica-timeout" defaults patch attempt
+  for attempt in 1 2 3; do
+    defaults="$(k3s_kubectl -n "${K3S_LONGHORN_NAMESPACE}" get configmap longhorn-default-setting -o 'jsonpath={.data.default-setting\.yaml}')" \
+      || die "Cannot read the Longhorn installer defaults."
+    # An explicit native default also takes precedence when its V1 value is eight.
+    [[ "${defaults}" != *engine-replica-timeout* ]] || return 0
+    patch="$(k3s_kubectl -n "${K3S_LONGHORN_NAMESPACE}" get "${setting}" --show-managed-fields -o json \
+      | python3 "${K3S_CLUSTER_ASSET_DIR}/render-system-upgrade.py" initial-replica-timeout)" \
+      || die "Cannot read the initial Longhorn engine replica timeout."
+    [[ -n "${patch}" ]] || return 0
+    if k3s_kubectl -n "${K3S_LONGHORN_NAMESPACE}" patch "${setting}" --type=json -p "${patch}" >> "${BUILD_LOG}" 2>&1; then
+      return 0
+    fi
+    printf 'Initial V1 engine timeout patch attempt %s failed; checking the current setting.\n' "${attempt}" >> "${BUILD_LOG}"
+  done
+  die "Cannot initialize the Longhorn engine replica timeout. See ${BUILD_LOG}."
+}
+
 ensure_longhorn_storage_baseline() {
   validate_k3s_longhorn_settings
   local config_hash
@@ -3458,6 +3478,13 @@ ensure_longhorn_storage_baseline() {
   fi
 
   log_status "k3s-longhorn-storage" "Applying Manifests" "${C_YELLOW}"
+  local settings_crd
+  settings_crd="$(k3s_kubectl get crd settings.longhorn.io --ignore-not-found -o name)" \
+    || die "Cannot determine whether Longhorn settings already exist."
+  if [[ -z "${settings_crd}" ]]; then
+    # Retain fresh-install intent across an interrupted upstream rollout.
+    printf '%s\n' initial-longhorn-settings > "${K3S_LONGHORN_CONFIG_HASH_FILE}"
+  fi
   if ! k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}" >> "${BUILD_LOG}" 2>&1; then
     log_status "k3s-longhorn-storage" "Apply Failed" "${C_RED}"
     die "Failed to apply Longhorn manifest ${K3S_LONGHORN_MANIFEST_URL}. See ${BUILD_LOG}."
@@ -3486,6 +3513,7 @@ ensure_longhorn_storage_baseline() {
   ensure_longhorn_csi_probe_guard
   wait_for_longhorn_rollouts
   wait_for_k3s_storage_class "${K3S_LONGHORN_UPSTREAM_STORAGE_CLASS}" "k3s-longhorn-storage"
+  seed_longhorn_replica_timeout
   ensure_k3s_storage_class_explicit_only "${K3S_LONGHORN_UPSTREAM_STORAGE_CLASS}"
   ensure_borealis_longhorn_storage_class
   printf '%s  k3s-longhorn-storage\n' "${config_hash}" > "${K3S_LONGHORN_CONFIG_HASH_FILE}"

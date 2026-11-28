@@ -248,6 +248,27 @@ spec:
 
 
 class SystemUpgradeResourceTests(unittest.TestCase):
+    def test_initial_longhorn_timeout_preserves_native_overrides(self):
+        setting = {
+            "metadata": {
+                "name": "engine-replica-timeout", "generation": 1, "resourceVersion": "17",
+                "managedFields": [{"manager": "longhorn-manager", "fieldsV1": {"f:value": {}}}],
+            },
+            "value": '{"v1":"8","v2":"22"}',
+        }
+        patch = json.loads(RENDERER.initial_replica_timeout(setting))
+        self.assertEqual(patch[0], {"op": "test", "path": "/metadata/resourceVersion", "value": "17"})
+        self.assertEqual(json.loads(patch[1]["value"]), {"v1": "30", "v2": "22"})
+        for value in ("12", "30"):
+            self.assertEqual(RENDERER.initial_replica_timeout(dict(setting, value=json.dumps({"v1": value}))), "")
+        for key, value in (("generation", 3), ("managedFields", []),
+                           ("managedFields", [{"manager": "operator", "fieldsV1": {"f:value": {}}}])):
+            with self.subTest(key=key, value=value):
+                changed = dict(setting, metadata=dict(setting["metadata"], **{key: value}))
+                self.assertEqual(RENDERER.initial_replica_timeout(changed), "")
+        with self.assertRaises(ValueError):
+            RENDERER.initial_replica_timeout(dict(setting, value="[]"))
+
     def test_profile_seeds_missing_source_bounds_and_preserves_overrides(self):
         def deploy(directory, *profile):
             subprocess.run(
@@ -332,6 +353,43 @@ class SystemUpgradeResourceTests(unittest.TestCase):
         for invalid in ('[]', '{"a":{},"a":{}}', 'not-json'):
             with self.assertRaises(ValueError):
                 RENDERER.infrastructure_csi_patch({**original, "value": invalid})
+
+    def test_replica_timeout_seed_is_limited_to_a_new_longhorn_installation(self):
+        script = r"""
+source "$1/Engine.sh"
+cd "$2"
+K3S_LONGHORN_CONFIG_HASH_FILE="$PWD/stage"
+BUILD_LOG="$PWD/build.log"
+k3s_kubectl() {
+  case "$3:$4" in
+    get:configmap) cat defaults ;;
+    get:settings.longhorn.io/engine-replica-timeout) cat setting.json ;;
+    patch:settings.longhorn.io/engine-replica-timeout)
+      echo patch >> calls
+      # Simulate an operator changing the setting before our version test.
+      sed -i 's/"generation": 1/"generation": 2/' setting.json
+      return 1 ;;
+    *) return 1 ;;
+  esac
+}
+seed_longhorn_replica_timeout
+test ! -e calls
+echo initial-longhorn-settings >stage
+echo 'engine-replica-timeout: custom' >defaults
+seed_longhorn_replica_timeout
+test ! -e calls
+: >defaults
+seed_longhorn_replica_timeout
+test "$(wc -l <calls)" -eq 1
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            setting = {"metadata": {"name": "engine-replica-timeout", "generation": 1,
+                                    "resourceVersion": "17", "managedFields": [
+                                        {"manager": "longhorn-manager", "fieldsV1": {"f:value": {}}}]},
+                       "value": '{"v1":"8","v2":"8"}'}
+            pathlib.Path(tmp, "setting.json").write_text(json.dumps(setting))
+            subprocess.run(["bash", "-ec", script, "bash", str(ROOT), tmp], check=True,
+                           env={**os.environ, "BOREALIS_ENGINE_LIBRARY_MODE": "1"})
 
     def test_csi_deployment_rechecks_conflicts_and_skips_matching_or_inherited_settings(self):
         script = r"""
