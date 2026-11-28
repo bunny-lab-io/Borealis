@@ -180,15 +180,23 @@ func inspectClusterSSHPair(ctx context.Context, work clusterSSHQualificationWork
 	}
 	pass()
 	enter(3)
+	var missingGitTarget string
 	for _, t := range work.Proof.Cohort.Targets {
-		bytes, err := readers.SystemDisk(ctx, t, work.Proof.Source.ControlPlaneVIP)
-		if err != nil || bytes < clusterSSHSystemDiskMinimum {
+		system, err := readers.PairSystem(ctx, t, work.Proof.Source.ControlPlaneVIP)
+		if err != nil || system.DiskBytes < clusterSSHSystemDiskMinimum {
 			return fail
 		}
-		p.SystemDiskBytes = append(p.SystemDiskBytes, bytes)
+		if !system.GitExecutable && missingGitTarget == "" {
+			missingGitTarget = t.Binding.TargetID
+		}
+		p.SystemDiskBytes = append(p.SystemDiskBytes, system.DiskBytes)
 	}
 	pass()
 	enter(4)
+	if missingGitTarget != "" {
+		report.missingGitTarget = missingGitTarget
+		return fail
+	}
 	if !p.valid() || readers.Refresh(ctx) != nil {
 		return fail
 	}

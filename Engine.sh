@@ -12299,6 +12299,7 @@ Usage:
   Engine.sh --network-mode <public|local> [--install-dir PATH] [--repo-url URL] --release VERSION --release-sha COMMIT_SHA deploy [prod|dev]
   Engine.sh --network-mode <public|local> [--install-dir PATH] [--repo-url URL] --release-channel unstable [--repo-branch REF] deploy [prod|dev]
   Engine.sh --redeploy-agent-binaries
+  Engine.sh --joining-host-prerequisites
   Engine.sh --cluster-prepare-node
   Engine.sh --cluster-enable --cluster-vip IPv4
   Engine.sh --cluster-stage-revision --revision COMMIT_SHA
@@ -12311,6 +12312,11 @@ main() {
   parse_launch_options "$@"
   local pending_command="${LAUNCH_ARGS[0]:-deploy}"
   case "${pending_command}" in
+    --joining-host-prerequisites)
+      [[ "${#LAUNCH_ARGS[@]}" -eq 1 ]] || die "Usage: Engine.sh --joining-host-prerequisites"
+      ensure_git_dependency
+      return
+      ;;
     -h|--help|help)
       ;;
     *)

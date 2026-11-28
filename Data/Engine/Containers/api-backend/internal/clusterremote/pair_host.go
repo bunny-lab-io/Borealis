@@ -7,12 +7,17 @@ import (
 	"strings"
 )
 
-// Check the root backing disk and the endpoint K3s will actually use. The
+type PairSystem struct {
+	DiskBytes     uint64
+	GitExecutable bool
+}
+
+// Check the source verifier prerequisite, root disk and K3s endpoint. The
 // existing pinned SSH connection and privileged runner supply target custody.
-func (client *Client) InspectPairSystem(ctx context.Context, sudo []byte, vip string) (uint64, error) {
+func (client *Client) InspectPairSystem(ctx context.Context, sudo []byte, vip string) (PairSystem, error) {
 	ip, err := netip.ParseAddr(vip)
 	if err != nil || !ip.Is4() || !ip.IsPrivate() || ip.String() != vip {
-		return 0, ErrPreparationProposal
+		return PairSystem{}, ErrPreparationProposal
 	}
 	const program = `import os,pathlib,socket,sys
 device=os.stat("/").st_dev
@@ -28,15 +33,24 @@ physical=disks(root,0)
 if len(physical)!=1: raise ValueError()
 size=int((physical.pop()/"size").read_text())*512
 with socket.create_connection((sys.argv[1],6443),timeout=4): pass
-print(size)`
+git = "/usr/bin/git"
+print(size, "present" if os.path.isfile(git) and os.access(git, os.X_OK) else "missing")`
 	command := buildPrivilegedInspectionCommand("/usr/sbin:/usr/bin:/sbin:/bin", "exec /usr/bin/python3 -I -B -c "+shellConstant(program)+" "+shellConstant(vip)+" 2>/dev/null")
 	out, err := client.inspectPrivilegedOutput(ctx, sudo, command)
 	if err != nil {
-		return 0, err
+		return PairSystem{}, err
 	}
-	n, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
-	if err != nil || n == 0 {
-		return 0, ErrPreparationProposal
+	return parsePairSystem(out)
+}
+
+func parsePairSystem(out []byte) (PairSystem, error) {
+	fields := strings.Fields(string(out))
+	if len(fields) != 2 || (fields[1] != "present" && fields[1] != "missing") {
+		return PairSystem{}, ErrPreparationProposal
 	}
-	return n, nil
+	size, err := strconv.ParseUint(fields[0], 10, 64)
+	if err != nil || size == 0 {
+		return PairSystem{}, ErrPreparationProposal
+	}
+	return PairSystem{DiskBytes: size, GitExecutable: fields[1] == "present"}, nil
 }

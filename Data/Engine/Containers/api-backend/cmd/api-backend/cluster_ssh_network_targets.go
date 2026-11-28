@@ -33,7 +33,7 @@ type clusterSSHNetworkTargetReaders struct {
 	Peer       clusterSSHTargetNetworkRead
 	Boot       clusterSSHTargetNetworkBootRead
 	ARP        clusterSSHTargetARPRead
-	SystemDisk func(context.Context, clusterSSHInspectedTarget, string) (uint64, error)
+	PairSystem func(context.Context, clusterSSHInspectedTarget, string) (clusterremote.PairSystem, error)
 	Proposal   func(context.Context, clusterSSHInspectedTarget, clusterremote.PreparationProposal) (clusterremote.PreparationProposalProof, error)
 	Filesystem func(context.Context, clusterSSHInspectedTarget, clusterremote.FilesystemRequest) (clusterremote.TargetFilesystem, error)
 }
@@ -389,7 +389,7 @@ func runClusterSSHNetworkTargets(parent context.Context, baseline clusterbootstr
 			}
 			return value, nil
 		}
-		readers.SystemDisk = func(ctx context.Context, item clusterSSHInspectedTarget, vip string) (n uint64, err error) {
+		readers.PairSystem = func(ctx context.Context, item clusterSSHInspectedTarget, vip string) (n clusterremote.PairSystem, err error) {
 			err = read(ctx, item, nil, func(clusterSSHInspectedTarget) bool { return vip == frozen.Source.ControlPlaneVIP },
 				func(ctx context.Context, _ clusterSSHInspectedTarget, client *clusterremote.Client, sudo []byte, _ func(context.Context) error) error {
 					var err error

@@ -55,6 +55,14 @@ After approval, provide the target's Linux administration username and password 
 
 Ubuntu 24.04 or newer on AMD64 is required. Remote bootstrap sessions also require the host systemd manager and unified cgroup hierarchy; the normal Ubuntu installation provides both. A detected or unknown Borealis/K3s installation requires further inspection before preparation. Filesystem figures describe the filesystem containing `/opt`, falling back to the root filesystem when `/opt` is unavailable; they do not verify Longhorn storage or its replica capacity.
 
+### Provision a Minimal joining host
+
+Include the Ubuntu `git` package in each joining host’s OS image or unattended installation. The native installer uses Git to verify the complete source archive before installing cluster packages. For an existing Minimal host, run the following on that host using `Engine.sh` from the verified source revision. It installs the OS prerequisite and exits before Engine deployment or cluster membership.
+
+```bash
+sudo bash Engine.sh --joining-host-prerequisites
+```
+
 ### Inspect and approve both joining hosts
 
 Start on the original Engine. Complete **Enable cluster** separately if the Engine still uses a standalone database. That confirmation authorizes database conversion. Opening SSH onboarding leaves the database in its current state.

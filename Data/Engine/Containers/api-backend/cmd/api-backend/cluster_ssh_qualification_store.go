@@ -345,6 +345,11 @@ func (s *postgresOperatorStore) completeClusterSSHQualification(ctx context.Cont
 	}
 	message := "Host readiness checks: " + strings.Join(outcomes, ", ") + "."
 	details := map[string]any{"attempt": operation.OperationAttempt}
+	if report.missingGitTarget != "" {
+		message += " Joining host requires /usr/bin/git to verify the source archive. Install the Ubuntu git package and repeat inspection."
+		details["target_id"] = report.missingGitTarget
+		details["installation_effects"] = "none_read_only_qualification"
+	}
 	if report.vipFailure.valid() {
 		message += " Source VIP check: " + string(report.vipFailure) + "."
 		details["controller_check"] = string(report.vipFailure)

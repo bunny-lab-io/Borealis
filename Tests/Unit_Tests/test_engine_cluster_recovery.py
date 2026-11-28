@@ -31,6 +31,18 @@ class EngineClusterRecoveryTests(unittest.TestCase):
             check=False,
         )
 
+    def test_joining_host_prerequisites_exit_before_engine_setup(self):
+        result = self.run_engine_library(
+            '''
+ensure_git_dependency() { echo verified-git; }
+ensure_gum_bootstrap() { exit 77; }
+sync_and_reexec_if_needed() { exit 78; }
+main --joining-host-prerequisites
+'''
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("verified-git", result.stdout.splitlines())
+
     def test_runtime_secret_publishes_sizing_without_pinning_standalone_installer(self):
         with tempfile.TemporaryDirectory() as directory:
             result = self.run_engine_library(r'''

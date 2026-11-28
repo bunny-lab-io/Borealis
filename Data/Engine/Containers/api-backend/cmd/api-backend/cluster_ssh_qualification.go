@@ -20,14 +20,15 @@ type clusterSSHQualificationReport struct {
 	Installation *clusterSSHPairInstallation `json:"installation,omitempty"`
 	// Historical diagnostics enter the existing fenced completion event only.
 	// They are never serialized into the signed readiness report.
-	vipFailure   clusterSSHVIPFailure
-	vipElapsedMS int64
-	Version      int                               `json:"version"`
-	Attempt      int64                             `json:"attempt"`
-	ObservedAt   int64                             `json:"observed_at"`
-	Ready        bool                              `json:"ready"`
-	Checks       []clusterSSHQualificationCheck    `json:"checks"`
-	Storage      []clusterSSHTargetStorageCapacity `json:"storage"`
+	missingGitTarget string
+	vipFailure       clusterSSHVIPFailure
+	vipElapsedMS     int64
+	Version          int                               `json:"version"`
+	Attempt          int64                             `json:"attempt"`
+	ObservedAt       int64                             `json:"observed_at"`
+	Ready            bool                              `json:"ready"`
+	Checks           []clusterSSHQualificationCheck    `json:"checks"`
+	Storage          []clusterSSHTargetStorageCapacity `json:"storage"`
 }
 
 var clusterSSHQualificationCodes = []string{"source_inputs", "host_profile", "replica_capacity", "network_boot", "network_arp", "remaining_prerequisites"}
