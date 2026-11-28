@@ -63,6 +63,8 @@ Include the Ubuntu `git` package in each joining host’s OS image or unattended
 sudo bash Engine.sh --joining-host-prerequisites
 ```
 
+This command also reloads the host’s systemd unit definitions after package setup. If an OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the command before inspecting both hosts again.
+
 ### Inspect and approve both joining hosts
 
 Start on the original Engine. Complete **Enable cluster** separately if the Engine still uses a standalone database. That confirmation authorizes database conversion. Opening SSH onboarding leaves the database in its current state.

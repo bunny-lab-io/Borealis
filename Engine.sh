@@ -12343,6 +12343,7 @@ main() {
     --joining-host-prerequisites)
       [[ "${#LAUNCH_ARGS[@]}" -eq 1 ]] || die "Usage: Engine.sh --joining-host-prerequisites"
       ensure_git_dependency
+      run_privileged systemctl daemon-reload
       return
       ;;
     -h|--help|help)

@@ -35,13 +35,14 @@ class EngineClusterRecoveryTests(unittest.TestCase):
         result = self.run_engine_library(
             '''
 ensure_git_dependency() { echo verified-git; }
+run_privileged() { [[ "$*" == "systemctl daemon-reload" ]] || exit 79; echo reloaded-systemd; }
 ensure_gum_bootstrap() { exit 77; }
 sync_and_reexec_if_needed() { exit 78; }
 main --joining-host-prerequisites
 '''
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("verified-git", result.stdout.splitlines())
+        self.assertEqual(result.stdout.splitlines()[-2:], ["verified-git", "reloaded-systemd"])
 
     def test_runtime_secret_publishes_sizing_without_pinning_standalone_installer(self):
         with tempfile.TemporaryDirectory() as directory:
