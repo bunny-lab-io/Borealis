@@ -128,3 +128,35 @@ func TestExecutorIdleStableSupervision(t *testing.T) {
 		})
 	}
 }
+
+func TestIdleUsesAuthenticatedRuntimeProfile(t *testing.T) {
+	nonce := sessionFixture().Nonce
+	for _, artifacts := range []bool{false, true} {
+		values := executorFixtureValues()
+		if artifacts {
+			values["RuntimeMaxUSec"] = "31min"
+		}
+		boot := "11111111-1111-4111-8111-111111111111"
+		read := func(_ context.Context, n string, profile bool) (ExecutorIdentity, error) {
+			return verifyExecutorIdentityFor(n, values["InvocationID"], boot, "0::"+values["ControlGroup"]+"\n", 123, values, profile)
+		}
+		identity, err := read(context.Background(), nonce, artifacts)
+		if err != nil {
+			t.Fatal("invalid fixture", err)
+		}
+		guard := ExecutorGuard{artifacts: artifacts}
+		checks := 0
+		idle := func(ExecutorIdentity) error { checks++; return nil }
+		if guard.observeIdle(context.Background(), identity, read, idle) != nil || checks != 2 {
+			t.Fatalf("verified profile rejected: artifacts=%t", artifacts)
+		}
+		if artifacts {
+			values["RuntimeMaxUSec"] = "6min"
+		} else {
+			values["RuntimeMaxUSec"] = "31min"
+		}
+		if guard.observeIdle(context.Background(), identity, read, idle) == nil || checks != 2 {
+			t.Fatalf("changed runtime accepted: artifacts=%t", artifacts)
+		}
+	}
+}

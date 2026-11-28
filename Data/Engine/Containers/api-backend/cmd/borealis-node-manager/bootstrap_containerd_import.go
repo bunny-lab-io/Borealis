@@ -53,7 +53,7 @@ func observeBootstrapContainerdImport(ctx context.Context, targets []clusterboot
 				func(socket *os.File, endpointCheck func(context.Context) error) error {
 					var err error
 					observed, err = runBootstrapContainerdCheckWith(ctx, targets, executable, socket, hostLock, identityLock,
-						endpointCheck, func(ctx context.Context) error { return clusterbootstrap.ObserveExecutorIdle(ctx, identity) },
+						endpointCheck, func(ctx context.Context) error { return guard.ObserveExecutorIdle(ctx, identity) },
 						executeBootstrapContainerdCheck, func() { guard.Close(); os.Exit(1) })
 					return err
 				})

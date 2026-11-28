@@ -222,24 +222,33 @@ func prepareBootstrapNativeHostPhaseWith(ctx context.Context, expected clusterbo
 	// Never replay a failed stage or acknowledge command success as host proof.
 	// Package effects precede generated configuration; the firewall starts last,
 	// after Docker so Docker's iptables changes cannot invalidate its prefix.
-	steps := []func(context.Context) error{o.preflight}
-	if !repositoryContinuation {
-		steps = append(steps, command(bootstrapHostInstallBase), o.base)
-	} else {
-		// Base packages already supply iptables. Preserve the pre-Docker
-		// fresh-filter proof otherwise performed by the base-package phase.
-		steps = append(steps, o.firewall)
+	type hostStep struct {
+		name bootstrapSourceStage
+		run  func(context.Context) error
 	}
-	steps = append(steps,
-		o.repository, command(bootstrapHostInstallDocker), o.files,
-		command(bootstrapHostLoadISCSI), o.multipath, command(bootstrapHostReloadUnits),
-		command(bootstrapHostEnableDocker), command(bootstrapHostEnableISCSI), o.firewall,
-		command(bootstrapHostEnableFirewall), o.prove,
-	)
+	steps := []hostStep{{"host_preflight", o.preflight}}
+	if !repositoryContinuation {
+		steps = append(steps, hostStep{"install_base_packages", command(bootstrapHostInstallBase)}, hostStep{"verify_base_packages", o.base})
+	} else {
+		steps = append(steps, hostStep{"verify_pre_docker_firewall", o.firewall})
+	}
+	steps = append(steps, []hostStep{
+		{"configure_docker_repository", o.repository}, {"install_docker_packages", command(bootstrapHostInstallDocker)},
+		{"publish_host_files", o.files}, {"load_iscsi", command(bootstrapHostLoadISCSI)}, {"verify_multipath", o.multipath},
+		{"reload_systemd", command(bootstrapHostReloadUnits)}, {"enable_docker", command(bootstrapHostEnableDocker)},
+		{"enable_iscsi", command(bootstrapHostEnableISCSI)}, {"verify_firewall", o.firewall},
+		{"enable_firewall", command(bootstrapHostEnableFirewall)}, {"prove_host", o.prove},
+	}...)
 	for _, step := range steps {
-		if ctx.Err() != nil || check(ctx) != nil || ctx.Err() != nil || step(ctx) != nil ||
-			ctx.Err() != nil || check(ctx) != nil || ctx.Err() != nil {
-			return errBootstrapSource
+		err := observeBootstrapHostStep(ctx, step.name, func() error {
+			if ctx.Err() != nil || check(ctx) != nil || ctx.Err() != nil || step.run(ctx) != nil ||
+				ctx.Err() != nil || check(ctx) != nil || ctx.Err() != nil {
+				return errBootstrapSource
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil

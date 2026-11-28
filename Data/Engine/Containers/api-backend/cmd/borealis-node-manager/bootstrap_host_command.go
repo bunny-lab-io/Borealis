@@ -96,7 +96,7 @@ func runBootstrapHostSpec(ctx context.Context, spec bootstrapHostCommandSpec, ho
 			return errBootstrapSource
 		}
 		return nil
-	}, func(ctx context.Context) error { return clusterbootstrap.ObserveExecutorIdle(ctx, identity) }, run,
+	}, func(ctx context.Context) error { return guard.ObserveExecutorIdle(ctx, identity) }, run,
 		func() {
 			// A child/unknown cgroup cannot unwind held fences into successful
 			// control flow. Stop feeding watchdog and exit this verified helper;
@@ -136,7 +136,7 @@ func runBootstrapCommandSpecWith(ctx context.Context, spec bootstrapHostCommandS
 		}
 		return nil
 	}
-	if boundary() != nil || idle(ctx) != nil || boundary() != nil {
+	if boundary() != nil || observeBootstrapHostStep(ctx, "verify_executor_idle_before_command", func() error { return idle(ctx) }) != nil || boundary() != nil {
 		return errBootstrapSource
 	}
 	commandCtx, cancel := context.WithTimeout(ctx, spec.timeout)
@@ -147,7 +147,7 @@ func runBootstrapCommandSpecWith(ctx context.Context, spec bootstrapHostCommandS
 	// it never renews authority or starts another command. Do not mistake direct
 	// child Wait for completion of detached grandchildren/setsid descendants.
 	cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	idleErr := idle(cleanupCtx)
+	idleErr := observeBootstrapHostStep(cleanupCtx, "verify_executor_idle_after_command", func() error { return idle(cleanupCtx) })
 	cleanupCancel()
 	if idleErr != nil {
 		abort() // Production never returns. Test adapter can record this boundary.

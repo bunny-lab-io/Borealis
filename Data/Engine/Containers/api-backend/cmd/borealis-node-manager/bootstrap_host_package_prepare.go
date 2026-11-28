@@ -116,8 +116,12 @@ func prepareBootstrapHostPackagesWith(ctx context.Context, directory string, pha
 	if err != nil {
 		return errBootstrapSource
 	}
-	observed, err := run(ctx, simulation, true)
-	if err != nil || boundary() != nil || plan.validateSimulation(observed) != nil {
+	var observed []byte
+	if observeBootstrapHostStep(ctx, "apt_simulate", func() error {
+		var runErr error
+		observed, runErr = run(ctx, simulation, true)
+		return runErr
+	}) != nil || boundary() != nil || observeBootstrapHostStep(ctx, "apt_verify_simulation", func() error { return plan.validateSimulation(observed) }) != nil {
 		return errBootstrapSource
 	}
 	current, err := read(ctx)
@@ -131,7 +135,7 @@ func prepareBootstrapHostPackagesWith(ctx context.Context, directory string, pha
 	if err != nil {
 		return errBootstrapSource
 	}
-	if _, err := run(ctx, install, false); err != nil || boundary() != nil {
+	if observeBootstrapHostStep(ctx, "apt_install", func() error { _, runErr := run(ctx, install, false); return runErr }) != nil || boundary() != nil {
 		return errBootstrapSource
 	}
 	current, err = read(ctx)

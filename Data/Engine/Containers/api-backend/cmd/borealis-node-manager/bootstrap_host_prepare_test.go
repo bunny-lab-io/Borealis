@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBootstrapNativeHostOrderingAndFailure(t *testing.T) {
@@ -243,6 +244,30 @@ func TestBootstrapRepositoryHostOrderingAndFailure(t *testing.T) {
 					t.Fatal("borrowed identity lock closed")
 				}
 			})
+		}
+	}
+}
+
+func TestHostStepEvidencePreservesResultAndRedactsErrors(t *testing.T) {
+	failure := errors.New("private package data")
+	for _, cause := range []error{nil, failure} {
+		var records []string
+		observe := bootstrapHostStepObserver(func(phase bootstrapSourceStage, status string, elapsed time.Duration) {
+			if elapsed < 0 {
+				t.Fatal("negative elapsed time")
+			}
+			records = append(records, string(phase)+" "+status)
+		})
+		ctx := context.WithValue(context.Background(), bootstrapHostStepObserverKey{}, observe)
+		if err := observeBootstrapHostStep(ctx, "apt_simulate", func() error { return cause }); err != cause {
+			t.Fatal("lost result")
+		}
+		want := "apt_simulate completed"
+		if cause != nil {
+			want = "apt_simulate failed"
+		}
+		if !reflect.DeepEqual(records, []string{"apt_simulate entered", want}) {
+			t.Fatal(records)
 		}
 	}
 }

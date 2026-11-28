@@ -29,6 +29,28 @@ type bootstrapSourceStage string
 func (s bootstrapSourceStage) Error() string { return string(s) }
 func (s bootstrapSourceStage) Unwrap() error { return errBootstrapSource }
 
+type bootstrapHostStepObserverKey struct{}
+
+type bootstrapHostStepObserver func(bootstrapSourceStage, string, time.Duration)
+
+// The step name is chosen by the installer. Child output, command arguments
+// and errors can contain private material and do not enter the host journal.
+func observeBootstrapHostStep(ctx context.Context, name bootstrapSourceStage, run func() error) error {
+	observe, ok := ctx.Value(bootstrapHostStepObserverKey{}).(bootstrapHostStepObserver)
+	if !ok {
+		return run()
+	}
+	started := time.Now()
+	observe(name, "entered", 0)
+	err := run()
+	status := "completed"
+	if err != nil {
+		status = "failed"
+	}
+	observe(name, status, time.Since(started))
+	return err
+}
+
 func writeBootstrapInspectionFailure(journal string, stage bootstrapSourceStage, elapsed time.Duration) {
 	conn, err := net.DialTimeout("unixgram", journal, 100*time.Millisecond)
 	if err != nil {
@@ -113,6 +135,12 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 		catalogManager, err := clusterbootstrap.CatalogManagerForExecution(expected, request.Session.ManagerSHA256)
 		if err != nil {
 			return report(request, "pair_executor_binding", err)
+		}
+		if bootstrapHostAction(request.Action) {
+			observe := bootstrapHostStepObserver(func(phase bootstrapSourceStage, status string, elapsed time.Duration) {
+				writeBootstrapSessionEvent("/run/systemd/journal/socket", expected.Target, request.Action, phase, status, guard.FailureReason(), elapsed)
+			})
+			ctx = context.WithValue(ctx, bootstrapHostStepObserverKey{}, observe)
 		}
 		began := time.Now()
 		writeBootstrapSessionEvent("/run/systemd/journal/socket", expected.Target, request.Action, "receive", "entered", guard.FailureReason(), 0)

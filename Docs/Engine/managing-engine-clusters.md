@@ -858,6 +858,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     ### SSH pair expansion implementation
 
+    The native supervisor verifies the same systemd runtime profile at startup and before and after child commands. Standard units use six minutes and artifact/package units use 31 minutes. Both require the two-second watchdog, the original invocation and an idle cgroup. The target’s systemd journal records host-preparation substages, package solver validation, and child-containment checks with the operation, target, attempt, generation and elapsed time. When a target retains host preparation intent, use the supervised recovery path and inspect its first failed substage.
     Fresh expansion uses one approved pair operation on the original Engine. Its Aegis-capable API worker performs pinned SSH installation. Its cluster controller alone admits workloads. The operator approved this direction for fresh expansion. Implementation and live qualification are tracked separately in [#530](https://github.com/bunny-lab-io/Borealis/issues/530). The historical implementation sections describe the checkpoint preserved on [PR #522](https://github.com/bunny-lab-io/Borealis/pull/522).
 
     | Boundary | Action and evidence to advance |

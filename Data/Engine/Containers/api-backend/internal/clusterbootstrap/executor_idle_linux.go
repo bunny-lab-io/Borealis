@@ -14,13 +14,21 @@ import (
 // process in its cgroup, with no child/dying cgroups. Use only at joined command
 // boundaries, never as authority or as a substitute for prior-executor proof.
 // It changes no service or process state, even after caller cancellation.
-func ObserveExecutorIdle(ctx context.Context, identity ExecutorIdentity) error {
-	nonce := strings.TrimSuffix(strings.TrimPrefix(identity.Unit, "borealis-bootstrap-"), ".service")
-	return observeExecutorIdleWith(ctx, identity, func(ctx context.Context) (ExecutorIdentity, error) {
-		return currentExecutor(ctx, nonce)
-	}, func(identity ExecutorIdentity) error {
+func (g *ExecutorGuard) ObserveExecutorIdle(ctx context.Context, identity ExecutorIdentity) error {
+	if g == nil {
+		return ErrExecutorContainment
+	}
+	return g.observeIdle(ctx, identity, currentExecutorFor, func(identity ExecutorIdentity) error {
 		return readIdleExecutorCgroup(identity, os.Getpid())
 	})
+}
+
+func (g *ExecutorGuard) observeIdle(ctx context.Context, identity ExecutorIdentity,
+	current func(context.Context, string, bool) (ExecutorIdentity, error), idle func(ExecutorIdentity) error) error {
+	nonce := strings.TrimSuffix(strings.TrimPrefix(identity.Unit, "borealis-bootstrap-"), ".service")
+	return observeExecutorIdleWith(ctx, identity, func(ctx context.Context) (ExecutorIdentity, error) {
+		return current(ctx, nonce, g.artifacts)
+	}, idle)
 }
 
 func observeExecutorIdleWith(ctx context.Context, identity ExecutorIdentity, current func(context.Context) (ExecutorIdentity, error), idle func(ExecutorIdentity) error) error {

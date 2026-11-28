@@ -184,6 +184,7 @@ func currentExecutorFor(ctx context.Context, nonce string, artifacts bool) (Exec
 // main-process exit/crash triggers control-group cleanup, including setsid
 // descendants. This is containment, not a read-only absence reconciliation.
 type ExecutorGuard struct {
+	artifacts  bool // Exact systemd profile verified at startup.
 	mu         sync.Mutex
 	ctx        context.Context
 	deadline   time.Time
@@ -208,6 +209,7 @@ func newExecutorGuardFor(ctx context.Context, nonce string, artifacts bool) (*Ex
 		return nil, ExecutorIdentity{}, err
 	}
 	guard := newExecutorGuard(ctx, notifyExecutor, 500*time.Millisecond)
+	guard.artifacts = artifacts
 	return guard, identity, nil
 }
 
