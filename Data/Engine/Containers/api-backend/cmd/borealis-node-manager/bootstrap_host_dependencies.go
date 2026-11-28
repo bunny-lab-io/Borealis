@@ -17,7 +17,7 @@ import (
 var bootstrapHostPackages = [...]string{"python3", "ca-certificates", "curl", "gnupg", "iptables", "open-iscsi", "nfs-common", "docker-ce", "docker-ce-cli", "containerd.io", "docker-buildx-plugin"}
 
 const bootstrapHostUnitProperties = "Id,LoadState,ActiveState,SubState,Type,MainPID,ControlPID,NeedDaemonReload,Job,UnitFileState,FragmentPath,DropInPaths,Result,ExecMainStatus"
-const bootstrapHostSocketProperties = "Id,LoadState,ActiveState,SubState,NeedDaemonReload,Job,UnitFileState,FragmentPath,DropInPaths,Result"
+const bootstrapHostSocketProperties = "Id,LoadState,ActiveState,SubState,NeedDaemonReload,Job,UnitFileState,FragmentPath,DropInPaths,Result,WantedBy,RequiredBy,BoundBy,UpheldBy"
 
 var bootstrapHostPackageVersion = regexp.MustCompile(`^[0-9][A-Za-z0-9.+:~\-]{0,199}$`)
 
@@ -166,8 +166,18 @@ func validateBootstrapHostDependency(probe string, raw []byte) error {
 			if properties["UnitFileState"] != "" || properties["FragmentPath"] != "" {
 				return errBootstrapSource
 			}
-		} else if properties["LoadState"] != "loaded" || properties["UnitFileState"] != "disabled" || !bootstrapHostVendorUnit(properties["FragmentPath"], probe) {
-			return errBootstrapSource
+		} else {
+			if properties["LoadState"] != "loaded" || !bootstrapHostVendorUnit(properties["FragmentPath"], probe) {
+				return errBootstrapSource
+			}
+			// Ubuntu can ship a static socket with no installation target.
+			// Match Engine.sh's quiescence check for that vendor socket.
+			staticSocket := probe == "multipathd.socket" && properties["UnitFileState"] == "static" &&
+				properties["WantedBy"] == "" && properties["RequiredBy"] == "" &&
+				properties["BoundBy"] == "" && properties["UpheldBy"] == ""
+			if properties["UnitFileState"] != "disabled" && !staticSocket {
+				return errBootstrapSource
+			}
 		}
 	case "docker.service", "iscsid.service", "borealis-k3s-api-firewall.service":
 		if properties["LoadState"] != "loaded" || properties["ActiveState"] != "active" || properties["UnitFileState"] != "enabled" {

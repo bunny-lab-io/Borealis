@@ -82,6 +82,34 @@ func TestBootstrapMultipathDecision(t *testing.T) {
 	}
 }
 
+func TestBootstrapQuiescentStaticMultipathSocket(t *testing.T) {
+	const unit = "multipathd.socket"
+	raw := string(bootstrapHostDependencyFixture(unit))
+	raw = strings.Replace(raw, "LoadState=not-found", "LoadState=loaded", 1)
+	raw = strings.Replace(raw, "UnitFileState=\n", "UnitFileState=static\n", 1)
+	raw = strings.Replace(raw, "FragmentPath=\n", "FragmentPath=/usr/lib/systemd/system/"+unit+"\n", 1)
+	if stop, err := bootstrapMultipathNeedsStop(unit, []byte(raw)); err != nil || stop {
+		t.Fatal("quiescent static socket rejected", stop, err)
+	}
+	for _, key := range []string{"WantedBy", "RequiredBy", "BoundBy", "UpheldBy"} {
+		line := key + "=\n"
+		for _, replacement := range []string{"", key + "=example.target\n"} {
+			changed := strings.Replace(raw, line, replacement, 1)
+			if _, err := bootstrapMultipathNeedsStop(unit, []byte(changed)); err == nil {
+				t.Fatalf("accepted incomplete or active dependency %s", key)
+			}
+		}
+	}
+	for _, changed := range []string{
+		strings.Replace(raw, "ActiveState=inactive", "ActiveState=active", 1),
+		strings.Replace(raw, "/usr/lib/systemd/system/", "/etc/systemd/system/", 1),
+	} {
+		if _, err := bootstrapMultipathNeedsStop(unit, []byte(changed)); err == nil {
+			t.Fatal("accepted active or nonvendor static socket")
+		}
+	}
+}
+
 func TestBootstrapMultipathPreparation(t *testing.T) {
 	for _, mode := range []string{"valid", "absent", "read failure", "maps", "drift", "stop failure", "unproven stop", "reactivation", "cancel", "authority"} {
 		t.Run(mode, func(t *testing.T) {
