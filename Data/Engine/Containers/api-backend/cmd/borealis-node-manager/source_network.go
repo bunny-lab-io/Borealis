@@ -83,6 +83,10 @@ func (m *manager) inspectSourceNetwork(ctx context.Context) (map[string]any, err
 }
 
 func sourceNetworkHTTPGet(ctx context.Context, client *http.Client, base, path string) (raw []byte, resultErr error) {
+	return sourceNetworkHTTPGetForNode(ctx, client, base, path, false)
+}
+
+func sourceNetworkHTTPGetForNode(ctx context.Context, client *http.Client, base, path string, allowMissing bool) ([]byte, error) {
 	if client == nil || !strings.HasPrefix(base, "https://") {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
@@ -91,11 +95,15 @@ func sourceNetworkHTTPGet(ctx context.Context, client *http.Client, base, path s
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
 	request.Header.Set("Accept", "application/json")
-	return sourceNetworkHTTPRequest(client, request, 128<<10)
+	return sourceNetworkHTTPRequestStatus(client, request, 128<<10, allowMissing)
 }
 
 // Shared bounded response lifetime; callers construct their own fixed requests.
 func sourceNetworkHTTPRequest(client *http.Client, request *http.Request, maximum int64) (raw []byte, resultErr error) {
+	return sourceNetworkHTTPRequestStatus(client, request, maximum, false)
+}
+
+func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, maximum int64, allowMissing bool) (raw []byte, resultErr error) {
 	if client == nil || request == nil || request.URL == nil || request.URL.Scheme != "https" || maximum < 1 || maximum > 128<<10 {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
@@ -117,6 +125,9 @@ func sourceNetworkHTTPRequest(client *http.Client, request *http.Request, maximu
 			raw, resultErr = nil, clusterbootstrap.ErrPreparationConfig
 		}
 	}()
+	if allowMissing && response.StatusCode == http.StatusNotFound {
+		return nil, errBootstrapNodeNotRegistered
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}

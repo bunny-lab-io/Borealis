@@ -301,8 +301,18 @@ func withClusterSSHPrejoinWorkerInputs(parent context.Context, claim clusterSSHN
 			reportClusterSSHPrejoinCheck(ctx, "input snapshot before target storage")
 			return fail
 		}
-		if storage(ctx, value.payload, expected, capacity, checks) != nil {
-			reportClusterSSHPrejoinCheck(ctx, "target filesystem capacity")
+		checkCapacity := func(caller context.Context, configured bool) error {
+			selected := checks
+			selected.configuredTarget = configured
+			if storage(caller, value.payload, expected, capacity, selected) != nil {
+				reportClusterSSHPrejoinCheck(caller, "target filesystem capacity")
+				return fail
+			}
+			return check(caller)
+		}
+		if pairRecoveryOffset(value.payload) > 0 {
+			ctx = context.WithValue(ctx, clusterSSHRecoveryCapacityKey{}, checkCapacity)
+		} else if checkCapacity(ctx, false) != nil {
 			return fail
 		}
 		if err := check(ctx); err != nil {

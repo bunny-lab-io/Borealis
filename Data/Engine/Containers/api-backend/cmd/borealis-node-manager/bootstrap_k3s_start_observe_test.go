@@ -12,7 +12,7 @@ import (
 )
 
 func TestBootstrapK3sStartupMembership(t *testing.T) {
-	for _, mode := range []string{"voting", "learner", "promoted", "member replaced", "member disappeared", "voter demoted", "wrong name", "name changed", "name mode", "foreign peer", "redirect"} {
+	for _, mode := range []string{"voting", "registers later", "forbidden", "disappears", "cancel while absent", "learner", "promoted", "member replaced", "member disappeared", "voter demoted", "wrong name", "name changed", "name mode", "foreign peer", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			expected := bootstrapHostFilesFixture()
 			root, source, join, serverCert, roots := bootstrapJoinedTLSFixture(t, expected, expected.Target.Hostname)
@@ -31,8 +31,10 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 					t.Fatal("mode mutation")
 				}
 			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 			var mu sync.Mutex
-			calls, memberships := 0, 0
+			calls, memberships, nodeGets := 0, 0, 0
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -54,6 +56,19 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 				case "/version":
 					json.NewEncoder(w).Encode(map[string]any{"gitVersion": expected.K3sVersion})
 				case "/api/v1/nodes/" + expected.Target.Hostname:
+					nodeGets++
+					switch {
+					case mode == "forbidden":
+						w.WriteHeader(http.StatusForbidden)
+						return
+					case mode == "cancel while absent":
+						cancel()
+						w.WriteHeader(http.StatusNotFound)
+						return
+					case mode == "registers later" && nodeGets == 1, mode == "disappears" && nodeGets == 2:
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
 					json.NewEncoder(w).Encode(bootstrapJoinedNodeDocument(expected))
 				case "/db/info":
 					memberships++
@@ -95,14 +110,21 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 				}
 				return client
 			}
-			proof, err := observeBootstrapK3sStartupAt(context.Background(), root, expected, source, join, func(context.Context) error { return nil }, factory)
-			valid := mode == "voting" || mode == "learner" || mode == "promoted"
+			proof, err := observeBootstrapK3sStartupAt(ctx, root, expected, source, join, func(context.Context) error { return nil }, factory)
+			valid := mode == "registers later" || mode == "voting" || mode == "learner" || mode == "promoted"
 			if (err == nil) != valid {
 				t.Fatal("wrong startup membership observation", err)
 			}
 			mu.Lock()
 			defer mu.Unlock()
-			if valid && (calls != 6 || memberships != 2 || !proof.Node.Ready || proof.Membership.Voting == (mode == "learner")) {
+			wantCalls, wantMembers := 6, 2
+			if mode == "registers later" {
+				wantCalls, wantMembers = 9, 3
+			}
+			if mode == "forbidden" && nodeGets != 1 || mode == "disappears" && nodeGets != 2 {
+				t.Fatal("unexpected retry after definitive rejection")
+			}
+			if valid && (calls != wantCalls || memberships != wantMembers || !proof.Node.Ready || proof.Membership.Voting == (mode == "learner")) {
 				t.Fatal("missing independent proof/learner conflated")
 			}
 			if !valid && (proof.Node.NodeUID != "" || proof.Membership.Members != nil) {

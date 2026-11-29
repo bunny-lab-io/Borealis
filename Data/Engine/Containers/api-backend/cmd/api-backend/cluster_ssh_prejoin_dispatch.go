@@ -347,6 +347,8 @@ func dispatchClusterSSHPrejoinCompletion(parent context.Context, connect func(co
 	return dispatchClusterSSHPrejoinPhase(parent, connect, inputs, artifacts, postgresReference, expected, source, material, sudoPassword, current, joinRead, startup, completion, installAllSteps)
 }
 
+type clusterSSHRecoveryCapacityKey struct{}
+
 func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context.Context) (clusterSSHPrejoinClient, error),
 	inputs *clusterbootstrap.PreparationInputs, artifacts *clusterbootstrap.PreparationArtifacts, postgresReference string, expected clusterbootstrap.PreparationExpected, source engineidentity.Binding,
 	material *engineidentity.Material, sudoPassword []byte, current func(context.Context) error,
@@ -744,7 +746,19 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail
 		}
 	}
+	capacity, recovery := parent.Value(clusterSSHRecoveryCapacityKey{}).(func(context.Context, bool) error)
+	qualify := phase == prepareBeforeJoin && recovery
+	// Earlier cursors may still require package or artifact allocation, even
+	// while reconciling a partially completed host. Check before any such work.
+	if qualify && retained < 7 && capacity(checkCtx, false) != nil {
+		return fail
+	}
 	if retained >= 0 && proveStep(retained) != nil {
+		return fail
+	}
+	// The native proof has now independently established the actual configured
+	// or running prefix. A cursor alone can never select the narrower path set.
+	if qualify && retained >= 7 && capacity(checkCtx, true) != nil {
 		return fail
 	}
 	for index := retained + 1; index < end; index++ {

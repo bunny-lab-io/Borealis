@@ -22,7 +22,76 @@ func proveBootstrapPrejoinFirewall(ctx context.Context, expected clusterbootstra
 	if os.Geteuid() != 0 || os.Getegid() != 0 {
 		return errBootstrapSource
 	}
-	return proveBootstrapPrejoinFirewallWith(ctx, expected, check, readBootstrapHostFirewall)
+	return proveBootstrapFirewallTables(ctx, expected, check, readBootstrapHostFirewall)
+}
+
+// K3s owns the order of its filter rules. The full priority proof is required
+// in mangle INPUT, which runs before filter. Filter still admits the same ports
+// for a default-DROP host. Changes to unrelated rules grant no early exception.
+func proveBootstrapFirewallTables(ctx context.Context, expected clusterbootstrap.PreparationExpected, check func(context.Context) error, read func(context.Context, string) ([]byte, error)) error {
+	for _, table := range []string{"mangle", "filter"} {
+		err := proveBootstrapPrejoinFirewallWith(ctx, expected, check, func(ctx context.Context, chain string) ([]byte, error) {
+			query := chain
+			if table == "mangle" {
+				query = "mangle/" + chain
+			}
+			raw, err := read(ctx, query)
+			if err != nil {
+				return nil, err
+			}
+			if table == "mangle" {
+				return bootstrapMangleProof(raw, false)
+			}
+			if chain == "INPUT" {
+				// Preserve order of all Borealis jumps, excluding unrelated filter
+				// rules only after the earlier independent guard has passed.
+				lines := strings.SplitAfter(string(raw), "\n")
+				var owned strings.Builder
+				for i, line := range lines {
+					if i == 0 || strings.Contains(line, bootstrapHostFirewallChain) {
+						owned.WriteString(line)
+					}
+				}
+				return []byte(owned.String()), nil
+			}
+			return raw, nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Translate the exact mangle verdicts for the shared rule-order verifier.
+// ACCEPT in this chain could skip unrelated administrator mangle rules.
+func bootstrapMangleProof(raw []byte, whole bool) ([]byte, error) {
+	lines := strings.SplitAfter(string(raw), "\n")
+	if whole {
+		if len(lines) < 6 || !validBootstrapPolicy(lines[0], "PREROUTING") || !validBootstrapPolicy(lines[4], "POSTROUTING") {
+			return nil, errBootstrapSource
+		}
+		lines = append(lines[1:4:4], lines[5:]...)
+	}
+	for i, line := range lines {
+		if !strings.HasPrefix(line, "-A "+bootstrapHostFirewallChain+" ") {
+			continue
+		}
+		switch {
+		case strings.HasSuffix(line, " -j RETURN\n"):
+			lines[i] = strings.TrimSuffix(line, " -j RETURN\n") + " -j ACCEPT\n"
+		case line == "-A "+bootstrapHostFirewallChain+" -m comment --comment borealis-k3s-input-v1 -j DROP\n" ||
+			line == "-A "+bootstrapHostFirewallChain+" -m comment --comment \"borealis-k3s-input-v1\" -j DROP\n":
+			lines[i] = "-A " + bootstrapHostFirewallChain + " -j DROP\n"
+		default:
+			return nil, errBootstrapSource
+		}
+	}
+	return []byte(strings.Join(lines, "")), nil
+}
+
+func validBootstrapPolicy(line, name string) bool {
+	return line == "-P "+name+" ACCEPT\n" || line == "-P "+name+" DROP\n"
 }
 
 func proveBootstrapPrejoinFirewallWith(ctx context.Context, expected clusterbootstrap.PreparationExpected, check func(context.Context) error,
@@ -59,15 +128,20 @@ func proveBootstrapPrejoinFirewallWith(ctx context.Context, expected clusterboot
 }
 
 func readBootstrapHostFirewall(parent context.Context, chain string) ([]byte, error) {
-	if chain != "INPUT" && chain != bootstrapHostFirewallChain && chain != "filter" {
+	table := "filter"
+	if chain == "mangle" || strings.HasPrefix(chain, "mangle/") {
+		table = "mangle"
+		chain = strings.TrimPrefix(chain, "mangle/")
+	}
+	if chain != "INPUT" && chain != bootstrapHostFirewallChain && chain != table {
 		return nil, errBootstrapSource
 	}
 	ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 	defer cancel()
 	// Fixed command, fixed chains, no shell. Prevent automatic module loading:
 	// observation cannot turn a missing filter table into a prepared host.
-	args := []string{"--wait", "2", "--modprobe=/bin/false", "--table", "filter", "--list-rules"}
-	if chain != "filter" {
+	args := []string{"--wait", "2", "--modprobe=/bin/false", "--table", table, "--list-rules"}
+	if chain != table {
 		args = append(args, chain)
 	}
 	command := exec.CommandContext(ctx, "/usr/sbin/iptables", args...)
@@ -85,6 +159,19 @@ func readBootstrapHostFirewall(parent context.Context, chain string) ([]byte, er
 // no preexisting chain/reference before invoking it; command failure is unknown,
 // never absence. Read the complete bounded filter table twice without autoload.
 func proveBootstrapFreshFirewall(ctx context.Context, check func(context.Context) error, read func(context.Context, string) ([]byte, error)) error {
+	if read == nil || proveBootstrapUnusedFirewallTable(ctx, check, read) != nil {
+		return errBootstrapSource
+	}
+	return proveBootstrapUnusedFirewallTable(ctx, check, func(ctx context.Context, _ string) ([]byte, error) {
+		raw, err := read(ctx, "mangle")
+		if err != nil {
+			return nil, err
+		}
+		return bootstrapMangleProof(raw, true)
+	})
+}
+
+func proveBootstrapUnusedFirewallTable(ctx context.Context, check func(context.Context) error, read func(context.Context, string) ([]byte, error)) error {
 	if check == nil || read == nil {
 		return errBootstrapSource
 	}

@@ -256,10 +256,19 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		}
 		return nil
 	}
-	proveArtifacts := targets.prove
-	if start != nil || images != nil {
-		proveArtifacts = targets.proveRunning
+	// A plan proof only reads files. Hold both locks and verify identity
+	// quiescence at both ends. Check live authority and each file's own
+	// custody throughout the inventory, including during reconciliation.
+	provePlan := func(ctx context.Context, running bool) error {
+		if boundary(ctx) != nil {
+			return ErrSessionAuthority
+		}
+		if err := targets.provePhase(ctx, plan, artifactInput, j.authority, running); err != nil {
+			return err
+		}
+		return boundary(ctx)
 	}
+	running := start != nil || images != nil
 	result := ""
 	var publishErr error
 	work := func(identityLock *os.File, markerPresent bool, release func() error) error {
@@ -270,27 +279,27 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 			return ErrMutationUnknown
 		}
 		if images != nil {
-			if proveArtifacts(ctx, plan, artifactInput, boundary) != nil || images.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil {
+			if provePlan(ctx, running) != nil || images.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil {
 				return ErrMutationUnknown
 			}
 		} else if start != nil {
-			if proveArtifacts(ctx, plan, artifactInput, boundary) != nil || start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || start.actions.Configured(ctx) != nil ||
-				!reconcile && (targets.prove(ctx, plan, artifactInput, boundary) != nil || start.actions.CheckFresh(ctx) != nil) {
+			if provePlan(ctx, running) != nil || start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || start.actions.Configured(ctx) != nil ||
+				!reconcile && (provePlan(ctx, false) != nil || start.actions.CheckFresh(ctx) != nil) {
 				return ErrMutationUnknown
 			}
 		} else if join != nil {
-			if proveArtifacts(ctx, plan, artifactInput, boundary) != nil || join.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || join.actions.Installed(ctx) != nil || !reconcile && join.actions.CheckFresh(ctx) != nil {
+			if provePlan(ctx, running) != nil || join.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || join.actions.Installed(ctx) != nil || !reconcile && join.actions.CheckFresh(ctx) != nil {
 				return ErrMutationUnknown
 			}
 		} else if runtime != nil {
-			if proveArtifacts(ctx, plan, artifactInput, boundary) != nil || !reconcile && runtime.CheckFresh(ctx) != nil {
+			if provePlan(ctx, running) != nil || !reconcile && runtime.CheckFresh(ctx) != nil {
 				return ErrMutationUnknown
 			}
 		} else if !reconcile && (targets.fresh(ctx, plan, artifactInput, boundary) != nil || proveHost(ctx) != nil) {
 			return ErrMutationUnknown
 		}
 		prove := func(ctx context.Context, hostLock *os.File) (string, error) {
-			if proveSource(ctx) != nil || proveHost(ctx) != nil || proveArtifacts(ctx, plan, artifactInput, boundary) != nil ||
+			if proveSource(ctx) != nil || proveHost(ctx) != nil || provePlan(ctx, running) != nil ||
 				p.Verify(ctx, p.configuration.wire.Expected, j.authority) != nil {
 				return "", ErrMutationUnknown
 			}
@@ -389,19 +398,19 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 					return prove(ctx, hostLock)
 				}
 				if start != nil {
-					if targets.prove(ctx, plan, artifactInput, boundary) != nil || start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || start.actions.Configured(ctx) != nil || start.actions.CheckFresh(ctx) != nil || start.actions.Start(ctx, hostLock, identityLock) != nil {
+					if provePlan(ctx, false) != nil || start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || start.actions.Configured(ctx) != nil || start.actions.CheckFresh(ctx) != nil || start.actions.Start(ctx, hostLock, identityLock) != nil {
 						return "", ErrMutationUnknown
 					}
 				} else if join != nil {
-					if proveArtifacts(ctx, plan, artifactInput, boundary) != nil || join.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || join.actions.Installed(ctx) != nil || join.actions.CheckFresh(ctx) != nil || join.actions.Configure(ctx, hostLock, identityLock) != nil {
+					if provePlan(ctx, running) != nil || join.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || join.actions.Installed(ctx) != nil || join.actions.CheckFresh(ctx) != nil || join.actions.Configure(ctx, hostLock, identityLock) != nil {
 						return "", ErrMutationUnknown
 					}
 				} else if runtime != nil {
-					if proveArtifacts(ctx, plan, artifactInput, boundary) != nil || runtime.CheckFresh(ctx) != nil || runtime.Install(ctx, hostLock, identityLock) != nil {
+					if provePlan(ctx, running) != nil || runtime.CheckFresh(ctx) != nil || runtime.Install(ctx, hostLock, identityLock) != nil {
 						return "", ErrMutationUnknown
 					}
 				} else {
-					publishErr = targets.publishWithSource(ctx, plan, artifactInput, boundary, verifySourceContents)
+					publishErr = targets.publishWithSource(ctx, plan, artifactInput, j.authority, boundary, verifySourceContents)
 					if publishErr != nil {
 						return "", ErrMutationUnknown
 					}

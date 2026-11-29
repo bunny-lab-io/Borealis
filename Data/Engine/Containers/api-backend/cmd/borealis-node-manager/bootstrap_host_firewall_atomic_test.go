@@ -28,14 +28,18 @@ func TestBootstrapFirewallAtomicRendering(t *testing.T) {
 set -eu
 [ "$*" = '--noflush --wait 5' ] || exit 90
 printf 'restore\n' >> "$TEST_CALLS"
-/bin/cat > "$TEST_STREAM"
+/bin/cat >> "$TEST_STREAM"
 [ "$TEST_FAIL" = 0 ] || exit 1
 `)
 			write("iptables", `#!/bin/sh
 set -eu
+[ "$1" = -t ] || exit 90
+table="$2"
+shift 2
 case "$1" in
+ -S) exit 1 ;;
  -C) exit 1 ;;
- -I) printf '%s\n' "$*" >> "$TEST_CALLS" ;;
+ -I) printf '%s %s\n' "$table" "$*" >> "$TEST_CALLS" ;;
  *) exit 91 ;;
 esac
 `)
@@ -70,7 +74,7 @@ esac
 			if mode == "restore failed" && string(calls) != "restore\n" {
 				t.Fatal("jump added after failed restore", string(calls))
 			}
-			if mode == "valid" && (strings.Count(string(calls), "\n") != 8 || !strings.HasPrefix(string(calls), "restore\n")) {
+			if mode == "valid" && (strings.Count(string(calls), "\n") != 16 || strings.Count(string(calls), "filter -I INPUT") != 7 || strings.Count(string(calls), "mangle -I INPUT") != 7 || !strings.HasPrefix(string(calls), "restore\n")) {
 				t.Fatal("non-atomic command ordering", string(calls))
 			}
 			raw, err := os.ReadFile(stream)
@@ -88,7 +92,13 @@ esac
 				}
 				want[i] = line
 			}
-			if string(raw) != "*filter\n"+strings.Join(want, "\n")+"\nCOMMIT\n" {
+			expectedStream := "*filter\n" + strings.Join(want, "\n") + "\nCOMMIT\n"
+			if mode == "valid" {
+				early := strings.ReplaceAll(strings.Join(want, "\n"), "-j ACCEPT", "-j RETURN")
+				early = strings.Replace(early, "-j DROP", "-m comment --comment borealis-k3s-input-v1 -j DROP", 1)
+				expectedStream += "*mangle\n" + early + "\nCOMMIT\n"
+			}
+			if string(raw) != expectedStream {
 				t.Fatal("transaction differs from exact firewall contract")
 			}
 		})

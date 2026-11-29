@@ -139,7 +139,7 @@ func TestPreparationArtifactSourceProofBeforePromotion(t *testing.T) {
 		}
 		return nil
 	}
-	err = publishPrejoinArtifactFileGuarded(context.Background(), root, file, name, input, check, sourceProof)
+	err = publishPrejoinArtifactFileGuarded(context.Background(), root, file, name, input, check, check, sourceProof)
 	var failed artifactPublicationCheck
 	if !errors.Is(err, ErrImageArchive) || !errors.As(err, &failed) || failed != "source" {
 		t.Fatalf("lost source-drift checkpoint: %v", err)

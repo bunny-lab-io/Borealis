@@ -48,8 +48,15 @@ func TestPreparationArtifactTargets(t *testing.T) {
 			t.Fatal("existing rancher")
 		}
 		before, _ := targets.system.Stat("var/lib/rancher")
-		if err := targets.publish(ctx, plan, input, check); err != nil {
+		sourceChecks := 0
+		if err := targets.publishWithSource(ctx, plan, input, check, check, func(context.Context) error {
+			sourceChecks++
+			return nil
+		}); err != nil {
 			t.Fatal(err)
+		}
+		if sourceChecks != 8 {
+			t.Fatalf("checkout content checks = %d, want two plan boundaries and three per checkout write", sourceChecks)
 		}
 		after, _ := targets.system.Stat("var/lib/rancher")
 		if !os.SameFile(before, after) || before.Mode() != after.Mode() {
@@ -68,9 +75,13 @@ func TestPreparationArtifactTargets(t *testing.T) {
 			}
 		}
 	})
-	t.Run("complete scratch before twenty-third rename", func(t *testing.T) {
+	t.Run("complete checkout scratch before installer rename", func(t *testing.T) {
 		targets, plan, input := artifactTargetsFixture(t)
-		file := plan.files[22]
+		index := len(plan.files) - 2
+		file := plan.files[index]
+		if file.path != prejoinK3sInstaller {
+			t.Fatal("expected source installer")
+		}
 		root, path := targets.destination(file)
 		pending := filepath.Join(filepath.Dir(path), prejoinArtifactPending(input, file.path))
 		source := func(context.Context) error {
@@ -79,15 +90,15 @@ func TestPreparationArtifactTargets(t *testing.T) {
 			}
 			return nil
 		}
-		err := targets.publishWithSource(ctx, plan, input, check, source)
+		err := targets.publishWithSource(ctx, plan, input, check, check, source)
 		var failure *ArtifactPublicationFailure
-		if !errors.As(err, &failure) || failure.Error() != "artifact_23_source" || !errors.Is(err, ErrImageArchive) {
+		if !errors.As(err, &failure) || failure.ordinal != index+1 || failure.check != "source" || !errors.Is(err, ErrImageArchive) {
 			t.Fatalf("missing exact publication failure: %v", err)
 		}
 		if !artifactPathAbsent(root, path) || provePrejoinArtifactFile(ctx, root, pending, file) != nil {
 			t.Fatal("incomplete publication lost its complete scratch or published a final file")
 		}
-		for _, prior := range plan.files[:22] {
+		for _, prior := range plan.files[:index] {
 			r, n := targets.destination(prior)
 			if provePrejoinArtifactFile(ctx, r, n, prior) != nil {
 				t.Fatal("earlier file lost")

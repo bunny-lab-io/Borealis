@@ -206,9 +206,38 @@ func TestBootstrapFreshFirewall(t *testing.T) {
 				}
 				return nil
 			}
-			err := proveBootstrapFreshFirewall(ctx, check, read)
+			err := proveBootstrapUnusedFirewallTable(ctx, check, read)
 			if (err == nil) != (mode == "valid") || err != nil && err != errBootstrapSource {
 				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestBootstrapFirewallAfterK3sRegistration(t *testing.T) {
+	expected := bootstrapHostFilesFixture()
+	early := strings.ReplaceAll(bootstrapFirewallPeerFixture, "-j ACCEPT", "-j RETURN")
+	early = strings.Replace(early, "-j DROP", "-m comment --comment borealis-k3s-input-v1 -j DROP", 1)
+	withK3s := strings.Replace(bootstrapFirewallInputFixture, "-P INPUT ACCEPT\n", "-P INPUT ACCEPT\n-A INPUT -j KUBE-ROUTER-INPUT\n", 1)
+	for _, mode := range []string{"registered", "early bypass", "early accept", "early chain missing", "missing filter port", "unowned drop"} {
+		t.Run(mode, func(t *testing.T) {
+			rules := map[string]string{"INPUT": withK3s, bootstrapHostFirewallChain: bootstrapFirewallPeerFixture, "mangle/INPUT": bootstrapFirewallInputFixture, "mangle/" + bootstrapHostFirewallChain: early}
+			switch mode {
+			case "early bypass":
+				rules["mangle/INPUT"] = withK3s
+			case "early accept":
+				rules["mangle/"+bootstrapHostFirewallChain] = strings.Replace(early, "-j RETURN", "-j ACCEPT", 1)
+			case "early chain missing":
+				delete(rules, "mangle/"+bootstrapHostFirewallChain)
+			case "missing filter port":
+				rules["INPUT"] = strings.Replace(withK3s, "--dport 5001", "--dport 5002", 1)
+			case "unowned drop":
+				rules["mangle/"+bootstrapHostFirewallChain] = strings.Replace(early, "-m comment --comment borealis-k3s-input-v1 ", "", 1)
+			}
+			read := func(_ context.Context, chain string) ([]byte, error) { return []byte(rules[chain]), nil }
+			err := proveBootstrapFirewallTables(context.Background(), expected, func(context.Context) error { return nil }, read)
+			if (err == nil) != (mode == "registered") {
+				t.Fatal("unexpected firewall decision", err)
 			}
 		})
 	}

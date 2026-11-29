@@ -294,3 +294,20 @@ func TestClusterSSHPrejoinWorkerStorageSourceOwnership(t *testing.T) {
 		t.Fatal("source storage outlived acquisition")
 	}
 }
+
+func TestConfiguredTargetRetainsCapacityWithoutFreshPackagePaths(t *testing.T) {
+	initial := []clusterSSHFilesystemDemand{{Path: "/etc", Bytes: 80, Entries: 2}, {Path: "/usr", Bytes: 250, Entries: 20}, {Path: "/var", Bytes: 100, Entries: 2}, {Path: "/var/lib/rancher/k3s", Bytes: 700, Entries: 5}, {Path: "/opt/Borealis", Bytes: 100, Entries: 2}}
+	saved := slices.Clone(initial)
+	remaining, err := clusterSSHConfiguredTargetDemand(initial)
+	if err != nil || !slices.Equal(initial, saved) {
+		t.Fatal(err)
+	}
+	want := []clusterSSHFilesystemDemand{{Path: "/opt/Borealis", Bytes: 100, Entries: 2}, {Path: "/var/lib/rancher/k3s", Bytes: 1130 + clusterSSHPreparationTransientBytes, Entries: 29 + clusterSSHPreparationTransientEntries}}
+	if !slices.Equal(remaining, want) {
+		t.Fatal("unexpected configured target capacity", remaining)
+	}
+	initial[0].Bytes = clusterSSHCapacityLimit
+	if _, err := clusterSSHConfiguredTargetDemand(initial); err == nil {
+		t.Fatal("capacity overflow accepted")
+	}
+}

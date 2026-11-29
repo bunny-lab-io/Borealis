@@ -108,7 +108,7 @@ func TestBootstrapPartialFirewallObservation(t *testing.T) {
 				}
 				return []byte(raw), nil
 			}
-			if err := proveBootstrapPartialFirewallWith(ctx, expected, check, read); (err == nil) != (mode == "valid") || mode == "valid" && reads != 2 {
+			if err := proveBootstrapPartialFirewallTable(ctx, expected, check, read); (err == nil) != (mode == "valid") || mode == "valid" && reads != 2 {
 				t.Fatal("unstable partial proof", reads, err)
 			}
 		})

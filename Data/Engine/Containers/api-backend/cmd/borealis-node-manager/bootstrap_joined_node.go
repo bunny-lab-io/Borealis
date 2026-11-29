@@ -125,12 +125,12 @@ func withBootstrapJoinedK3sClientAt(parent context.Context, root *os.Root, expec
 			if path != "/version" && path != "/api/v1/nodes/"+expected.Target.Hostname && (!membership || path != "/db/info") || refresh(ctx) != nil {
 				return nil, errBootstrapSource
 			}
-			raw, err := sourceNetworkHTTPGet(ctx, client, "https://127.0.0.1:6443", path)
-			if err != nil || refresh(ctx) != nil {
+			raw, err := sourceNetworkHTTPGetForNode(ctx, client, "https://127.0.0.1:6443", path, membership && path == "/api/v1/nodes/"+expected.Target.Hostname)
+			if refresh(ctx) != nil {
 				clear(raw)
 				return nil, errBootstrapSource
 			}
-			return raw, nil
+			return raw, err
 		}
 		if consume(ctx, refresh, get, memberName) != nil {
 			return fail()
@@ -256,6 +256,9 @@ func observeBootstrapJoinedNodeWith(ctx context.Context, expected clusterbootstr
 	var first, last clusterbootstrap.K3sJoinedNode
 	for pass := 0; pass < 2; pass++ {
 		raw, err := get(ctx, "/api/v1/nodes/"+expected.Target.Hostname)
+		if pass == 0 && err == errBootstrapNodeNotRegistered {
+			return clusterbootstrap.K3sJoinedNode{}, err
+		}
 		if err != nil {
 			clear(raw)
 			return fail()

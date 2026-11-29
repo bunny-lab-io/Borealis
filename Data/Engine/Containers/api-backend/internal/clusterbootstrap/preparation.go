@@ -10,7 +10,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -63,7 +62,7 @@ func (p *PreparationInputs) Verify(parent context.Context, expected PreparationE
 	if ctx.Err() != nil || check(ctx) != nil || ctx.Err() != nil {
 		return ErrSessionAuthority
 	}
-	if validatePreparationRuntime(p.configuration.wire.Runtime) != nil || p.bundle.verifyPreparationSource(ctx, expected.K3sVersion) != nil {
+	if validatePreparationRuntime(p.configuration.wire.Runtime) != nil || p.bundle.verifyStagedPreparationBytes(ctx, expected.K3sVersion) != nil {
 		return ErrPreparationConfig
 	}
 	if ctx.Err() != nil || check(ctx) != nil || ctx.Err() != nil {
@@ -107,14 +106,6 @@ func (p *PreparationInputs) Close() error {
 	p.bundle, p.configuration = nil, nil
 	p.hostPackages = nil
 	return err
-}
-
-func (b *Bundle) verifyPreparationSource(ctx context.Context, k3sVersion string) error {
-	if b.verifyStagedPreparationBytes(ctx, k3sVersion) != nil ||
-		verifySource(ctx, b.SourcePath(), b.identity, maps.Clone(b.index.sourceFiles), "") != nil || verifyBinary(b.ManagerPath(), b.identity) != nil {
-		return ErrPreparationConfig
-	}
-	return nil
 }
 
 // Stage sets index only after validating Git history, tracked content and the

@@ -95,14 +95,12 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 		fatalf("source preparation executor invalid")
 	}
 	defer guard.Close()
-	if artifacts {
-		pin, err := pinBootstrapExecutable(ctx)
-		if err != nil {
-			fatalf("artifact executor identity unavailable")
-		}
-		defer pin.file.Close()
-		ctx = context.WithValue(ctx, bootstrapExecutablePinKey{}, pin)
+	pin, err := pinBootstrapExecutable(ctx)
+	if err != nil {
+		fatalf("preparation executor identity unavailable")
 	}
+	defer pin.file.Close()
+	ctx = context.WithValue(ctx, bootstrapExecutablePinKey{}, pin)
 	started := time.Now()
 	var firstFailure sync.Once
 	report := func(request clusterbootstrap.PreparationSessionRequest, stage bootstrapSourceStage, err error) error {
@@ -194,7 +192,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				if err := check(ctx); err != nil {
 					return err
 				}
-				if err := verifyBootstrapSource(ctx, request, false); err != nil {
+				if err := verifyBootstrapSourceCustody(ctx, request, expected.TargetBootID); err != nil {
 					return report(request, "journal_authority", err)
 				}
 				return check(ctx)
@@ -309,6 +307,9 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 						bootstrapNativeHostActions(expected, guard, executor, authority, "").Prove)
 				default:
 					err = errBootstrapSource
+				}
+				if err == nil && bulkBootstrapHostObservation(request.Action) {
+					err = verifyBootstrapSource(ctx, request, false)
 				}
 				return errors.Join(report(request, "native_action", err), report(request, "journal_close", journal.Close()))
 			}
@@ -433,6 +434,28 @@ func bootstrapSourceScratch(executable string, safe func(string) error) (string,
 // Source/identity phases keep their narrow paths; host actions select an exact
 // generated-file prefix without permitting K3s or identity-consumer startup.
 // Controller still owns network/storage/cohort/configuration/admission proof.
+// Capacity and phase-specific unit inventory are checked on entry and at
+// completion. The authenticated executor still binds the live host and boot
+// on every journal check. Native actions independently check the actual files,
+// services and held fences at their mutation and reconciliation boundaries.
+func bulkBootstrapHostObservation(action string) bool {
+	return bootstrapHostAction(action) || bootstrapArtifactAction(action)
+}
+
+func verifyBootstrapSourceCustody(ctx context.Context, request clusterbootstrap.PreparationSessionRequest, bootID string) error {
+	if !bulkBootstrapHostObservation(request.Action) {
+		return verifyBootstrapSource(ctx, request, false)
+	}
+	if verifyBootstrapSessionHost(ctx, request.Session) != nil {
+		return bootstrapSourceStage("host_identity")
+	}
+	boot, err := readBootstrapSourceBoot()
+	if err != nil || boot != bootID+"\n" || ctx.Err() != nil {
+		return bootstrapSourceStage("boot_identity")
+	}
+	return nil
+}
+
 func verifyBootstrapSource(ctx context.Context, request clusterbootstrap.PreparationSessionRequest, destination bool) error {
 	expected, err := request.Expected()
 	if err != nil || ctx.Err() != nil {

@@ -206,37 +206,54 @@ PEER_CIDRS="${BOREALIS_K3S_PEER_CIDRS:-}"
 # an empty allowlist during a retry; unrelated chains/rules remain untouched.
 case "${PORT}" in ''|*[!0-9]*) exit 1 ;; esac
 case "${CLUSTER_CIDR},${SERVICE_CIDR},${PEER_CIDRS}" in *[!0-9.,/]*) exit 1 ;; esac
-{
-  printf '*filter\n:%s - [0:0]\n' "${CHAIN}"
-  printf '%s\n' "-A ${CHAIN} -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
-  printf '%s\n' "-A ${CHAIN} -i lo -j ACCEPT"
-  printf '%s\n' "-A ${CHAIN} -s 127.0.0.0/8 -j ACCEPT"
-  for cidr in "${CLUSTER_CIDR}" "${SERVICE_CIDR}"; do
-    printf '%s\n' "-A ${CHAIN} -i cni+ -s ${cidr} -j ACCEPT"
-    printf '%s\n' "-A ${CHAIN} -i flannel+ -s ${cidr} -j ACCEPT"
-  done
-  if [ -n "${PEER_CIDRS}" ]; then
-    old_ifs="${IFS}"
-    IFS=','
-    for cidr in ${PEER_CIDRS}; do
-      printf '%s\n' "-A ${CHAIN} -s ${cidr} -j ACCEPT"
+# The earlier INPUT hook enforces the port restrictions even when Kubernetes
+# prepends filter rules. RETURN lets allowed traffic traverse subsequent
+# administrator mangle rules. Keep filter admission for existing DROP policies.
+install_guard() {
+  table="$1"
+  allowed="$2"
+  if [ "$table" = mangle ] && iptables -t mangle -S "$CHAIN" >/dev/null 2>&1; then
+    iptables -t mangle -C "$CHAIN" -m comment --comment borealis-k3s-input-v1 -j DROP
+  fi
+  {
+    printf '*%s\n:%s - [0:0]\n' "$table" "$CHAIN"
+    printf '%s\n' "-A ${CHAIN} -m conntrack --ctstate ESTABLISHED,RELATED -j ${allowed}"
+    printf '%s\n' "-A ${CHAIN} -i lo -j ${allowed}"
+    printf '%s\n' "-A ${CHAIN} -s 127.0.0.0/8 -j ${allowed}"
+    for cidr in "${CLUSTER_CIDR}" "${SERVICE_CIDR}"; do
+      printf '%s\n' "-A ${CHAIN} -i cni+ -s ${cidr} -j ${allowed}"
+      printf '%s\n' "-A ${CHAIN} -i flannel+ -s ${cidr} -j ${allowed}"
     done
-    IFS="${old_ifs}"
-  fi
-  printf '%s\n' "-A ${CHAIN} -j DROP" COMMIT
-} | iptables-restore --noflush --wait 5
+    if [ -n "${PEER_CIDRS}" ]; then
+      old_ifs="${IFS}"
+      IFS=','
+      for cidr in ${PEER_CIDRS}; do
+        printf '%s\n' "-A ${CHAIN} -s ${cidr} -j ${allowed}"
+      done
+      IFS="${old_ifs}"
+    fi
+    if [ "$table" = mangle ]; then
+      printf '%s\n' "-A ${CHAIN} -m comment --comment borealis-k3s-input-v1 -j DROP"
+    else
+      printf '%s\n' "-A ${CHAIN} -j DROP"
+    fi
+    printf '%s\n' COMMIT
+  } | iptables-restore --noflush --wait 5
 
-if ! iptables -C INPUT -p tcp --dport "${PORT}" -j "${CHAIN}" 2>/dev/null; then
-  iptables -I INPUT 1 -p tcp --dport "${PORT}" -j "${CHAIN}"
-fi
-for tcp_ports in 2379:2381 10250 5001; do
-  if ! iptables -C INPUT -p tcp --dport "${tcp_ports}" -j "${CHAIN}" 2>/dev/null; then
-    iptables -I INPUT 1 -p tcp --dport "${tcp_ports}" -j "${CHAIN}"
+  if ! iptables -t "${table}" -C INPUT -p tcp --dport "${PORT}" -j "${CHAIN}" 2>/dev/null; then
+    iptables -t "${table}" -I INPUT 1 -p tcp --dport "${PORT}" -j "${CHAIN}"
   fi
-done
-for udp_port in 8472 51820 51821; do
-  if ! iptables -C INPUT -p udp --dport "${udp_port}" -j "${CHAIN}" 2>/dev/null; then
-    iptables -I INPUT 1 -p udp --dport "${udp_port}" -j "${CHAIN}"
-  fi
-done
+  for tcp_ports in 2379:2381 10250 5001; do
+    if ! iptables -t "${table}" -C INPUT -p tcp --dport "${tcp_ports}" -j "${CHAIN}" 2>/dev/null; then
+      iptables -t "${table}" -I INPUT 1 -p tcp --dport "${tcp_ports}" -j "${CHAIN}"
+    fi
+  done
+  for udp_port in 8472 51820 51821; do
+    if ! iptables -t "${table}" -C INPUT -p udp --dport "${udp_port}" -j "${CHAIN}" 2>/dev/null; then
+      iptables -t "${table}" -I INPUT 1 -p udp --dport "${udp_port}" -j "${CHAIN}"
+    fi
+  done
+  }
+install_guard filter ACCEPT
+install_guard mangle RETURN
 `

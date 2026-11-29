@@ -41,12 +41,13 @@ func bootstrapPrejoinInstallation(ctx context.Context, request clusterbootstrap.
 // Quiescence does not depend on the controller lease, so rollback can still
 // prove stopped consumers after authority loss. It never stops a process.
 func bootstrapPrejoinQuiescence(ctx context.Context, request clusterbootstrap.PreparationSessionRequest) (func() error, error) {
-	if _, err := request.Expected(); err != nil || request.IdentitySource == nil {
+	expected, err := request.Expected()
+	if err != nil || request.IdentitySource == nil {
 		return nil, errBootstrapSource
 	}
 	return newBootstrapPrejoinQuiescence(ctx, request.Action == "prepare_prejoin_identity_root", bootstrapPrejoinObservers{
 		boundary: func() error {
-			if err := verifyBootstrapSource(ctx, request, false); err != nil {
+			if err := verifyBootstrapSourceCustody(ctx, request, expected.TargetBootID); err != nil {
 				return err
 			}
 			if proveBootstrapRuntimeAccount(ctx) != nil {

@@ -127,22 +127,32 @@ func (t prejoinArtifactTargets) directories(ctx context.Context, check func(cont
 }
 
 func (t prejoinArtifactTargets) publish(ctx context.Context, plan prejoinArtifactPlan, input string, check func(context.Context) error) error {
-	return t.publishWithSource(ctx, plan, input, check, check)
+	return t.publishWithSource(ctx, plan, input, check, check, check)
 }
 
-func (t prejoinArtifactTargets) publishWithSource(ctx context.Context, plan prejoinArtifactPlan, input string, check, sourceProof func(context.Context) error) error {
+func (t prejoinArtifactTargets) publishWithSource(ctx context.Context, plan prejoinArtifactPlan, input string, current, check, sourceProof func(context.Context) error) error {
 	if imageBoundary(ctx, check) != nil || imageBoundary(ctx, sourceProof) != nil || t.fresh(ctx, plan, input, check) != nil || t.directories(ctx, check) != nil {
 		return ErrImageArchive
 	}
 	for i, file := range plan.files {
 		root, path := t.destination(file)
-		if err := publishPrejoinArtifactFileGuarded(ctx, root, file, path, input, check, sourceProof); err != nil {
+		// Inert archives and the inactive K3s executable never read or change
+		// the checkout. Their input streams have independent catalog digests.
+		// Only the two checkout writes need its content proof around rename.
+		var checkCheckout func(context.Context) error
+		if root == t.source {
+			checkCheckout = sourceProof
+		}
+		if err := publishPrejoinArtifactFileGuarded(ctx, root, file, path, input, current, check, checkCheckout); err != nil {
 			var check artifactPublicationCheck
 			if errors.As(err, &check) {
 				return &ArtifactPublicationFailure{ordinal: i + 1, check: check}
 			}
 			return ErrImageArchive
 		}
+	}
+	if imageBoundary(ctx, sourceProof) != nil {
+		return ErrImageArchive
 	}
 	return t.prove(ctx, plan, input, check)
 }

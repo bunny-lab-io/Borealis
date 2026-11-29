@@ -120,7 +120,7 @@ func validateBootstrapPartialFirewall(raw []byte, expected clusterbootstrap.Prep
 	return nil
 }
 
-func proveBootstrapPartialFirewallWith(ctx context.Context, expected clusterbootstrap.PreparationExpected, check func(context.Context) error, read func(context.Context, string) ([]byte, error)) error {
+func proveBootstrapPartialFirewallTable(ctx context.Context, expected clusterbootstrap.PreparationExpected, check func(context.Context) error, read func(context.Context, string) ([]byte, error)) error {
 	if check == nil || read == nil {
 		return errBootstrapSource
 	}
@@ -136,4 +136,26 @@ func proveBootstrapPartialFirewallWith(ctx context.Context, expected clusterboot
 		previous = bytes.Clone(raw)
 	}
 	return nil
+}
+
+func proveBootstrapPartialFirewallWith(ctx context.Context, expected clusterbootstrap.PreparationExpected, check func(context.Context) error, read func(context.Context, string) ([]byte, error)) error {
+	if read == nil || proveBootstrapPartialFirewallTable(ctx, expected, check, read) != nil {
+		return errBootstrapSource
+	}
+	early := func(ctx context.Context, _ string) ([]byte, error) {
+		raw, err := read(ctx, "mangle")
+		if err != nil {
+			return nil, err
+		}
+		return bootstrapMangleProof(raw, true)
+	}
+	if proveBootstrapUnusedFirewallTable(ctx, check, early) == nil {
+		return nil
+	}
+	// The installer starts mangle only after completing the filter chain and
+	// all seven jumps. A partial earlier hook must match that ordered prefix.
+	if proveBootstrapPrejoinFirewallWith(ctx, expected, check, read) != nil {
+		return errBootstrapSource
+	}
+	return proveBootstrapPartialFirewallTable(ctx, expected, check, early)
 }

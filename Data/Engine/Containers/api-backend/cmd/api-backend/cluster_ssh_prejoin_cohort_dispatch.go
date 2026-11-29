@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"sync"
 
 	"borealis/api-backend/internal/clusterbootstrap"
 	"borealis/api-backend/internal/engineidentity"
@@ -40,33 +42,56 @@ func dispatchClusterSSHPrejoinCohort(ctx context.Context, claims []clusterSSHNet
 	var open func(context.Context, int) error
 	open = func(ctx context.Context, i int) error {
 		if i == len(targets) {
-			for _, phase := range []clusterSSHInstallPhase{prepareBeforeJoin, joinDrainedServer, finishJoinedServer} {
-				for i, target := range targets {
-					if current(ctx) != nil {
+			run := func(parent context.Context, i int, phase clusterSSHInstallPhase) error {
+				if parent.Err() != nil || current(parent) != nil {
+					return fail
+				}
+				phaseCtx, cancel := context.WithCancel(targetContexts[i])
+				defer cancel()
+				stop := context.AfterFunc(parent, cancel)
+				defer stop()
+				target := targets[i]
+				var receipt clusterbootstrap.PrejoinPreparationReceipt
+				if err := target.current(phaseCtx); err != nil {
+					return err
+				}
+				if err := target.run(phaseCtx, phase, &receipt); err != nil {
+					return err
+				}
+				if err := parent.Err(); err != nil {
+					return err
+				}
+				if phase == finishJoinedServer {
+					if receipt.Validate(results[i].Expected, source) != nil {
 						return fail
 					}
-					// Use this target's SSH observer and journal identity. The
-					// innermost scope still cancels execution on either host.
-					phaseCtx, cancel := context.WithCancel(targetContexts[i])
-					stop := context.AfterFunc(ctx, cancel)
-					var receipt clusterbootstrap.PrejoinPreparationReceipt
-					err := target.current(phaseCtx)
-					if err == nil && ctx.Err() == nil {
-						err = target.run(phaseCtx, phase, &receipt)
+					results[i].Receipt = receipt
+				}
+				return nil
+			}
+			// Only independent, application-drained host preparation overlaps.
+			// The two owned scopes have separate journals and scratch; immutable
+			// archive streaming retains its existing exclusive producer lock.
+			prep, cancel := context.WithCancel(ctx)
+			var workers sync.WaitGroup
+			errs := make([]error, len(targets))
+			for i := range targets {
+				workers.Go(func() {
+					errs[i] = run(prep, i, prepareBeforeJoin)
+					if errs[i] != nil {
+						cancel()
 					}
-					stop()
-					cancel()
-					if err != nil {
+				})
+			}
+			workers.Wait()
+			cancel()
+			if err := errors.Join(errs...); err != nil {
+				return err
+			}
+			for _, phase := range []clusterSSHInstallPhase{joinDrainedServer, finishJoinedServer} {
+				for i := range targets {
+					if err := run(ctx, i, phase); err != nil {
 						return err
-					}
-					if ctx.Err() != nil {
-						return ctx.Err()
-					}
-					if phase == finishJoinedServer {
-						if receipt.Validate(results[i].Expected, source) != nil {
-							return fail
-						}
-						results[i].Receipt = receipt
 					}
 				}
 			}

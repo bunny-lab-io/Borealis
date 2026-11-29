@@ -60,22 +60,19 @@ func publishPrejoinArtifactFile(ctx context.Context, root *os.Root, file prejoin
 }
 
 func publishPrejoinArtifactFileAt(ctx context.Context, root *os.Root, file prejoinArtifactFile, destination, input string, check func(context.Context) error) (result error) {
-	return publishPrejoinArtifactFileGuarded(ctx, root, file, destination, input, check, check)
+	return publishPrejoinArtifactFileGuarded(ctx, root, file, destination, input, check, check, check)
 }
 
 // Full source-content proof belongs at publication boundaries. Per-chunk checks
 // retain current authority/custody and pinned parents without rehashing the
 // entire source archive/tree for every block of a multi-gigabyte artifact.
-func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file prejoinArtifactFile, destination, input string, check, sourceProof func(context.Context) error) (result error) {
+func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file prejoinArtifactFile, destination, input string, current, check, sourceProof func(context.Context) error) (result error) {
 	stage := artifactPublicationCheck("input")
 	defer func() {
 		if result != nil {
 			result = errors.Join(result, stage)
 		}
 	}()
-	if sourceProof == nil {
-		return ErrImageArchive
-	}
 	if !digestPattern.MatchString(input) || file.write == nil || file.size < 1 || file.size > MaxImageArchiveBytes || !digestPattern.MatchString(file.digest) || file.mode != 0600 && file.mode != 0755 || imageBoundary(ctx, check) != nil {
 		return ErrImageArchive
 	}
@@ -84,8 +81,8 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 	if err != nil {
 		return ErrImageArchive
 	}
-	boundary := func(context.Context) error {
-		if imageBoundary(ctx, check) != nil {
+	boundary := func(ctx context.Context) error {
+		if imageBoundary(ctx, current) != nil {
 			stage = "custody"
 			return ErrSessionAuthority
 		}
@@ -100,7 +97,13 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 	// check pins the destination parents immediately before the filesystem effect.
 	verifySource := func() error {
 		stage = "source"
-		if boundary(ctx) != nil || sourceProof(ctx) != nil || boundary(ctx) != nil {
+		if imageBoundary(ctx, check) != nil || boundary(ctx) != nil {
+			return ErrSessionAuthority
+		}
+		if sourceProof == nil {
+			return nil
+		}
+		if sourceProof(ctx) != nil || imageBoundary(ctx, check) != nil || boundary(ctx) != nil {
 			return ErrImageArchive
 		}
 		return nil

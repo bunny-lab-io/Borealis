@@ -7,6 +7,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -20,6 +21,21 @@ func TestClusterSSHPrejoinCohortBarrier(t *testing.T) {
 				claims[i] = clusterSSHNetworkTargetClaim{Lease: a.Lease, Sealed: sealedClusterSSHCredentials{binding: target.Binding}}
 				claims[i].Lease.TargetID = target.Binding.TargetID
 			}
+			arrived := make(chan struct{}, len(claims))
+			bothPreparing := make(chan struct{})
+			if mode == "pair" {
+				go func() {
+					for range claims {
+						select {
+						case <-arrived:
+						case <-t.Context().Done():
+							return
+						}
+					}
+					close(bothPreparing)
+				}()
+			}
+			var phaseMu sync.Mutex
 			var phases []clusterSSHInstallPhase
 			opens, closes := 0, 0
 			canceled := false
@@ -44,7 +60,19 @@ func TestClusterSSHPrejoinCohortBarrier(t *testing.T) {
 					if opens != len(claims) || closes != 0 {
 						t.Fatal("input scope escaped")
 					}
+					phaseMu.Lock()
 					phases = append(phases, phase)
+					phaseMu.Unlock()
+					if mode == "pair" && phase == prepareBeforeJoin {
+						arrived <- struct{}{}
+						select {
+						case <-bothPreparing:
+						case <-time.After(3 * time.Second):
+							return errors.New("preparation did not overlap")
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+					}
 					if i == 1 && (mode == "second prepare fails" && phase == prepareBeforeJoin || mode == "second join fails" && phase == joinDrainedServer) {
 						return clusterbootstrap.ErrMutationUnknown
 					}
@@ -75,7 +103,10 @@ func TestClusterSSHPrejoinCohortBarrier(t *testing.T) {
 			case "replacement":
 				want = []clusterSSHInstallPhase{prepareBeforeJoin, joinDrainedServer, finishJoinedServer}
 			case "second prepare fails":
-				want = want[:2]
+				if len(phases) > 2 {
+					t.Fatal("join after failed preparation")
+				}
+				want = want[:len(phases)]
 			case "ownership lost":
 				want = want[:3]
 			case "second join fails":

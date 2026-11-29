@@ -67,6 +67,16 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 		if err != nil {
 			return fail
 		}
+		recovering := pairRecoveryOffset(payload) > 0
+		if checks.configuredTarget {
+			if !recovering {
+				return fail
+			}
+			capacity.Target, err = clusterSSHConfiguredTargetDemand(capacity.Target)
+			if err != nil {
+				return fail
+			}
+		}
 		paths, ok := clusterSSHStorageDemandPaths(storage.Requirements.Policy, capacity.Target)
 		if !ok {
 			return fail
@@ -108,7 +118,10 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 			selection := make([]clusterSSHTargetFilesystemSelection, len(claims))
 			for i, claim := range claims {
 				selection[i] = clusterSSHTargetFilesystemSelection{TargetID: claim.Lease.TargetID, Paths: slices.Clone(paths), RequirePersistent: true,
-					RequirePackageCopies: i == index && expected.TargetPackages != nil && len(expected.TargetPackages.Missing) > 0}
+					RequirePackageCopies: i == index && !checks.configuredTarget && expected.TargetPackages != nil && len(expected.TargetPackages.Missing) > 0}
+				if recovering && i != index {
+					selection[i].Paths = []string{storage.Requirements.Policy.DefaultPath}
+				}
 			}
 			proved := false
 			if readClusterSSHTargetFilesystemEvidence(ctx, readers, selection, false, func(ctx context.Context, targets []clusterSSHTargetFilesystemEvidence) error {
@@ -123,7 +136,13 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 				// The other target may already contain our prepared prefix. Its
 				// identity remains observed, but its original demand is not charged
 				// a second time while preparing this selected target.
-				budgets, err := calculateClusterSSHPreparationStorageCapacity(storage.Requirements, targets[index].Storage, capacity.Target, expected.TargetPackages)
+				var budgets []clusterSSHStorageBudget
+				var err error
+				if checks.configuredTarget {
+					budgets, err = calculateClusterSSHStorageCapacity(storage.Requirements, targets[index].Storage, capacity.Target)
+				} else {
+					budgets, err = calculateClusterSSHPreparationStorageCapacity(storage.Requirements, targets[index].Storage, capacity.Target, expected.TargetPackages)
+				}
 				if err != nil || len(budgets) == 0 {
 					return fail
 				}
@@ -145,4 +164,21 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 		retained[expected.Target.TargetID] = string(raw)
 		return nil
 	}
+}
+
+// No package transaction is eligible after the configured prefix. Preserve the
+// byte and inode allowance conservatively on the persistent K3s destination,
+// including the existing transient reserve. Kubelet pod mounts elsewhere under
+// /var and dpkg-owned service directories no longer describe future writes.
+func clusterSSHConfiguredTargetDemand(initial []clusterSSHFilesystemDemand) ([]clusterSSHFilesystemDemand, error) {
+	remaining := slices.Clone(initial)
+	for i := range remaining {
+		switch remaining[i].Path {
+		case "/etc", "/usr", "/var":
+			remaining[i].Path = "/var/lib/rancher/k3s"
+		}
+	}
+	return mergeClusterSSHFilesystemDemands(remaining, []clusterSSHFilesystemDemand{{
+		Path: "/var/lib/rancher/k3s", Bytes: clusterSSHPreparationTransientBytes, Entries: clusterSSHPreparationTransientEntries,
+	}})
 }
