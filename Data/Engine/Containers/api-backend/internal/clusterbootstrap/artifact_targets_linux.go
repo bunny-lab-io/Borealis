@@ -139,11 +139,19 @@ func (t prejoinArtifactTargets) publishWithSource(ctx context.Context, plan prej
 		// Inert archives and the inactive K3s executable never read or change
 		// the checkout. Their input streams have independent catalog digests.
 		// Only the two checkout writes need its content proof around rename.
+		checkDestination := check
+		// The journal and identity locks stay held. An inert, individually
+		// authenticated archive cannot execute or read the Engine identity.
+		// Keep the host/boot/lease and parent checks for each archive. Repeat
+		// consumer quiescence before publishing the executable or checkout.
+		if root == t.system && filepath.Dir(path) == "var/lib/rancher/k3s/agent/images" && file.mode == 0600 {
+			checkDestination = current
+		}
 		var checkCheckout func(context.Context) error
 		if root == t.source {
 			checkCheckout = sourceProof
 		}
-		if err := publishPrejoinArtifactFileGuarded(ctx, root, file, path, input, current, check, checkCheckout); err != nil {
+		if err := publishPrejoinArtifactFileGuarded(ctx, root, file, path, input, current, checkDestination, checkCheckout); err != nil {
 			var check artifactPublicationCheck
 			if errors.As(err, &check) {
 				return &ArtifactPublicationFailure{ordinal: i + 1, check: check}
@@ -154,7 +162,10 @@ func (t prejoinArtifactTargets) publishWithSource(ctx context.Context, plan prej
 	if imageBoundary(ctx, sourceProof) != nil {
 		return ErrImageArchive
 	}
-	return t.prove(ctx, plan, input, check)
+	if imageBoundary(ctx, check) != nil || t.prove(ctx, plan, input, current) != nil {
+		return ErrImageArchive
+	}
+	return imageBoundary(ctx, check)
 }
 
 func (t prejoinArtifactTargets) prove(ctx context.Context, plan prejoinArtifactPlan, input string, check func(context.Context) error) error {

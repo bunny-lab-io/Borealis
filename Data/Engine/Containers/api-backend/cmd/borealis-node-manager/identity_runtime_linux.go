@@ -376,26 +376,41 @@ func identityRuntimeProcessesAbsent(ctx context.Context, proc, root string, iden
 	return checkIdentityRuntimeProcesses(ctx, proc, root, identity, false)
 }
 
+// Process observations can race with an ordinary task exit. Only discard
+// an interrupted read when the task has also lost its mount namespace.
+type identityProcessCheck string
+
+func (check identityProcessCheck) Error() string { return string(check) }
+func (check identityProcessCheck) Unwrap() error { return errIdentityRuntimeProof }
+
+func departedIdentityProcess(base string, err error) bool {
+	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, unix.ESRCH) {
+		return false
+	}
+	_, current := os.Stat(filepath.Join(base, "ns", "mnt"))
+	return errors.Is(current, os.ErrNotExist) || errors.Is(current, unix.ESRCH)
+}
+
 func checkIdentityRuntimeProcesses(ctx context.Context, proc, root string, identity identityRuntimeMount, prejoin bool) error {
 	if ctx.Err() != nil || identity.Device == 0 || identity.Inode == 0 || identity.Mount == 0 {
-		return errIdentityRuntimeProof
+		return identityProcessCheck("mount_identity")
 	}
 	hostNamespace, err := os.Stat(filepath.Join(proc, "1", "ns", "mnt"))
 	if err != nil {
-		return errIdentityRuntimeProof
+		return identityProcessCheck("host_namespace")
 	}
 	directory, err := os.Open(proc)
 	if err != nil {
-		return errIdentityRuntimeProof
+		return identityProcessCheck("proc_open")
 	}
 	entries, readErr := directory.ReadDir(131073)
 	directory.Close()
 	if readErr != nil && readErr != io.EOF || len(entries) > 131072 {
-		return errIdentityRuntimeProof
+		return identityProcessCheck("proc_listing")
 	}
 	for _, entry := range entries {
 		if ctx.Err() != nil {
-			return errIdentityRuntimeProof
+			return identityProcessCheck("cancelled")
 		}
 		pid, err := strconv.ParseUint(entry.Name(), 10, 31)
 		if err != nil || pid == 1 || int(pid) == os.Getpid() {
@@ -407,14 +422,21 @@ func checkIdentityRuntimeProcesses(ctx context.Context, proc, root string, ident
 			continue
 		}
 		if err != nil {
-			return errIdentityRuntimeProof
+			return identityProcessCheck("task_namespace")
 		}
 		known, knownErr := identityRuntimeKnownHostConsumer(base)
-		if errors.Is(knownErr, os.ErrNotExist) {
+		if errors.Is(knownErr, os.ErrNotExist) || departedIdentityProcess(base, knownErr) {
 			continue
 		}
-		if knownErr != nil || known {
-			return errIdentityRuntimeProof
+		if knownErr != nil {
+			var check identityProcessCheck
+			if errors.As(knownErr, &check) {
+				return check
+			}
+			return identityProcessCheck("task_command")
+		}
+		if known {
+			return identityProcessCheck("known_consumer")
 		}
 		if os.SameFile(namespace, hostNamespace) {
 			continue
@@ -427,11 +449,24 @@ func checkIdentityRuntimeProcesses(ctx context.Context, proc, root string, ident
 			continue
 		}
 		if err != nil || leaf.Mask&mask != mask {
-			return errIdentityRuntimeProof
+			if departedIdentityProcess(base, err) {
+				continue
+			}
+			return identityProcessCheck("task_mount")
 		}
 		if unix.Mkdev(leaf.Dev_major, leaf.Dev_minor) == identity.Device && leaf.Ino == identity.Inode {
-			if !prejoin || !inheritedPrejoinRoot(proc, base, leaf) {
-				return errIdentityRuntimeProof
+			if !prejoin {
+				return identityProcessCheck("protected_mount")
+			}
+			inherited, rootErr := inheritedPrejoinRoot(proc, base, leaf)
+			if departedIdentityProcess(base, rootErr) {
+				continue
+			}
+			if rootErr != nil {
+				return identityProcessCheck("task_root")
+			}
+			if !inherited {
+				return identityProcessCheck("protected_mount")
 			}
 		}
 		after, err := os.Stat(filepath.Join(base, "ns", "mnt"))
@@ -439,7 +474,7 @@ func checkIdentityRuntimeProcesses(ctx context.Context, proc, root string, ident
 			continue
 		}
 		if err != nil || !os.SameFile(namespace, after) {
-			return errIdentityRuntimeProof
+			return identityProcessCheck("namespace_change")
 		}
 	}
 	return nil
@@ -449,16 +484,17 @@ func checkIdentityRuntimeProcesses(ctx context.Context, proc, root string, ident
 // copy of the host's root mount. Compare mount IDs only within the service's
 // namespace. A bind mount of the protected path gets its own mount ID even
 // when its device and inode are identical.
-func inheritedPrejoinRoot(proc, process string, leaf unix.Statx_t) bool {
+func inheritedPrejoinRoot(proc, process string, leaf unix.Statx_t) (bool, error) {
 	const mask = unix.STATX_INO | unix.STATX_MNT_ID
 	var root, host unix.Statx_t
-	if unix.Statx(unix.AT_FDCWD, filepath.Join(process, "root"), 0, mask, &root) != nil ||
-		unix.Statx(unix.AT_FDCWD, filepath.Join(proc, "1/root"), 0, mask, &host) != nil ||
-		root.Mask&mask != mask || host.Mask&mask != mask {
-		return false
+	if err := unix.Statx(unix.AT_FDCWD, filepath.Join(process, "root"), 0, mask, &root); err != nil {
+		return false, err
+	}
+	if unix.Statx(unix.AT_FDCWD, filepath.Join(proc, "1/root"), 0, mask, &host) != nil || root.Mask&mask != mask || host.Mask&mask != mask {
+		return false, errIdentityRuntimeProof
 	}
 	return root.Dev_major == host.Dev_major && root.Dev_minor == host.Dev_minor && root.Ino == host.Ino &&
-		root.Mnt_id != 0 && root.Mnt_id == leaf.Mnt_id
+		root.Mnt_id != 0 && root.Mnt_id == leaf.Mnt_id, nil
 }
 
 // Linux can return ESRCH when a process exits after its procfs file was
@@ -491,8 +527,14 @@ func identityRuntimeKnownHostConsumer(process string) (bool, error) {
 	if closeErr == nil && exitedProcTask(process, readErr) {
 		return false, os.ErrNotExist
 	}
-	if readErr != nil || closeErr != nil || len(raw) > 16<<10 {
-		return false, errIdentityRuntimeProof
+	if closeErr != nil {
+		return false, identityProcessCheck("command_close")
+	}
+	if readErr != nil {
+		return false, readErr
+	}
+	if len(raw) > 16<<10 {
+		return false, identityProcessCheck("command_bounds")
 	}
 	arguments := bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0})
 	if len(arguments) == 0 {

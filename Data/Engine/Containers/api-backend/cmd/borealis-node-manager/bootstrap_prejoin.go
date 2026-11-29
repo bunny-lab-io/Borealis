@@ -111,11 +111,23 @@ func newBootstrapPrejoinQuiescence(ctx context.Context, create bool, o bootstrap
 			}
 			identity, present = current, true
 		}
-		if o.processes(bootstrapPrejoinEngine, anchor) != nil {
-			return bootstrapSourceStage("engine_processes")
+		checkProcesses := func(path string, mount identityRuntimeMount, stage bootstrapSourceStage) error {
+			if err := o.processes(path, mount); err != nil {
+				var reason identityProcessCheck
+				if errors.As(err, &reason) {
+					return stage + "_" + bootstrapSourceStage(reason)
+				}
+				return stage
+			}
+			return nil
 		}
-		if exists && o.processes(bootstrapPrejoinSecrets, current) != nil {
-			return bootstrapSourceStage("identity_processes")
+		if err := checkProcesses(bootstrapPrejoinEngine, anchor, "engine_processes"); err != nil {
+			return err
+		}
+		if exists {
+			if err := checkProcesses(bootstrapPrejoinSecrets, current, "identity_processes"); err != nil {
+				return err
+			}
 		}
 		after, err := o.anchor()
 		if err != nil || after != anchor {

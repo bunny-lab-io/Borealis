@@ -96,15 +96,20 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 	// One live custody check on each side of the source read. The right-hand
 	// check pins the destination parents immediately before the filesystem effect.
 	verifySource := func() error {
-		stage = "source"
+		stage = "custody"
 		if imageBoundary(ctx, check) != nil || boundary(ctx) != nil {
 			return ErrSessionAuthority
 		}
 		if sourceProof == nil {
 			return nil
 		}
-		if sourceProof(ctx) != nil || imageBoundary(ctx, check) != nil || boundary(ctx) != nil {
+		stage = "source"
+		if sourceProof(ctx) != nil {
 			return ErrImageArchive
+		}
+		stage = "custody"
+		if imageBoundary(ctx, check) != nil || boundary(ctx) != nil {
+			return ErrSessionAuthority
 		}
 		return nil
 	}

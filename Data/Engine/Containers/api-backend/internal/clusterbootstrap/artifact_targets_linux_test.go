@@ -75,6 +75,32 @@ func TestPreparationArtifactTargets(t *testing.T) {
 			}
 		}
 	})
+	t.Run("inert archives under custody and quiescence before executable", func(t *testing.T) {
+		targets, plan, input := artifactTargetsFixture(t)
+		archiveCount := len(plan.files) - 3
+		first, last := plan.files[0], plan.files[archiveCount-1]
+		checkQuiescence := func(context.Context) error {
+			if !artifactPathAbsent(targets.system, first.path) {
+				// A full observation here must see every inert archive and must
+				// still be able to fence the executable before scratch creation.
+				if artifactPathAbsent(targets.system, last.path) {
+					t.Fatal("consumer census ran between inert archives")
+				}
+				return ErrSessionAuthority
+			}
+			return nil
+		}
+		err := targets.publishWithSource(ctx, plan, input, check, checkQuiescence, check)
+		var failure *ArtifactPublicationFailure
+		if !errors.As(err, &failure) || failure.ordinal != archiveCount+1 {
+			t.Fatalf("lost executable boundary: %v", err)
+		}
+		binary := plan.files[archiveCount]
+		if binary.path != "usr/local/bin/k3s" || !artifactPathAbsent(targets.system, binary.path) ||
+			!artifactPathAbsent(targets.system, filepath.Join(filepath.Dir(binary.path), prejoinArtifactPending(input, binary.path))) {
+			t.Fatal("executable escaped rejected quiescence")
+		}
+	})
 	t.Run("complete checkout scratch before installer rename", func(t *testing.T) {
 		targets, plan, input := artifactTargetsFixture(t)
 		index := len(plan.files) - 2

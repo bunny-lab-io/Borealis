@@ -342,7 +342,7 @@ func TestIdentityRuntimeMountAndProcessProof(t *testing.T) {
 		t.Fatal(err)
 	}
 	bound.Mnt_id++
-	if inheritedPrejoinRoot(proc, filepath.Join(proc, "2"), bound) {
+	if inherited, err := inheritedPrejoinRoot(proc, filepath.Join(proc, "2"), bound); err != nil || inherited {
 		t.Fatal("separate mount of the same inode accepted")
 	}
 	if err := os.Remove(filepath.Join(proc, "2", "root")); err != nil {
@@ -372,5 +372,29 @@ func TestIdentityRuntimeMountAndProcessProof(t *testing.T) {
 	}
 	if err := checkIdentityRuntimeProcesses(context.Background(), proc, "/secrets", mount, true); !errors.Is(err, errIdentityRuntimeProof) {
 		t.Fatal("known prejoin identity consumer accepted", err)
+	}
+}
+
+func TestIdentityRuntimeDepartedMountObservation(t *testing.T) {
+	proc := t.TempDir()
+	base := filepath.Join(proc, "2")
+	ns := filepath.Join(base, "ns", "mnt")
+	if err := os.MkdirAll(filepath.Dir(ns), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ns, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Missing root in a still-present namespace is inconclusive.
+	_, err := inheritedPrejoinRoot(proc, base, unix.Statx_t{})
+	if !errors.Is(err, os.ErrNotExist) || departedIdentityProcess(base, err) {
+		t.Fatal("present namespace accepted as departed", err)
+	}
+	if err := os.Remove(ns); err != nil {
+		t.Fatal(err)
+	}
+	if !departedIdentityProcess(base, err) || !departedIdentityProcess(base, unix.ESRCH) ||
+		departedIdentityProcess(base, unix.EACCES) || departedIdentityProcess(base, identityProcessCheck("protected_mount")) {
+		t.Fatal("task exit, denied access and positive mount conflict must remain distinct")
 	}
 }
