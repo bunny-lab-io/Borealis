@@ -46,8 +46,11 @@ func bootstrapPrejoinQuiescence(ctx context.Context, request clusterbootstrap.Pr
 	}
 	return newBootstrapPrejoinQuiescence(ctx, request.Action == "prepare_prejoin_identity_root", bootstrapPrejoinObservers{
 		boundary: func() error {
-			if verifyBootstrapSource(ctx, request, false) != nil || proveBootstrapRuntimeAccount(ctx) != nil {
-				return errBootstrapSource
+			if err := verifyBootstrapSource(ctx, request, false); err != nil {
+				return err
+			}
+			if proveBootstrapRuntimeAccount(ctx) != nil {
+				return bootstrapSourceStage("runtime_account")
 			}
 			return nil
 		},
@@ -87,38 +90,47 @@ func newBootstrapPrejoinQuiescence(ctx context.Context, create bool, o bootstrap
 		return nil, errBootstrapSource
 	}
 	check := func() error {
-		if ctx.Err() != nil || o.boundary() != nil {
-			return errBootstrapSource
+		if ctx.Err() != nil {
+			return bootstrapSourceStage("cancelled")
+		}
+		if err := o.boundary(); err != nil {
+			return err
 		}
 		before, err := o.anchor()
 		if err != nil || before != anchor {
-			return errBootstrapSource
+			return bootstrapSourceStage("engine_mount")
 		}
 		current, exists, err := o.identity()
 		if err != nil || present && (!exists || current != identity) || !exists && !create {
-			return errBootstrapSource
+			return bootstrapSourceStage("identity_mount")
 		}
 		if exists {
 			if current.Device == 0 || current.Inode == 0 || current.Mount == 0 {
-				return errBootstrapSource
+				return bootstrapSourceStage("identity_mount")
 			}
 			identity, present = current, true
 		}
-		if o.processes(bootstrapPrejoinEngine, anchor) != nil || exists && o.processes(bootstrapPrejoinSecrets, current) != nil {
-			return errBootstrapSource
+		if o.processes(bootstrapPrejoinEngine, anchor) != nil {
+			return bootstrapSourceStage("engine_processes")
+		}
+		if exists && o.processes(bootstrapPrejoinSecrets, current) != nil {
+			return bootstrapSourceStage("identity_processes")
 		}
 		after, err := o.anchor()
 		if err != nil || after != anchor {
-			return errBootstrapSource
+			return bootstrapSourceStage("engine_mount_recheck")
 		}
 		last, lastExists, err := o.identity()
-		if err != nil || lastExists != exists || last != current || ctx.Err() != nil || o.boundary() != nil {
-			return errBootstrapSource
+		if err != nil || lastExists != exists || last != current {
+			return bootstrapSourceStage("identity_mount_recheck")
 		}
-		return nil
+		if ctx.Err() != nil {
+			return bootstrapSourceStage("cancelled")
+		}
+		return o.boundary()
 	}
-	if check() != nil {
-		return nil, errBootstrapSource
+	if err := check(); err != nil {
+		return nil, err
 	}
 	return check, nil
 }

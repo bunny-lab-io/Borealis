@@ -461,6 +461,16 @@ func inheritedPrejoinRoot(proc, process string, leaf unix.Statx_t) bool {
 		root.Mnt_id != 0 && root.Mnt_id == leaf.Mnt_id
 }
 
+// Linux can return ESRCH when a process exits after its procfs file was
+// opened. A reused or still-present PID must go through the normal proof.
+func exitedProcTask(base string, readErr error) bool {
+	if !errors.Is(readErr, unix.ESRCH) {
+		return false
+	}
+	_, err := os.Lstat(base)
+	return errors.Is(err, os.ErrNotExist)
+}
+
 func identityRuntimeKnownHostConsumer(process string) (bool, error) {
 	executable, err := os.Readlink(filepath.Join(process, "exe"))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -478,6 +488,9 @@ func identityRuntimeKnownHostConsumer(process string) (bool, error) {
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(file, 16<<10+1))
 	closeErr := file.Close()
+	if closeErr == nil && exitedProcTask(process, readErr) {
+		return false, os.ErrNotExist
+	}
 	if readErr != nil || closeErr != nil || len(raw) > 16<<10 {
 		return false, errIdentityRuntimeProof
 	}

@@ -131,12 +131,16 @@ func (t prejoinArtifactTargets) publish(ctx context.Context, plan prejoinArtifac
 }
 
 func (t prejoinArtifactTargets) publishWithSource(ctx context.Context, plan prejoinArtifactPlan, input string, check, sourceProof func(context.Context) error) error {
-	if imageBoundary(ctx, sourceProof) != nil || t.fresh(ctx, plan, input, check) != nil || t.directories(ctx, check) != nil {
+	if imageBoundary(ctx, check) != nil || imageBoundary(ctx, sourceProof) != nil || t.fresh(ctx, plan, input, check) != nil || t.directories(ctx, check) != nil {
 		return ErrImageArchive
 	}
-	for _, file := range plan.files {
+	for i, file := range plan.files {
 		root, path := t.destination(file)
-		if imageBoundary(ctx, check) != nil || publishPrejoinArtifactFileGuarded(ctx, root, file, path, input, check, sourceProof) != nil {
+		if err := publishPrejoinArtifactFileGuarded(ctx, root, file, path, input, check, sourceProof); err != nil {
+			var check artifactPublicationCheck
+			if errors.As(err, &check) {
+				return &ArtifactPublicationFailure{ordinal: i + 1, check: check}
+			}
 			return ErrImageArchive
 		}
 	}

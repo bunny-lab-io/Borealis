@@ -107,6 +107,11 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 	var firstFailure sync.Once
 	report := func(request clusterbootstrap.PreparationSessionRequest, stage bootstrapSourceStage, err error) error {
 		if err != nil {
+			var publication *clusterbootstrap.ArtifactPublicationFailure
+			if errors.As(err, &publication) && clusterbootstrap.ValidArtifactPublicationCode(publication.Error()) {
+				stage = bootstrapSourceStage(publication.Error())
+				fmt.Fprintln(os.Stderr, "borealis-publication-check", stage)
+			}
 			firstFailure.Do(func() {
 				var specific bootstrapSourceStage
 				if errors.As(err, &specific) {
@@ -206,6 +211,11 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				install, installErr := bootstrapPrejoinInstallation(ctx, request, authority)
 				if installErr != nil {
 					return errors.Join(report(request, "installation_binding", installErr), report(request, "journal_close", journal.Close()))
+				}
+				if request.Action == "publish_prejoin_artifacts" {
+					checkInstallation, checkQuiesced := install.Check, install.Quiesced
+					install.Check = func() error { return report(request, "installation_custody", checkInstallation()) }
+					install.Quiesced = func() error { return report(request, "target_quiescence", checkQuiesced()) }
 				}
 				switch request.Action {
 				case "activate_prejoin_identity", "reconcile_prejoin_identity_activation":
@@ -454,20 +464,27 @@ func verifyBootstrapSource(ctx context.Context, request clusterbootstrap.Prepara
 			}
 			return verifyBootstrapSourcePaths(root, action, destination)
 		},
-		unit: func(ctx context.Context, unit string) error {
-			if unit == "k3s.service" && (bootstrapK3sStartupAction(request.Action) || request.Action == "inspect_preparation_progress") {
+		units: func(ctx context.Context) error {
+			absent := []string{"k3s-agent.service", "borealis-node-manager.service"}
+			var err error
+			switch {
+			case bootstrapK3sStartupAction(request.Action) || request.Action == "inspect_preparation_progress":
 				if request.Action == "start_prepared_k3s" && destination {
-					return observeBootstrapInertK3s(ctx, true)
+					err = observeBootstrapInertK3s(ctx, true)
+				} else {
+					err = observeBootstrapStartingK3s(ctx, request.Action == "inspect_preparation_progress")
 				}
-				return observeBootstrapStartingK3s(ctx, request.Action == "inspect_preparation_progress")
+			case bootstrapK3sConfigurationAction(request.Action):
+				err = observeBootstrapInertK3s(ctx, true)
+			case bootstrapK3sAction(request.Action):
+				err = observeBootstrapInertK3s(ctx, false)
+			default:
+				absent = append(absent, "k3s.service")
 			}
-			if unit == "k3s.service" && bootstrapK3sConfigurationAction(request.Action) {
-				return observeBootstrapInertK3s(ctx, true)
+			if err != nil {
+				return bootstrapSourceStage("k3s.service")
 			}
-			if unit == "k3s.service" && bootstrapK3sAction(request.Action) {
-				return observeBootstrapInertK3s(ctx, false)
-			}
-			return observeBootstrapAbsentUnit(ctx, unit)
+			return observeBootstrapAbsentUnits(ctx, absent)
 		},
 	})
 }
@@ -476,12 +493,12 @@ type bootstrapSourceObservers struct {
 	host  func(context.Context, clusterbootstrap.SessionRequest) error
 	boot  func() (string, error)
 	paths func(string, bool) error
-	unit  func(context.Context, string) error
+	units func(context.Context) error
 }
 
 func verifyBootstrapSourceWith(ctx context.Context, request clusterbootstrap.PreparationSessionRequest, destination bool, observers bootstrapSourceObservers) error {
 	expected, err := request.Expected()
-	if err != nil || ctx.Err() != nil || observers.host == nil || observers.boot == nil || observers.paths == nil || observers.unit == nil {
+	if err != nil || ctx.Err() != nil || observers.host == nil || observers.boot == nil || observers.paths == nil || observers.units == nil {
 		return bootstrapSourceStage("request")
 	}
 	checkHost := func() error {
@@ -500,13 +517,8 @@ func verifyBootstrapSourceWith(ctx context.Context, request clusterbootstrap.Pre
 	if observers.paths(request.Action, destination) != nil {
 		return bootstrapSourceStage("host_paths")
 	}
-	for _, unit := range []string{"k3s.service", "k3s-agent.service", "borealis-node-manager.service"} {
-		if ctx.Err() != nil {
-			return bootstrapSourceStage("cancelled")
-		}
-		if observers.unit(ctx, unit) != nil {
-			return bootstrapSourceStage(unit)
-		}
+	if err := observers.units(ctx); err != nil {
+		return err
 	}
 	if ctx.Err() != nil {
 		return bootstrapSourceStage("cancelled")
@@ -590,17 +602,61 @@ func bootstrapSourcePath(root *os.Root, path string) (bool, error) {
 }
 
 func observeBootstrapAbsentUnit(parent context.Context, unit string) error {
+	return observeBootstrapAbsentUnits(parent, []string{unit})
+}
+
+// All units in this observation must be absent. Match every record by the
+// requested systemd Id, independently of the order of the reply.
+func observeBootstrapAbsentUnits(parent context.Context, units []string) error {
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
-	command := exec.CommandContext(ctx, "/usr/bin/systemctl", "show", "--no-pager", "--property=LoadState,ActiveState,SubState,MainPID,ControlPID,NeedDaemonReload,Job", "--", unit)
+	args := []string{"show", "--no-pager", "--property=Id,LoadState,ActiveState,SubState,MainPID,ControlPID,NeedDaemonReload,Job", "--"}
+	command := exec.CommandContext(ctx, "/usr/bin/systemctl", append(args, units...)...)
 	command.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C"}
 	command.WaitDelay = 250 * time.Millisecond
 	output := &identityConsumerOutput{}
 	command.Stdout, command.Stderr = output, io.Discard
 	if command.Run() != nil || ctx.Err() != nil {
-		return errBootstrapSource
+		return bootstrapSourceStage("unit_inventory")
 	}
-	return validateBootstrapAbsentUnit(output.buffer.String())
+	return validateBootstrapAbsentUnits(output.buffer.String(), units)
+}
+
+func validateBootstrapAbsentUnits(raw string, units []string) error {
+	invalid := bootstrapSourceStage("unit_inventory")
+	if len(units) == 0 || len(units) > 3 || len(raw) > len(units)*4096 || !strings.HasSuffix(raw, "\n") {
+		return invalid
+	}
+	remaining := make(map[string]bool, len(units))
+	for _, unit := range units {
+		remaining[unit] = true
+	}
+	records := strings.Split(strings.TrimSuffix(raw, "\n"), "\n\n")
+	if len(records) != len(units) || len(remaining) != len(units) {
+		return invalid
+	}
+	for _, record := range records {
+		var properties []string
+		id := ""
+		for _, line := range strings.Split(record, "\n") {
+			if value, ok := strings.CutPrefix(line, "Id="); ok {
+				if !remaining[value] || id != "" {
+					return invalid
+				}
+				id = value
+			} else {
+				properties = append(properties, line)
+			}
+		}
+		if id == "" {
+			return invalid
+		}
+		if validateBootstrapAbsentUnit(strings.Join(properties, "\n")+"\n") != nil {
+			return bootstrapSourceStage(id)
+		}
+		delete(remaining, id)
+	}
+	return nil
 }
 
 func validateBootstrapAbsentUnit(raw string) error {

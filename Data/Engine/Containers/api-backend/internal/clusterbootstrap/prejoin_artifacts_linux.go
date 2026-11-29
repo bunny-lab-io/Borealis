@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -242,20 +243,25 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 	defer source.Close()
 	targets := prejoinArtifactTargets{system, source}
 	extras := prejoinArtifactSourceProof{input: artifactInput, plan: plan}
+	boundary := func(ctx context.Context) error { return prejoinDirectoryBoundary(ctx, j, install) }
+	verifySourceContents := func(ctx context.Context) error {
+		if verifySourceArchive(ctx, archive, p.bundle.asset) != nil {
+			return ErrPreparationConfig
+		}
+		return verifyPublishedSourceWithArtifacts(ctx, archive, filepath.Join(parent, "Borealis"), environment, &identity, &extras, p.bundle.index)
+	}
 	proveSource := func(ctx context.Context) error {
-		if prejoinDirectoryBoundary(ctx, j, install) != nil || verifySourceArchive(ctx, archive, p.bundle.asset) != nil ||
-			verifyPublishedSourceWithArtifacts(ctx, archive, filepath.Join(parent, "Borealis"), environment, &identity, &extras, p.bundle.index) != nil ||
-			prejoinDirectoryBoundary(ctx, j, install) != nil {
+		if boundary(ctx) != nil || verifySourceContents(ctx) != nil || boundary(ctx) != nil {
 			return ErrPreparationConfig
 		}
 		return nil
 	}
-	boundary := func(ctx context.Context) error { return prejoinDirectoryBoundary(ctx, j, install) }
 	proveArtifacts := targets.prove
 	if start != nil || images != nil {
 		proveArtifacts = targets.proveRunning
 	}
 	result := ""
+	var publishErr error
 	work := func(identityLock *os.File, markerPresent bool, release func() error) error {
 		identity.markerReleased = activate && !markerPresent
 		// Both fences stay held. Artifact publication starts no child; the
@@ -394,8 +400,11 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 					if proveArtifacts(ctx, plan, artifactInput, boundary) != nil || runtime.CheckFresh(ctx) != nil || runtime.Install(ctx, hostLock, identityLock) != nil {
 						return "", ErrMutationUnknown
 					}
-				} else if targets.publishWithSource(ctx, plan, artifactInput, boundary, proveSource) != nil {
-					return "", ErrMutationUnknown
+				} else {
+					publishErr = targets.publishWithSource(ctx, plan, artifactInput, boundary, verifySourceContents)
+					if publishErr != nil {
+						return "", ErrMutationUnknown
+					}
 				}
 				return prove(ctx, hostLock)
 			})
@@ -415,7 +424,8 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		err = install.WithPrejoinFencedCommitted(material, func(lock *os.File) error { return work(lock, true, nil) })
 	}
 	if err != nil {
-		return "", ErrMutationUnknown
+		// Keep the journal's uncertain outcome and the independent observation.
+		return "", errors.Join(ErrMutationUnknown, publishErr)
 	}
 	if receipt != nil {
 		*receipt = completedReceipt

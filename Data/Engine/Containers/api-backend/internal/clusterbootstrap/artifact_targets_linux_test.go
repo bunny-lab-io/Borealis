@@ -2,6 +2,7 @@ package clusterbootstrap
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -65,6 +66,35 @@ func TestPreparationArtifactTargets(t *testing.T) {
 			if provePrejoinArtifactFile(ctx, root, path, file) != nil {
 				t.Fatal("missing complete artifact", path)
 			}
+		}
+	})
+	t.Run("complete scratch before twenty-third rename", func(t *testing.T) {
+		targets, plan, input := artifactTargetsFixture(t)
+		file := plan.files[22]
+		root, path := targets.destination(file)
+		pending := filepath.Join(filepath.Dir(path), prejoinArtifactPending(input, file.path))
+		source := func(context.Context) error {
+			if !artifactPathAbsent(root, pending) {
+				return ErrPreparationConfig
+			}
+			return nil
+		}
+		err := targets.publishWithSource(ctx, plan, input, check, source)
+		var failure *ArtifactPublicationFailure
+		if !errors.As(err, &failure) || failure.Error() != "artifact_23_source" || !errors.Is(err, ErrImageArchive) {
+			t.Fatalf("missing exact publication failure: %v", err)
+		}
+		if !artifactPathAbsent(root, path) || provePrejoinArtifactFile(ctx, root, pending, file) != nil {
+			t.Fatal("incomplete publication lost its complete scratch or published a final file")
+		}
+		for _, prior := range plan.files[:22] {
+			r, n := targets.destination(prior)
+			if provePrejoinArtifactFile(ctx, r, n, prior) != nil {
+				t.Fatal("earlier file lost")
+			}
+		}
+		if targets.prove(ctx, plan, input, check) == nil {
+			t.Fatal("incomplete target accepted as applied")
 		}
 	})
 	for _, mode := range []string{"existing tree", "existing binary", "source collision", "foreign scratch", "source scratch", "unsafe parent", "lost authority"} {

@@ -366,6 +366,13 @@ func preparationFailureReason(err error) string {
 func preparationStderrClass(output *boundedOutput) string {
 	output.mu.Lock()
 	defer output.mu.Unlock()
+	if !output.overflow {
+		for _, line := range strings.Split(output.buffer.String(), "\n") {
+			if code, ok := strings.CutPrefix(line, "borealis-publication-check "); ok && clusterbootstrap.ValidArtifactPublicationCode(code) {
+				return code
+			}
+		}
+	}
 	switch {
 	case output.overflow:
 		return "output_limit"

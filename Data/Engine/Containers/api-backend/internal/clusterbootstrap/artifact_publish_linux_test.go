@@ -3,6 +3,7 @@ package clusterbootstrap
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -138,8 +139,14 @@ func TestPreparationArtifactSourceProofBeforePromotion(t *testing.T) {
 		}
 		return nil
 	}
-	if publishPrejoinArtifactFileGuarded(context.Background(), root, file, name, input, check, sourceProof) == nil {
-		t.Fatal("source drift accepted")
+	err = publishPrejoinArtifactFileGuarded(context.Background(), root, file, name, input, check, sourceProof)
+	var failed artifactPublicationCheck
+	if !errors.Is(err, ErrImageArchive) || !errors.As(err, &failed) || failed != "source" {
+		t.Fatalf("lost source-drift checkpoint: %v", err)
+	}
+	failure := &ArtifactPublicationFailure{ordinal: 23, check: failed}
+	if code := failure.Error(); code != "artifact_23_source" || !ValidArtifactPublicationCode(code) {
+		t.Fatalf("invalid public failure code %q", code)
 	}
 	if !artifactPathAbsent(root, name) || provePrejoinArtifactFile(context.Background(), root, pending, file) != nil {
 		t.Fatal("changed source promoted final or erased complete scratch")

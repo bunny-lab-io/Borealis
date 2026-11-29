@@ -549,3 +549,25 @@ func TestPreparationAuthorityCancelledWaiter(t *testing.T) {
 		}
 	})
 }
+
+func TestArtifactPublicationStderrRetainsOnlyKnownCheck(t *testing.T) {
+	for _, tc := range []struct {
+		text, want string
+		overflow   bool
+	}{
+		{"private unrelated detail\nborealis-publication-check artifact_23_custody\n", "artifact_23_custody", false},
+		{"borealis-publication-check artifact_37_final_digest\n", "artifact_37_final_digest", false},
+		{"borealis-publication-check artifact_00_source\n", "other_output_redacted", false},
+		{"borealis-publication-check artifact_38_source\n", "other_output_redacted", false},
+		{"borealis-publication-check artifact_02_private-value\n", "other_output_redacted", false},
+		{"borealis-publication-check artifact_01_copy private-value\n", "other_output_redacted", false},
+		{"borealis-publication-check artifact_01_copy\n", "output_limit", true},
+	} {
+		var output boundedOutput
+		output.buffer.WriteString(tc.text)
+		output.overflow = tc.overflow
+		if got := preparationStderrClass(&output); got != tc.want {
+			t.Fatalf("classification %q, want %q", got, tc.want)
+		}
+	}
+}

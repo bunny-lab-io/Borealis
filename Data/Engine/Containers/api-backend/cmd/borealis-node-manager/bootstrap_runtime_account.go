@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -287,6 +288,9 @@ func bootstrapRuntimeUIDAbsent(ctx context.Context, path string, uid int) error 
 		}
 		raw, readErr := io.ReadAll(io.LimitReader(file, 64<<10+1))
 		closeErr := file.Close()
+		if closeErr == nil && readErr != nil && exitedProcTask(filepath.Join(path, entry.Name()), readErr) {
+			continue
+		}
 		if readErr != nil || closeErr != nil || len(raw) > 64<<10 {
 			return errBootstrapRuntimeAccount
 		}

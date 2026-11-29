@@ -152,13 +152,10 @@ func TestBootstrapSourceNativeProofBindings(t *testing.T) {
 					}
 					return nil
 				},
-				unit: func(_ context.Context, unit string) error {
+				units: func(_ context.Context) error {
 					units++
-					if unit != []string{"k3s.service", "k3s-agent.service", "borealis-node-manager.service"}[units-1] {
-						t.Fatal("unit substituted")
-					}
 					if mode == "unit" {
-						return errors.New("private unit error")
+						return bootstrapSourceStage("k3s.service")
 					}
 					if mode == "cancel during unit" {
 						cancel()
@@ -182,7 +179,7 @@ func TestBootstrapSourceNativeProofBindings(t *testing.T) {
 					t.Fatal("incorrect failing sub-check", stage)
 				}
 			}
-			if mode == "valid" && (hosts != 2 || boots != 2 || paths != 2 || units != 3) {
+			if mode == "valid" && (hosts != 2 || boots != 2 || paths != 2 || units != 1) {
 				t.Fatal("missing repeated proof")
 			}
 			if (mode == "invalid request" || mode == "missing observer" || mode == "cancel") && hosts != 0 {
@@ -265,6 +262,27 @@ func TestBootstrapSourceUnits(t *testing.T) {
 	} {
 		if validateBootstrapAbsentUnit(raw) == nil {
 			t.Fatal("unknown or active unit accepted")
+		}
+	}
+}
+
+func TestBootstrapAbsentUnitInventory(t *testing.T) {
+	units := []string{"k3s.service", "k3s-agent.service", "borealis-node-manager.service"}
+	fields := "LoadState=not-found\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlPID=0\nNeedDaemonReload=no\nJob=\n"
+	records := []string{"Id=" + units[2] + "\n" + fields, "Id=" + units[0] + "\n" + fields, "Id=" + units[1] + "\n" + fields}
+	valid := strings.Join(records, "\n")
+	if err := validateBootstrapAbsentUnits(valid, units); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{
+		strings.Join(records[:2], "\n"), valid + "\n" + records[0],
+		strings.Replace(valid, units[0], units[1], 1), strings.Replace(valid, units[1], "foreign.service", 1),
+		strings.Replace(valid, "Id=", "Other=", 1), strings.Replace(valid, "Id=", "Id=k3s.service\nId=", 1),
+		strings.Replace(valid, "NeedDaemonReload=no", "NeedDaemonReload=yes", 1),
+		strings.Replace(valid, "MainPID=0", "MainPID=23", 1),
+	} {
+		if validateBootstrapAbsentUnits(bad, units) == nil {
+			t.Fatal("accepted incomplete or changed unit inventory")
 		}
 	}
 }

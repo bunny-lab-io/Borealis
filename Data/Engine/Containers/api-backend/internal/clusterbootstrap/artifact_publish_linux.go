@@ -5,10 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -18,6 +22,39 @@ import (
 // preflight under both fences. Parent directories must already exist. The
 // authority callback accepts the current writer's inert partial archive only;
 // partial bytes never satisfy fresh admission or complete reconciliation.
+// ArtifactPublicationFailure contains only a one-based index into the bound
+// 37-file plan and a fixed native checkpoint. No filenames or child output.
+type ArtifactPublicationFailure struct {
+	ordinal int
+	check   artifactPublicationCheck
+}
+
+func (e *ArtifactPublicationFailure) Error() string {
+	return fmt.Sprintf("artifact_%02d_%s", e.ordinal, e.check)
+}
+
+func (e *ArtifactPublicationFailure) Unwrap() error { return ErrImageArchive }
+
+type artifactPublicationCheck string
+
+func (check artifactPublicationCheck) Error() string { return string(check) }
+
+// A remote process cannot supply arbitrary stderr text to the operation log.
+func ValidArtifactPublicationCode(code string) bool {
+	if len(code) < 13 || !strings.HasPrefix(code, "artifact_") || code[11] != '_' {
+		return false
+	}
+	n, err := strconv.Atoi(code[9:11])
+	if err != nil || n < 1 || n > 37 || fmt.Sprintf("%02d", n) != code[9:11] {
+		return false
+	}
+	switch code[12:] {
+	case "input", "parents", "custody", "source", "scratch_open", "reserve", "copy", "sync", "staged_digest", "rename", "final_digest", "close":
+		return true
+	}
+	return false
+}
+
 func publishPrejoinArtifactFile(ctx context.Context, root *os.Root, file prejoinArtifactFile, input string, check func(context.Context) error) (result error) {
 	return publishPrejoinArtifactFileAt(ctx, root, file, file.path, input, check)
 }
@@ -30,22 +67,40 @@ func publishPrejoinArtifactFileAt(ctx context.Context, root *os.Root, file prejo
 // retain current authority/custody and pinned parents without rehashing the
 // entire source archive/tree for every block of a multi-gigabyte artifact.
 func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file prejoinArtifactFile, destination, input string, check, sourceProof func(context.Context) error) (result error) {
+	stage := artifactPublicationCheck("input")
+	defer func() {
+		if result != nil {
+			result = errors.Join(result, stage)
+		}
+	}()
 	if sourceProof == nil {
 		return ErrImageArchive
 	}
 	if !digestPattern.MatchString(input) || file.write == nil || file.size < 1 || file.size > MaxImageArchiveBytes || !digestPattern.MatchString(file.digest) || file.mode != 0600 && file.mode != 0755 || imageBoundary(ctx, check) != nil {
 		return ErrImageArchive
 	}
+	stage = "parents"
 	parents, err := prejoinArtifactParents(root, destination)
 	if err != nil {
 		return ErrImageArchive
 	}
 	boundary := func(context.Context) error {
 		if imageBoundary(ctx, check) != nil {
+			stage = "custody"
 			return ErrSessionAuthority
 		}
 		current, err := prejoinArtifactParents(root, destination)
 		if err != nil || !reflect.DeepEqual(parents, current) {
+			stage = "parents"
+			return ErrImageArchive
+		}
+		return nil
+	}
+	// One live custody check on each side of the source read. The right-hand
+	// check pins the destination parents immediately before the filesystem effect.
+	verifySource := func() error {
+		stage = "source"
+		if boundary(ctx) != nil || sourceProof(ctx) != nil || boundary(ctx) != nil {
 			return ErrImageArchive
 		}
 		return nil
@@ -89,6 +144,9 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 	}
 	defer func() {
 		if parent.Close() != nil {
+			if result == nil {
+				stage = "close"
+			}
 			result = ErrImageArchive
 		}
 	}()
@@ -98,41 +156,59 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 	}
 	defer func() {
 		if directory.Close() != nil {
+			if result == nil {
+				stage = "close"
+			}
 			result = ErrImageArchive
 		}
 	}()
-	if boundary(ctx) != nil || sourceProof(ctx) != nil || boundary(ctx) != nil {
+	if verifySource() != nil {
 		return ErrImageArchive
 	}
+	stage = "scratch_open"
 	f, err := parent.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return ErrImageArchive
 	}
 	defer func() {
 		if f.Close() != nil {
+			if result == nil {
+				stage = "close"
+			}
 			result = ErrImageArchive
 		}
 	}()
 	// Retain partial evidence on failure. No cleanup can erase an uncertain
 	// durable intent or a complete retained file belonging to another producer.
+	stage = "reserve"
 	if reserveImageFile(f, file.size) != nil {
 		return ErrImageArchive
 	}
 	h := sha256.New()
 	bounded := &artifactBoundedWriter{output: io.MultiWriter(f, h), remaining: file.size}
-	if write(ctx, bounded, boundary) != nil || bounded.remaining != 0 || hex.EncodeToString(h.Sum(nil)) != file.digest ||
-		f.Chmod(file.mode) != nil || f.Sync() != nil || boundary(ctx) != nil {
+	stage = "copy"
+	if write(ctx, bounded, boundary) != nil || bounded.remaining != 0 || hex.EncodeToString(h.Sum(nil)) != file.digest {
 		return ErrImageArchive
 	}
+	stage = "sync"
+	if f.Chmod(file.mode) != nil || f.Sync() != nil || boundary(ctx) != nil {
+		return ErrImageArchive
+	}
+	stage = "staged_digest"
 	staged, err := f.Stat()
 	named, namedErr := parent.Lstat(pending)
 	if err != nil || namedErr != nil || !os.SameFile(staged, named) || provePrejoinArtifactFile(ctx, root, filepath.Join(parentPath, pending), file) != nil {
 		return ErrImageArchive
 	}
-	if sourceProof(ctx) != nil || boundary(ctx) != nil {
+	if verifySource() != nil {
 		return ErrImageArchive
 	}
-	if unix.Renameat2(int(directory.Fd()), pending, int(directory.Fd()), filepath.Base(destination), unix.RENAME_NOREPLACE) != nil || directory.Sync() != nil || boundary(ctx) != nil || provePrejoinArtifactFile(ctx, root, destination, file) != nil || sourceProof(ctx) != nil || boundary(ctx) != nil {
+	stage = "rename"
+	if unix.Renameat2(int(directory.Fd()), pending, int(directory.Fd()), filepath.Base(destination), unix.RENAME_NOREPLACE) != nil || directory.Sync() != nil || boundary(ctx) != nil {
+		return ErrImageArchive
+	}
+	stage = "final_digest"
+	if provePrejoinArtifactFile(ctx, root, destination, file) != nil || verifySource() != nil {
 		return ErrImageArchive
 	}
 	return nil

@@ -9,7 +9,9 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -252,6 +254,40 @@ func TestIdentityRuntimeWorkloadsRejectUnsafeConsumerRestart(t *testing.T) {
 				t.Fatalf("workload evidence boundary failed: %v", err)
 			}
 		})
+	}
+}
+
+func TestExitedProcTaskAfterOpen(t *testing.T) {
+	child := exec.Command("/bin/sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	base := filepath.Join("/proc", strconv.Itoa(child.Process.Pid))
+	if exitedProcTask(base, unix.ESRCH) {
+		t.Fatal("live PID treated as exited")
+	}
+	var files []*os.File
+	for _, name := range []string{"status", "cmdline"} {
+		f, err := os.Open(filepath.Join(base, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		files = append(files, f)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	for _, f := range files {
+		_, err := f.Read(make([]byte, 1))
+		if !errors.Is(err, unix.ESRCH) || !exitedProcTask(base, err) {
+			t.Fatalf("expected a vanished task on %s, got %v", f.Name(), err)
+		}
+	}
+	if exitedProcTask(base, unix.EACCES) || exitedProcTask(base, nil) {
+		t.Fatal("unrelated error treated as exit")
 	}
 }
 
