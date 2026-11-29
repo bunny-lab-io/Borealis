@@ -136,8 +136,14 @@ func TestClusterSSHCredentialsPostgresBoundEncryptionAndOwnership(t *testing.T) 
 		t.Fatal("plaintext fallback accepted")
 	}
 	var lifetime int64
-	if err := store.db.QueryRowContext(ctx, `SELECT expires_at-created_at FROM engine.cluster_onboarding_credentials WHERE target_id=$1`, targets[0].Binding.TargetID).Scan(&lifetime); err != nil || lifetime != clusterSSHCredentialLifetimeSeconds {
-		t.Fatal("unbounded credential lifetime")
+	if err := store.db.QueryRowContext(ctx, `SELECT expires_at-created_at FROM engine.cluster_onboarding_credentials WHERE target_id=$1`, targets[0].Binding.TargetID).Scan(&lifetime); err != nil || lifetime != 8*60*60 {
+		t.Fatalf("new credential lifetime = %d seconds, want eight hours (query error: %v)", lifetime, err)
+	}
+	// Advance the age of the fixture grants beyond the previous two-hour lifetime.
+	if _, err := store.db.ExecContext(ctx, `UPDATE engine.cluster_onboarding_credentials
+		SET created_at=created_at-3*3600, expires_at=expires_at-3*3600
+		WHERE target_id IN ($1,$2)`, targets[0].Binding.TargetID, targets[1].Binding.TargetID); err != nil {
+		t.Fatal(err)
 	}
 	store.db.SetMaxOpenConns(2)
 	type claimResult struct {
@@ -278,7 +284,10 @@ func TestClusterSSHCredentialsPostgresExpiryRotationResetAndTerminalCleanup(t *t
 			}
 			switch cause {
 			case "expiry":
-				_, err = store.db.ExecContext(ctx, `UPDATE engine.cluster_onboarding_credentials SET expires_at=1`)
+				// A legacy two-hour grant issued three hours ago keeps its stored expiry.
+				_, err = store.db.ExecContext(ctx, `UPDATE engine.cluster_onboarding_credentials
+					SET created_at=created_at-3*3600, expires_at=created_at-3600
+					WHERE target_id IN ($1,$2)`, targets[0].Binding.TargetID, targets[1].Binding.TargetID)
 			case "rotation":
 				key := make([]byte, aegisKeyLength)
 				if _, err = rand.Read(key); err != nil {

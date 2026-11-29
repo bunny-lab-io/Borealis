@@ -10,7 +10,7 @@ import (
 	"borealis/api-backend/internal/clusterremote"
 )
 
-const clusterSSHCredentialLifetimeSeconds = 2 * 60 * 60
+const clusterSSHCredentialLifetimeSeconds = 8 * 60 * 60
 const clusterSSHTargetLeaseSeconds = 45
 
 // The existing cluster operation remains the membership authority. Target
