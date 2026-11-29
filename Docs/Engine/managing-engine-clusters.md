@@ -2243,7 +2243,7 @@ Before upgrading from a release without this ownership protocol, let active work
 - A `3 -> 1` downscale leaves the existing replica count unchanged to avoid deleting survivor copies.  Later expansion rebuilds missing per-node copies.
 - Longhorn RWX storage requires host NFSv4 mount utilities in addition to iSCSI.
 - `Engine.sh` checks device-mapper maps before storage reconciliation.
-- Dedicated hosts with no genuine multipath maps have `multipathd.service` and `multipathd.socket` disabled.
+- On dedicated hosts with no multipath maps, Borealis disables installed multipath services and sockets that support enablement. An inactive static vendor socket can remain in place after systemd confirms that no unit pulls it in.
 - Longhorn-only maps are flushed by exact mapper name.
 - Any genuine multipath map fails closed and directs the operator to configure the [Longhorn device blacklist](https://longhorn.io/kb/troubleshooting-volume-with-multipath/).
 - Seed copies only missing or changed files, byte-compares every source file, and permits bounded time for large existing artifact caches.
