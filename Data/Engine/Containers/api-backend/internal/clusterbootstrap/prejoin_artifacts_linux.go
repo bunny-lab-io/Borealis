@@ -244,7 +244,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 	extras := prejoinArtifactSourceProof{input: artifactInput, plan: plan}
 	proveSource := func(ctx context.Context) error {
 		if prejoinDirectoryBoundary(ctx, j, install) != nil || verifySourceArchive(ctx, archive, p.bundle.asset) != nil ||
-			verifyPublishedSourceWithArtifacts(ctx, archive, filepath.Join(parent, "Borealis"), environment, &identity, &extras) != nil ||
+			verifyPublishedSourceWithArtifacts(ctx, archive, filepath.Join(parent, "Borealis"), environment, &identity, &extras, p.bundle.index) != nil ||
 			prejoinDirectoryBoundary(ctx, j, install) != nil {
 			return ErrPreparationConfig
 		}

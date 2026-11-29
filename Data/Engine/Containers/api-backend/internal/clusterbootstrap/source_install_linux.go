@@ -270,10 +270,10 @@ func verifyPublishedSource(ctx context.Context, archive *os.File, path string, e
 }
 
 func verifyPublishedSourceWithIdentityRoot(ctx context.Context, archive *os.File, path string, environment []byte, identity *prejoinDirectoryProof) error {
-	return verifyPublishedSourceWithArtifacts(ctx, archive, path, environment, identity, nil)
+	return verifyPublishedSourceWithArtifacts(ctx, archive, path, environment, identity, nil, nil)
 }
 
-func verifyPublishedSourceWithArtifacts(ctx context.Context, archive *os.File, path string, environment []byte, identity *prejoinDirectoryProof, artifacts *prejoinArtifactSourceProof) error {
+func verifyPublishedSourceWithArtifacts(ctx context.Context, archive *os.File, path string, environment []byte, identity *prejoinDirectoryProof, artifacts *prejoinArtifactSourceProof, index *bootstrapArchiveIndex) error {
 	root, err := imageInstallRoot(path)
 	if err != nil {
 		return ErrPreparationConfig
@@ -300,12 +300,7 @@ func verifyPublishedSourceWithArtifacts(ctx context.Context, archive *os.File, p
 	if err != nil {
 		return ErrPreparationConfig
 	}
-	return verifyArchiveFiles(ctx, archive, path, func(name string) (string, bool) {
-		if name == "source" {
-			return ".", true
-		}
-		return strings.TrimPrefix(name, "source/"), strings.HasPrefix(name, "source/")
-	}, func(root *os.Root, actual map[string]fs.FileInfo) error {
+	checkExtras := func(root *os.Root, actual map[string]fs.FileInfo) error {
 		if identity != nil && verifyPrejoinDirectoryExtras(ctx, root, actual, *identity) != nil {
 			return ErrPreparationConfig
 		}
@@ -327,7 +322,16 @@ func verifyPublishedSourceWithArtifacts(ctx context.Context, archive *os.File, p
 			delete(actual, name)
 		}
 		return nil
-	})
+	}
+	if index != nil {
+		return index.verifyTree(ctx, path, "source/", checkExtras)
+	}
+	return verifyArchiveFiles(ctx, archive, path, func(name string) (string, bool) {
+		if name == "source" {
+			return ".", true
+		}
+		return strings.TrimPrefix(name, "source/"), strings.HasPrefix(name, "source/")
+	}, checkExtras)
 }
 
 // Write both parser-only environments before atomically publishing the source

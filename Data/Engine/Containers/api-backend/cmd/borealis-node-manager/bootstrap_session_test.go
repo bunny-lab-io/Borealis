@@ -19,6 +19,55 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func TestBootstrapArtifactSessionExecutablePin(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("native artifact executor runs as root")
+	}
+	ctx := context.Background()
+	pin, err := pinBootstrapExecutable(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pin.file.Close()
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	named, err := openBootstrapPublicFile(path, clusterbootstrap.MaxBundleBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer named.Close()
+	want, err := bootstrapSessionExecutableDigest(ctx, named)
+	if err != nil || want != pin.digest {
+		t.Fatal("running image disagrees with independent digest", err)
+	}
+	if _, err := named.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	scoped := context.WithValue(ctx, bootstrapExecutablePinKey{}, pin)
+	for pass := 0; pass < 2; pass++ {
+		got, err := bootstrapSessionExecutableDigest(scoped, named)
+		position, seekErr := named.Seek(0, 1)
+		if err != nil || seekErr != nil || got != want || position != 0 {
+			t.Fatal("matching image was reread or rejected")
+		}
+	}
+	replacement, err := os.CreateTemp(t.TempDir(), "different-inode")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.Close()
+	if _, err := bootstrapSessionExecutableDigest(scoped, replacement); err == nil {
+		t.Fatal("accepted a different named inode")
+	}
+	canceled, cancel := context.WithCancel(scoped)
+	cancel()
+	if _, err := bootstrapSessionExecutableDigest(canceled, named); err == nil {
+		t.Fatal("accepted a canceled session")
+	}
+}
+
 func nodeManagerIdentityMaterial(t *testing.T) *engineidentity.Material {
 	t.Helper()
 	_, jwt, err := ed25519.GenerateKey(rand.Reader)

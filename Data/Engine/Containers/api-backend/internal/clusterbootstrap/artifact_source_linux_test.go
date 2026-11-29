@@ -107,6 +107,22 @@ func TestPreparationArtifactSourceCustody(t *testing.T) {
 		}
 	}
 	defer clearFiles()
+	// A previously valid index never permits reuse of installed file bytes.
+	script, err := root.ReadFile("Engine.sh")
+	if err != nil || len(script) == 0 || p.bundle.index == nil {
+		t.Fatal("expected indexed source with a nonempty installer", err)
+	}
+	changed := append([]byte(nil), script...)
+	changed[0] ^= 1
+	if err := root.WriteFile("Engine.sh", changed, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if verifyPublishedSourceWithArtifacts(ctx, archive, path, environment, &identity, proof, p.bundle.index) == nil {
+		t.Fatal("accepted same-size source corruption")
+	}
+	if err := root.WriteFile("Engine.sh", script, 0755); err != nil {
+		t.Fatal(err)
+	}
 	for phase := 0; phase <= 4; phase++ {
 		clearFiles()
 		for i := range files {
@@ -120,7 +136,7 @@ func TestPreparationArtifactSourceCustody(t *testing.T) {
 				t.Fatal("fixture write")
 			}
 		}
-		if err := verifyPublishedSourceWithArtifacts(ctx, archive, path, environment, &identity, proof); err != nil {
+		if err := verifyPublishedSourceWithArtifacts(ctx, archive, path, environment, &identity, proof, p.bundle.index); err != nil {
 			t.Fatal("exact artifact prefix rejected", phase, err)
 		}
 		if err := verifyPublishedSourceWithIdentityRoot(ctx, archive, path, environment, &identity); (err == nil) != (phase == 0) {
@@ -153,7 +169,7 @@ func TestPreparationArtifactSourceCustody(t *testing.T) {
 				root.Rename(paths[0], paths[4])
 				root.Symlink("foreign", paths[0])
 			}
-			if verifyPublishedSourceWithArtifacts(ctx, archive, path, environment, &identity, proof) == nil {
+			if verifyPublishedSourceWithArtifacts(ctx, archive, path, environment, &identity, proof, p.bundle.index) == nil {
 				t.Fatal("unowned source effects accepted")
 			}
 		})

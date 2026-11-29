@@ -95,6 +95,14 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 		fatalf("source preparation executor invalid")
 	}
 	defer guard.Close()
+	if artifacts {
+		pin, err := pinBootstrapExecutable(ctx)
+		if err != nil {
+			fatalf("artifact executor identity unavailable")
+		}
+		defer pin.file.Close()
+		ctx = context.WithValue(ctx, bootstrapExecutablePinKey{}, pin)
+	}
 	started := time.Now()
 	var firstFailure sync.Once
 	report := func(request clusterbootstrap.PreparationSessionRequest, stage bootstrapSourceStage, err error) error {

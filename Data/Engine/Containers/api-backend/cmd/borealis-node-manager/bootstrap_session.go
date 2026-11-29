@@ -282,11 +282,62 @@ func verifyBootstrapSessionHost(ctx context.Context, request clusterbootstrap.Se
 		return err
 	}
 	defer file.Close()
+	digest, err := bootstrapSessionExecutableDigest(ctx, file)
+	if err != nil {
+		return err
+	}
+	return compareBootstrapHost(request, hostname, machine, key, addresses, digest)
+}
+
+// The artifact session keeps Linux's executing inode open. Re-open the named
+// helper at every host check and compare the same metadata as K3s executable
+// verification. Replacement, unlink, permission drift or cancellation fails.
+type bootstrapExecutablePin struct {
+	file   *os.File
+	info   os.FileInfo
+	digest string
+}
+
+type bootstrapExecutablePinKey struct{}
+
+func pinBootstrapExecutable(ctx context.Context) (*bootstrapExecutablePin, error) {
+	file, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return nil, errBootstrapHostVerification
+	}
+	before, err := file.Stat()
+	if err != nil || !sourceKubeletExecutableUnchanged(before, before) || before.Size() < 1 || before.Size() > clusterbootstrap.MaxBundleBytes {
+		file.Close()
+		return nil, errBootstrapHostVerification
+	}
+	digest, err := hashBootstrapExecutable(ctx, file)
+	after, statErr := file.Stat()
+	if err != nil || statErr != nil || !sourceKubeletExecutableUnchanged(before, after) {
+		file.Close()
+		return nil, errBootstrapHostVerification
+	}
+	return &bootstrapExecutablePin{file: file, info: after, digest: digest}, nil
+}
+
+func bootstrapSessionExecutableDigest(ctx context.Context, named *os.File) (string, error) {
+	pin, ok := ctx.Value(bootstrapExecutablePinKey{}).(*bootstrapExecutablePin)
+	if !ok {
+		return hashBootstrapExecutable(ctx, named)
+	}
+	current, err := named.Stat()
+	held, heldErr := pin.file.Stat()
+	if err != nil || heldErr != nil || ctx.Err() != nil || !sourceKubeletExecutableUnchanged(pin.info, held) || !sourceKubeletExecutableUnchanged(held, current) {
+		return "", errBootstrapHostVerification
+	}
+	return pin.digest, nil
+}
+
+func hashBootstrapExecutable(ctx context.Context, file *os.File) (string, error) {
 	hash := sha256.New()
 	buffer := make([]byte, 64<<10)
 	for {
 		if ctx.Err() != nil {
-			return errBootstrapHostVerification
+			return "", errBootstrapHostVerification
 		}
 		n, err := file.Read(buffer)
 		if n > 0 {
@@ -296,10 +347,10 @@ func verifyBootstrapSessionHost(ctx context.Context, request clusterbootstrap.Se
 			break
 		}
 		if err != nil {
-			return errBootstrapHostVerification
+			return "", errBootstrapHostVerification
 		}
 	}
-	return compareBootstrapHost(request, hostname, machine, key, addresses, hex.EncodeToString(hash.Sum(nil)))
+	return hex.EncodeToString(hash.Sum(nil)), ctx.Err()
 }
 
 func compareBootstrapHost(request clusterbootstrap.SessionRequest, hostname string, machine, publicKey []byte, addresses []netip.Addr, executableSHA string) error {

@@ -180,8 +180,28 @@ func (b *Bundle) verifyStagedPreparationBytes(ctx context.Context, k3sVersion st
 // Rehash the whole extracted tree against the authenticated archive index before
 // invoking Git. Every expected path must appear exactly once, including .git.
 func (index *bootstrapArchiveIndex) verify(ctx context.Context, directory string) error {
+	return index.verifyTree(ctx, directory, "", nil)
+}
+
+// A published source tree uses the same authenticated entry digests as the
+// extracted bundle. Rehash every installed file and account for all extras.
+func (index *bootstrapArchiveIndex) verifyTree(ctx context.Context, directory, prefix string, extras func(*os.Root, map[string]fs.FileInfo) error) error {
+	wantCount, rootMode := len(index.entries), os.FileMode(0700)
+	if prefix != "" {
+		entry, ok := index.entries[strings.TrimSuffix(prefix, "/")]
+		if !ok || !entry.mode.IsDir() {
+			return ErrPreparationConfig
+		}
+		rootMode = entry.mode.Perm()
+		wantCount = 0
+		for name := range index.entries {
+			if strings.HasPrefix(name, prefix) {
+				wantCount++
+			}
+		}
+	}
 	info, err := os.Lstat(directory)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() || info.Mode().Perm() != rootMode || rootMode&0022 != 0 {
 		return ErrPreparationConfig
 	}
 	root, err := os.OpenRoot(directory)
@@ -190,6 +210,7 @@ func (index *bootstrapArchiveIndex) verify(ctx context.Context, directory string
 	}
 	defer root.Close()
 	count := 0
+	remaining := map[string]fs.FileInfo{}
 	buffer := make([]byte, 32<<10)
 	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil || ctx.Err() != nil {
@@ -198,9 +219,19 @@ func (index *bootstrapArchiveIndex) verify(ctx context.Context, directory string
 		if name == "." {
 			return nil
 		}
-		want, ok := index.entries[name]
+		want, ok := index.entries[prefix+name]
 		info, err := d.Info()
-		if !ok || err != nil || info.Mode() != want.mode {
+		if err != nil || count+len(remaining) >= MaxEntries {
+			return ErrPreparationConfig
+		}
+		if !ok {
+			if extras == nil || (!info.IsDir() && !info.Mode().IsRegular()) || info.Mode().Perm()&0022 != 0 {
+				return ErrPreparationConfig
+			}
+			remaining[name] = info
+			return nil
+		}
+		if info.Mode() != want.mode {
 			return ErrPreparationConfig
 		}
 		count++
@@ -226,7 +257,7 @@ func (index *bootstrapArchiveIndex) verify(ctx context.Context, directory string
 		}
 		return nil
 	})
-	if err != nil || count != len(index.entries) {
+	if err != nil || count != wantCount || extras != nil && extras(root, remaining) != nil || len(remaining) != 0 {
 		return ErrPreparationConfig
 	}
 	return ctx.Err()
