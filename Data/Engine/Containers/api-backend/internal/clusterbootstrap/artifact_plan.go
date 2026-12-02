@@ -25,9 +25,10 @@ type prejoinArtifactFile struct {
 }
 
 type prejoinArtifactPlan struct {
-	published bool
-	files     []prejoinArtifactFile
-	digest    string
+	published      bool
+	files          []prejoinArtifactFile
+	digest         string
+	manifestDigest string
 }
 
 // Caller holds aggregate ownership for the complete publication transaction.
@@ -84,7 +85,8 @@ func (a *PreparationArtifacts) publicationPlan(ctx context.Context, check func(c
 		return invalid, err
 	}
 	digest := sha256.Sum256(manifest)
-	plan.files = append(plan.files, prejoinArtifactFile{path: prejoinImageManifest, mode: 0600, size: int64(len(manifest)), digest: hex.EncodeToString(digest[:]),
+	plan.manifestDigest = hex.EncodeToString(digest[:])
+	plan.files = append(plan.files, prejoinArtifactFile{path: prejoinImageManifest, mode: 0600, size: int64(len(manifest)), digest: plan.manifestDigest,
 		write: func(ctx context.Context, out io.Writer, check func(context.Context) error) error {
 			if imageBoundary(ctx, check) != nil {
 				return ErrSessionAuthority

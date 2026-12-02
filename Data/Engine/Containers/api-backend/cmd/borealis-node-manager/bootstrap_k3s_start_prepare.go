@@ -10,7 +10,7 @@ import (
 // Configured accepts only the complete private inputs, with K3s's generated
 // kubeconfig optionally present. It grants no startup or reconciliation itself.
 func bootstrapNativeK3sStartActions(expected clusterbootstrap.PreparationExpected, source engineidentity.Binding, material *clusterbootstrap.K3sJoinMaterial,
-	guard *clusterbootstrap.ExecutorGuard, executor clusterbootstrap.ExecutorIdentity, check func(context.Context) error) clusterbootstrap.PreparedK3sStartActions {
+	guard *clusterbootstrap.ExecutorGuard, executor clusterbootstrap.ExecutorIdentity, check func(context.Context) error, managerPhase bool) clusterbootstrap.PreparedK3sStartActions {
 	configured := func(ctx context.Context) error {
 		return withBootstrapK3sJoinRoot(ctx, expected, source, material, check, func(root *os.Root, plan bootstrapK3sJoinFiles) error {
 			if verifyBootstrapK3sFilePrefix(root, expected, true, false) != nil || verifyBootstrapK3sJoinFilePhase(root, expected, plan, true, false, true) != nil {
@@ -41,7 +41,7 @@ func bootstrapNativeK3sStartActions(expected clusterbootstrap.PreparationExpecte
 			var observation clusterbootstrap.K3sStartedObservation
 			err := withBootstrapK3sJoinRoot(ctx, expected, source, material, check, func(root *os.Root, plan bootstrapK3sJoinFiles) error {
 				stable := bootstrapJoinedHostCheck(expected, func(ctx context.Context) error {
-					if check(ctx) != nil || verifyBootstrapK3sFilePrefix(root, expected, true, false) != nil || verifyBootstrapK3sJoinFilePhase(root, expected, plan, true, false, true) != nil {
+					if check(ctx) != nil || verifyBootstrapK3sFilePrefixAt(root, expected, true, false, managerPhase) != nil || verifyBootstrapK3sJoinFilePhase(root, expected, plan, true, false, true) != nil {
 						return errBootstrapSource
 					}
 					return nil

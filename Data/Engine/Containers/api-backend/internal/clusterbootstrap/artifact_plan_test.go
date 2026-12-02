@@ -49,7 +49,7 @@ func TestPreparationArtifactPublicationPlan(t *testing.T) {
 		case file.path == prejoinImageManifest:
 			manifests++
 			var manifest map[string]any
-			if file.mode != 0600 || json.Unmarshal(data.Bytes(), &manifest) != nil || manifest["source_sha"] != a.expected.SourceSHA {
+			if file.mode != 0600 || file.digest != plan.manifestDigest || json.Unmarshal(data.Bytes(), &manifest) != nil || manifest["source_sha"] != a.expected.SourceSHA {
 				t.Fatal("unbound runtime manifest")
 			}
 		default:

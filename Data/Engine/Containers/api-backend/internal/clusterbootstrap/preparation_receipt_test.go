@@ -73,6 +73,25 @@ func TestPrejoinPreparationReceipt(t *testing.T) {
 	}
 }
 
+func TestPreparedRuntimeManifestBindsActivation(t *testing.T) {
+	request := artifactSessionRequestFixture(t)
+	expected, _ := request.Expected()
+	receipt := preparationReceiptFixture(expected, *request.IdentitySource)
+	receipt.RuntimeManifestSHA256 = strings.Repeat("b", 64)
+	images, activation := receipt.Steps[9], &receipt.Steps[10]
+	activation.InputSHA256 = identityActivationInput(images.InputSHA256, images.ResultSHA256, receipt.RuntimeManifestSHA256)
+	activation.ResultSHA256 = activation.InputSHA256
+	if err := receipt.Validate(expected, *request.IdentitySource); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range []string{"", "bogus", strings.Repeat("0", 64), strings.Repeat("a", 64)} {
+		receipt.RuntimeManifestSHA256 = changed
+		if receipt.Validate(expected, *request.IdentitySource) == nil {
+			t.Fatal("changed manifest binding accepted")
+		}
+	}
+}
+
 func TestPrejoinPreparationReceiptSession(t *testing.T) {
 	for _, mode := range []string{"complete", "missing", "wrong action", "wrong target", "consumer failure", "authority failure", "cursor"} {
 		t.Run(mode, func(t *testing.T) {

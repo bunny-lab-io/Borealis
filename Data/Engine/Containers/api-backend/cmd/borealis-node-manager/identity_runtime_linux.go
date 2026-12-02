@@ -392,6 +392,10 @@ func departedIdentityProcess(base string, err error) bool {
 }
 
 func checkIdentityRuntimeProcesses(ctx context.Context, proc, root string, identity identityRuntimeMount, prejoin bool) error {
+	return checkIdentityRuntimeProcessesWithManager(ctx, proc, root, identity, prejoin, nil)
+}
+
+func checkIdentityRuntimeProcessesWithManager(ctx context.Context, proc, root string, identity identityRuntimeMount, prejoin bool, manager func(string, unix.Statx_t) bool) error {
 	if ctx.Err() != nil || identity.Device == 0 || identity.Inode == 0 || identity.Mount == 0 {
 		return identityProcessCheck("mount_identity")
 	}
@@ -465,7 +469,10 @@ func checkIdentityRuntimeProcesses(ctx context.Context, proc, root string, ident
 			if rootErr != nil {
 				return identityProcessCheck("task_root")
 			}
-			if !inherited {
+			// The verified host manager gets a private /opt/Borealis bind from
+			// its shipped systemd unit. Every other process keeps the ordinary
+			// mount exclusion, including any children of that same unit.
+			if !inherited && (manager == nil || !manager(base, leaf)) {
 				return identityProcessCheck("protected_mount")
 			}
 		}

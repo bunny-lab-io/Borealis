@@ -13,7 +13,7 @@ import (
 )
 
 func TestPrejoinIdentityActivationJournal(t *testing.T) {
-	for _, mode := range []string{"complete", "intent lost acknowledgement", "retained marker", "same executor", "same history executor", "active producer", "missing verification", "verification input", "verification result", "prior intent", "source drift", "private configuration drift", "identity drift", "image drift", "Node drift", "member drift", "post-unlink observation", "outer persistence", "post-commit observation"} {
+	for _, mode := range []string{"complete", "intent lost acknowledgement", "retained marker", "same executor", "same history executor", "active producer", "missing verification", "verification input", "verification result", "prior intent", "source drift", "private configuration drift", "identity drift", "image drift", "Node drift", "member drift", "post-unlink observation", "outer persistence", "post-commit observation", "manager install fails", "manager verification fails", "manager missing on reconciliation"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			p, j, ledger, parent, system, identity, artifacts, join, token, ca, pins, targets := preparedImageVerificationFixture(t)
@@ -115,13 +115,38 @@ func TestPrejoinIdentityActivationJournal(t *testing.T) {
 				}
 				return value, nil
 			}
+			installed, installs := false, 0
+			manager := &PreparedNodeManagerActions{
+				Ensure: func(_ context.Context, hostLock, identityLock *os.File) error {
+					requirePrejoinHostLock(t, hostLock, j.lock.Name())
+					if identityLock == nil {
+						t.Fatal("missing identity lock")
+					}
+					installs++
+					if _, err := os.Lstat(marker); err != nil || readMutationFixture(t, ledger).Steps["activate_identity"].State != "intent" {
+						t.Fatal("manager installed outside retained identity fence and journal intent")
+					}
+					identityConsumerBlocked(t, identity.install.Root)
+					if mode == "manager install fails" {
+						return ErrMutationUnknown
+					}
+					installed = true
+					return nil
+				},
+				Verify: func(context.Context) error {
+					if !installed || mode == "manager verification fails" {
+						return ErrMutationUnknown
+					}
+					return nil
+				},
+			}
 			var receipt PrejoinPreparationReceipt
 			run := func(reconcile bool) (string, error) {
 				receipt = PrejoinPreparationReceipt{}
-				return p.prejoinArtifactPhaseTransactionWithReceipt(ctx, j, identity.install, identity.material, artifacts, artifacts.postgresReference, check, parent, system, reconcile, nil, nil, nil, phase, true, &receipt)
+				return p.prejoinArtifactPhaseTransactionWithReceipt(ctx, j, identity.install, identity.material, artifacts, artifacts.postgresReference, check, parent, system, reconcile, nil, nil, nil, phase, manager, &receipt)
 			}
 			result, err := run(false)
-			success := mode == "complete" || mode == "intent lost acknowledgement"
+			success := mode == "complete" || mode == "intent lost acknowledgement" || mode == "manager missing on reconciliation"
 			if (err == nil) != success || success && !digestPattern.MatchString(result) {
 				t.Fatal("wrong activation outcome", result, err)
 			}
@@ -173,7 +198,14 @@ func TestPrejoinIdentityActivationJournal(t *testing.T) {
 				}
 			}
 			reopen()
-			if value, err := run(true); err != nil || value != result {
+			if mode == "manager missing on reconciliation" {
+				installed = false
+				if _, err := run(true); err == nil || installs != 1 || installed || receipt != (PrejoinPreparationReceipt{}) {
+					t.Fatal("reconciliation installed an absent manager or issued a receipt")
+				}
+				return
+			}
+			if value, err := run(true); err != nil || value != result || installs != 1 {
 				t.Fatal("lost acknowledgement proof failed", value, err)
 			}
 			if receipt.Validate(p.configuration.wire.Expected, identity.install.Binding) != nil {

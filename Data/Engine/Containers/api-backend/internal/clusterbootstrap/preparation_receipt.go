@@ -14,14 +14,15 @@ import (
 // Fixed-order results cover the complete native chain. The original controller
 // must independently observe the same Node and retain its own current authority.
 type PrejoinPreparationReceipt struct {
-	Version            int                        `json:"version"`
-	ExpectedSHA256     string                     `json:"expected_sha256"`
-	Source             engineidentity.Binding     `json:"source"`
-	Steps              [11]PreparationStepReceipt `json:"steps"`
-	Node               K3sJoinedNode              `json:"node"`
-	MemberID           uint64                     `json:"member_id"`
-	MemberName         string                     `json:"member_name"`
-	ImageTargetsSHA256 string                     `json:"image_targets_sha256"`
+	Version               int                        `json:"version"`
+	ExpectedSHA256        string                     `json:"expected_sha256"`
+	Source                engineidentity.Binding     `json:"source"`
+	Steps                 [11]PreparationStepReceipt `json:"steps"`
+	Node                  K3sJoinedNode              `json:"node"`
+	MemberID              uint64                     `json:"member_id"`
+	MemberName            string                     `json:"member_name"`
+	ImageTargetsSHA256    string                     `json:"image_targets_sha256"`
+	RuntimeManifestSHA256 string                     `json:"runtime_manifest_sha256,omitempty"`
 }
 
 type PreparationStepReceipt struct {
@@ -49,6 +50,13 @@ func preparationReceiptDigest(value any) string {
 func preparationReceiptHash(value string) string {
 	sum := sha256.Sum256([]byte(value))
 	return hex.EncodeToString(sum[:])
+}
+
+func identityActivationInput(imageInput, imageResult, manifest string) string {
+	if manifest == "" { // Retained journals and receipts before admission bound the published manifest.
+		return preparationReceiptHash("prejoin-identity-activation-v1\x00" + imageInput + "\x00" + imageResult)
+	}
+	return preparationReceiptHash("prejoin-identity-activation-v2\x00" + imageInput + "\x00" + imageResult + "\x00" + manifest)
 }
 
 func startedPreparationReceipt(input string, node K3sJoinedNode, memberID uint64, memberName string) string {
@@ -82,11 +90,14 @@ func (r PrejoinPreparationReceipt) Validate(expected PreparationExpected, source
 	if !digestPattern.MatchString(r.ImageTargetsSHA256) || r.ImageTargetsSHA256 == strings.Repeat("0", 64) {
 		return ErrSessionProtocol
 	}
+	if r.RuntimeManifestSHA256 != "" && (!digestPattern.MatchString(r.RuntimeManifestSHA256) || r.RuntimeManifestSHA256 == strings.Repeat("0", 64)) {
+		return ErrSessionProtocol
+	}
 	start, images, activation := r.Steps[8], r.Steps[9], r.Steps[10]
 	if start.InputSHA256 != preparationReceiptHash("prepared-k3s-start-v1\x00"+r.Steps[7].ResultSHA256) || start.ResultSHA256 != startedPreparationReceipt(start.InputSHA256, r.Node, r.MemberID, r.MemberName) ||
 		images.InputSHA256 != preparationReceiptHash("prepared-image-verification-v1\x00"+start.InputSHA256+"\x00"+start.ResultSHA256+"\x00"+r.ImageTargetsSHA256) ||
 		images.ResultSHA256 != preparationReceiptDigest(struct{ Domain, Input, Startup, Targets string }{"prepared-image-verification-receipt-v1", images.InputSHA256, start.ResultSHA256, r.ImageTargetsSHA256}) ||
-		activation.InputSHA256 != preparationReceiptHash("prejoin-identity-activation-v1\x00"+images.InputSHA256+"\x00"+images.ResultSHA256) || activation.ResultSHA256 != activation.InputSHA256 {
+		activation.InputSHA256 != identityActivationInput(images.InputSHA256, images.ResultSHA256, r.RuntimeManifestSHA256) || activation.ResultSHA256 != activation.InputSHA256 {
 		return ErrSessionProtocol
 	}
 	return nil

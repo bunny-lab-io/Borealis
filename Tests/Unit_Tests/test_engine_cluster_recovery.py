@@ -1,5 +1,6 @@
 import os
 import base64
+import hashlib
 import json
 import pathlib
 import socket
@@ -1428,6 +1429,75 @@ verify_cnpg_cutover_runtime "$cnpg_url"
         self.assertIn('--source-root "${SCRIPT_DIR}"', engine)
         self.assertIn("--on-active=5s", engine)
         self.assertNotIn('/bin/sh -c', engine[engine.index("schedule_borealis_node_manager_refresh() {"):function_start])
+
+    def test_prepared_redeploy_uses_published_images_and_hydrates_runtime(self):
+        roles = "api-backend borealis-operator job-scheduler postgres-db remote-desktop-guacd site-worker traefik-edge webui-frontend wireguard-tunnel".split()
+        revision = "d" * 40
+        services, listing, content = {}, [], []
+        for role in roles:
+            digest = "sha256:" + hashlib.sha256(role.encode()).hexdigest()
+            repository = "borealis-engine/" + role
+            image = "docker.io/" + repository + "@" + digest
+            tag = "docker.io/" + repository + ":release-" + revision
+            services[role] = {"image": image, "archive_reference": tag, "manifest_digest": digest}
+            listing.append(f"{image} type {digest}")
+            content.append(f"{digest} containerd.io/distribution.source.docker.io={repository}")
+        for channel in ("stable", "development"):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                manifest = {"source_sha": revision, "release": "2026.12.1", "services": services}
+                if channel == "development":
+                    manifest.update(channel=channel, release="dev-" + "a" * 64)
+                raw = json.dumps(manifest).encode()
+                path = root / "Engine/Deploy/image-manifest.json"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(raw)
+                (root / "images").write_text("\n".join(listing))
+                (root / "content").write_text("\n".join(content))
+                workflow = root / "cluster-node-workflow.sh"
+                workflow.write_text('#!/bin/bash\n[[ "$1" == redeploy && "$BOREALIS_CLUSTER_API_IMAGE" == "$TEST_API_IMAGE" ]]\n')
+                workflow.chmod(0o755)
+                env = {"TEST_DIRECTORY": directory, "TEST_REVISION": revision,
+                       "TEST_API_IMAGE": services["api-backend"]["image"], "TEST_DIGEST": hashlib.sha256(raw).hexdigest()}
+                script = r'''
+SCRIPT_DIR="$TEST_DIRECTORY"
+IMAGE_MANIFEST="$SCRIPT_DIR/Engine/Deploy/image-manifest.json"
+CLUSTER_STAGED_REVISION_FILE="$TEST_DIRECTORY/missing"
+K3S_CLUSTER_ASSET_DIR="$TEST_DIRECTORY"
+BOREALIS_CLUSTER_DEPLOYMENT_MODE=candidate
+BOREALIS_CLUSTER_NODE_NAME=borealis-node-02
+validate_cluster_node_revision() { [[ "$CLUSTER_TARGET_REVISION" == "$TEST_REVISION" ]]; }
+ensure_gum_bootstrap() { exit 61; }
+sync_and_reexec_if_needed() { exit 62; }
+stage_cluster_node_revision_images() { exit 63; }
+schedule_borealis_node_manager_refresh() { exit 64; }
+prepare_cluster_node_runtime() { echo hydrated; }
+k3s_ctr() {
+  case "$*" in "images ls") cat "$TEST_DIRECTORY/images";; "content ls") cat "$TEST_DIRECTORY/content";; *) exit 65;; esac
+}
+python3() {
+  if [[ "$1" == "$TEST_DIRECTORY/reconcile-node-workloads.py" ]]; then
+    [[ "$*" == *"--image-manifest $IMAGE_MANIFEST --candidate" ]] && echo reconciled
+  else
+    command python3 "$@"
+  fi
+}
+main --cluster-node-redeploy --revision "$TEST_REVISION" "$TEST_DIGEST"
+'''
+                result = self.run_engine_library(script, extra_env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["hydrated", "reconciled"])
+                path.write_bytes(raw + b" ")
+                result = self.run_engine_library(script, extra_env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("hydrated", result.stdout)
+                self.assertIn("Prepared image manifest changed", result.stderr)
+                path.write_bytes(raw)
+                (root / "images").write_text(listing[0].rsplit(" ", 1)[0] + " sha256:" + "0" * 64)
+                result = self.run_engine_library(script, extra_env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("hydrated", result.stdout)
+                self.assertIn("conflicts with an existing digest reference", result.stderr)
 
     def test_development_refresh_selects_packaged_helper_even_with_matching_marker(self):
         # Exercise the real dispatcher and hash a running executable. Only the

@@ -77,6 +77,9 @@ func bootstrapHostParents(ctx context.Context, root *os.Root, path string, check
 				return nil
 			}
 			mode := os.FileMode(0755)
+			if current == "etc/borealis" {
+				mode = 0750
+			}
 			if current == "etc/rancher/k3s" || current == "etc/rancher/k3s/config.yaml.d" {
 				mode = 0700
 			}
@@ -114,7 +117,11 @@ func syncBootstrapHostDirectory(root *os.Root, path string) error {
 	return errors.Join(err, directory.Close())
 }
 
-func publishBootstrapHostFile(root *os.Root, expected bootstrapHostFile, check func() error) (result error) {
+func publishBootstrapHostFile(root *os.Root, expected bootstrapHostFile, check func() error) error {
+	return publishBootstrapHostFileGroup(root, expected, os.Getegid(), check)
+}
+
+func publishBootstrapHostFileGroup(root *os.Root, expected bootstrapHostFile, gid int, check func() error) (result error) {
 	parentPath := filepath.Dir(expected.path)
 	parent, err := root.OpenRoot(parentPath)
 	if err != nil {
@@ -151,13 +158,19 @@ func publishBootstrapHostFile(root *os.Root, expected bootstrapHostFile, check f
 		}
 		result = errors.Join(result, directory.Sync())
 	}()
+	if gid != os.Getegid() {
+		if err := file.Chown(os.Geteuid(), gid); err != nil {
+			file.Close()
+			return errBootstrapSource
+		}
+	}
 	_, writeErr := file.Write(expected.data)
 	modeErr, syncErr := file.Chmod(expected.mode), file.Sync()
 	closeErr := file.Close()
 	if errors.Join(writeErr, modeErr, syncErr, closeErr) != nil || boundary() != nil {
 		return errBootstrapSource
 	}
-	if unix.Renameat2(int(directory.Fd()), name, int(directory.Fd()), filepath.Base(expected.path), unix.RENAME_NOREPLACE) != nil || directory.Sync() != nil || boundary() != nil || proveBootstrapHostFile(root, expected) != nil {
+	if unix.Renameat2(int(directory.Fd()), name, int(directory.Fd()), filepath.Base(expected.path), unix.RENAME_NOREPLACE) != nil || directory.Sync() != nil || boundary() != nil || proveBootstrapHostFileGroup(root, expected, gid) != nil {
 		return errBootstrapSource
 	}
 	return nil

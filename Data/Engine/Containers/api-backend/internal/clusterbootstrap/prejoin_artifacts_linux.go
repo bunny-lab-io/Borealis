@@ -48,14 +48,10 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithJoin(ctx context.
 }
 
 func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithStart(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, artifacts *PreparationArtifacts, postgresReference string, proveHost func(context.Context) error, parent, systemPath string, reconcile bool, runtime *PrejoinK3sActions, join *prejoinK3sJoinPhase, start *prejoinK3sStartPhase, images *prejoinImageVerificationPhase) (string, error) {
-	return p.prejoinArtifactPhaseTransactionWithActivation(ctx, j, install, material, artifacts, postgresReference, proveHost, parent, systemPath, reconcile, runtime, join, start, images, false)
+	return p.prejoinArtifactPhaseTransactionWithReceipt(ctx, j, install, material, artifacts, postgresReference, proveHost, parent, systemPath, reconcile, runtime, join, start, images, nil, nil)
 }
 
-func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithActivation(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, artifacts *PreparationArtifacts, postgresReference string, proveHost func(context.Context) error, parent, systemPath string, reconcile bool, runtime *PrejoinK3sActions, join *prejoinK3sJoinPhase, start *prejoinK3sStartPhase, images *prejoinImageVerificationPhase, activate bool) (string, error) {
-	return p.prejoinArtifactPhaseTransactionWithReceipt(ctx, j, install, material, artifacts, postgresReference, proveHost, parent, systemPath, reconcile, runtime, join, start, images, activate, nil)
-}
-
-func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, artifacts *PreparationArtifacts, postgresReference string, proveHost func(context.Context) error, parent, systemPath string, reconcile bool, runtime *PrejoinK3sActions, join *prejoinK3sJoinPhase, start *prejoinK3sStartPhase, images *prejoinImageVerificationPhase, activate bool, receipt *PrejoinPreparationReceipt) (string, error) {
+func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, artifacts *PreparationArtifacts, postgresReference string, proveHost func(context.Context) error, parent, systemPath string, reconcile bool, runtime *PrejoinK3sActions, join *prejoinK3sJoinPhase, start *prejoinK3sStartPhase, images *prejoinImageVerificationPhase, manager *PreparedNodeManagerActions, receipt *PrejoinPreparationReceipt) (string, error) {
 	if p == nil || j == nil || artifacts == nil || artifacts.published && runtime == nil && join == nil && start == nil && images == nil || proveHost == nil || !ValidPostgresImageReference(postgresReference) {
 		return "", ErrMutationJournal
 	}
@@ -86,8 +82,9 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		step, maximum = "verify_images", 10
 		join = &prejoinK3sJoinPhase{material: images.material}
 	}
+	activate := manager != nil
 	if activate {
-		if images == nil {
+		if images == nil || manager.Verify == nil || !reconcile && manager.Ensure == nil {
 			return "", ErrMutationJournal
 		}
 		step, maximum = "activate_identity", 11
@@ -203,14 +200,19 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 	var observed K3sStartedObservation
 	var completedReceipt PrejoinPreparationReceipt
 	imageInput, imageResult := input, ""
+	manifestDigest := plan.manifestDigest
 	if activate {
 		prior := j.state.Steps["verify_images"]
 		if prior.State != "applied" || prior.InputSHA256 != imageInput || !digestPattern.MatchString(prior.ResultSHA256) {
 			return "", ErrMutationJournal
 		}
 		imageResult = prior.ResultSHA256
-		sum := sha256.Sum256([]byte("prejoin-identity-activation-v1\x00" + imageInput + "\x00" + imageResult))
-		input = hex.EncodeToString(sum[:])
+		// A retained activation may still be observed using its original input.
+		// It cannot attest the individual manifest digest for a new deployment.
+		if reconcile && j.state.Steps[step].InputSHA256 == identityActivationInput(imageInput, imageResult, "") {
+			manifestDigest = ""
+		}
+		input = identityActivationInput(imageInput, imageResult, manifestDigest)
 		if reconcile && j.state.Steps[step].InputSHA256 != input {
 			return "", ErrMutationJournal
 		}
@@ -344,6 +346,16 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 				if _, err := prove(ctx, hostLock); err != nil {
 					return "", err
 				}
+				// Only the original apply callback can install the service. Recovery
+				// observes the exact effect before releasing the identity fence.
+				if !reconcile {
+					if err := manager.Ensure(ctx, hostLock, identityLock); err != nil {
+						return "", errors.Join(ErrMutationUnknown, err)
+					}
+				}
+				if err := manager.Verify(ctx); err != nil {
+					return "", errors.Join(ErrMutationUnknown, err)
+				}
 				if release == nil || release() != nil {
 					return "", ErrMutationUnknown
 				}
@@ -362,8 +374,11 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 			if err != nil || final != result {
 				return ErrMutationUnknown
 			}
+			if err := manager.Verify(ctx); err != nil {
+				return errors.Join(ErrMutationUnknown, err)
+			}
 			if receipt != nil {
-				completedReceipt = PrejoinPreparationReceipt{Version: 1, ExpectedSHA256: preparationReceiptDigest(p.configuration.wire.Expected), Source: install.Binding, Node: observed.Node, MemberID: observed.Membership.LocalID}
+				completedReceipt = PrejoinPreparationReceipt{Version: 1, ExpectedSHA256: preparationReceiptDigest(p.configuration.wire.Expected), Source: install.Binding, Node: observed.Node, MemberID: observed.Membership.LocalID, RuntimeManifestSHA256: manifestDigest}
 				completedReceipt.ImageTargetsSHA256, err = containerdImportTargetDigest(imageTargets)
 				if err != nil {
 					return ErrMutationUnknown

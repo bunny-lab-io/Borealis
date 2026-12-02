@@ -100,6 +100,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 		fatalf("preparation executor identity unavailable")
 	}
 	defer pin.file.Close()
+	defer pin.installed.close()
 	ctx = context.WithValue(ctx, bootstrapExecutablePinKey{}, pin)
 	started := time.Now()
 	var firstFailure sync.Once
@@ -147,7 +148,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 		if err != nil {
 			return report(request, "pair_executor_binding", err)
 		}
-		if bootstrapHostAction(request.Action) || request.Action == "start_prepared_k3s" || request.Action == "reconcile_prepared_k3s_start" {
+		if bootstrapHostAction(request.Action) || bootstrapIdentityActivationAction(request.Action) || request.Action == "start_prepared_k3s" || request.Action == "reconcile_prepared_k3s_start" {
 			observe := bootstrapHostStepObserver(func(phase bootstrapSourceStage, status string, elapsed time.Duration) {
 				writeBootstrapSessionEvent("/run/systemd/journal/socket", expected.Target, request.Action, phase, status, guard.FailureReason(), elapsed)
 			})
@@ -217,22 +218,35 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				}
 				switch request.Action {
 				case "activate_prejoin_identity", "reconcile_prejoin_identity_activation":
-					operation := inputs.ActivatePrejoinIdentity
+					manager := clusterbootstrap.PreparedNodeManagerActions{
+						Verify: func(ctx context.Context) error {
+							return observeBootstrapHostStep(ctx, "node_manager.verify", func() error {
+								return verifyPreparedNodeManager(ctx, expected.Source.SourceSHA, authority)
+							})
+						},
+					}
 					if request.Action == "reconcile_prejoin_identity_activation" {
 						var receipt clusterbootstrap.PrejoinPreparationReceipt
 						receipt, err = inputs.ReconcilePrejoinPreparation(ctx, journal, install, material, assets, request.PostgresReference,
 							func(ctx context.Context) error {
 								return proveBootstrapPreparedK3sStartHost(ctx, expected, install.Binding, join, authority)
-							}, join, bootstrapNativePreparedImageActions(expected, install.Binding, join, guard, executor, authority))
+							}, join, bootstrapNativePreparedImageActions(expected, install.Binding, join, guard, executor, authority, true), manager)
 						if err == nil {
 							completion = &receipt
 						}
 						break
 					}
-					_, err = operation(ctx, journal, install, material, assets, request.PostgresReference,
+					manager.Ensure = func(ctx context.Context, hostLock, identityLock *os.File) error {
+						return observeBootstrapHostStep(ctx, "node_manager.install", func() error {
+							return ensurePreparedNodeManager(ctx, expected.Source.SourceSHA, authority, func(ctx context.Context, step bootstrapHostCommand) error {
+								return runBootstrapHostCommand(ctx, step, hostLock, identityLock, guard, executor, authority)
+							})
+						})
+					}
+					_, err = inputs.ActivatePrejoinIdentity(ctx, journal, install, material, assets, request.PostgresReference,
 						func(ctx context.Context) error {
 							return proveBootstrapPreparedK3sStartHost(ctx, expected, install.Binding, join, authority)
-						}, join, bootstrapNativePreparedImageActions(expected, install.Binding, join, guard, executor, authority))
+						}, join, bootstrapNativePreparedImageActions(expected, install.Binding, join, guard, executor, authority, true), manager)
 				case "verify_prepared_images", "reconcile_prepared_images":
 					operation := inputs.VerifyPreparedImages
 					if request.Action == "reconcile_prepared_images" {
@@ -241,7 +255,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 					_, err = operation(ctx, journal, install, material, assets, request.PostgresReference,
 						func(ctx context.Context) error {
 							return proveBootstrapPreparedK3sStartHost(ctx, expected, install.Binding, join, authority)
-						}, join, bootstrapNativePreparedImageActions(expected, install.Binding, join, guard, executor, authority))
+						}, join, bootstrapNativePreparedImageActions(expected, install.Binding, join, guard, executor, authority, false))
 				case "start_prepared_k3s", "reconcile_prepared_k3s_start":
 					operation := inputs.StartPreparedK3s
 					if request.Action == "reconcile_prepared_k3s_start" {
@@ -251,7 +265,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 						func(ctx context.Context) error {
 							return proveBootstrapPreparedK3sStartHost(ctx, expected, install.Binding, join, authority)
 						},
-						join, bootstrapNativeK3sStartActions(expected, install.Binding, join, guard, executor, authority))
+						join, bootstrapNativeK3sStartActions(expected, install.Binding, join, guard, executor, authority, false))
 				case "publish_prejoin_artifacts":
 					_, err = inputs.PublishPrejoinArtifacts(ctx, journal, install, material, assets, request.PostgresReference,
 						func(ctx context.Context) error { return proveBootstrapPreparedHost(ctx, expected, authority) })
@@ -316,6 +330,13 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 			switch request.Action {
 			case "inspect_preparation_progress":
 				progress, err = inputs.InspectPreparationProgress(ctx, journal)
+				if err == nil {
+					if progress.Step == "activate_identity" {
+						err = verifyPreparedNodeManager(ctx, expected.Source.SourceSHA, check)
+					} else {
+						err = checkBootstrapManagerAbsent(ctx)
+					}
+				}
 				report(request, "journal_cursor", err)
 			case "stage_source":
 				_, err = inputs.PublishSource(ctx, journal)
@@ -488,7 +509,21 @@ func verifyBootstrapSource(ctx context.Context, request clusterbootstrap.Prepara
 			return verifyBootstrapSourcePaths(root, action, destination)
 		},
 		units: func(ctx context.Context) error {
-			absent := []string{"k3s-agent.service", "borealis-node-manager.service"}
+			absent := []string{"k3s-agent.service"}
+			// The concrete manager may appear only after identity activation.
+			// Progress inspection also checks the locked journal before returning.
+			if bootstrapPreparedManagerPhase(request.Action, destination) && !bootstrapDockerPathAbsent(root, "etc/borealis") {
+				if request.Action != "inspect_preparation_progress" {
+					if err := verifyPreparedNodeManager(ctx, expected.Source.SourceSHA, func(ctx context.Context) error { return ctx.Err() }); err != nil {
+						return bootstrapSourceStage("node_manager.identity")
+					}
+				}
+			} else {
+				if !bootstrapManagerFilesAbsent(root) {
+					return bootstrapSourceStage("node_manager.unexpected")
+				}
+				absent = append(absent, defaultServiceName)
+			}
 			var err error
 			switch {
 			case bootstrapK3sStartupAction(request.Action) || request.Action == "inspect_preparation_progress":

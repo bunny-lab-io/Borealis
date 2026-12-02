@@ -12068,18 +12068,25 @@ for key,value in sorted((payload.get("data") or {}).items()):
 # Resolve all roles in one observation and retain the ordinary Spegel check.
 wait_for_snapshot_images() {
   local expected=""
-  expected="$(python3 - "${IMAGE_MANIFEST}" "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE}" "${CLUSTER_TARGET_REVISION}" <<'PYMANIFEST'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as stream:
-    manifest = json.load(stream)
-if (manifest["channel"], manifest["release"], manifest["source_sha"]) != ("development", *sys.argv[2:]):
+  expected="$(python3 - "${IMAGE_MANIFEST}" "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" "${CLUSTER_TARGET_REVISION}" "${1:-}" <<'PYMANIFEST'
+import hashlib, json, sys
+path, candidate, revision, prepared_digest = sys.argv[1:]
+with open(path, "rb") as stream:
+    raw = stream.read(512 * 1024 + 1)
+if len(raw) > 512 * 1024:
+    raise SystemExit("Image manifest exceeds the publication limit")
+manifest = json.loads(raw)
+if prepared_digest:
+    if candidate or manifest["source_sha"] != revision or hashlib.sha256(raw).hexdigest() != prepared_digest:
+        raise SystemExit("Prepared image manifest changed")
+elif (manifest["channel"], manifest["release"], manifest["source_sha"]) != ("development", candidate, revision):
     raise SystemExit("Selected development image generation changed")
 if len(manifest["services"]) != 9:
     raise SystemExit("Incomplete application image generation")
 for item in manifest["services"].values():
     print(item["archive_reference"], item["image"], item["manifest_digest"])
 PYMANIFEST
-)" || die "Invalid staged development image manifest."
+)" || die "Invalid staged image manifest."
   local listing="" content="" source="" target="" digest="" seen="" present="" repository=""
   local attempt=0 ready=0
   for ((attempt=0; attempt<60; attempt++)); do
@@ -12089,7 +12096,7 @@ PYMANIFEST
     while read -r source target digest; do
       present="$(awk -v image="${target}" '$1==image {print $3}' <<< "${listing}")"
       if [[ -n "${present}" && "${present}" != "${digest}" ]]; then
-        die "Development image import conflicts with an existing digest reference."
+        die "Imported image conflicts with an existing digest reference."
       fi
       if [[ -z "${present}" ]]; then
         seen="$(awk -v image="${source}" '$1==image {print $3}' <<< "${listing}")"
@@ -12108,7 +12115,7 @@ PYMANIFEST
     (( ready == 0 )) || return 0
     sleep 2
   done
-  die "Development image digests did not become available for local distribution."
+  die "Image digests did not become available for local distribution."
 }
 
 stage_cluster_node_revision_images() {
@@ -12149,9 +12156,16 @@ cluster_node_stage_revision() {
 
 cluster_node_redeploy() {
   validate_cluster_node_revision "redeploy"
+  local prepared_digest="${1:-}"
   local staged_revision=""
   [[ -r "${CLUSTER_STAGED_REVISION_FILE}" ]] && staged_revision="$(tr -d '[:space:]' < "${CLUSTER_STAGED_REVISION_FILE}")"
-  if [[ "${staged_revision}" == "${CLUSTER_TARGET_REVISION}" && -f "${IMAGE_MANIFEST}" ]]; then
+  if [[ -n "${prepared_digest}" ]]; then
+    [[ "${IMAGE_MANIFEST}" == "${SCRIPT_DIR}/Engine/Deploy/image-manifest.json" && "${prepared_digest}" =~ ^[0-9a-f]{64}$ \
+      && -z "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" && "${BOREALIS_CLUSTER_DEPLOYMENT_MODE:-}" == candidate ]] || die "Invalid prepared admission manifest binding."
+    wait_for_snapshot_images "${prepared_digest}"
+    prepare_cluster_node_runtime
+    load_existing_image_tags
+  elif [[ "${staged_revision}" == "${CLUSTER_TARGET_REVISION}" && -f "${IMAGE_MANIFEST}" ]]; then
     load_existing_image_tags
   else
     stage_cluster_node_revision_images
@@ -12170,7 +12184,10 @@ cluster_node_redeploy() {
     *) die "BOREALIS_CLUSTER_DEPLOYMENT_MODE must be active or candidate." ;;
   esac
   python3 "${K3S_CLUSTER_ASSET_DIR}/reconcile-node-workloads.py" "${reconcile_args[@]}"
-  schedule_borealis_node_manager_refresh "${CLUSTER_TARGET_REVISION}"
+  # Joined hosts already activated the authenticated helper in native preparation.
+  if [[ -z "${prepared_digest}" ]]; then
+    schedule_borealis_node_manager_refresh "${CLUSTER_TARGET_REVISION}"
+  fi
 }
 
 render_cluster_schema_phase_job_manifest() {
@@ -12364,6 +12381,13 @@ EOF
 main() {
   parse_launch_options "$@"
   local pending_command="${LAUNCH_ARGS[0]:-deploy}"
+  # The guarded native admission supplies an exact fingerprint for the
+  # already-published manifest. This path needs no installer UI or source sync.
+  if [[ "${pending_command}" == --cluster-node-redeploy && "${#LAUNCH_ARGS[@]}" -eq 2 ]]; then
+    [[ "${LAUNCH_ARGS[1]}" =~ ^[0-9a-f]{64}$ && "${SYNC_REQUESTED}" -eq 0 ]] || die "Invalid prepared admission request."
+    cluster_node_redeploy "${LAUNCH_ARGS[1]}"
+    return
+  fi
   case "${pending_command}" in
     --joining-host-prerequisites)
       [[ "${#LAUNCH_ARGS[@]}" -eq 1 ]] || die "Usage: Engine.sh --joining-host-prerequisites"

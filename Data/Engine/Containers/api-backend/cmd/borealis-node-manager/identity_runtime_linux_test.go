@@ -331,6 +331,26 @@ func TestIdentityRuntimeMountAndProcessProof(t *testing.T) {
 	if err := identityRuntimeProcessesAbsent(context.Background(), proc, "/secrets", mount); !errors.Is(err, errIdentityRuntimeProof) {
 		t.Fatal("container identity mount accepted", err)
 	}
+	// A distinct systemd bind of the prepared service is eligible only for
+	// its pinned serving process. A different PID or a known consumer fails.
+	if err := os.Symlink(t.TempDir(), filepath.Join(proc, "1", "root")); err != nil {
+		t.Fatal(err)
+	}
+	allowProcess := func(process string, _ unix.Statx_t) bool { return process == filepath.Join(proc, "2") }
+	if err := checkIdentityRuntimeProcessesWithManager(context.Background(), proc, "/secrets", mount, true, allowProcess); err != nil {
+		t.Fatal("pinned manager bind rejected", err)
+	}
+	if err := checkIdentityRuntimeProcessesWithManager(context.Background(), proc, "/secrets", mount, true, func(string, unix.Statx_t) bool { return false }); !errors.Is(err, errIdentityRuntimeProof) {
+		t.Fatal("unverified process bind allowed")
+	}
+	write("2/cmdline", "/usr/local/bin/borealis-api-backend\x00")
+	if err := checkIdentityRuntimeProcessesWithManager(context.Background(), proc, "/secrets", mount, true, allowProcess); !errors.Is(err, errIdentityRuntimeProof) {
+		t.Fatal("known identity consumer allowed as manager")
+	}
+	write("2/cmdline", "sleep\x0010\x00")
+	if err := os.Remove(filepath.Join(proc, "1", "root")); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Symlink(filepath.Dir(root), filepath.Join(proc, "1", "root")); err != nil {
 		t.Fatal(err)
 	}
@@ -341,7 +361,20 @@ func TestIdentityRuntimeMountAndProcessProof(t *testing.T) {
 	if err := unix.Statx(unix.AT_FDCWD, root, 0, unix.STATX_INO|unix.STATX_MNT_ID, &bound); err != nil {
 		t.Fatal(err)
 	}
+	process := filepath.Join(t.TempDir(), "service")
+	if err := os.Mkdir(process, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/", filepath.Join(process, "root")); err != nil {
+		t.Fatal(err)
+	}
+	if !preparedManagerInheritsProjectMount(process, filepath.Dir(root), bound) {
+		t.Fatal("manager's ordinary project mount rejected")
+	}
 	bound.Mnt_id++
+	if preparedManagerInheritsProjectMount(process, filepath.Dir(root), bound) {
+		t.Fatal("separate identity mount allowed for the manager")
+	}
 	if inherited, err := inheritedPrejoinRoot(proc, filepath.Join(proc, "2"), bound); err != nil || inherited {
 		t.Fatal("separate mount of the same inode accepted")
 	}

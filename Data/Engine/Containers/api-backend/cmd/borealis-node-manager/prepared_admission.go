@@ -17,6 +17,7 @@ import (
 )
 
 var errPreparedAdmission = errors.New("prepared admission identity guard failed; retain operation for reconciliation")
+var errPreparedAdmissionManifest = errors.New("prepared admission could not verify the published runtime image manifest against the activation receipt")
 
 type preparedAdmissionCheckKey struct{}
 
@@ -73,6 +74,13 @@ func (m *manager) preparedAdmission(ctx context.Context, params map[string]any) 
 				params := map[string]any{}
 				switch request.Action {
 				case "RedeployRevision", "PromoteCandidate":
+					if m.repoRoot != defaultRepoRoot || request.Receipt.VerifyRuntimeManifest(ctx, root) != nil {
+						return errPreparedAdmissionManifest
+					}
+					if request.Action == "RedeployRevision" {
+						_, err := m.redeployRevision(ctx, request.Expected.Source.SourceSHA, "", request.Receipt.RuntimeManifestSHA256)
+						return err
+					}
 					params["target_sha"] = request.Expected.Source.SourceSHA
 				case "RunK3sProbeConformance":
 					params["k3s_version"] = request.Expected.K3sVersion
@@ -88,6 +96,9 @@ func (m *manager) preparedAdmission(ctx context.Context, params map[string]any) 
 		err = reconcilePreparedAdmissionStopped(ctx, request.StartBefore, run)
 	} else {
 		err = run()
+	}
+	if errors.Is(err, errPreparedAdmissionManifest) {
+		return nil, errPreparedAdmissionManifest
 	}
 	if err != nil {
 		return nil, errPreparedAdmission

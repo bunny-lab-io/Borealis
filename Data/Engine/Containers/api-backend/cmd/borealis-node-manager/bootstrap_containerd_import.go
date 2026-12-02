@@ -13,8 +13,8 @@ import (
 
 func bootstrapNativePreparedImageActions(expected clusterbootstrap.PreparationExpected, source engineidentity.Binding,
 	join *clusterbootstrap.K3sJoinMaterial, guard *clusterbootstrap.ExecutorGuard,
-	executor clusterbootstrap.ExecutorIdentity, check func(context.Context) error) clusterbootstrap.PreparedImageVerificationActions {
-	started := bootstrapNativeK3sStartActions(expected, source, join, guard, executor, check)
+	executor clusterbootstrap.ExecutorIdentity, check func(context.Context) error, managerPhase bool) clusterbootstrap.PreparedImageVerificationActions {
+	started := bootstrapNativeK3sStartActions(expected, source, join, guard, executor, check, managerPhase)
 	return clusterbootstrap.PreparedImageVerificationActions{Observe: func(ctx context.Context, hostLock, identityLock *os.File, targets []clusterbootstrap.ContainerdImageTarget) (clusterbootstrap.PreparedImageObservation, error) {
 		before, err := started.Prove(ctx)
 		if err != nil {

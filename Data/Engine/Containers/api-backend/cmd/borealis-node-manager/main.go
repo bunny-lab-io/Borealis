@@ -4,7 +4,6 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"bytes"
 	"context"
-	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -636,7 +635,7 @@ func (m *manager) execute(ctx context.Context, request actionRequest) (map[strin
 	case "StagePinnedRelease":
 		return m.stagePinnedRelease(ctx, requiredRelease(request.Params), requiredSHA(request.Params))
 	case "RedeployRevision":
-		return m.redeployRevision(ctx, requiredSHA(request.Params), snapshot)
+		return m.redeployRevision(ctx, requiredSHA(request.Params), snapshot, "")
 	case "StageRevisionImages":
 		return m.stageRevisionImages(ctx, requiredSHA(request.Params), snapshot)
 	case "RedeployStagedRevision":
@@ -1459,7 +1458,7 @@ func (m *manager) preflightRelease(ctx context.Context, release, targetSHA strin
 	return map[string]any{"release_tag": release, "revision": targetSHA, "worktree_clean": true, "fast_forward": true}, nil
 }
 
-func (m *manager) redeployRevision(ctx context.Context, targetSHA, snapshot string) (map[string]any, error) {
+func (m *manager) redeployRevision(ctx context.Context, targetSHA, snapshot, preparedManifestSHA string) (map[string]any, error) {
 	if !shaPattern.MatchString(targetSHA) {
 		return nil, errors.New("target_sha is required and must be a lowercase commit SHA")
 	}
@@ -1489,6 +1488,9 @@ func (m *manager) redeployRevision(ctx context.Context, targetSHA, snapshot stri
 		"BOREALIS_CLUSTER_DEPLOYMENT_MODE=candidate",
 		"/usr/bin/bash", enginePath, "--cluster-node-redeploy", "--revision", targetSHA,
 	)
+	if preparedManifestSHA != "" {
+		engineEnv = append(engineEnv, preparedManifestSHA)
+	}
 	output, err := run(ctx, m.repoRoot, "/usr/bin/env", engineEnv...)
 	if err != nil {
 		return nil, err
@@ -2272,7 +2274,7 @@ func installLocalNodeManagerService(repoRoot string) error {
 	if _, err := run(context.Background(), "", "groupadd", "--force", "--gid", fmt.Sprint(actionRuntimeID), "borealis-engine"); err != nil {
 		return err
 	}
-	if err := replaceExecutable("/usr/local/sbin/borealis-node-manager", binary); err != nil {
+	if err := replaceExecutable(preparedManagerBinary, binary); err != nil {
 		return err
 	}
 	if err := ensureSecureDirectory(filepath.Dir(defaultSecretPath)); err != nil {
@@ -2301,21 +2303,21 @@ func installLocalNodeManagerService(repoRoot string) error {
 	if err := ensureMemberFenceDropInDirectory(); err != nil {
 		return err
 	}
-	unitSource := filepath.Join(repoRoot, "Data", "Engine", "K3s", "cluster", "node-manager.service")
+	unitSource := filepath.Join(repoRoot, preparedManagerUnitSource)
 	unit, err := os.ReadFile(unitSource)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile("/etc/systemd/system/borealis-node-manager.service", unit, 0o644); err != nil {
+	if err := os.WriteFile(preparedManagerUnit, unit, 0o644); err != nil {
 		return err
 	}
 	if _, err := run(context.Background(), "", "systemctl", "daemon-reload"); err != nil {
 		return err
 	}
-	if _, err := run(context.Background(), "", "systemctl", "enable", "borealis-node-manager.service"); err != nil {
+	if _, err := run(context.Background(), "", "systemctl", "enable", defaultServiceName); err != nil {
 		return err
 	}
-	if _, err = run(context.Background(), "", "systemctl", "restart", "borealis-node-manager.service"); err != nil {
+	if _, err = run(context.Background(), "", "systemctl", "restart", defaultServiceName); err != nil {
 		return err
 	}
 	revision, err := runGit(context.Background(), repoRoot, "rev-parse", "HEAD")
@@ -2404,11 +2406,12 @@ func replaceExecutable(destination string, content []byte) error {
 
 func ensureNodeManagerToken(path string) error {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-		token := make([]byte, 32)
-		if _, err := rand.Read(token); err != nil {
+		token, err := newNodeManagerToken()
+		if err != nil {
 			return err
 		}
-		if err := os.WriteFile(path, []byte(hex.EncodeToString(token)+"\n"), 0o640); err != nil {
+		defer clear(token)
+		if err := os.WriteFile(path, token, 0o640); err != nil {
 			return err
 		}
 	} else if err != nil {

@@ -10,6 +10,39 @@ import (
 	"testing"
 )
 
+func TestPreparedRuntimeManifestPublicationCustody(t *testing.T) {
+	base := t.TempDir()
+	path := filepath.Join(base, prejoinImageManifest)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	content := []byte("authenticated manifest")
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	receipt := PrejoinPreparationReceipt{RuntimeManifestSHA256: preparationReceiptHash(string(content))}
+	if err := receipt.VerifyRuntimeManifest(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	if (PrejoinPreparationReceipt{}).VerifyRuntimeManifest(t.Context(), root) == nil {
+		t.Fatal("legacy receipt selected an unbound manifest")
+	}
+	if err := os.WriteFile(path, []byte("changed manifest bytes"), 0600); err != nil || receipt.VerifyRuntimeManifest(t.Context(), root) == nil {
+		t.Fatal("substituted file", err)
+	}
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(path), 0777); err != nil || receipt.VerifyRuntimeManifest(t.Context(), root) == nil {
+		t.Fatal("writable parent", err)
+	}
+}
+
 func preparedAdmissionJournalFixture(t *testing.T, request PreparedAdmissionRequest) (string, mutationState) {
 	t.Helper()
 	root := mutationTempDir(t)

@@ -152,11 +152,15 @@ func proveBootstrapHostRecoveryWith(ctx context.Context, check func(context.Cont
 }
 
 func bootstrapHostUnitValues(raw []byte) (map[string]string, error) {
+	return bootstrapUnitProperties(raw, bootstrapHostUnitProperties)
+}
+
+func bootstrapUnitProperties(raw []byte, properties string) (map[string]string, error) {
 	if len(raw) == 0 || len(raw) > bootstrapHostFirewallLimit || raw[len(raw)-1] != '\n' {
 		return nil, errBootstrapSource
 	}
 	want, values := map[string]bool{}, map[string]string{}
-	for _, key := range strings.Split(bootstrapHostUnitProperties, ",") {
+	for _, key := range strings.Split(properties, ",") {
 		want[key] = true
 	}
 	for _, ch := range raw {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"borealis/api-backend/internal/clusterbootstrap"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -13,6 +14,28 @@ import (
 
 func bootstrapArtifactAction(action string) bool {
 	return action == "publish_prejoin_artifacts" || action == "reconcile_prejoin_artifacts" || bootstrapK3sAction(action) || bootstrapK3sConfigurationAction(action) || bootstrapK3sStartupAction(action)
+}
+
+func bootstrapPreparedManagerPhase(action string, initial bool) bool {
+	return action == "reconcile_prejoin_identity_activation" || action == "inspect_preparation_progress" || action == "activate_prejoin_identity" && !initial
+}
+
+func bootstrapManagerFilesAbsent(root *os.Root) bool {
+	return bootstrapDockerPathAbsent(root, "etc/borealis") && bootstrapDockerPathAbsent(root, bootstrapK3sManagerFenceDir) &&
+		bootstrapDockerPathAbsent(root, strings.TrimPrefix(preparedManagerBinary, "/")) &&
+		bootstrapDockerPathAbsent(root, strings.TrimPrefix(preparedManagerUnit, "/"))
+}
+
+func checkBootstrapManagerAbsent(ctx context.Context) error {
+	root, err := os.OpenRoot("/")
+	if err != nil {
+		return errBootstrapSource
+	}
+	defer root.Close()
+	if !bootstrapManagerFilesAbsent(root) {
+		return bootstrapSourceStage("node_manager.unexpected")
+	}
+	return observeBootstrapAbsentUnits(ctx, []string{defaultServiceName})
 }
 
 var bootstrapArtifactScratch = regexp.MustCompile(`^\.borealis-artifact-[a-f0-9]{64}$`)
@@ -31,11 +54,18 @@ func verifyBootstrapArtifactPaths(root *os.Root, expected clusterbootstrap.Prepa
 	runtime := starting && !(initial && action == "start_prepared_k3s")
 	configuration := bootstrapK3sConfigurationAction(action) || starting
 	freshService := !configuration && !bootstrapK3sAction(action) || initial && action == "install_prejoin_k3s"
-	if verifyBootstrapK3sFilePrefix(root, expected, configuration, freshService) != nil {
+	if verifyBootstrapK3sFilePrefixAt(root, expected, configuration, freshService, bootstrapPreparedManagerPhase(action, initial)) != nil {
 		return errBootstrapSource
 	}
 	for _, path := range []string{"etc/borealis", "var/lib/kubelet", "etc/kubernetes"} {
 		if !bootstrapDockerPathAbsent(root, path) {
+			if path == "etc/borealis" && bootstrapPreparedManagerPhase(action, initial) {
+				// The independent service proof checks both files and their contents.
+				info, err := root.Lstat(path)
+				if err == nil && info.Mode() == os.ModeDir|0750 && proveBootstrapHostDirectory(root, path, map[string]bool{filepath.Base(defaultRevisionPath): false, filepath.Base(defaultSecretPath): false}) == nil {
+					continue
+				}
+			}
 			if runtime && path != "etc/borealis" {
 				if _, err := bootstrapHostFileAncestors(root, []bootstrapHostFile{{path: filepath.Join(path, "observation")}}); err == nil {
 					continue

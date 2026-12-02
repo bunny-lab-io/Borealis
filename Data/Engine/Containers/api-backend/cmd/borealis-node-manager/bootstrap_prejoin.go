@@ -7,6 +7,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+
+	"golang.org/x/sys/unix"
 )
 
 const bootstrapPrejoinEngine = "/opt/Borealis/Engine"
@@ -45,6 +48,10 @@ func bootstrapPrejoinQuiescence(ctx context.Context, request clusterbootstrap.Pr
 	if err != nil || request.IdentitySource == nil {
 		return nil, errBootstrapSource
 	}
+	var manager func(string, unix.Statx_t) bool
+	if bootstrapIdentityActivationAction(request.Action) {
+		manager = bootstrapPreparedManagerMount(ctx, expected.Source.SourceSHA)
+	}
 	return newBootstrapPrejoinQuiescence(ctx, request.Action == "prepare_prejoin_identity_root", bootstrapPrejoinObservers{
 		boundary: func() error {
 			if err := verifyBootstrapSourceCustody(ctx, request, expected.TargetBootID); err != nil {
@@ -66,9 +73,56 @@ func bootstrapPrejoinQuiescence(ctx context.Context, request clusterbootstrap.Pr
 			return mount, true, err
 		},
 		processes: func(path string, mount identityRuntimeMount) error {
-			return checkIdentityRuntimeProcesses(ctx, "/proc", path, mount, true)
+			return checkIdentityRuntimeProcessesWithManager(ctx, "/proc", path, mount, true, manager)
 		},
 	})
+}
+
+// Pin the one verified service process for this identity exclusion. The
+// expensive artifact proof runs once. Each allowed bind still requires the
+// same procfs identity, executable, systemd cgroup and live socket peer.
+func bootstrapPreparedManagerMount(ctx context.Context, revision string) func(string, unix.Statx_t) bool {
+	var pinned, executable os.FileInfo
+	return func(process string, leaf unix.Statx_t) bool {
+		target, err := os.Readlink(filepath.Join(process, "exe"))
+		if err != nil || target != preparedManagerBinary || ctx.Err() != nil {
+			return false
+		}
+		pid, err := strconv.Atoi(filepath.Base(process))
+		proc, procErr := os.Stat(process)
+		running, exeErr := os.Stat(filepath.Join(process, "exe"))
+		if err != nil || pid <= 1 || procErr != nil || exeErr != nil {
+			return false
+		}
+		if pinned == nil {
+			verified, err := preparedNodeManagerPID(ctx, revision, func(ctx context.Context) error { return ctx.Err() })
+			if err != nil || verified != pid {
+				return false
+			}
+			pinned, executable = proc, running
+		}
+		current, err := os.Stat(process)
+		if err != nil || !os.SameFile(pinned, current) || !os.SameFile(executable, running) || !preparedManagerInheritsProjectMount(process, "/opt/Borealis", leaf) {
+			return false
+		}
+		root, err := os.OpenRoot("/")
+		if err != nil {
+			return false
+		}
+		defer root.Close()
+		return provePreparedManagerSocket(ctx, root, pid) == nil
+	}
+}
+
+// ReadWritePaths binds the project directory, not any identity file or
+// subdirectory. A separate bind below the project remains a hard rejection.
+func preparedManagerInheritsProjectMount(process, project string, leaf unix.Statx_t) bool {
+	const fields = unix.STATX_INO | unix.STATX_MNT_ID
+	var host, local unix.Statx_t
+	return unix.Statx(unix.AT_FDCWD, project, 0, fields, &host) == nil && host.Mask&fields == fields &&
+		unix.Statx(unix.AT_FDCWD, filepath.Join(process, "root", project), 0, fields, &local) == nil && local.Mask&fields == fields &&
+		local.Dev_major == host.Dev_major && local.Dev_minor == host.Dev_minor && local.Ino == host.Ino &&
+		local.Mnt_id != 0 && local.Mnt_id == leaf.Mnt_id
 }
 
 type bootstrapPrejoinObservers struct {

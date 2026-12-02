@@ -123,3 +123,28 @@ func TestBootstrapArtifactCustody(t *testing.T) {
 		})
 	}
 }
+
+func TestBootstrapPreparedManagerPhase(t *testing.T) {
+	for _, action := range []string{"stage_source", "prepare_prejoin_host", "configure_prejoin_k3s", "verify_prepared_images", "reconcile_prepared_images", "activate_prejoin_identity", "reconcile_prejoin_identity_activation", "inspect_preparation_progress"} {
+		for _, initial := range []bool{true, false} {
+			want := action == "inspect_preparation_progress" || action == "reconcile_prejoin_identity_activation" || (action == "activate_prejoin_identity" && !initial)
+			if bootstrapPreparedManagerPhase(action, initial) != want {
+				t.Fatal("unexpected manager permission", action, initial)
+			}
+		}
+	}
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if !bootstrapManagerFilesAbsent(root) {
+		t.Fatal("clean manager inventory rejected")
+	}
+	if err := root.MkdirAll("etc/systemd/system", 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.WriteFile("etc/systemd/system/"+defaultServiceName, []byte("foreign"), 0644); err != nil || bootstrapManagerFilesAbsent(root) {
+		t.Fatal("unloaded foreign service file allowed")
+	}
+}

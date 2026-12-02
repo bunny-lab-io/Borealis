@@ -293,9 +293,10 @@ func verifyBootstrapSessionHost(ctx context.Context, request clusterbootstrap.Se
 // helper at every host check and compare the same metadata as K3s executable
 // verification. Replacement, unlink, permission drift or cancellation fails.
 type bootstrapExecutablePin struct {
-	file   *os.File
-	info   os.FileInfo
-	digest string
+	file      *os.File
+	info      os.FileInfo
+	digest    string
+	installed sourceKubeletExecutableProof // Same native executor and immutable package digest.
 }
 
 type bootstrapExecutablePinKey struct{}

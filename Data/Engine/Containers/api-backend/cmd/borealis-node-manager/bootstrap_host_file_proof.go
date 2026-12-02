@@ -116,12 +116,16 @@ func bootstrapHostFileAncestors(root *os.Root, files []bootstrapHostFile) (map[s
 }
 
 func proveBootstrapHostFile(root *os.Root, expected bootstrapHostFile) error {
+	return proveBootstrapHostFileGroup(root, expected, os.Getegid())
+}
+
+func proveBootstrapHostFileGroup(root *os.Root, expected bootstrapHostFile, gid int) error {
 	metadata := func(info os.FileInfo) bool {
 		if info == nil || !info.Mode().IsRegular() || info.Mode() != expected.mode || info.Size() != int64(len(expected.data)) {
 			return false
 		}
 		owner, ok := info.Sys().(*syscall.Stat_t)
-		return ok && int(owner.Uid) == os.Geteuid() && int(owner.Gid) == os.Getegid() && owner.Nlink == 1
+		return ok && int(owner.Uid) == os.Geteuid() && int(owner.Gid) == gid && owner.Nlink == 1
 	}
 	before, err := root.Lstat(expected.path)
 	if err != nil || !metadata(before) {

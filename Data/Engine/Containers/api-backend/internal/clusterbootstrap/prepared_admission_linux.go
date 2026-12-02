@@ -12,6 +12,21 @@ import (
 	"syscall"
 )
 
+// VerifyRuntimeManifest checks the exact bounded artifact under the same
+// protected file and directory custody required during publication. Callers
+// hold the host journal across this check and the deployment using the file.
+func (r PrejoinPreparationReceipt) VerifyRuntimeManifest(ctx context.Context, root *os.Root) error {
+	if root == nil || !digestPattern.MatchString(r.RuntimeManifestSHA256) {
+		return ErrImageArchive
+	}
+	info, err := root.Lstat(prejoinImageManifest)
+	if err != nil || info.Size() > MaxImageInventoryBytes {
+		return ErrImageArchive
+	}
+	return provePrejoinArtifactFile(ctx, root, prejoinImageManifest,
+		prejoinArtifactFile{mode: 0600, size: info.Size(), digest: r.RuntimeManifestSHA256})
+}
+
 // WithPreparedAdmissionJournal reads the existing complete journal under its
 // existing exclusive host lock. It never creates a file, takes over a claim or
 // rewrites a journal. Settlement alone cannot authorize an action: callers own

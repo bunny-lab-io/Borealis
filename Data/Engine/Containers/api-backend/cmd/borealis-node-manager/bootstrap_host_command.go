@@ -24,6 +24,7 @@ const (
 	bootstrapHostEnableFirewall
 	bootstrapHostStartPreparedK3s
 	bootstrapHostReconcileAppArmor
+	bootstrapHostEnablePreparedManager
 )
 
 type bootstrapHostCommandSpec struct {
@@ -52,6 +53,8 @@ func bootstrapHostCommandPlan(step bootstrapHostCommand) (bootstrapHostCommandSp
 		spec.program, spec.args = "/usr/bin/systemctl", []string{"disable", "--now", "--", unit}
 	case bootstrapHostReloadUnits:
 		spec.program, spec.args = "/usr/bin/systemctl", []string{"daemon-reload"}
+	case bootstrapHostEnablePreparedManager:
+		spec.program, spec.args = "/usr/bin/systemctl", []string{"enable", "--now", "--", defaultServiceName}
 	case bootstrapHostReconcileAppArmor:
 		spec.program = "/usr/bin/python3"
 		spec.args = []string{"-I", "/opt/Borealis/Data/Engine/K3s/apparmor/ensure_profiles.py", "/opt/Borealis", "/usr/local/bin/k3s"}

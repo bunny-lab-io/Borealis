@@ -60,6 +60,12 @@ func installBootstrapPrejoinK3sFilesWith(ctx context.Context, root *os.Root, exp
 // file. Recognition grants no replay/promotion authority. Truncated/foreign
 // scratch, drop-ins, symlinks and a unit without its environment remain fenced.
 func verifyBootstrapK3sFilePrefix(root *os.Root, expected clusterbootstrap.PreparationExpected, complete, fresh bool) error {
+	return verifyBootstrapK3sFilePrefixAt(root, expected, complete, fresh, false)
+}
+
+const bootstrapK3sManagerFenceDir = "etc/systemd/system/k3s.service.d"
+
+func verifyBootstrapK3sFilePrefixAt(root *os.Root, expected clusterbootstrap.PreparationExpected, complete, fresh, managerPhase bool) error {
 	files, err := bootstrapPrejoinK3sFiles(expected)
 	if err != nil || root == nil || complete && fresh {
 		return errBootstrapSource
@@ -67,7 +73,17 @@ func verifyBootstrapK3sFilePrefix(root *os.Root, expected clusterbootstrap.Prepa
 	if _, err := bootstrapHostFileAncestors(root, files); err != nil {
 		return errBootstrapSource
 	}
-	for _, path := range []string{"etc/systemd/system/k3s.service.d", "etc/systemd/system/k3s-agent.service", "etc/systemd/system/k3s-agent.service.d"} {
+	// The final manager unit makes this empty directory writable in its
+	// systemd mount namespace. No K3s drop-in files are part of preparation.
+	if info, err := root.Lstat(bootstrapK3sManagerFenceDir); !errors.Is(err, os.ErrNotExist) {
+		if err != nil || !managerPhase || !complete || info.Mode() != os.ModeDir|0755 {
+			return errBootstrapSource
+		}
+		if _, err := bootstrapArtifactDirectory(root, bootstrapK3sManagerFenceDir, 1); err != nil {
+			return errBootstrapSource
+		}
+	}
+	for _, path := range []string{"etc/systemd/system/k3s-agent.service", "etc/systemd/system/k3s-agent.service.d"} {
 		if _, err := root.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 			return errBootstrapSource
 		}

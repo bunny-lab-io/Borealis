@@ -68,6 +68,56 @@ func TestBootstrapK3sFilesNativePublication(t *testing.T) {
 	}
 }
 
+func TestBootstrapK3sFinalManagerFenceDirectory(t *testing.T) {
+	root, _ := bootstrapK3sFilesFixture(t)
+	expected := bootstrapHostFilesFixture()
+	if err := installBootstrapPrejoinK3sFilesWith(context.Background(), root, expected, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Mkdir(bootstrapK3sManagerFenceDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Chmod(bootstrapK3sManagerFenceDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"reconcile_prepared_k3s_start", "verify_prepared_images", "activate_prejoin_identity", "reconcile_prejoin_identity_activation", "inspect_preparation_progress"} {
+		for _, initial := range []bool{true, false} {
+			allow := bootstrapPreparedManagerPhase(action, initial)
+			if (verifyBootstrapK3sFilePrefixAt(root, expected, true, false, allow) == nil) != allow {
+				t.Fatal("empty fence directory at wrong stage", action, initial)
+			}
+		}
+	}
+	if bootstrapManagerFilesAbsent(root) {
+		t.Fatal("manager fence directory accepted at earlier journal cursor")
+	}
+	foreign := filepath.Join(bootstrapK3sManagerFenceDir, "override.conf")
+	if err := root.WriteFile(foreign, []byte("[Service]\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if verifyBootstrapK3sFilePrefixAt(root, expected, true, false, true) == nil {
+		t.Fatal("unexpected drop-in accepted during activation")
+	}
+	if err := root.Remove(foreign); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Chmod(bootstrapK3sManagerFenceDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if verifyBootstrapK3sFilePrefixAt(root, expected, true, false, true) == nil {
+		t.Fatal("unexpected directory mode accepted")
+	}
+	if err := root.Rename(bootstrapK3sManagerFenceDir, bootstrapK3sManagerFenceDir+".other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.Symlink("k3s.service.d.other", bootstrapK3sManagerFenceDir); err != nil {
+		t.Fatal(err)
+	}
+	if verifyBootstrapK3sFilePrefixAt(root, expected, true, false, true) == nil {
+		t.Fatal("symlinked fence directory accepted")
+	}
+}
+
 func TestBootstrapK3sFilesRejectForeignAndInterruptedState(t *testing.T) {
 	for _, mode := range []string{"unit only", "partial scratch", "unknown scratch", "drop-in", "symlink", "hardlink", "wrong mode", "changed bytes", "lost authority", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
