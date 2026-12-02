@@ -3,17 +3,40 @@ package main
 import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
+	"errors"
 	"sync/atomic"
 	"time"
 
 	"github.com/lib/pq"
 )
 
+var errSSHPreparationLockDeadline = errors.New("paired ownership pre-write row lock deadline")
+
 // updateSSHPreparationOwnership compares the same approved operation and every
 // claimed target in a single transaction. Only the heartbeat extends expiry.
 // Taking locks before reading the database clock prevents a delayed worker
 // from renewing an expired claim. A sibling mismatch rolls back both updates.
 func (s *postgresOperatorStore) updateSSHPreparationOwnership(parent context.Context, work clusterSSHPreparationWork, renew bool) (time.Time, error) {
+	// Pin the existing grant before the first read. A concurrent heartbeat
+	// cannot extend the time available to retry this specific check.
+	start := time.Now()
+	left, confirmed := clusterbootstrap.PreparationTimeRemaining(parent)
+	cutoff := start.Add(left)
+	until, err := s.trySSHPreparationOwnership(parent, work, renew)
+	if !errors.Is(err, errSSHPreparationLockDeadline) || !confirmed || parent.Err() != nil || !time.Now().Before(cutoff) {
+		return until, err
+	}
+	// The first transaction has rolled back before any renewal statement.
+	retryCtx, cancel := context.WithDeadline(parent, cutoff)
+	defer cancel()
+	until, err = s.trySSHPreparationOwnership(retryCtx, work, renew)
+	if err == nil && (retryCtx.Err() != nil || !time.Now().Before(cutoff)) {
+		return time.Time{}, errClusterConflict
+	}
+	return until, err
+}
+
+func (s *postgresOperatorStore) trySSHPreparationOwnership(parent context.Context, work clusterSSHPreparationWork, renew bool) (time.Time, error) {
 	started := time.Now()
 	if len(work.Claims) == 0 || len(work.Claims) != len(work.Proof.Cohort.Targets) || len(work.Claims) > 2 {
 		return time.Time{}, errClusterConflict
@@ -50,7 +73,13 @@ func (s *postgresOperatorStore) updateSSHPreparationOwnership(parent context.Con
  engine.aegis_cipher_state a, engine.cluster_onboarding_credentials p, engine.cluster_onboarding_targets t
  WHERE l.name=$1 AND c.id=1 AND o.id=$2 AND a.id=1 AND t.operation_id=o.id AND p.target_id=t.id
  ORDER BY t.id FOR SHARE OF l,c,o,a,p FOR UPDATE OF t) locked`,
-		clusterControllerLeaseName, first.OperationID).Scan(&locked); err != nil || locked != len(ids) {
+		clusterControllerLeaseName, first.OperationID).Scan(&locked); err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && parent.Err() == nil {
+			return time.Time{}, errSSHPreparationLockDeadline
+		}
+		return time.Time{}, errClusterConflict
+	}
+	if locked != len(ids) {
 		return time.Time{}, errClusterConflict
 	}
 	const eligible = `WITH moment AS MATERIALIZED (SELECT extract(epoch FROM clock_timestamp()) AS now),
@@ -116,7 +145,11 @@ func (s *postgresOperatorStore) withSSHOperationOwnership(parent context.Context
 		}
 		until, err := s.updateSSHPreparationOwnership(ctx, work, renew)
 		if err != nil {
-			reportClusterSSHPrejoinCheck(ctx, "paired controller, target or credential ownership")
+			if errors.Is(err, errSSHPreparationLockDeadline) {
+				reportClusterSSHPrejoinCheck(ctx, "paired ownership pre-write row lock deadline")
+			} else {
+				reportClusterSSHPrejoinCheck(ctx, "paired controller, target or credential ownership")
+			}
 			return clusterbootstrap.ErrSessionAuthority
 		}
 		if renew {

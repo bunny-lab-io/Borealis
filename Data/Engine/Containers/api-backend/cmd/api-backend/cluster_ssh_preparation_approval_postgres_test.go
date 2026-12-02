@@ -3,6 +3,7 @@ package main
 import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -52,6 +53,7 @@ func newSSHPreparationApprovalFixture(t *testing.T, replacement bool) (sshPrepar
 }
 
 func TestClusterSSHPreparationApprovalPostgresLifecycle(t *testing.T) {
+	t.Run("pre-write ownership lock", checkSSHPreparationLockRetry)
 	t.Run("confirmed pair ownership recovery and cancellation", func(t *testing.T) {
 		f, snap, _, proof := newSSHPreparationApprovalFixture(t, false)
 		plan := &clusterSSHPairInstallation{Inspection: snap.work.Authorization.InspectionSHA256, Configuration: proof.receipts[4], Targets: proof.targetCPU, Packages: proof.packages, Demand: proof.capacity.Targets, SystemDiskBytes: []uint64{clusterSSHSystemDiskMinimum, clusterSSHSystemDiskMinimum}, PostgresImage: clusterbootstrap.PostgresImageRepository + "@sha256:" + strings.Repeat("a", 64), Manifests: map[string]string{}}
@@ -172,6 +174,93 @@ func TestClusterSSHPreparationApprovalPostgresLifecycle(t *testing.T) {
 			}
 			if f.c.commitClusterSSHPreparationApproval(f.ctx, snapshot, confirmation, proof) == nil || f.events(t) != before+1 {
 				t.Fatal("approval replay changed claimed operation")
+			}
+		})
+	}
+}
+
+func checkSSHPreparationLockRetry(t *testing.T) {
+	for _, mode := range []string{"same owner", "changed holder", "expired authority", "cancelled", "lock timeout"} {
+		t.Run(mode, func(t *testing.T) {
+			f, _ := newSSHPreparationClaimFixture(t, false)
+			store := f.c.store
+			work, err := store.claimFencedSSHPreparation(f.ctx, f.op, f.c.holder, newClusterUUID())
+			if err != nil {
+				t.Fatal(err)
+			}
+			confirmed, err := store.updateSSHPreparationOwnership(f.ctx, work, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expiries := func() [2]int64 {
+				var pair [2]int64
+				if err := store.db.QueryRowContext(f.ctx, `SELECT min(lease_expires_at),max(lease_expires_at) FROM engine.cluster_onboarding_targets WHERE operation_id=$1`, f.op.ID).Scan(&pair[0], &pair[1]); err != nil {
+					t.Fatal(err)
+				}
+				return pair
+			}
+			original := expiries()
+			defer func() {
+				final := expiries()
+				if mode == "same owner" {
+					if final[0] <= original[1] {
+						t.Fatal("both target grants must renew")
+					}
+				} else if final != original {
+					t.Fatal("failed observation changed target expiry")
+				}
+			}()
+			store.db.SetMaxOpenConns(3)
+			blocker, err := store.db.BeginTx(f.ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer blocker.Rollback()
+			if _, err := blocker.ExecContext(f.ctx, `SELECT 1 FROM engine.cluster_application_leases WHERE name=$1 FOR UPDATE`, clusterControllerLeaseName); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
+			defer cancel()
+			if mode == "expired authority" {
+				confirmed = time.Now().Add(3500 * time.Millisecond)
+			}
+			ctx = clusterbootstrap.WithPreparationDeadline(ctx, func() time.Time { return confirmed })
+			result := make(chan error, 1)
+			go func() {
+				_, err := store.updateSSHPreparationOwnership(ctx, work, true)
+				result <- err
+			}()
+			waitSSHPreparationRecoveryControllerLock(t, ctx, f)
+			// Hold the row past the first three-second SQL lock attempt.
+			time.Sleep(3200 * time.Millisecond)
+			switch mode {
+			case "changed holder":
+				if _, err := blocker.ExecContext(f.ctx, `UPDATE engine.cluster_application_leases SET holder=$1 WHERE name=$2`, newClusterUUID(), clusterControllerLeaseName); err != nil {
+					t.Fatal(err)
+				}
+			case "expired authority":
+				select {
+				case err := <-result:
+					if err == nil || time.Now().Before(confirmed) {
+						t.Fatal("second attempt did not stop at the previous grant", err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("second attempt continued beyond the previous grant")
+				}
+				return
+			case "cancelled":
+				cancel()
+			case "lock timeout":
+				if err := <-result; !errors.Is(err, errSSHPreparationLockDeadline) {
+					t.Fatal("expected a pre-write lock deadline after one retry", err)
+				}
+				return
+			}
+			if err := blocker.Commit(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-result; (err == nil) != (mode == "same owner") {
+				t.Fatal("unexpected ownership result", err)
 			}
 		})
 	}
