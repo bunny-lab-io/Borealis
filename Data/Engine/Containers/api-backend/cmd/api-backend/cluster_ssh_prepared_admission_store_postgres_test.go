@@ -56,7 +56,7 @@ func assertPreparedAdmissionStoreState(t *testing.T, f sshPreparationAuthorityFi
 }
 
 func TestClusterSSHPreparedAdmissionStorePostgresTransition(t *testing.T) {
-	for _, mode := range []string{"pair", "replacement", "payload", "attempt", "phase", "kind", "controller", "controller expired", "credential", "credential expired", "Aegis", "target generation", "target lease", "target missing", "source member", "source queue", "baseline", "observation old", "observation future", "unbounded", "cancelled", "mutated original"} {
+	for _, mode := range []string{"pair", "replacement", "payload", "attempt", "phase", "kind", "controller", "controller expired", "credential", "credential expired", "Aegis", "target generation", "target lease", "target missing", "source member", "source queue", "baseline", "observation old", "observation future", "aggregate deadline", "unbounded", "cancelled", "mutated original"} {
 		t.Run(mode, func(t *testing.T) {
 			f, _, _ := newSSHPreparedAuthorityFixture(t, mode == "replacement")
 			a, now, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)
@@ -101,6 +101,10 @@ func TestClusterSSHPreparedAdmissionStorePostgresTransition(t *testing.T) {
 				observed.ObservedAt -= 60
 			case "observation future":
 				observed.ObservedAt += 60
+			case "aggregate deadline":
+				var stop context.CancelFunc
+				ctx, stop = context.WithTimeout(context.Background(), 90*time.Second)
+				defer stop()
 			case "unbounded":
 				ctx = context.Background()
 			case "cancelled":
@@ -155,7 +159,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresTransition(t *testing.T) {
 }
 
 func TestClusterSSHPreparedAdmissionStorePostgresLockWait(t *testing.T) {
-	for _, mode := range []string{"controller expiry", "credential expiry", "proof expiry", "cancel", "credential drift", "payload drift", "event wait"} {
+	for _, mode := range []string{"controller expiry", "credential expiry", "proof expiry", "reservation proof expiry", "cancel", "credential drift", "payload drift", "event wait"} {
 		t.Run(mode, func(t *testing.T) {
 			f, _, _ := newSSHPreparedAuthorityFixture(t, false)
 			a, now, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)
@@ -165,6 +169,17 @@ func TestClusterSSHPreparedAdmissionStorePostgresLockWait(t *testing.T) {
 			ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
 			defer cancel()
 			observed := preparedAdmissionStoreObservation(a, f.op, f.c.holder, now)
+			transition := f.c.beginClusterSSHPreparedAdmission
+			if mode == "reservation proof expiry" {
+				if err := transition(ctx, f.op, a, observed); err != nil {
+					t.Fatal(err)
+				}
+				f.op, _, err = f.c.claimOperation(ctx)
+				if err != nil || f.op.CurrentStep != "apply_membership" {
+					t.Fatal("admission reservation fixture", err)
+				}
+				transition = f.c.reserveClusterSSHPreparedAdmissionRun
+			}
 			f.c.store.db.SetMaxOpenConns(4)
 			if mode == "controller expiry" {
 				f.exec(t, `UPDATE engine.cluster_application_leases SET expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+2 WHERE name=$1`, clusterControllerLeaseName)
@@ -172,7 +187,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresLockWait(t *testing.T) {
 			if mode == "credential expiry" {
 				f.exec(t, `UPDATE engine.cluster_onboarding_credentials SET expires_at=floor(extract(epoch FROM clock_timestamp()))::bigint+2 WHERE target_id=$1`, f.targets[0].Binding.TargetID)
 			}
-			if mode == "proof expiry" || mode == "event wait" {
+			if mode == "proof expiry" || mode == "reservation proof expiry" || mode == "event wait" {
 				observed.ObservedAt -= 58
 			}
 			lock, err := f.c.store.db.BeginTx(ctx, nil)
@@ -195,7 +210,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresLockWait(t *testing.T) {
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
-			go func() { done <- f.c.beginClusterSSHPreparedAdmission(ctx, f.op, a, observed) }()
+			go func() { done <- transition(ctx, f.op, a, observed) }()
 			for {
 				var waiting bool
 				if err := f.c.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE $1)`, pattern).Scan(&waiting); err != nil {
@@ -292,7 +307,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresLockWait(t *testing.T) {
 }
 
 func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
-	for _, mode := range []string{"pair", "replacement", "blocked closure", "failed closure"} {
+	for _, mode := range []string{"pair", "replacement", "blocked closure", "failed closure", "parent expires in final round"} {
 		t.Run(mode, func(t *testing.T) {
 			f, a, targets := newSSHPreparedAuthorityFixture(t, mode == "replacement")
 			original, _, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)
@@ -308,12 +323,23 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 			}
 			n := newPreparedMembershipNativeForProof(t, a, original, targets, "", clusterbootstrap.MembershipQuorumProofVersion)
 			n.before = func(ctx context.Context) error { return recoveryProgressSQLPoolAvailable(ctx, f) }
+			proofCtx := ctx
+			expiredFinal := false
+			if mode == "parent expires in final round" {
+				var stop context.CancelFunc
+				proofCtx, stop = context.WithTimeout(ctx, 4*time.Second)
+				defer stop()
+			}
 			closing, release := make(chan struct{}), make(chan struct{})
 			var once sync.Once
 			defer once.Do(func() { close(release) })
 			n.closeHook = func(ctx context.Context, post int) error {
 				if err := recoveryProgressSQLPoolAvailable(ctx, f); err != nil {
 					return err
+				}
+				if post == 12 && mode == "parent expires in final round" {
+					<-ctx.Done()
+					expiredFinal = proofCtx.Err() == context.DeadlineExceeded
 				}
 				if post == 12 && (mode == "blocked closure" || mode == "failed closure") {
 					close(closing)
@@ -328,7 +354,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 			done := make(chan error, 1)
 			go func() {
 				var observed clusterSSHPreparedObservation
-				err := f.c.withClusterSSHPreparedAdmissionProof(ctx, f.op, func(_ context.Context, value clusterSSHPreparedCohortMembershipObservation, _ clusterSSHPreparedMembershipChecks) error {
+				err := f.c.withClusterSSHPreparedAdmissionProof(proofCtx, f.op, func(_ context.Context, value clusterSSHPreparedCohortMembershipObservation, _ clusterSSHPreparedMembershipChecks) error {
 					observed = value.Prepared
 					return nil
 				})
@@ -337,7 +363,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 						done <- errors.New("proof returned before final cleanup")
 						return
 					}
-					err = f.c.beginClusterSSHPreparedAdmission(ctx, f.op, original, observed)
+					err = f.c.beginClusterSSHPreparedAdmission(proofCtx, f.op, original, observed)
 				}
 				done <- err
 			}()
@@ -362,7 +388,10 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
-			success := mode != "failed closure"
+			if mode == "parent expires in final round" && (!expiredFinal || n.posts.Load() != 12 || ctx.Err() != nil) {
+				t.Fatal("shorter parent did not expire during final round", n.posts.Load())
+			}
+			success := mode != "failed closure" && mode != "parent expires in final round"
 			if (err == nil) != success {
 				t.Fatal("wrong joined proof/transition result", err)
 			}

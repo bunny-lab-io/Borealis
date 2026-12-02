@@ -8,7 +8,7 @@ import (
 // Original settled-controller read scope for the admission boundary. Every
 // observer must prove direct local linearizable completion and common etcd
 // cluster identity. This does not mutate admission, grant a durable capability,
-// or extend the existing 60-second scope over admission deployment/soak.
+// or extend the proof deadline over admission deployment/soak.
 func (c *clusterController) withClusterSSHPreparedAdmissionProof(parent context.Context, operation clusterControllerOperation,
 	consume func(context.Context, clusterSSHPreparedCohortMembershipObservation, clusterSSHPreparedMembershipChecks) error) error {
 	if c == nil || parent.Err() != nil {

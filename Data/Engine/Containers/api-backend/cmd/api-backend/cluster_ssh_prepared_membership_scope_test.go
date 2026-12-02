@@ -154,6 +154,9 @@ func newPreparedMembershipNativeForProof(t *testing.T, a clusterSSHPreparationAu
 						}
 					}
 				}
+				if value.Quorum != nil {
+					value.Quorum.MemberID = value.Membership.LocalID
+				}
 			}
 			pod = sshCohortMembershipPod(t, job, request, value, podUID)
 			if post > 6 && mode == "old capability" {

@@ -47,9 +47,18 @@ func preparedAdmissionCompletionFixture(t *testing.T, replacement bool) (sshPrep
 	return f, source, original, targets
 }
 
+func preparedAdmissionReservationObservation(t *testing.T, f sshPreparationAuthorityFixture, original clusterSSHPreparedAuthority) clusterSSHPreparedObservation {
+	t.Helper()
+	_, now, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return preparedAdmissionStoreObservation(original, f.op, f.c.holder, now)
+}
+
 func preparedAdmissionCompletionAdvance(t *testing.T, f *sshPreparationAuthorityFixture, original clusterSSHPreparedAuthority) {
 	t.Helper()
-	if err := f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original); err != nil {
+	if err := f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original, preparedAdmissionReservationObservation(t, *f, original)); err != nil {
 		t.Fatal("reserve exact admission", err)
 	}
 	if err := f.c.advanceClusterSSHPreparedAdmission(f.ctx, f.op, original); err != nil {
@@ -216,14 +225,15 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresReservation(t *testing.T) 
 	for _, mode := range []string{"running fence", "blocked fence"} {
 		t.Run(mode, func(t *testing.T) {
 			f, _, original, _ := preparedAdmissionCompletionFixture(t, false)
-			if err := f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original); err != nil {
+			observed := preparedAdmissionReservationObservation(t, f, original)
+			if err := f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original, observed); err != nil {
 				t.Fatal(err)
 			}
 			before, err := preparedCohortSQLState(f.ctx, f)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original) == nil {
+			if f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original, observed) == nil {
 				t.Fatal("admission effect reservation replayed")
 			}
 			assertPreparedAdmissionStoreState(t, f, before, false)
@@ -261,7 +271,7 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresRejectsDrift(t *testing.T)
 				f, _, original, _ := preparedAdmissionCompletionFixture(t, false)
 				if phase == "finish" {
 					preparedAdmissionCompletionAdvance(t, &f, original)
-				} else if err := f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original); err != nil {
+				} else if err := f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original, preparedAdmissionReservationObservation(t, f, original)); err != nil {
 					t.Fatal(err)
 				}
 				_, now, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)

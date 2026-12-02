@@ -105,9 +105,8 @@ func (b clusterSSHPreparedStoreBinding) lock(ctx context.Context, tx *sql.Tx) (i
 	return b.clock(ctx, tx, operation.CurrentStep, 0)
 }
 
-// A final database clock follows all waits, including event insertion. The
-// optional proof instant uses the existing 60-second membership proof ceiling;
-// it never renews the caller's enclosing proof/commit deadline.
+// A final database clock follows all waits, including event insertion. When an
+// observation is supplied, its age at this boundary must be below 60 seconds.
 func (b clusterSSHPreparedStoreBinding) clock(ctx context.Context, tx *sql.Tx, step string, observed int64) (int64, error) {
 	var now int64
 	if tx.QueryRowContext(ctx, `WITH moment AS MATERIALIZED (SELECT extract(epoch FROM clock_timestamp()) AS now)

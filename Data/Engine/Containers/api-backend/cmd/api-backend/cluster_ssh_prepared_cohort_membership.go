@@ -61,7 +61,7 @@ func readClusterSSHPreparedCohortMembershipWithJobs(parent context.Context, oper
 		requiredProof != 0 && requiredProof != clusterbootstrap.MembershipLocalEtcdProofVersion && requiredProof != clusterbootstrap.MembershipQuorumProofVersion {
 		return fail()
 	}
-	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
+	ctx, cancel := context.WithTimeout(parent, clusterSSHPreparedMembershipRoundTimeout)
 	defer cancel()
 
 	// Own only response-body cleanup accounting. The shared transport, token,

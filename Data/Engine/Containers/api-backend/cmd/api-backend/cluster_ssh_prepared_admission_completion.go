@@ -7,8 +7,8 @@ import (
 
 // Reuse the preparation cleanup-fence pattern before the first admission
 // effect. A process restart cannot blindly replay the runner's initial drains.
-func (c *clusterController) reserveClusterSSHPreparedAdmissionRun(ctx context.Context, operation clusterControllerOperation, original clusterSSHPreparedAuthority) error {
-	if operation.CurrentStep != "apply_membership" {
+func (c *clusterController) reserveClusterSSHPreparedAdmissionRun(ctx context.Context, operation clusterControllerOperation, original clusterSSHPreparedAuthority, observed clusterSSHPreparedObservation) error {
+	if operation.CurrentStep != "apply_membership" || !clusterSSHPreparedAdmissionSameObserved(operation, c.holder, original, observed) {
 		return errClusterConflict
 	}
 	b, err := readClusterSSHPreparedStoreBinding(ctx, c.store.db, original, operation, c.holder)
@@ -31,7 +31,7 @@ func (c *clusterController) reserveClusterSSHPreparedAdmissionRun(ctx context.Co
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return errClusterConflict
 	}
-	if _, err := b.clock(ctx, tx, operation.CurrentStep, 0); err != nil || ctx.Err() != nil || tx.Commit() != nil {
+	if _, err := b.clock(ctx, tx, operation.CurrentStep, observed.ObservedAt); err != nil || ctx.Err() != nil || tx.Commit() != nil {
 		return errClusterConflict
 	}
 	return nil

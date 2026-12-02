@@ -8,6 +8,11 @@ import (
 	"time"
 )
 
+const (
+	clusterSSHPreparedMembershipRoundTimeout = 60 * time.Second
+	clusterSSHPreparedAdmissionProofTimeout  = 90 * time.Second
+)
+
 // Read checks only. No worker lease, join dispatch, admission token or durable
 // quorum flag is exposed. Inputs acquires fresh native evidence; Authority only
 // rechecks the original settled controller's SQL custody.
@@ -36,10 +41,8 @@ func (c *clusterController) withClusterSSHPreparedMembership(parent context.Cont
 }
 
 // One complete collection precedes synchronous consumption; another follows
-// joined consumer/check cleanup. Both share the collector's existing 60-second
-// ceiling. Successful reads describe their observation instants, not continuous
-// quorum or permission to mutate membership. The opt-in admission proof also
-// requires direct member-attributed linearizable completion on each observer.
+// joined consumer/check cleanup. Admission gets one aggregate deadline for
+// both rounds and requires a member-attributed linearizable read on each host.
 func withClusterSSHPreparedMembershipScope(parent context.Context, operation clusterControllerOperation, holder string,
 	runner *kubernetesClusterStepRunner, read func(context.Context) (clusterSSHPreparedAuthority, int64, error),
 	consume func(context.Context, clusterSSHPreparedCohortMembershipObservation, clusterSSHPreparedMembershipChecks) error) error {
@@ -55,7 +58,11 @@ func withClusterSSHPreparedMembershipScopeForProof(parent context.Context, opera
 	if parent.Err() != nil || holder == "" || runner == nil || runner.kube == nil || runner.kube.httpClient == nil || runner.controllerHolder != holder || read == nil || consume == nil {
 		return errClusterConflict
 	}
-	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
+	aggregate := clusterSSHPreparedMembershipRoundTimeout
+	if requiredProof == clusterbootstrap.MembershipQuorumProofVersion {
+		aggregate = clusterSSHPreparedAdmissionProofTimeout
+	}
+	ctx, cancel := context.WithTimeout(parent, aggregate)
 	defer cancel()
 	kube, client, namespace, image := runner.kube, runner.kube.httpClient, runner.namespace, runner.actionImage
 	endpoint, token := kube.baseURL, kube.token
@@ -107,7 +114,7 @@ func withClusterSSHPreparedMembershipScopeForProof(parent context.Context, opera
 		return owned, now, nil
 	}
 	checkAuthority := func(ctx context.Context) error { _, _, err := current(ctx); return err }
-	err := runClusterSSHPreparationScopeFor(ctx, time.Second, 60*time.Second, checkAuthority, func(scope context.Context) (result error) {
+	err := runClusterSSHPreparationScopeFor(ctx, time.Second, aggregate, checkAuthority, func(scope context.Context) (result error) {
 		readerCtx, stopReaders := context.WithCancel(scope)
 		lifetime := &clusterSSHNetworkReaderLifetime{ctx: readerCtx, cancel: stopReaders}
 		defer func() {

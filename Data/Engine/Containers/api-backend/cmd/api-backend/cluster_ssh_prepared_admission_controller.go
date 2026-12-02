@@ -24,9 +24,11 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	var first atomic.Pointer[string]
 	remember := func(line string) { first.CompareAndSwap(nil, &line) }
 	parent = context.WithValue(parent, clusterSSHPreparationObserverKey{}, remember)
-	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
+	ctx, cancel := context.WithTimeout(parent, clusterSSHPreparedAdmissionProofTimeout)
 	defer cancel()
-	original, _, err := c.loadClusterSSHPreparedAuthority(ctx, operation)
+	preflight, stopPreflight := context.WithTimeout(ctx, clusterSSHPreparedMembershipRoundTimeout)
+	defer stopPreflight()
+	original, _, err := c.loadClusterSSHPreparedAuthority(preflight, operation)
 	phase := "original_prepared_authority"
 	effects := "admission_not_started_in_this_call"
 	blocked := func(cause error, scope context.Context) error {
@@ -49,40 +51,37 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	var observation clusterSSHPreparedObservation
 	if err == nil && operation.CurrentStep == "verify_quorum" {
 		phase = "serving_endpoints"
-		err = c.withClusterSSHPreparedAdmissionRuntime(ctx, operation, original, func(ctx context.Context, runner *kubernetesClusterStepRunner) error {
+		err = c.withClusterSSHPreparedAdmissionRuntime(preflight, operation, original, func(ctx context.Context, runner *kubernetesClusterStepRunner) error {
 			return runner.verifyReadyEndpoints(ctx)
 		})
 	}
-	if err == nil {
-		phase = "three_current_membership_proofs"
-		proofStarted := time.Now()
-		err = c.withClusterSSHPreparedAdmissionProof(ctx, operation, func(ctx context.Context, value clusterSSHPreparedCohortMembershipObservation, checks clusterSSHPreparedMembershipChecks) error {
-			// No state change inside this callback: final native reads and joined
-			// cleanup must succeed before transition or any admission effect.
-			observation = value.Prepared
-			return checks.Authority(ctx)
-		})
-		if err == nil {
-			log.Printf("SSH admission operation=%s attempt=%d step=%s phase=%s status=completed elapsed_ms=%d", operation.ID, operation.Attempt, operation.CurrentStep, phase, time.Since(proofStarted).Milliseconds())
-		}
+	if err != nil {
+		return blocked(err, preflight)
 	}
+	stopPreflight()
+	phase = "three_current_membership_proofs"
+	proofStarted := time.Now()
+	err = c.withClusterSSHPreparedAdmissionProof(ctx, operation, func(ctx context.Context, value clusterSSHPreparedCohortMembershipObservation, checks clusterSSHPreparedMembershipChecks) error {
+		// The store checks this first-round observation's age after the final
+		// matching round and joined cleanup. No mutation happens here.
+		observation = value.Prepared
+		return checks.Authority(ctx)
+	})
 	if err != nil {
 		return blocked(err, ctx)
 	}
+	log.Printf("SSH admission operation=%s attempt=%d step=%s phase=%s status=completed elapsed_ms=%d", operation.ID, operation.Attempt, operation.CurrentStep, phase, time.Since(proofStarted).Milliseconds())
+	transition, stopTransition := context.WithTimeout(ctx, clusterSSHPreparedMembershipRoundTimeout)
+	defer stopTransition()
 	if operation.CurrentStep == clusterSSHPreparationOperationStep {
-		err = c.beginClusterSSHPreparedAdmission(ctx, operation, original, observation)
-		cancel()
-		return err
+		return c.beginClusterSSHPreparedAdmission(transition, operation, original, observation)
 	}
 	if operation.CurrentStep == "verify_quorum" {
 		// Independent whole-cohort quorum/identity proof is fresh here. Native
 		// promotion and every configured health/role soak already completed.
-		err = c.finishClusterSSHPreparedAdmission(ctx, operation, original, observation)
-		cancel()
-		return err
+		return c.finishClusterSSHPreparedAdmission(transition, operation, original, observation)
 	}
-	if err = c.reserveClusterSSHPreparedAdmissionRun(ctx, operation, original); err != nil {
-		cancel()
+	if err = c.reserveClusterSSHPreparedAdmissionRun(transition, operation, original, observation); err != nil {
 		return err
 	}
 	cancel()
