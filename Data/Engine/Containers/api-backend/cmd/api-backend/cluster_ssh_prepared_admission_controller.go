@@ -55,12 +55,16 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	}
 	if err == nil {
 		phase = "three_current_membership_proofs"
+		proofStarted := time.Now()
 		err = c.withClusterSSHPreparedAdmissionProof(ctx, operation, func(ctx context.Context, value clusterSSHPreparedCohortMembershipObservation, checks clusterSSHPreparedMembershipChecks) error {
 			// No state change inside this callback: final native reads and joined
 			// cleanup must succeed before transition or any admission effect.
 			observation = value.Prepared
 			return checks.Authority(ctx)
 		})
+		if err == nil {
+			log.Printf("SSH admission operation=%s attempt=%d step=%s phase=%s status=completed elapsed_ms=%d", operation.ID, operation.Attempt, operation.CurrentStep, phase, time.Since(proofStarted).Milliseconds())
+		}
 	}
 	if err != nil {
 		return blocked(err, ctx)

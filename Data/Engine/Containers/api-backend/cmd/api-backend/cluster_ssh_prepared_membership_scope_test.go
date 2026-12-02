@@ -48,9 +48,8 @@ func newPreparedMembershipNativeForProof(t *testing.T, a clusterSSHPreparationAu
 		networks[node.Hostname] = sshSourceNetworkFixture(clusterSSHSourceMember{NodeUID: node.NodeUID, Name: node.Hostname, Address: node.Address, MachineID: node.MachineID, BootID: node.BootID}, authority.version)
 	}
 	var mu sync.Mutex
-	var job map[string]any
-	var firstJobs, firstPods []string
-	var podUID string
+	jobs := cohortMembershipTestJobs{}
+	var firstJobs, firstPods [6]string
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if n.before != nil && n.before(r.Context()) != nil {
 			t.Error("SQL connection retained during native IO")
@@ -69,34 +68,30 @@ func newPreparedMembershipNativeForProof(t *testing.T, a clusterSSHPreparationAu
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/apis/batch/v1/namespaces/borealis/jobs" {
+			var job map[string]any
 			if json.NewDecoder(r.Body).Decode(&job) != nil {
 				t.Error("invalid Job")
 				w.WriteHeader(500)
 				return
 			}
 			post := int(n.posts.Add(1))
-			position := (post - 1) % 6
-			spec := sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")
-			container := anySlice(spec["containers"])[0].(map[string]any)
-			command := clusterStringSlice(container["command"])
-			want := "source-network-client"
-			if position%2 == 1 {
-				want = "source-membership-client"
-			}
-			if len(command) != 2 || command[0] != "/usr/local/bin/borealis-node-manager" || command[1] != want || spec["nodeName"] != nodes[position/2].Node.Hostname {
-				t.Error("scope escaped fixed collection")
+			slot := jobs.position(t, job, nodes)
+			if slot == 0 {
 				w.WriteHeader(500)
 				return
 			}
+			position := slot - 1
 			if post > 6 && (mode == "native read failure" || mode == "ignored input failure") {
 				w.WriteHeader(502)
 				return
 			}
 			jobUID := newClusterUUID()
-			podUID = newClusterUUID()
+			podUID := newClusterUUID()
 			if post <= 6 {
-				firstJobs = append(firstJobs, jobUID)
-				firstPods = append(firstPods, podUID)
+				if firstJobs[position] != "" {
+					t.Error("duplicate host proof")
+				}
+				firstJobs[position], firstPods[position] = jobUID, podUID
 			} else {
 				if mode == "Job replay" || mode == "network Job replay" && position%2 == 0 {
 					jobUID = firstJobs[position]
@@ -112,11 +107,13 @@ func newPreparedMembershipNativeForProof(t *testing.T, a clusterSSHPreparationAu
 				}
 			}
 			sourceActionMap(job, "metadata")["uid"] = jobUID
+			jobs.record(job, podUID, 6*((post-1)/6)+slot)
 			job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
 			w.WriteHeader(201)
 			_ = json.NewEncoder(w).Encode(job)
 			return
 		}
+		job, podUID, post := jobs.lookup(r)
 		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/batch/v1/namespaces/borealis/jobs/") && job != nil {
 			_ = json.NewEncoder(w).Encode(job)
 			return
@@ -126,7 +123,6 @@ func newPreparedMembershipNativeForProof(t *testing.T, a clusterSSHPreparationAu
 			w.WriteHeader(500)
 			return
 		}
-		post := int(n.posts.Load())
 		spec := sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")
 		network := networks[spec["nodeName"].(string)]
 		if post > 6 && mode == "process drift" {
@@ -329,10 +325,10 @@ func TestClusterSSHPreparedMembershipScope(t *testing.T) {
 			if consumed != wantConsumed || (err == nil) != valid || err != nil && err != errClusterConflict {
 				t.Fatal("wrong scoped result", err, consumed)
 			}
-			if !wantConsumed && n.posts.Load() != 2 {
+			if !wantConsumed && (n.posts.Load() < 2 || n.posts.Load() > 6) {
 				t.Fatal("old capability rejection missed initial membership producer", n.posts.Load())
 			}
-			if (mode == "final listener-only producer" || mode == "final listener-only receipt") && n.posts.Load() != 8 {
+			if (mode == "final listener-only producer" || mode == "final listener-only receipt") && (n.posts.Load() < 8 || n.posts.Load() > 12) {
 				t.Fatal("old capability rejection missed final membership producer", n.posts.Load())
 			}
 
@@ -404,7 +400,7 @@ func TestClusterSSHPreparedMembershipScopeJoinsEscapedCheck(t *testing.T) {
 			t.Fatal("scope did not join cleanup")
 		}
 	}
-	if n.posts.Load() != 8 {
+	if n.posts.Load() < 8 || n.posts.Load() > 12 {
 		t.Fatal("failed escaped check allowed final collection", n.posts.Load())
 	}
 }
@@ -446,7 +442,95 @@ func TestClusterSSHPreparedMembershipScopeSharedDeadline(t *testing.T) {
 		// Background cannot extend explicit refresh beyond the original scope.
 		return checks.Inputs(context.Background())
 	})
-	if err != errClusterConflict || n.posts.Load() != 8 || parent.Err() == nil || escaped.Authority == nil || escaped.Authority(context.Background()) == nil {
+	if err != errClusterConflict || n.posts.Load() < 8 || n.posts.Load() > 12 || parent.Err() == nil || escaped.Authority == nil || escaped.Authority(context.Background()) == nil {
 		t.Fatal("expired refresh revived evidence", err, n.posts.Load())
+	}
+}
+
+func TestClusterSSHPreparedMembershipConcurrentHosts(t *testing.T) {
+	for _, mode := range []string{"two sequential rounds", "failure cancels and joins siblings"} {
+		t.Run(mode, func(t *testing.T) {
+			a, authority, targets := sshMembershipAuthorityFixture(t, false)
+			authority.payload, authority.baseline, authority.queue.ClusterID = "concurrency", a.Baseline, a.Source.ClusterID
+			op := clusterControllerOperation{ID: a.Lease.OperationID, Kind: "ssh_onboarding", State: "running", CurrentStep: clusterSSHPreparationOperationStep, Attempt: a.Lease.OperationAttempt}
+			n := newPreparedMembershipNativeForProof(t, a, authority, targets, "", clusterbootstrap.MembershipQuorumProofVersion)
+			round := [2]chan struct{}{make(chan struct{}), make(chan struct{})}
+			var networks [2]atomic.Int32
+			var consumed atomic.Bool
+			siblingCanceled := make(chan struct{}, 2)
+			release := make(chan struct{})
+			defer close(release)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			n.closeHook = func(child context.Context, slot int) error {
+				if slot == 0 || slot%2 == 0 {
+					return nil
+				}
+				r := (slot - 1) / 6
+				if r > 1 || (r == 1) != consumed.Load() {
+					t.Error("overlapping or unexpected full proof round")
+					return errClusterConflict
+				}
+				if networks[r].Add(1) == 3 {
+					close(round[r])
+				}
+				select {
+				case <-round[r]:
+				case <-child.Done():
+					return child.Err()
+				}
+				if mode == "failure cancels and joins siblings" {
+					if slot == 1 {
+						return errors.New("failed network response cleanup")
+					}
+					<-child.Done()
+					siblingCanceled <- struct{}{}
+					<-release
+				}
+				return nil
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- withClusterSSHPreparedMembershipScopeForProof(ctx, op, a.Lease.ControllerHolder, n.runner,
+					func(c context.Context) (clusterSSHPreparedAuthority, int64, error) { return authority, 100, c.Err() },
+					clusterbootstrap.MembershipQuorumProofVersion,
+					func(_ context.Context, observation clusterSSHPreparedCohortMembershipObservation, _ clusterSSHPreparedMembershipChecks) error {
+						if n.posts.Load() != 6 || len(observation.Views) != 3 || networks[0].Load() != 3 {
+							t.Error("consumer observed incomplete cohort")
+						}
+						consumed.Store(true)
+						return nil
+					})
+			}()
+			if mode == "failure cancels and joins siblings" {
+				for range 2 {
+					select {
+					case <-siblingCanceled:
+					case <-ctx.Done():
+						t.Fatal("failed worker did not promptly cancel both remaining native reads")
+					}
+				}
+				select {
+				case <-done:
+					t.Fatal("collector returned before both canceled sibling responses closed")
+				default:
+				}
+				for range 2 {
+					release <- struct{}{}
+				}
+			}
+			select {
+			case err := <-done:
+				if mode == "two sequential rounds" {
+					if err != nil || !consumed.Load() || n.posts.Load() != 12 || networks[1].Load() != 3 {
+						t.Fatal("missing complete before/after proof", err, n.posts.Load())
+					}
+				} else if err != errClusterConflict || consumed.Load() || n.active.Load() != 0 || n.posts.Load() != 3 {
+					t.Fatal("sibling failure released evidence or allowed further Jobs", err, n.posts.Load())
+				}
+			case <-ctx.Done():
+				t.Fatal("proof work outlived test deadline")
+			}
+		})
 	}
 }

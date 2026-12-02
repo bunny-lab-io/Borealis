@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -151,6 +152,7 @@ func withBootstrapK3sObservationFiles(ctx context.Context, root *os.Root, hostna
 
 func withBootstrapK3sObservationFilesForProof(ctx context.Context, root *os.Root, hostname string, membership, quorum bool,
 	check func(context.Context) error, consume func([]bootstrapHostFile, func(context.Context) error, string) error) error {
+	const etcdServerCA = "var/lib/rancher/k3s/server/tls/etcd/server-ca.crt"
 	fail := func() error { return errBootstrapSource }
 	if root == nil || check == nil || consume == nil || !sourceNetworkHostname.MatchString(hostname) || quorum && !membership {
 		return fail()
@@ -160,8 +162,8 @@ func withBootstrapK3sObservationFilesForProof(ctx context.Context, root *os.Root
 		files = append(files, bootstrapHostFile{path: "var/lib/rancher/k3s/server/db/etcd/name", mode: 0600})
 	}
 	if quorum {
-		// K3s certutil.WriteCert publishes public certificates as 0644;
-		// its private client key remains 0600. Agent files above stay 0600.
+		// The original server publishes its CA as 0644. K3s can install the
+		// same public CA as 0600 when bootstrapping an additional server.
 		for _, name := range []string{"server-ca.crt", "client.crt", "client.key"} {
 			mode := os.FileMode(0644)
 			if name == "client.key" {
@@ -186,6 +188,16 @@ func withBootstrapK3sObservationFilesForProof(ctx context.Context, root *os.Root
 			return fail()
 		}
 		info, err := file.Stat()
+		if err == nil && files[i].path == etcdServerCA {
+			switch info.Mode() {
+			case 0600, 0644:
+				files[i].mode = info.Mode() // Pin the opened mode for every subsequent proof.
+			default:
+				log.Printf("source membership observation rejected phase=etcd_server_ca_mode expected=0600_or_0644 observed=%s", info.Mode())
+				file.Close()
+				return fail()
+			}
+		}
 		if err != nil || !info.Mode().IsRegular() || info.Mode() != files[i].mode || info.Size() < 1 || info.Size() > 64<<10 {
 			file.Close()
 			return fail()
@@ -227,6 +239,9 @@ func withBootstrapK3sObservationFilesForProof(ctx context.Context, root *os.Root
 		for i, file := range files {
 			info, err := root.Lstat(file.path)
 			if err != nil || !os.SameFile(originals[i], info) || !originals[i].ModTime().Equal(info.ModTime()) || proveBootstrapHostFile(root, file) != nil {
+				if file.path == etcdServerCA {
+					log.Print("source membership observation rejected phase=etcd_server_ca_custody expected=unchanged")
+				}
 				return errBootstrapSource
 			}
 		}

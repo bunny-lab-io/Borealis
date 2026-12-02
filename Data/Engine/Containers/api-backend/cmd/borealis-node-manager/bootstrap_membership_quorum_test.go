@@ -149,7 +149,7 @@ func TestBootstrapMembershipQuorumParser(t *testing.T) {
 }
 
 func TestBootstrapMembershipQuorumNative(t *testing.T) {
-	for _, mode := range []string{"valid source", "valid target", "valid admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
+	for _, mode := range []string{"valid source", "valid target", "valid admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
 		t.Run(mode, func(t *testing.T) {
 			index := 0
 			if mode == "valid target" || strings.Contains(mode, "admitted") {
@@ -175,6 +175,12 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 			root.MkdirAll("var/lib/rancher/k3s/server/db/etcd", 0700)
 			root.WriteFile("var/lib/rancher/k3s/server/db/etcd/name", []byte(request.Network.Hostname+"-12345678"), 0600)
 			gatewayCert, gatewayRoots := membershipQuorumTLSFixture(t, root)
+			caPath := "var/lib/rancher/k3s/server/tls/etcd/server-ca.crt"
+			if index == 1 || mode == "CA mode changed" || mode == "CA replaced" {
+				if err := root.Chmod(caPath, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
 			keyPath := "var/lib/rancher/k3s/server/tls/etcd/client.key"
 			if mode == "key mode" {
 				root.Chmod(keyPath, 0644)
@@ -183,7 +189,14 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 				root.Chmod("var/lib/rancher/k3s/server/tls/etcd/client.crt", 0600)
 			}
 			if mode == "certificate writable" {
-				root.Chmod("var/lib/rancher/k3s/server/tls/etcd/server-ca.crt", 0664)
+				if err := root.Chmod(caPath, 0664); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "CA unrecognized mode" {
+				if err := root.Chmod(caPath, 0640); err != nil {
+					t.Fatal(err)
+				}
 			}
 			node, members := membershipNativeDocuments(request)
 			if strings.Contains(mode, "admitted") {
@@ -265,6 +278,17 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 					root.Remove(keyPath)
 					root.WriteFile(keyPath, raw, 0600)
 				}
+				if mode == "CA mode changed" && round == 1 {
+					if err := root.Chmod(caPath, 0644); err != nil {
+						t.Error(err)
+					}
+				}
+				if mode == "CA replaced" && round == 1 {
+					raw, err := root.ReadFile(caPath)
+					if err != nil || root.WriteFile(caPath+".new", raw, 0600) != nil || root.Rename(caPath+".new", caPath) != nil {
+						t.Error("replace CA fixture with a new inode")
+					}
+				}
 				fmt.Fprintf(w, `{"header":{"cluster_id":"%d","member_id":"%d","revision":"%d","raft_term":"%d"}}`, cluster, member, revision, term)
 			}))
 			gateway.TLS = &tls.Config{Certificates: []tls.Certificate{gatewayCert}, ClientCAs: gatewayRoots, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12}
@@ -331,6 +355,9 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 				}
 			} else if err == nil || !reflect.DeepEqual(got, bootstrapMembershipObservation{}) {
 				t.Fatal("invalid quorum evidence returned", err)
+			}
+			if (mode == "CA mode changed" || mode == "CA replaced") && gateways.Load() != 1 {
+				t.Fatal("CA custody change must reject the first quorum read")
 			}
 			if (mode == "close failed" || mode == "client expiry" || mode == "cancel close") && gatewayCloses.Load() != 1 {
 				t.Fatal("new fixed POST did not join cleanup")

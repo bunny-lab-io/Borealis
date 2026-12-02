@@ -118,6 +118,52 @@ func (b *cohortMembershipBody) Close() error {
 
 // Real fixed HTTPS Job/read/receipt transport; only SQL's validated snapshot
 // reader is supplied. Separate PostgreSQL acceptance covers that producer.
+// Emulate the Kubernetes lookup used by the real client. Job creation order
+// is independent across hosts; each Pod list is selected by its controller UID.
+type cohortMembershipTestJob struct {
+	job    map[string]any
+	podUID string
+	slot   int
+}
+type cohortMembershipTestJobs map[string]cohortMembershipTestJob
+
+func (j cohortMembershipTestJobs) position(t *testing.T, job map[string]any, nodes []clusterbootstrap.MembershipNodeExpectation) int {
+	t.Helper()
+	spec := sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")
+	containers := anySlice(spec["containers"])
+	if len(containers) == 1 {
+		command := clusterStringSlice(containers[0].(map[string]any)["command"])
+		for i, node := range nodes {
+			if len(command) == 2 && command[0] == "/usr/local/bin/borealis-node-manager" && spec["nodeName"] == node.Node.Hostname {
+				switch command[1] {
+				case "source-network-client":
+					return 2*i + 1
+				case "source-membership-client":
+					return 2*i + 2
+				}
+			}
+		}
+	}
+	t.Error("Job escaped fixed host or native command")
+	return 0
+}
+
+func (j cohortMembershipTestJobs) record(job map[string]any, podUID string, slot int) {
+	metadata := sourceActionMap(job, "metadata")
+	v := cohortMembershipTestJob{job, podUID, slot}
+	j[metadata["name"].(string)] = v
+	j[metadata["uid"].(string)] = v
+}
+
+func (j cohortMembershipTestJobs) lookup(r *http.Request) (map[string]any, string, int) {
+	key := strings.TrimPrefix(r.URL.Path, "/apis/batch/v1/namespaces/borealis/jobs/")
+	if r.URL.Path == "/api/v1/namespaces/borealis/pods" {
+		key = strings.TrimPrefix(r.URL.Query().Get("labelSelector"), "batch.kubernetes.io/controller-uid=")
+	}
+	v := j[key]
+	return v.job, v.podUID, v.slot
+}
+
 func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 	modes := []string{"pair", "replacement", "old native producer", "network failure", "last network failure", "last member failure", "member disagreement", "wrong observer", "cross-kind Job replay", "cross-kind Pod replay", "membership Job replay", "membership Pod replay", "network Job replay", "SQL before", "SQL during", "SQL final", "proof alias", "receipt alias", "authorization alias", "clock backwards", "namespace late", "Node late", "annotation late", "per-Job Node drift", "close error", "close cancellation", "cancel before", "cancel after", "missing receipt", "missing prejoin"}
 	for _, mode := range modes {
@@ -159,8 +205,12 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 			var mu sync.Mutex
 			posts, reads, finalNodes := 0, 0, 0
 			closedFinal := false
-			var job map[string]any
-			jobUIDs, podUIDs, nonces, hosts := []string{}, []string{}, []string{}, []string{}
+			jobs := cohortMembershipTestJobs{}
+			jobUIDs, podUIDs, nonces := make([]string, 6), make([]string, 6), make([]string, 6)
+			for i := range jobUIDs {
+				jobUIDs[i], podUIDs[i] = newClusterUUID(), newClusterUUID()
+			}
+			completedPods := 0
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
@@ -184,7 +234,7 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 							if mode == "Node late" && closedFinal {
 								metadata["uid"] = newClusterUUID()
 							}
-							if metadata["uid"] == originalSource.SourceUID && (mode == "annotation late" && closedFinal || mode == "per-Job Node drift" && posts == 2) {
+							if metadata["uid"] == originalSource.SourceUID && (mode == "annotation late" && closedFinal || mode == "per-Job Node drift" && posts >= 2) {
 								sourceActionMap(metadata, "annotations")["etcd.k3s.cattle.io/node-name"] = metadata["name"].(string) + "-87654321"
 							}
 						}
@@ -194,7 +244,7 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 				}
 				if r.Method == http.MethodPost && r.URL.Path == "/apis/batch/v1/namespaces/borealis/jobs" {
 					posts++
-					job = nil
+					var job map[string]any
 					if json.NewDecoder(r.Body).Decode(&job) != nil {
 						t.Error("Job body")
 						w.WriteHeader(500)
@@ -202,47 +252,34 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 					}
 					spec := sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")
 					container := anySlice(spec["containers"])[0].(map[string]any)
-					command, args := clusterStringSlice(container["command"]), clusterStringSlice(container["args"])
-					want := "source-network-client"
-					if posts%2 == 0 {
-						want = "source-membership-client"
-					}
-					if posts > 6 || len(command) != 2 || command[0] != "/usr/local/bin/borealis-node-manager" || command[1] != want || spec["nodeName"] != nodes[(posts-1)/2].Node.Hostname {
-						t.Error("Job escaped exact retained observer route or fixed commands")
+					args := clusterStringSlice(container["args"])
+					slot := jobs.position(t, job, nodes)
+					if slot == 0 || posts > 6 || nonces[slot-1] != "" {
+						t.Error("duplicate or unexpected host proof")
 						w.WriteHeader(500)
 						return
 					}
 					if spec["activeDeadlineSeconds"] != float64(20) || sourceActionMap(job, "spec")["activeDeadlineSeconds"] != float64(25) || sourceActionMap(job, "spec")["ttlSecondsAfterFinished"] != float64(60) {
 						t.Error("remote Job bounds changed")
 					}
-					nonces, hosts = append(nonces, args[0]), append(hosts, spec["nodeName"].(string))
-					jobUID, podUID := newClusterUUID(), newClusterUUID()
-					if mode == "cross-kind Job replay" && posts == 2 || mode == "network Job replay" && posts == 3 {
+					nonces[slot-1] = args[0]
+					jobUID, podUID := jobUIDs[slot-1], podUIDs[slot-1]
+					if mode == "cross-kind Job replay" && slot == 2 || mode == "network Job replay" && slot == 3 {
 						jobUID = jobUIDs[0]
 					}
-					if mode == "cross-kind Pod replay" && posts == 2 {
+					if mode == "cross-kind Pod replay" && slot == 2 {
 						podUID = podUIDs[0]
 					}
-					if mode == "membership Job replay" && posts == 4 {
+					if mode == "membership Job replay" && slot == 4 {
 						jobUID = jobUIDs[1]
 					}
-					if mode == "membership Pod replay" && posts == 4 {
+					if mode == "membership Pod replay" && slot == 4 {
 						podUID = podUIDs[1]
 					}
-					jobUIDs, podUIDs = append(jobUIDs, jobUID), append(podUIDs, podUID)
 					sourceActionMap(job, "metadata")["uid"] = jobUID
 					job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
-					if posts == 2 {
-						switch mode {
-						case "proof alias":
-							authority.proof.Source.Members[0].SSHFingerprint = "changed"
-						case "receipt alias":
-							authority.receipt.Targets[0].Prejoin.Receipt.Steps[0].InputSHA256 = strings.Repeat("f", 64)
-						case "authorization alias":
-							authority.authorization.Targets[0].CredentialSHA256 = strings.Repeat("f", 64)
-						}
-					}
-					if mode == "network failure" && posts == 1 || mode == "last network failure" && posts == 5 || mode == "last member failure" && posts == 6 {
+					jobs.record(job, podUID, slot)
+					if mode == "network failure" && slot == 1 || mode == "last network failure" && slot == 5 || mode == "last member failure" && slot == 6 {
 						w.WriteHeader(502)
 						return
 					}
@@ -250,6 +287,7 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(job)
 					return
 				}
+				job, podUID, slot := jobs.lookup(r)
 				if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/apis/batch/v1/namespaces/borealis/jobs/") && job != nil {
 					_ = json.NewEncoder(w).Encode(job)
 					return
@@ -259,9 +297,9 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 					w.WriteHeader(500)
 					return
 				}
-				network := networks[hosts[posts-1]]
-				pod := sourceActionPod(t, job, network, podUIDs[posts-1])
-				if posts%2 == 0 {
+				network := networks[nodes[(slot-1)/2].Node.Hostname]
+				pod := sourceActionPod(t, job, network, podUID)
+				if slot%2 == 0 {
 					container := anySlice(sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")["containers"])[0].(map[string]any)
 					request, err := clusterbootstrap.DecodeMembershipObservationRequest(clusterStringSlice(container["args"])[1])
 					if err != nil || !request.RequireListenerProof || request.RequiredListenerProofVersion != 0 || request.Source != originalSource || request.Observer == nil || request.ObserverUID() != network.NodeUID || request.Network != network || !reflect.DeepEqual(request.OriginalSourceNodeUIDs, roster) || len(request.Prepared) != len(a.Cohort.Targets) {
@@ -269,23 +307,24 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 						w.WriteHeader(500)
 						return
 					}
-					if mode == "wrong observer" && posts == 6 {
+					if mode == "wrong observer" && slot == 6 {
 						request.Observer = &clusterbootstrap.MembershipObserver{NodeUID: nodes[0].Node.NodeUID}
 						request.Network = networks[nodes[0].Node.Hostname]
 					}
 					result := sshCohortMembershipResultFixture(request)
-					if mode == "member disagreement" && posts == 6 {
+					if mode == "member disagreement" && slot == 6 {
 						for i, member := range result.Membership.Members {
 							if member.Address == a.Source.Members[0].Address {
 								result.Membership.Members[i].ID--
 							}
 						}
 					}
-					pod = sshCohortMembershipPod(t, job, request, result, podUIDs[posts-1])
-					if mode == "old native producer" && posts == 6 {
+					pod = sshCohortMembershipPod(t, job, request, result, podUID)
+					if mode == "old native producer" && slot == 6 {
 						stripCohortMembershipListenerProof(t, pod)
 					}
 				}
+				w.Header().Set("X-Cohort-Pod", "true")
 				_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "items": []any{pod}, "metadata": map[string]any{}})
 			}))
 			defer server.Close()
@@ -299,16 +338,20 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 				response, err := base.RoundTrip(r)
 				if response != nil && response.Body != nil {
 					active.Add(1)
-					mu.Lock()
-					last := posts == 6 && r.URL.Path == "/api/v1/namespaces/borealis/pods"
-					mu.Unlock()
+					pod := response.Header.Get("X-Cohort-Pod") == "true"
 					response.Body = &cohortMembershipBody{response.Body, func() error {
 						defer active.Add(-1)
 						closes.Add(1)
+						mu.Lock()
+						if pod {
+							completedPods++
+						}
+						last := pod && completedPods == 6
 						if last {
-							mu.Lock()
 							closedFinal = true
-							mu.Unlock()
+						}
+						mu.Unlock()
+						if last {
 							if mode == "close cancellation" {
 								close(closed)
 								<-release
@@ -331,8 +374,15 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 				mu.Lock()
 				defer mu.Unlock()
 				reads++
-				if active.Load() != 0 {
-					t.Error("SQL comparison before local HTTP cleanup joined")
+				if posts >= 2 {
+					switch mode {
+					case "proof alias":
+						authority.proof.Source.Members[0].SSHFingerprint = "changed"
+					case "receipt alias":
+						authority.receipt.Targets[0].Prejoin.Receipt.Steps[0].InputSHA256 = strings.Repeat("f", 64)
+					case "authorization alias":
+						authority.authorization.Targets[0].CredentialSHA256 = strings.Repeat("f", 64)
+					}
 				}
 				if readCtx.Err() != nil || mode == "SQL before" && reads == 2 {
 					return clusterSSHPreparedAuthority{}, 0, errClusterConflict
@@ -392,7 +442,7 @@ func TestClusterSSHPreparedCohortMembership(t *testing.T) {
 				t.Fatal("shared client changed or local HTTP cleanup escaped")
 			}
 			if valid {
-				if posts != 6 || len(got.Views) != 3 || finalNodes != 2 || got.Prepared.OperationID != op.ID || got.Prepared.Controller != a.Lease.ControllerHolder || len(got.Prepared.Nodes) != len(targetUIDs) || closes.Load() == 0 {
+				if posts != 6 || len(got.Views) != 3 || finalNodes < 2 || got.Prepared.OperationID != op.ID || got.Prepared.Controller != a.Lease.ControllerHolder || len(got.Prepared.Nodes) != len(targetUIDs) || closes.Load() == 0 {
 					t.Fatal("incomplete independently observed cohort", posts, finalNodes)
 				}
 				seen := map[string]bool{}

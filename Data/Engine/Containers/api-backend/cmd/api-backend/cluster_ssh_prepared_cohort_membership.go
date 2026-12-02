@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"reflect"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -75,10 +74,16 @@ func readClusterSSHPreparedCohortMembershipWithJobs(parent context.Context, oper
 	// Reuse the existing wrapper so nil-error cleanup after child/client expiry
 	// becomes a sticky tracker failure while the outer scope remains live.
 	observe, _ := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string))
-	cleanup := &clusterSSHMembershipHTTP{transport: clusterSSHPreparationConfigurationHTTP{transport}, observe: observe}
-	client, kube, jobs := *runner.kube.httpClient, *runner.kube, *runner
-	client.Transport = cleanup
-	kube.httpClient, jobs.kube = &client, &kube
+	// Each independent reader owns its response cleanup. A sibling polling a
+	// different Job does not invalidate this reader's completed HTTP request.
+	newReader := func() (*kubernetesClusterStepRunner, *clusterSSHMembershipHTTP) {
+		cleanup := &clusterSSHMembershipHTTP{transport: clusterSSHPreparationConfigurationHTTP{transport}, observe: observe}
+		client, kube, jobs := *runner.kube.httpClient, *runner.kube, *runner
+		client.Transport = cleanup
+		kube.httpClient, jobs.kube = &client, &kube
+		return &jobs, cleanup
+	}
+	control, cleanup := newReader()
 
 	before, started, err := read(ctx)
 	if err != nil || ctx.Err() != nil {
@@ -123,7 +128,7 @@ func readClusterSSHPreparedCohortMembershipWithJobs(parent context.Context, oper
 	nativeNodes := func(readCtx context.Context) ([]clusterbootstrap.MembershipNodeExpectation, map[string]clusterbootstrap.K3sJoinedNode, error) {
 		nodeCtx, nodeCancel := context.WithTimeout(readCtx, clusterSSHJoinedNodeObservationTimeout)
 		defer nodeCancel()
-		return readClusterSSHPreparedMembershipNodesForPhase(nodeCtx, kube.getClusterSSHNodeCohortJSON, before, operation.CurrentStep)
+		return readClusterSSHPreparedMembershipNodesForPhase(nodeCtx, control.kube.getClusterSSHNodeCohortJSON, before, operation.CurrentStep)
 	}
 	nodes, targets, err := nativeNodes(ctx)
 	if err != nil || !cleanup.clean() || len(nodes) != 3 {
@@ -139,7 +144,10 @@ func readClusterSSHPreparedCohortMembershipWithJobs(parent context.Context, oper
 		finished = observed
 		return true
 	}
+	var authorityMu sync.Mutex
 	check := func(checkCtx context.Context) bool {
+		authorityMu.Lock()
+		defer authorityMu.Unlock()
 		valid := cleanup.clean() && checkCtx.Err() == nil && sameAuthority(checkCtx)
 		if valid {
 			currentNodes, currentTargets, err := nativeNodes(checkCtx)
@@ -150,46 +158,64 @@ func readClusterSSHPreparedCohortMembershipWithJobs(parent context.Context, oper
 		}
 		return valid
 	}
-	views := make([]clusterSSHMembershipReceipt, 0, 3)
+	// Only the three verified Nodes participate. Each worker observes its
+	// network before membership; only the complete ordered cohort may escape.
+	views := make([]clusterSSHMembershipReceipt, len(nodes))
+	var idsMu sync.Mutex
+	retain := func(nonce, jobUID, podUID string) bool {
+		idsMu.Lock()
+		defer idsMu.Unlock()
+		return retainClusterSSHMembershipJob(jobIDs, nonce, jobUID, podUID)
+	}
+	var workers sync.WaitGroup
+	for i, node := range nodes {
+		jobs, owned := newReader()
+		workers.Go(func() {
+			host := clusterSSHObservationHost{node.Node.NodeUID, node.Node.Hostname, node.Node.Address, node.Node.MachineID, node.Node.BootID}
+			networkCtx, networkCancel := context.WithTimeout(ctx, 30*time.Second)
+			network, err := jobs.readSSHHostObservation(networkCtx, host, operation.ID, before.version, "", false, func() bool { return owned.clean() && check(networkCtx) })
+			networkCancel()
+			if err != nil || !owned.clean() || !retain(network.Nonce, network.JobUID, network.PodUID) {
+				cancel()
+				return
+			}
+			local := request
+			local.Network = network.Observation.Network
+			local.Observer = &clusterbootstrap.MembershipObserver{NodeUID: node.Node.NodeUID}
+			membershipCtx, membershipCancel := context.WithTimeout(ctx, 30*time.Second)
+			receipt, err := jobs.readSSHPreparedMembership(membershipCtx, operation.ID, local, func() bool { return owned.clean() && check(membershipCtx) })
+			membershipCancel()
+			if err != nil || !owned.clean() || !receipt.Observation.Valid(local) || !retain(receipt.Nonce, receipt.JobUID, receipt.PodUID) {
+				cancel()
+				return
+			}
+			views[i] = receipt
+		})
+	}
+	workers.Wait()
+	if ctx.Err() != nil {
+		return fail()
+	}
 	uids := map[string]bool{}
 	localIDs := map[uint64]bool{}
-	for _, node := range nodes {
-		// Both roles come only from the complete retained partition above and
-		// the strict current Node observation. No logical SourceID is invented.
-		host := clusterSSHObservationHost{node.Node.NodeUID, node.Node.Hostname, node.Node.Address, node.Node.MachineID, node.Node.BootID}
-		networkCtx, networkCancel := context.WithTimeout(ctx, 30*time.Second)
-		network, err := jobs.readSSHHostObservation(networkCtx, host, operation.ID, before.version, "", false, func() bool { return check(networkCtx) })
-		networkCancel()
-		if err != nil || !cleanup.clean() || !retainClusterSSHMembershipJob(jobIDs, network.Nonce, network.JobUID, network.PodUID) {
-			return fail()
-		}
-		request.Network = network.Observation.Network
-		request.Observer = &clusterbootstrap.MembershipObserver{NodeUID: node.Node.NodeUID}
-		if !request.Valid() {
-			return fail()
-		}
-		membershipCtx, membershipCancel := context.WithTimeout(ctx, 30*time.Second)
-		receipt, err := jobs.readSSHPreparedMembership(membershipCtx, operation.ID, request, func() bool { return check(membershipCtx) })
-		membershipCancel()
+	for i, receipt := range views {
 		o := receipt.Observation
-		if err != nil || !cleanup.clean() || !o.Valid(request) || !retainClusterSSHMembershipJob(jobIDs, receipt.Nonce, receipt.JobUID, receipt.PodUID) ||
-			uids[o.LocalNode.NodeUID] || localIDs[o.Membership.LocalID] ||
-			len(views) > 0 && !reflect.DeepEqual(views[0].Observation.Membership.Members, o.Membership.Members) {
+		if uids[o.LocalNode.NodeUID] || localIDs[o.Membership.LocalID] ||
+			i > 0 && !reflect.DeepEqual(views[0].Observation.Membership.Members, o.Membership.Members) {
 			return fail()
 		}
 		if requiredProof == clusterbootstrap.MembershipQuorumProofVersion &&
-			(o.Quorum == nil || len(views) > 0 && o.Quorum.ClusterID != views[0].Observation.Quorum.ClusterID) {
+			(o.Quorum == nil || i > 0 && o.Quorum.ClusterID != views[0].Observation.Quorum.ClusterID) {
 			return fail()
 		}
 		uids[o.LocalNode.NodeUID], localIDs[o.Membership.LocalID] = true, true
-		views = append(views, receipt)
 	}
-	if len(views) != 3 || !check(ctx) || !cleanup.clean() || ctx.Err() != nil {
+	if !check(ctx) || !cleanup.clean() || ctx.Err() != nil {
 		return fail()
 	}
 	sum := sha256.Sum256([]byte(before.payload))
 	prepared := clusterSSHPreparedObservation{operation.ID, holder, hex.EncodeToString(sum[:]), before.queue.ClusterID, before.proof.Source.KubeSystemUID, operation.Attempt, finished, targets}
-	return clusterSSHPreparedCohortMembershipObservation{prepared, slices.Clone(views)}, nil
+	return clusterSSHPreparedCohortMembershipObservation{prepared, views}, nil
 }
 
 func retainClusterSSHMembershipJob(seen [3]map[string]bool, nonce, jobUID, podUID string) bool {

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,12 +89,17 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 		prepared = append(prepared, clusterbootstrap.MembershipPreparedTarget{Expected: target.Prejoin.Expected, Receipt: target.Prejoin.Receipt})
 	}
 	var mu sync.Mutex
-	posts, podReads, finalNodes := 0, 0, 0
-	closedFinal, injected := false, false
+	const jobCount = 6
+	// The initial Node list and the final cohort fence enclose the pre- and
+	// post-observation fences for each of the six immediately completed Jobs.
+	const finalNodeList = 1 + 2*jobCount + 1
+	posts, podReads, nodeLists := 0, 0, 0
+	injected := false
 	var invariantFailure error
-	var job map[string]any
-	var jobUIDs, podUIDs, nonces, hosts []string
-	var observations []clusterbootstrap.MembershipObservation
+	jobs := cohortMembershipTestJobs{}
+	var jobUIDs, podUIDs, nonces [jobCount]string
+	var podClosed [jobCount]bool
+	var observations [jobCount / 2]clusterbootstrap.MembershipObservation
 	// Fixture defects must fail independently of expected domain rejection.
 	fault := func(format string, args ...any) {
 		invariantFailure = errors.Join(invariantFailure, fmt.Errorf(format, args...))
@@ -131,11 +137,14 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 				fault("non-observation Node request")
 			}
 			object := sshMembershipNativeFixture(a, targetUIDs, r.URL.Path)
-			if r.URL.Path == "/api/v1/nodes" && closedFinal {
-				finalNodes++
-				// First fence belongs to the last Job; second is the final
-				// whole-cohort fence after every response body has closed.
-				if finalNodes == 2 {
+			if r.URL.Path == "/api/v1/nodes" {
+				nodeLists++
+				if nodeLists == finalNodeList {
+					for _, closed := range podClosed {
+						if !closed {
+							fault("final cohort fence preceded a response Close")
+						}
+					}
 					switch mode {
 					case "final payload drift":
 						drift(`UPDATE engine.cluster_operations SET payload_json=payload_json||' ' WHERE id=$1`, f.op.ID)
@@ -153,7 +162,7 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/apis/batch/v1/namespaces/borealis/jobs" {
 			posts++
-			job = nil
+			var job map[string]any
 			if json.NewDecoder(r.Body).Decode(&job) != nil {
 				fault("Job body")
 				w.WriteHeader(500)
@@ -161,36 +170,41 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 			}
 			spec := sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")
 			container := anySlice(spec["containers"])[0].(map[string]any)
-			command, args := clusterStringSlice(container["command"]), clusterStringSlice(container["args"])
-			want := "source-network-client"
+			slot := jobs.position(t, job, nodes)
+			args := clusterStringSlice(container["args"])
 			wantArgs := 1
-			if posts%2 == 0 {
-				want = "source-membership-client"
+			if slot%2 == 0 {
 				wantArgs = 2
 			}
-			if posts > 6 || len(command) != 2 || command[0] != "/usr/local/bin/borealis-node-manager" || command[1] != want || len(args) != wantArgs || spec["nodeName"] != nodes[(posts-1)/2].Node.Hostname {
-				fault("Job escaped fixed command or retained observer")
+			if slot < 1 || slot > jobCount || nonces[slot-1] != "" || len(args) != wantArgs {
+				fault("unexpected or repeated Job at slot %d", slot)
+				w.WriteHeader(500)
+				return
+			}
+			if slot%2 == 0 && !podClosed[slot-2] {
+				fault("membership Job preceded its own verified network response Close")
 				w.WriteHeader(500)
 				return
 			}
 			if spec["activeDeadlineSeconds"] != float64(20) || sourceActionMap(job, "spec")["activeDeadlineSeconds"] != float64(25) || sourceActionMap(job, "spec")["ttlSecondsAfterFinished"] != float64(60) {
 				fault("remote Job bounds changed")
 			}
-			nonces, hosts = append(nonces, args[0]), append(hosts, spec["nodeName"].(string))
+			nonces[slot-1] = args[0]
 			jobUID, podUID := newClusterUUID(), newClusterUUID()
-			if mode == "cross-kind Job replay" && posts == 2 {
+			if mode == "cross-kind Job replay" && slot == 2 {
 				jobUID, injected = jobUIDs[0], true
 			}
-			if mode == "late cross-kind Pod replay" && posts == 6 {
+			if mode == "late cross-kind Pod replay" && slot == 6 {
 				podUID, injected = podUIDs[4], true
 			}
-			jobUIDs, podUIDs = append(jobUIDs, jobUID), append(podUIDs, podUID)
+			jobUIDs[slot-1], podUIDs[slot-1] = jobUID, podUID
 			sourceActionMap(job, "metadata")["uid"] = jobUID
 			job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
-			if mode == "controller during" && posts == 4 {
+			jobs.record(job, podUID, slot)
+			if mode == "controller during" && slot == 4 {
 				drift(`UPDATE engine.cluster_application_leases SET holder='other-controller' WHERE name=$1`, clusterControllerLeaseName)
 			}
-			if mode == "last member failure" && posts == 6 {
+			if mode == "last member failure" && slot == 6 {
 				injected = true
 				w.WriteHeader(502)
 				return
@@ -199,6 +213,7 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 			_ = json.NewEncoder(w).Encode(job)
 			return
 		}
+		job, podUID, slot := jobs.lookup(r)
 		if r.Method == http.MethodGet && job != nil && r.URL.Path == "/apis/batch/v1/namespaces/borealis/jobs/"+sourceActionMap(job, "metadata")["name"].(string) {
 			_ = json.NewEncoder(w).Encode(job)
 			return
@@ -209,9 +224,9 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 			return
 		}
 		podReads++
-		network := networks[hosts[posts-1]]
-		pod := sourceActionPod(t, job, network, podUIDs[posts-1])
-		if posts%2 == 0 {
+		network := networks[nodes[(slot-1)/2].Node.Hostname]
+		pod := sourceActionPod(t, job, network, podUID)
+		if slot%2 == 0 {
 			container := anySlice(sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")["containers"])[0].(map[string]any)
 			request, err := clusterbootstrap.DecodeMembershipObservationRequest(clusterStringSlice(container["args"])[1])
 			if err != nil || !request.RequireListenerProof || request.Source != originalSource || request.Observer == nil || request.ObserverUID() != network.NodeUID || request.Network != network || request.KubeSystemUID != before.proof.Source.KubeSystemUID || !reflect.DeepEqual(request.Nodes, nodes) || !reflect.DeepEqual(request.OriginalSourceNodeUIDs, roster) || !reflect.DeepEqual(request.Prepared, prepared) {
@@ -220,7 +235,7 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 				return
 			}
 			result := sshCohortMembershipResultFixture(request)
-			if mode == "third view disagreement" && posts == 6 {
+			if mode == "third view disagreement" && slot == 6 {
 				for i, member := range result.Membership.Members {
 					if member.Address == a.Source.Members[0].Address {
 						result.Membership.Members[i].ID--
@@ -234,16 +249,14 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 			if !result.Valid(request) {
 				fault("invalid individual membership fixture")
 			}
-			observations = append(observations, result)
-			pod = sshCohortMembershipPod(t, job, request, result, podUIDs[posts-1])
-			if mode == "old native producer" && posts == 6 {
+			observations[(slot-1)/2] = result
+			pod = sshCohortMembershipPod(t, job, request, result, podUID)
+			if mode == "old native producer" && slot == 6 {
 				stripCohortMembershipListenerProof(t, pod)
 				injected = true
 			}
 		}
-		if posts == 6 {
-			w.Header().Set("X-Test-Final-Pod", "true")
-		}
+		w.Header().Set("X-Test-Pod-Slot", strconv.Itoa(slot))
 		_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "items": []any{pod}, "metadata": map[string]any{}})
 	}))
 	defer server.Close()
@@ -257,7 +270,8 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 		response, err := base.RoundTrip(r)
 		if response != nil && response.Body != nil {
 			active.Add(1)
-			last := response.Header.Get("X-Test-Final-Pod") == "true"
+			slot, _ := strconv.Atoi(response.Header.Get("X-Test-Pod-Slot"))
+			last := slot == jobCount
 			response.Body = &cohortMembershipBody{response.Body, func() error {
 				defer active.Add(-1)
 				closes.Add(1)
@@ -265,11 +279,11 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 				if err := recoveryProgressSQLPoolAvailable(phase, f); err != nil {
 					fault("Close pool release: %v", err)
 				}
-				if last {
-					closedFinal = true
-					if mode == "last Close error" || mode == "cancel during last Close" {
-						injected = true
-					}
+				if slot > 0 {
+					podClosed[slot-1] = true
+				}
+				if last && (mode == "last Close error" || mode == "cancel during last Close") {
+					injected = true
 				}
 				mu.Unlock()
 				if last && mode == "cancel during last Close" {
@@ -329,13 +343,13 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 	}
 	success := mode == "pair" || mode == "replacement"
 	if (err == nil) != success {
-		t.Fatalf("wrong cohort result: mode=%s err=%v posts=%d pods=%d finalNodes=%d", mode, err, posts, podReads, finalNodes)
+		t.Fatalf("wrong cohort result: mode=%s err=%v posts=%d pods=%d nodeLists=%d", mode, err, posts, podReads, nodeLists)
 	}
 	if success {
-		if posts != 6 || podReads != 6 || finalNodes != 2 || len(got.Views) != 3 || got.Prepared.OperationID != f.op.ID || got.Prepared.Controller != f.c.holder || got.Prepared.Attempt != f.op.Attempt || got.Prepared.PayloadSHA256 != preparationReceiptHash(before.payload) || got.Prepared.ClusterID != a.Source.ClusterID || got.Prepared.KubeSystemUID != a.Source.KubeSystemUID || got.Prepared.ObservedAt <= 0 || !reflect.DeepEqual(got.Prepared.Nodes, targetNodes) {
+		if posts != jobCount || podReads != jobCount || nodeLists != finalNodeList || len(got.Views) != 3 || got.Prepared.OperationID != f.op.ID || got.Prepared.Controller != f.c.holder || got.Prepared.Attempt != f.op.Attempt || got.Prepared.PayloadSHA256 != preparationReceiptHash(before.payload) || got.Prepared.ClusterID != a.Source.ClusterID || got.Prepared.KubeSystemUID != a.Source.KubeSystemUID || got.Prepared.ObservedAt <= 0 || !reflect.DeepEqual(got.Prepared.Nodes, targetNodes) {
 			t.Fatal("incomplete retained cohort binding")
 		}
-		for _, identities := range [][]string{nonces, jobUIDs, podUIDs} {
+		for _, identities := range [][jobCount]string{nonces, jobUIDs, podUIDs} {
 			seen := map[string]bool{}
 			for _, identity := range identities {
 				if identity == "" || seen[identity] {
@@ -353,14 +367,26 @@ func exercisePreparedCohortSQL(t *testing.T, mode string) {
 		if !injected || !reflect.DeepEqual(got, clusterSSHPreparedCohortMembershipObservation{}) {
 			t.Fatal("fault not reached or partial cohort escaped")
 		}
-		wantPosts := 6
-		if mode == "controller during" {
-			wantPosts = 4
-		} else if mode == "cross-kind Job replay" {
-			wantPosts = 2
+		// Other nodes may already have requests in flight when a member fails.
+		// Its own prerequisite and fault must have run exactly once. Drift at
+		// the final cohort fence also requires every Job to have completed.
+		slot := jobCount
+		switch mode {
+		case "cross-kind Job replay":
+			slot = 2
+		case "controller during":
+			slot = 4
+		case "final payload drift", "final credential drift", "final Node drift":
+			if nodeLists != finalNodeList || posts != jobCount || podReads != jobCount {
+				t.Fatal("drift missed final cohort fence")
+			}
+		case "third view disagreement":
+			if posts != jobCount || podReads != jobCount {
+				t.Fatal("disagreement evaluated without all three observations")
+			}
 		}
-		if posts != wantPosts {
-			t.Fatalf("fault reached wrong native boundary: posts=%d want=%d", posts, wantPosts)
+		if !podClosed[slot-2] || nonces[slot-1] == "" || posts > jobCount {
+			t.Fatalf("fault missed native boundary: slot=%d posts=%d", slot, posts)
 		}
 	}
 	if active.Load() != 0 || closes.Load() == 0 || transport.idleCalls.Load() != 0 || runner.kube.httpClient != client || client.Transport != transport {
