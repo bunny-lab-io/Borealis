@@ -10,7 +10,7 @@ import (
 
 const (
 	clusterSSHPreparedMembershipRoundTimeout = 60 * time.Second
-	clusterSSHPreparedAdmissionProofTimeout  = 90 * time.Second
+	clusterSSHPreparedAdmissionProofTimeout  = 300 * time.Second
 )
 
 // Read checks only. No worker lease, join dispatch, admission token or durable
@@ -46,17 +46,18 @@ func (c *clusterController) withClusterSSHPreparedMembership(parent context.Cont
 func withClusterSSHPreparedMembershipScope(parent context.Context, operation clusterControllerOperation, holder string,
 	runner *kubernetesClusterStepRunner, read func(context.Context) (clusterSSHPreparedAuthority, int64, error),
 	consume func(context.Context, clusterSSHPreparedCohortMembershipObservation, clusterSSHPreparedMembershipChecks) error) error {
-	return withClusterSSHPreparedMembershipScopeForProof(parent, operation, holder, runner, read, clusterbootstrap.MembershipLocalEtcdProofVersion, consume)
+	_, err := withClusterSSHPreparedMembershipScopeForProof(parent, operation, holder, runner, read, clusterbootstrap.MembershipLocalEtcdProofVersion, consume)
+	return err
 }
 
 func withClusterSSHPreparedMembershipScopeForProof(parent context.Context, operation clusterControllerOperation, holder string,
 	runner *kubernetesClusterStepRunner, read func(context.Context) (clusterSSHPreparedAuthority, int64, error), requiredProof uint8,
-	consume func(context.Context, clusterSSHPreparedCohortMembershipObservation, clusterSSHPreparedMembershipChecks) error) error {
+	consume func(context.Context, clusterSSHPreparedCohortMembershipObservation, clusterSSHPreparedMembershipChecks) error) (clusterSSHPreparedObservation, error) {
 	if requiredProof != clusterbootstrap.MembershipLocalEtcdProofVersion && requiredProof != clusterbootstrap.MembershipQuorumProofVersion {
-		return errClusterConflict
+		return clusterSSHPreparedObservation{}, errClusterConflict
 	}
 	if parent.Err() != nil || holder == "" || runner == nil || runner.kube == nil || runner.kube.httpClient == nil || runner.controllerHolder != holder || read == nil || consume == nil {
-		return errClusterConflict
+		return clusterSSHPreparedObservation{}, errClusterConflict
 	}
 	aggregate := clusterSSHPreparedMembershipRoundTimeout
 	if requiredProof == clusterbootstrap.MembershipQuorumProofVersion {
@@ -114,6 +115,7 @@ func withClusterSSHPreparedMembershipScopeForProof(parent context.Context, opera
 		return owned, now, nil
 	}
 	checkAuthority := func(ctx context.Context) error { _, _, err := current(ctx); return err }
+	var final clusterSSHPreparedObservation
 	err := runClusterSSHPreparationScopeFor(ctx, time.Second, aggregate, checkAuthority, func(scope context.Context) (result error) {
 		readerCtx, stopReaders := context.WithCancel(scope)
 		lifetime := &clusterSSHNetworkReaderLifetime{ctx: readerCtx, cancel: stopReaders}
@@ -125,44 +127,47 @@ func withClusterSSHPreparedMembershipScopeForProof(parent context.Context, opera
 		inputGate := make(chan struct{}, 1)
 		seen := [3]map[string]bool{{}, {}, {}}
 		var retained *clusterSSHPreparedCohortMembershipObservation
-		checkInputs := func(ctx context.Context) error {
+		checkInputs := func(ctx context.Context) (clusterSSHPreparedObservation, error) {
 			select {
 			case inputGate <- struct{}{}:
 				defer func() { <-inputGate }()
 			case <-ctx.Done():
-				return errClusterConflict
+				return clusterSSHPreparedObservation{}, errClusterConflict
 			}
 			value, err := readClusterSSHPreparedCohortMembershipWithJobs(ctx, operation, holder, runner, current, seen, requiredProof)
 			if err != nil || ctx.Err() != nil || len(value.Views) != 3 {
-				return errClusterConflict
+				return clusterSSHPreparedObservation{}, errClusterConflict
 			}
 			if retained != nil {
 				before, after := retained.Prepared, value.Prepared
 				before.ObservedAt, after.ObservedAt = 0, 0
 				if value.Prepared.ObservedAt < retained.Prepared.ObservedAt || !reflect.DeepEqual(before, after) {
-					return errClusterConflict
+					return clusterSSHPreparedObservation{}, errClusterConflict
 				}
 			}
 			for i, view := range value.Views {
 				if retained != nil && !reflect.DeepEqual(retained.Views[i].Observation, view.Observation) {
-					return errClusterConflict
+					return clusterSSHPreparedObservation{}, errClusterConflict
 				}
 			}
 			if retained == nil {
 				owned, err := copyClusterSSHPreparedMembershipObservation(value)
 				if err != nil {
-					return errClusterConflict
+					return clusterSSHPreparedObservation{}, errClusterConflict
 				}
 				retained = &owned
 			}
-			return nil
+			return value.Prepared, nil
 		}
 		checks := clusterSSHPreparedMembershipChecks{
 			Inputs: func(ctx context.Context) error {
 				deadline, _ := scope.Deadline()
 				bound, stop := context.WithDeadline(ctx, deadline)
 				defer stop()
-				return lifetime.run(bound, checkInputs)
+				return lifetime.run(bound, func(ctx context.Context) error {
+					_, err := checkInputs(ctx)
+					return err
+				})
 			},
 			Authority: func(ctx context.Context) error {
 				deadline, _ := scope.Deadline()
@@ -183,12 +188,13 @@ func withClusterSSHPreparedMembershipScopeForProof(parent context.Context, opera
 		if lifetime.close() != nil {
 			return errClusterConflict
 		}
-		return checkInputs(scope)
+		final, err = checkInputs(scope)
+		return err
 	})
 	if err != nil || ctx.Err() != nil {
-		return errClusterConflict
+		return clusterSSHPreparedObservation{}, errClusterConflict
 	}
-	return nil
+	return final, nil
 }
 
 func copyClusterSSHPreparedMembershipObservation(value clusterSSHPreparedCohortMembershipObservation) (clusterSSHPreparedCohortMembershipObservation, error) {

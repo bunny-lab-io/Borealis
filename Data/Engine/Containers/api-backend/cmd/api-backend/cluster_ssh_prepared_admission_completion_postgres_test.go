@@ -118,16 +118,15 @@ func preparedAdmissionCompletionProof(t *testing.T, ctx context.Context, f sshPr
 		return response, nil
 	})
 	f.c.runner = n.runner
-	var observed clusterSSHPreparedObservation
-	if err := f.c.withClusterSSHPreparedAdmissionProof(ctx, f.op, func(_ context.Context, value clusterSSHPreparedCohortMembershipObservation, _ clusterSSHPreparedMembershipChecks) error {
-		observed = value.Prepared
+	observed, err := f.c.withClusterSSHPreparedAdmissionProof(ctx, f.op, func(_ context.Context, value clusterSSHPreparedCohortMembershipObservation, _ clusterSSHPreparedMembershipChecks) error {
 		for _, view := range value.Views {
 			if view.Observation.ListenerProofVersion != clusterbootstrap.MembershipQuorumProofVersion || view.Observation.Quorum == nil {
 				t.Fatal("final SQL fixture omitted actual quorum proof")
 			}
 		}
 		return nil
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatal("final native SQL proof", err, "Jobs", n.posts.Load(), "active responses", n.active.Load())
 	}
 	if n.posts.Load() != 12 || n.active.Load() != 0 || f.c.store.db.Stats().InUse != 0 {

@@ -4,6 +4,7 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"net/http"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -20,7 +21,10 @@ func TestClusterSSHPreparedAdmissionProof(t *testing.T) {
 				if mode == "authority drift" && n.phase.Load() != 0 {
 					current.payload += "changed"
 				}
-				return current, 100, ctx.Err()
+				if n.phase.Load() == 0 {
+					return current, 100, ctx.Err()
+				}
+				return current, 290, ctx.Err()
 			}
 			parent := context.Background()
 			if mode == "shorter parent" {
@@ -30,7 +34,7 @@ func TestClusterSSHPreparedAdmissionProof(t *testing.T) {
 			}
 			started := time.Now()
 			consumed := false
-			err := withClusterSSHPreparedMembershipScopeForProof(parent, op, a.Lease.ControllerHolder, n.runner, read, clusterbootstrap.MembershipQuorumProofVersion,
+			final, err := withClusterSSHPreparedMembershipScopeForProof(parent, op, a.Lease.ControllerHolder, n.runner, read, clusterbootstrap.MembershipQuorumProofVersion,
 				func(ctx context.Context, got clusterSSHPreparedCohortMembershipObservation, checks clusterSSHPreparedMembershipChecks) error {
 					consumed = true
 					deadline, ok := ctx.Deadline()
@@ -38,10 +42,10 @@ func TestClusterSSHPreparedAdmissionProof(t *testing.T) {
 						if !ok || !deadline.Equal(end) {
 							t.Fatal("admission proof extended or replaced shorter caller deadline")
 						}
-					} else if !ok || deadline.Before(started.Add(90*time.Second)) || time.Until(deadline) > 90*time.Second {
-						t.Fatal("admission proof lost its 90-second aggregate limit")
+					} else if !ok || deadline.Before(started.Add(300*time.Second)) || time.Until(deadline) > 300*time.Second {
+						t.Fatal("admission proof lost its 300-second aggregate limit")
 					}
-					if len(got.Views) != 3 || n.posts.Load() != 6 || checks.Authority(ctx) != nil {
+					if got.Prepared.ObservedAt != 100 || len(got.Views) != 3 || n.posts.Load() != 6 || checks.Authority(ctx) != nil {
 						t.Fatal("missing original custody")
 					}
 					for _, view := range got.Views {
@@ -56,10 +60,10 @@ func TestClusterSSHPreparedAdmissionProof(t *testing.T) {
 					return nil
 				})
 			if mode == "pair" || mode == "replacement" || mode == "consumer copy" || mode == "shorter parent" {
-				if err != nil || !consumed || n.posts.Load() != 12 {
+				if err != nil || !consumed || n.posts.Load() != 12 || final.ObservedAt != 290 {
 					t.Fatal("complete bounded proof", err)
 				}
-			} else if err == nil {
+			} else if err == nil || !reflect.DeepEqual(final, clusterSSHPreparedObservation{}) {
 				t.Fatal("incomplete admission proof accepted")
 			}
 			if (mode == "foreign etcd cluster" || mode == "listener-only producer") && consumed {
@@ -78,7 +82,7 @@ func TestClusterSSHPreparedAdmissionMembershipRoundDeadline(t *testing.T) {
 	a, _, _ := sshMembershipAuthorityFixture(t, false)
 	op := clusterControllerOperation{ID: a.Lease.OperationID, Kind: "ssh_onboarding", State: "running", CurrentStep: clusterSSHPreparationOperationStep, Attempt: a.Lease.OperationAttempt}
 	runner := &kubernetesClusterStepRunner{controllerHolder: a.Lease.ControllerHolder, kube: &kubernetesAPIClient{httpClient: &http.Client{}}}
-	for _, parentLimit := range []time.Duration{90 * time.Second, 5 * time.Second} {
+	for _, parentLimit := range []time.Duration{300 * time.Second, 5 * time.Second} {
 		t.Run(parentLimit.String(), func(t *testing.T) {
 			parent, stop := context.WithTimeout(context.Background(), parentLimit)
 			defer stop()

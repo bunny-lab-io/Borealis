@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -103,7 +104,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresTransition(t *testing.T) {
 				observed.ObservedAt += 60
 			case "aggregate deadline":
 				var stop context.CancelFunc
-				ctx, stop = context.WithTimeout(context.Background(), 90*time.Second)
+				ctx, stop = context.WithTimeout(context.Background(), 300*time.Second)
 				defer stop()
 			case "unbounded":
 				ctx = context.Background()
@@ -307,7 +308,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresLockWait(t *testing.T) {
 }
 
 func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
-	for _, mode := range []string{"pair", "replacement", "blocked closure", "failed closure", "parent expires in final round"} {
+	for _, mode := range []string{"pair", "replacement", "blocked closure", "failed closure", "parent expires in final round", "old first fresh final", "old first stale final"} {
 		t.Run(mode, func(t *testing.T) {
 			f, a, targets := newSSHPreparedAuthorityFixture(t, mode == "replacement")
 			original, _, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)
@@ -327,8 +328,13 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 			expiredFinal := false
 			if mode == "parent expires in final round" {
 				var stop context.CancelFunc
-				proofCtx, stop = context.WithTimeout(ctx, 4*time.Second)
+				proofCtx, stop = context.WithTimeout(ctx, 15*time.Second)
 				defer stop()
+				deadline, _ := proofCtx.Deadline()
+				n.runner.jobPollInterval = 200 * time.Millisecond
+				// Leave time for the earlier Jobs on loaded CI. Complete the last
+				// Pod list when the caller deadline also bounds this 5s HTTP read.
+				n.podPending = func(post int) bool { return post == 12 && time.Until(deadline) > 2*time.Second }
 			}
 			closing, release := make(chan struct{}), make(chan struct{})
 			var once sync.Once
@@ -338,8 +344,10 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 					return err
 				}
 				if post == 12 && mode == "parent expires in final round" {
-					<-ctx.Done()
-					expiredFinal = proofCtx.Err() == context.DeadlineExceeded
+					childDeadline, ok := ctx.Deadline()
+					parentDeadline, _ := proofCtx.Deadline()
+					<-proofCtx.Done()
+					expiredFinal = ok && childDeadline.Equal(parentDeadline) && proofCtx.Err() == context.DeadlineExceeded
 				}
 				if post == 12 && (mode == "blocked closure" || mode == "failed closure") {
 					close(closing)
@@ -353,17 +361,47 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 			f.c.runner = n.runner
 			done := make(chan error, 1)
 			go func() {
-				var observed clusterSSHPreparedObservation
-				err := f.c.withClusterSSHPreparedAdmissionProof(proofCtx, f.op, func(_ context.Context, value clusterSSHPreparedCohortMembershipObservation, _ clusterSSHPreparedMembershipChecks) error {
-					observed = value.Prepared
+				var first clusterSSHPreparedObservation
+				var finalRound atomic.Bool
+				consume := func(_ context.Context, value clusterSSHPreparedCohortMembershipObservation, _ clusterSSHPreparedMembershipChecks) error {
+					first = value.Prepared
+					finalRound.Store(true)
 					return nil
-				})
+				}
+				var observed clusterSSHPreparedObservation
+				var err error
+				if mode == "old first fresh final" || mode == "old first stale final" {
+					// Simulate a gap longer than the former aggregate without delaying
+					// CI. Keep the real SQL authority and immutable native Job reads.
+					read := func(ctx context.Context) (clusterSSHPreparedAuthority, int64, error) {
+						authority, now, err := f.c.loadClusterSSHPreparedAuthority(ctx, f.op)
+						if !finalRound.Load() {
+							now -= 240
+						} else if mode == "old first stale final" {
+							now -= 65
+						}
+						return authority, now, err
+					}
+					observed, err = withClusterSSHPreparedMembershipScopeForProof(proofCtx, f.op, f.c.holder, n.runner, read, clusterbootstrap.MembershipQuorumProofVersion, consume)
+					if err != nil || observed.ObservedAt-first.ObservedAt <= 90 || f.c.beginClusterSSHPreparedAdmission(proofCtx, f.op, original, first) == nil {
+						t.Error("collector lost the completed round or SQL accepted stale initial evidence", err)
+						done <- errClusterConflict
+						return
+					}
+				} else {
+					observed, err = f.c.withClusterSSHPreparedAdmissionProof(proofCtx, f.op, consume)
+				}
 				if err == nil {
 					if n.active.Load() != 0 || n.posts.Load() != 12 {
-						done <- errors.New("proof returned before final cleanup")
+						t.Error("proof returned before final cleanup")
+						done <- errClusterConflict
 						return
 					}
 					err = f.c.beginClusterSSHPreparedAdmission(proofCtx, f.op, original, observed)
+				} else if !reflect.DeepEqual(observed, clusterSSHPreparedObservation{}) {
+					t.Error("incomplete proof returned a SQL observation")
+					done <- errClusterConflict
+					return
 				}
 				done <- err
 			}()
@@ -391,7 +429,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 			if mode == "parent expires in final round" && (!expiredFinal || n.posts.Load() != 12 || ctx.Err() != nil) {
 				t.Fatal("shorter parent did not expire during final round", n.posts.Load())
 			}
-			success := mode != "failed closure" && mode != "parent expires in final round"
+			success := mode != "failed closure" && mode != "parent expires in final round" && mode != "old first stale final"
 			if (err == nil) != success {
 				t.Fatal("wrong joined proof/transition result", err)
 			}

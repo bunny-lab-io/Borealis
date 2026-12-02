@@ -48,7 +48,6 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 		log.Printf("SSH admission blocked operation=%s attempt=%d step=%s %s", operation.ID, operation.Attempt, operation.CurrentStep, line)
 		return c.recordSSHPreparedAdmissionBlocked(parent, operation, line)
 	}
-	var observation clusterSSHPreparedObservation
 	if err == nil && operation.CurrentStep == "verify_quorum" {
 		phase = "serving_endpoints"
 		err = c.withClusterSSHPreparedAdmissionRuntime(preflight, operation, original, func(ctx context.Context, runner *kubernetesClusterStepRunner) error {
@@ -61,10 +60,7 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	stopPreflight()
 	phase = "three_current_membership_proofs"
 	proofStarted := time.Now()
-	err = c.withClusterSSHPreparedAdmissionProof(ctx, operation, func(ctx context.Context, value clusterSSHPreparedCohortMembershipObservation, checks clusterSSHPreparedMembershipChecks) error {
-		// The store checks this first-round observation's age after the final
-		// matching round and joined cleanup. No mutation happens here.
-		observation = value.Prepared
+	observation, err := c.withClusterSSHPreparedAdmissionProof(ctx, operation, func(ctx context.Context, _ clusterSSHPreparedCohortMembershipObservation, checks clusterSSHPreparedMembershipChecks) error {
 		return checks.Authority(ctx)
 	})
 	if err != nil {

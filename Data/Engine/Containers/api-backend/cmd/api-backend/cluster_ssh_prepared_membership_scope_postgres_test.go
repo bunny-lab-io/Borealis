@@ -31,7 +31,7 @@ func TestClusterSSHPreparedAdmissionPostgresProof(t *testing.T) {
 	f.c.runner = n.runner
 	consumed := false
 	var escaped clusterSSHPreparedMembershipChecks
-	err = f.c.withClusterSSHPreparedAdmissionProof(ctx, f.op, func(ctx context.Context, value clusterSSHPreparedCohortMembershipObservation, checks clusterSSHPreparedMembershipChecks) error {
+	final, err := f.c.withClusterSSHPreparedAdmissionProof(ctx, f.op, func(ctx context.Context, value clusterSSHPreparedCohortMembershipObservation, checks clusterSSHPreparedMembershipChecks) error {
 		consumed, escaped = true, checks
 		if n.posts.Load() != 6 || len(value.Views) != 3 || value.Prepared.OperationID != f.op.ID || value.Prepared.Controller != f.c.holder || value.Prepared.Attempt != f.op.Attempt {
 			t.Fatal("lost original settled binding")
@@ -44,7 +44,7 @@ func TestClusterSSHPreparedAdmissionPostgresProof(t *testing.T) {
 		}
 		return recoveryProgressSQLPoolAvailable(ctx, f)
 	})
-	if err != nil || !consumed || n.posts.Load() != 12 {
+	if err != nil || !consumed || n.posts.Load() != 12 || final.OperationID != f.op.ID {
 		t.Fatal("original controller quorum scope", err, consumed, n.posts.Load())
 	}
 	if escaped.Inputs(ctx) == nil || escaped.Authority(ctx) == nil || n.posts.Load() != 12 {

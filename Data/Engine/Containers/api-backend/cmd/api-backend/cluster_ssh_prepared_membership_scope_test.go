@@ -18,13 +18,14 @@ import (
 // Shared fixed HTTPS producer for pure and real-SQL scope tests. Each collection
 // still executes the production six-Job collector and its native receipt parser.
 type preparedMembershipScopeNative struct {
-	runner    *kubernetesClusterStepRunner
-	posts     atomic.Int32
-	active    atomic.Int32
-	closes    atomic.Int32
-	phase     atomic.Int32
-	before    func(context.Context) error
-	closeHook func(context.Context, int) error
+	runner     *kubernetesClusterStepRunner
+	posts      atomic.Int32
+	active     atomic.Int32
+	closes     atomic.Int32
+	phase      atomic.Int32
+	before     func(context.Context) error
+	closeHook  func(context.Context, int) error
+	podPending func(int) bool
 }
 
 func newPreparedMembershipScopeNative(t *testing.T, a clusterSSHPreparationAuthority, authority clusterSSHPreparedAuthority, targets map[string]string, mode string) *preparedMembershipScopeNative {
@@ -121,6 +122,10 @@ func newPreparedMembershipNativeForProof(t *testing.T, a clusterSSHPreparationAu
 		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/namespaces/borealis/pods" || job == nil {
 			t.Error("unexpected native path")
 			w.WriteHeader(500)
+			return
+		}
+		if n.podPending != nil && n.podPending(post) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "items": []any{}, "metadata": map[string]any{}})
 			return
 		}
 		spec := sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")
@@ -494,7 +499,7 @@ func TestClusterSSHPreparedMembershipConcurrentHosts(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				done <- withClusterSSHPreparedMembershipScopeForProof(ctx, op, a.Lease.ControllerHolder, n.runner,
+				_, err := withClusterSSHPreparedMembershipScopeForProof(ctx, op, a.Lease.ControllerHolder, n.runner,
 					func(c context.Context) (clusterSSHPreparedAuthority, int64, error) { return authority, 100, c.Err() },
 					clusterbootstrap.MembershipQuorumProofVersion,
 					func(_ context.Context, observation clusterSSHPreparedCohortMembershipObservation, _ clusterSSHPreparedMembershipChecks) error {
@@ -504,6 +509,7 @@ func TestClusterSSHPreparedMembershipConcurrentHosts(t *testing.T) {
 						consumed.Store(true)
 						return nil
 					})
+				done <- err
 			}()
 			if mode == "failure cancels and joins siblings" {
 				for range 2 {
