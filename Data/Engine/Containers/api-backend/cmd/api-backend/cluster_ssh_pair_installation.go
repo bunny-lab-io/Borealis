@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"reflect"
 	"slices"
 
@@ -366,17 +367,50 @@ func checkedPairReadiness(raw json.RawMessage, a clusterSSHPreparationAuthorizat
 	return err == nil && json.Unmarshal(raw, &stored) == nil && reflect.DeepEqual(stored, expected)
 }
 
+// During the controller's single recovery survey, a temporary HTTP rejection
+// of a fixed replica list may be reobserved once across all volumes. The
+// scoped owner also verifies clean response closure before the second GET.
+func (c *kubernetesAPIClient) recoveryReplicaInventoryRead(approved clusterSSHPreparationAuthority, owner clusterSSHPreparationAuthorityRead) func(context.Context, string, any) error {
+	retried := false
+	return func(ctx context.Context, path string, out any) error {
+		if retried || !clusterSSHStorageReplicasPathValid(path) {
+			return c.getClusterSSHStorageJSON(ctx, path, out)
+		}
+		var status int
+		err := c.clusterSSHPrivateJSONStatus(ctx, http.MethodGet, path, nil, out, &status)
+		if err == nil || ctx.Err() != nil {
+			return err
+		}
+		switch status {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		default:
+			return err
+		}
+		retried = true
+		current, err := owner(ctx)
+		if err != nil || current.Lease != approved.Lease || current.PayloadSHA256 != approved.PayloadSHA256 || ctx.Err() != nil {
+			return clusterbootstrap.ErrSessionAuthority
+		}
+		return c.getClusterSSHStorageJSON(ctx, path, out)
+	}
+}
+
 // One source observation supplies the pair's inherited settings, measured
 // workload and disk demand. Sizing does not depend on Pod resource versions.
 func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a clusterSSHPreparationAuthority, owner clusterSSHPreparationAuthorityRead, census clusterSSHWorkerCensusRead, joining bool) (clusterSSHPreparationSnapshot, error) {
 	fail := func(stage string) (clusterSSHPreparationSnapshot, error) {
 		return clusterSSHPreparationSnapshot{}, fmt.Errorf("pair source %s: %w", stage, clusterbootstrap.ErrPreparationConfig)
 	}
+	recovery := joining && pairRecoveryOffset(a.payload) == 1
+	readStorage := r.kube.getClusterSSHStorageJSON
+	if recovery {
+		readStorage = r.kube.recoveryReplicaInventoryRead(a, owner)
+	}
 	get := func(ctx context.Context, path string, out any) error {
 		if path == clusterSSHRuntimeSecretPath || path == "/api/v1/nodes" || path == "/api/v1/namespaces/kube-system" {
 			return r.kube.getClusterSSHPreparationJSON(ctx, path, out)
 		}
-		return r.kube.getClusterSSHStorageJSON(ctx, path, out)
+		return readStorage(ctx, path, out)
 	}
 	if joining {
 		get = newClusterSSHJoiningProjection(owner, get)
@@ -386,7 +420,7 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 		return fail("original membership")
 	}
 	readNetwork := r.newSSHSourceNetworkRead(owner)
-	if joining && pairRecoveryOffset(a.payload) == 1 {
+	if recovery {
 		readNetwork = reobserveExpiredSourceJob(readNetwork)
 	}
 	network, err := observeClusterSSHSourceNetworks(ctx, a, readNetwork)

@@ -142,6 +142,11 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 		switch response.StatusCode {
 		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 			return nil, errBootstrapStartupAPIUnavailable
+		case http.StatusInternalServerError:
+			// K3s returns 500 when its two-second etcd MemberList read expires.
+			if request.Method == http.MethodGet && request.URL.RequestURI() == "/db/info" {
+				return nil, errBootstrapStartupAPIUnavailable
+			}
 		}
 	}
 	if startup && strings.HasPrefix(request.URL.Path, "/api/v1/nodes/") && response.StatusCode == http.StatusNotFound {

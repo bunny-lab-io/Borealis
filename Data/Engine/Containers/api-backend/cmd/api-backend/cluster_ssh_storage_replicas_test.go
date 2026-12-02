@@ -6,10 +6,87 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestPairRecoveryReplicaInventoryTemporaryRead(t *testing.T) {
+	const private = "private response detail"
+	first := clusterSSHStorageReplicasPath("volume-a")
+	second := clusterSSHStorageReplicasPath("volume-b")
+	for _, tc := range []struct {
+		name   string
+		status int
+		resume bool
+	}{
+		{"limited", 429, true}, {"gateway", 502, true}, {"unavailable", 503, true}, {"timeout status", 504, true},
+		{"forbidden", 403, false}, {"absent", 404, false}, {"invalid JSON", 200, false},
+		{"transport failure", 0, false}, {"ownership changed", 503, false}, {"payload changed", 503, false},
+		{"cancelled", 503, false}, {"different resource", 503, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var calls, checks int
+			path := first
+			if tc.name == "different resource" {
+				path = clusterSSHStorageClaimsPath
+			}
+			transport := &clusterSSHMembershipHTTP{transport: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if tc.status == 0 {
+					return nil, errors.New(private)
+				}
+				status, body := tc.status, private
+				if r.URL.RequestURI() == path && calls == 2 {
+					status, body = 200, `{"items":[]}`
+				}
+				if tc.name == "cancelled" {
+					cancel()
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			c := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: transport}}
+			approved := clusterSSHPreparationAuthority{PayloadSHA256: strings.Repeat("a", 64)}
+			approved.Lease.Generation = 4
+			read := c.recoveryReplicaInventoryRead(approved, func(context.Context) (clusterSSHPreparationAuthority, error) {
+				checks++
+				if !transport.clean() {
+					t.Fatal("ownership read before clean response closure")
+				}
+				current := approved
+				switch tc.name {
+				case "ownership changed":
+					current.Lease.Generation++
+				case "payload changed":
+					current.PayloadSHA256 = strings.Repeat("b", 64)
+				}
+				return current, nil
+			})
+			var raw json.RawMessage
+			err := read(ctx, path, &raw)
+			if tc.resume {
+				if err != nil || calls != 2 || checks != 1 || string(raw) != `{"items":[]}` {
+					t.Fatalf("fresh read: calls=%d ownership=%d err=%v", calls, checks, err)
+				}
+				if err := read(ctx, second, &raw); err == nil || calls != 3 || checks != 1 {
+					t.Fatal("second volume consumed another reobservation")
+				}
+			} else {
+				wantChecks := 0
+				if tc.name == "ownership changed" || tc.name == "payload changed" {
+					wantChecks = 1
+				}
+				if err == nil || strings.Contains(err.Error(), private) || calls != 1 || checks != wantChecks {
+					t.Fatalf("unsafe retry or missing rejection: calls=%d ownership=%d err=%v", calls, checks, err)
+				}
+			}
+		})
+	}
+}
 
 func sshStorageReplicaObject(f *sshStorageFixture, volumeIndex, replicaIndex int) map[string]any {
 	v := f.volume(volumeIndex)

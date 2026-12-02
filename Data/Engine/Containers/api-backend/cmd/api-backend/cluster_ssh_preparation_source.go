@@ -571,6 +571,10 @@ func (c *kubernetesAPIClient) doClusterSSHSourceJSON(ctx context.Context, method
 }
 
 func (c *kubernetesAPIClient) clusterSSHPrivateJSON(ctx context.Context, method, path string, body, out any) error {
+	return c.clusterSSHPrivateJSONStatus(ctx, method, path, body, out, nil)
+}
+
+func (c *kubernetesAPIClient) clusterSSHPrivateJSONStatus(ctx context.Context, method, path string, body, out any, status *int) error {
 	if c == nil || c.httpClient == nil {
 		return clusterbootstrap.ErrPreparationConfig
 	}
@@ -609,6 +613,9 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSON(ctx context.Context, method,
 		return clusterbootstrap.ErrPreparationConfig
 	}
 	defer response.Body.Close()
+	if status != nil {
+		*status = response.StatusCode
+	}
 	if method == http.MethodGet && response.StatusCode == http.StatusNotFound && clusterSSHPreparationLonghornNodePath(path) {
 		if ctx.Err() != nil {
 			return clusterbootstrap.ErrPreparationConfig

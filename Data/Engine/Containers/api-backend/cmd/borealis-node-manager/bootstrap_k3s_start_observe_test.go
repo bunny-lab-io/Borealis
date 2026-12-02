@@ -16,7 +16,7 @@ import (
 )
 
 func TestBootstrapK3sStartupMembership(t *testing.T) {
-	for _, mode := range []string{"voting", "registers later", "delayed node response", "unavailable node", "several unavailable rounds", "outlives first round", "denied after delay", "untrusted server", "outage outlasts scope", "lost execution authority", "incomplete status", "not ready", "replaced registration", "forbidden", "disappears", "cancel while absent", "learner", "promoted", "member replaced", "member disappeared", "voter demoted", "wrong name", "name changed", "name mode", "foreign peer", "redirect"} {
+	for _, mode := range []string{"voting", "registers later", "delayed node response", "unavailable node", "unavailable membership", "membership replaced after 500", "node 500", "version 500", "several unavailable rounds", "outlives first round", "denied after delay", "untrusted server", "outage outlasts scope", "lost execution authority", "incomplete status", "not ready", "replaced registration", "forbidden", "disappears", "cancel while absent", "learner", "promoted", "member replaced", "member disappeared", "voter demoted", "wrong name", "name changed", "name mode", "foreign peer", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			expected := bootstrapHostFilesFixture()
 			root, source, join, serverCert, roots := bootstrapJoinedTLSFixture(t, expected, expected.Target.Hostname)
@@ -71,6 +71,10 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				switch r.URL.Path {
 				case "/version":
+					if mode == "version 500" && calls == 2 {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
 					json.NewEncoder(w).Encode(map[string]any{"gitVersion": expected.K3sVersion})
 				case "/api/v1/nodes/" + expected.Target.Hostname:
 					nodeGets++
@@ -80,6 +84,9 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 						return
 					case mode == "unavailable node" && nodeGets == 1 || mode == "several unavailable rounds" && nodeGets <= 3 || mode == "outage outlasts scope":
 						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					case mode == "node 500" && nodeGets == 1:
+						w.WriteHeader(http.StatusInternalServerError)
 						return
 					case mode == "forbidden" || mode == "denied after delay":
 						w.WriteHeader(http.StatusForbidden)
@@ -105,6 +112,10 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 					json.NewEncoder(w).Encode(doc)
 				case "/db/info":
 					memberships++
+					if (mode == "unavailable membership" || mode == "membership replaced after 500") && memberships == 2 {
+						w.WriteHeader(http.StatusInternalServerError)
+						return
+					}
 					members := []any{}
 					for i, address := range expected.PeerAddresses {
 						n := "peer-0123abc" + string(rune('a'+i))
@@ -113,7 +124,7 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 						if address == expected.Target.Address {
 							n = name
 							learner = mode == "learner" || mode == "promoted" && memberships == 1 || mode == "voter demoted" && memberships == 2
-							if mode == "member replaced" && memberships == 2 {
+							if mode == "member replaced" && memberships == 2 || mode == "membership replaced after 500" && memberships == 3 {
 								id += 100
 							}
 							if mode == "foreign peer" {
@@ -156,7 +167,7 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 				}
 				return nil
 			}, factory)
-			valid := mode == "delayed node response" || mode == "incomplete status" || mode == "not ready" || mode == "unavailable node" || mode == "several unavailable rounds" || mode == "outlives first round" || mode == "registers later" || mode == "voting" || mode == "learner" || mode == "promoted"
+			valid := mode == "unavailable membership" || mode == "delayed node response" || mode == "incomplete status" || mode == "not ready" || mode == "unavailable node" || mode == "several unavailable rounds" || mode == "outlives first round" || mode == "registers later" || mode == "voting" || mode == "learner" || mode == "promoted"
 			if (err == nil) != valid {
 				t.Fatal("wrong startup membership observation", err)
 			}
@@ -172,7 +183,7 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 			if mode == "several unavailable rounds" {
 				wantCalls, wantMembers = 15, 5
 			}
-			if mode == "not ready" {
+			if mode == "not ready" || mode == "unavailable membership" {
 				wantCalls, wantMembers = 12, 4
 			}
 			if mode == "registers later" || mode == "incomplete status" {
@@ -188,6 +199,14 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 				if mode == "lost execution authority" && !slices.Contains(stages, "startup.client_custody.failed") {
 					t.Fatalf("missing authority diagnostic: %v", stages)
 				}
+			}
+			if mode == "unavailable membership" || mode == "membership replaced after 500" {
+				if !slices.Contains(stages, "startup.membership.http_unavailable.waiting") {
+					t.Fatal("missing membership observation diagnostic", stages)
+				}
+			}
+			if mode == "version 500" && calls != 2 || mode == "node 500" && nodeGets != 1 || mode == "membership replaced after 500" && memberships != 3 {
+				t.Fatal("unexpected retry after failed proof", calls, nodeGets, memberships)
 			}
 			if mode == "forbidden" && nodeGets != 1 || mode == "disappears" && nodeGets != 2 {
 				t.Fatal("unexpected retry after definitive rejection")
