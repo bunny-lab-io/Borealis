@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -41,13 +40,7 @@ func bootstrapJoinedHostCheck(expected clusterbootstrap.PreparationExpected, che
 		if err != nil || hostname != expected.Target.Hostname || !hostHasIPv4(expected.Target.Address) {
 			return errBootstrapSource
 		}
-		for path, want := range map[string]string{"/etc/machine-id": expected.Target.MachineID, "/proc/sys/kernel/random/boot_id": expected.TargetBootID} {
-			raw, err := readBootstrapPublicFile(path, 128)
-			if err != nil || strings.TrimSpace(string(raw)) != want {
-				return errBootstrapSource
-			}
-		}
-		return nil
+		return verifyBootstrapMachineAndBoot("/etc/machine-id", expected.Target.MachineID, expected.TargetBootID)
 	}
 }
 

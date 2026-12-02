@@ -19,6 +19,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -228,5 +229,24 @@ func TestBootstrapJoinedNodePrivateTLSObservation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestBootstrapMachineAndBootIdentity(t *testing.T) {
+	boot, err := readBootstrapSourceBoot()
+	if err != nil || len(boot) != 37 || boot[36] != '\n' {
+		t.Fatal("read kernel boot ID")
+	}
+	const machineID = "88888888888848888888888888888888"
+	machinePath := t.TempDir() + "/machine-id"
+	if err := os.WriteFile(machinePath, []byte(machineID+"\n"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	bootID := strings.TrimSuffix(boot, "\n")
+	if verifyBootstrapMachineAndBoot(machinePath, machineID, bootID) != nil {
+		t.Fatal("matching machine and kernel boot IDs rejected")
+	}
+	if verifyBootstrapMachineAndBoot(machinePath, machineID, "00000000-0000-0000-0000-000000000000") == nil || verifyBootstrapMachineAndBoot(machinePath, "foreign", bootID) == nil {
+		t.Fatal("changed boot or machine accepted")
 	}
 }

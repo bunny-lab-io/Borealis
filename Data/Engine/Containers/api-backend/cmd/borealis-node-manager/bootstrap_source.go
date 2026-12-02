@@ -552,9 +552,29 @@ func verifyBootstrapSourceWith(ctx context.Context, request clusterbootstrap.Pre
 	return checkHost()
 }
 
+func verifyBootstrapMachineAndBoot(machineFile, machineID, bootID string) error {
+	machine, err := readBootstrapPublicFile(machineFile, 128)
+	if err != nil || strings.TrimSpace(string(machine)) != machineID {
+		return errBootstrapSource
+	}
+	boot, err := readBootstrapSourceBoot()
+	if err != nil || boot != bootID+"\n" {
+		return errBootstrapSource
+	}
+	return nil
+}
+
 func readBootstrapSourceBoot() (string, error) {
-	boot, err := os.Open("/proc/sys/kernel/random/boot_id")
+	// procfs reports st_size zero. Authenticate the fixed kernel file and bound the actual read.
+	boot, err := os.OpenFile("/proc/sys/kernel/random/boot_id", os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
+		return "", errBootstrapSource
+	}
+	var fs unix.Statfs_t
+	var st unix.Stat_t
+	if unix.Fstatfs(int(boot.Fd()), &fs) != nil || fs.Type != unix.PROC_SUPER_MAGIC ||
+		unix.Fstat(int(boot.Fd()), &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0022 != 0 || st.Nlink != 1 {
+		boot.Close()
 		return "", errBootstrapSource
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(boot, 65))

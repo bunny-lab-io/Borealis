@@ -49,16 +49,15 @@ func ParseK3sRegisteringNode(raw []byte, expected K3sJoinedNodeIdentity) (string
 					return fail()
 				}
 				for field, value := range fields {
-					var text string
-					if json.Unmarshal(value, &text) != nil {
-						return fail()
-					}
 					if want, constrained := info[field]; constrained {
-						if text != "" && text != want {
+						var text string
+						if json.Unmarshal(value, &text) != nil || text != "" && text != want {
 							return fail()
 						}
 					} else {
-						info[field] = text
+						// Preserve native fields, including structured swap information.
+						// The strict projection below still rejects case aliases.
+						info[field] = value
 					}
 				}
 			} else {

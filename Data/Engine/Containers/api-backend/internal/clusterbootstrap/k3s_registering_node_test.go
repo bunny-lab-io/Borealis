@@ -6,7 +6,7 @@ import (
 )
 
 func TestK3sRegisteringNode(t *testing.T) {
-	for _, mode := range []string{"complete", "missing status", "empty status", "empty info", "empty identity", "partial addresses", "partial conditions", "pending", "wrong boot", "wrong address", "active", "missing label", "deleted", "alias info", "alias machine", "duplicate ready", "null status"} {
+	for _, mode := range []string{"complete", "missing status", "empty status", "empty info", "empty identity", "partial addresses", "partial conditions", "pending", "wrong boot", "non-string boot", "wrong address", "active", "missing label", "deleted", "alias info", "alias machine", "duplicate ready", "null status"} {
 		t.Run(mode, func(t *testing.T) {
 			expected, raw := joinedNodeFixture(t)
 			identity := K3sJoinedNodeIdentity{expected.Target.Hostname, expected.Target.MachineID, expected.TargetBootID, expected.Target.Address, expected.K3sVersion}
@@ -17,6 +17,8 @@ func TestK3sRegisteringNode(t *testing.T) {
 			meta := node["metadata"].(map[string]any)
 			status := node["status"].(map[string]any)
 			info := status["nodeInfo"].(map[string]any)
+			// Kubelet v1.36 reports swap capacity as an object on the real Node.
+			info["swap"] = map[string]any{"capacity": int64(8589930496)}
 			switch mode {
 			case "missing status":
 				delete(node, "status")
@@ -34,6 +36,8 @@ func TestK3sRegisteringNode(t *testing.T) {
 				status["conditions"].([]any)[0].(map[string]any)["status"] = "False"
 			case "wrong boot":
 				info["bootID"] = "88888888-8888-4888-8888-888888888888"
+			case "non-string boot":
+				info["bootID"] = map[string]any{}
 			case "wrong address":
 				status["addresses"].([]any)[1].(map[string]any)["address"] = "192.168.50.99"
 			case "active":

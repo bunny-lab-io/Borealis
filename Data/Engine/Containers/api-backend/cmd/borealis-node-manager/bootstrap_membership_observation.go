@@ -51,13 +51,7 @@ func (m *manager) observeBootstrapMembership(parent context.Context, request boo
 		if err != nil || hostname != request.Network.Hostname {
 			return errBootstrapSource
 		}
-		for path, want := range map[string]string{"/etc/machine-id": request.Network.MachineID, "/proc/sys/kernel/random/boot_id": request.Network.BootID} {
-			raw, err := readBootstrapPublicFile(path, 128)
-			if err != nil || strings.TrimSpace(string(raw)) != want {
-				return errBootstrapSource
-			}
-		}
-		return nil
+		return verifyBootstrapMachineAndBoot("/etc/machine-id", request.Network.MachineID, request.Network.BootID)
 	}
 	source := func(ctx context.Context) (clusterbootstrap.SourceNetwork, error) {
 		result, err := m.inspectSourceNetwork(ctx)
