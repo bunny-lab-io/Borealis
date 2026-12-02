@@ -58,6 +58,64 @@ def patched_generic_deployment(container_name: str, image: str, revision: str) -
 
 
 class ClusterWorkloadReconcilerTests(unittest.TestCase):
+    def test_route_daemonset_follows_a_fully_promoted_development_image(self):
+        image = "docker.io/borealis-engine/wireguard-tunnel@sha256:" + "a" * 64
+        for case in ("converged", "mixed", "unchanged"):
+            with self.subTest(case=case):
+                route = {"metadata": {"resourceVersion": "23"}, "spec": {"template": {"spec": {"containers": [
+                    {"name": "route-reconciler", "image": image if case == "unchanged" else "previous"}]}}}}
+                calls = []
+                def command(*args):
+                    calls.append(args)
+                    if "nodes" in args:
+                        return json.dumps({"items": [{"metadata": {"name": n}} for n in ("engine-01", "engine-02")]})
+                    if "pods" in args:
+                        return json.dumps({"items": [
+                            {"metadata": {}, "spec": {"nodeName": n}, "status": {"containerStatuses": [
+                                {"name": "wireguard-tunnel", "ready": True,
+                                 "imageID": "previous" if case == "mixed" and n == "engine-02" else image}]}}
+                            for n in ("engine-01", "engine-02")]})
+                    return ""
+                with mock.patch.object(MODULE, "load_json", return_value=route), mock.patch.object(MODULE, "kubectl", side_effect=command):
+                    MODULE.reconcile_route_image(image)
+                patches = [args for args in calls if "patch" in args]
+                self.assertEqual(len(patches), int(case == "converged"))
+                self.assertEqual(any("rollout" in args for args in calls), case != "mixed")
+                if patches:
+                    self.assertEqual(json.loads(patches[0][-1]), {
+                        "metadata": {"resourceVersion": "23"}, "spec": {"template": {"spec": {
+                            "containers": [{"name": "route-reconciler", "image": image}]}}}})
+
+    def test_running_image_verification_after_promotion(self):
+        image = "docker.io/borealis-engine/api-backend@sha256:" + "a" * 64
+        base = "borealis-cluster-controller"
+        for case in ("ready", "old digest", "missing", "terminating", "wrong node", "unready", "wrong container", "waiting"):
+            with self.subTest(case=case):
+                container = {"name": "controller", "ready": True, "state": {"running": {}}, "imageID": image}
+                pod = {"metadata": {"labels": {"app.kubernetes.io/name": base}},
+                       "spec": {"nodeName": "engine-01"},
+                       "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                                  "containerStatuses": [container]}}
+                if case == "old digest":
+                    container["imageID"] = image[:-1] + "b"
+                elif case == "terminating":
+                    pod["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+                elif case == "wrong node":
+                    pod["spec"]["nodeName"] = "engine-02"
+                elif case == "unready":
+                    pod["status"]["conditions"][0]["status"] = "False"
+                elif case == "wrong container":
+                    container["name"] = "other"
+                elif case == "waiting":
+                    container["state"] = {"waiting": {}}
+                response = json.dumps({"items": [] if case == "missing" else [pod]})
+                with mock.patch.object(MODULE, "kubectl", return_value=response):
+                    if case == "ready":
+                        MODULE.verify_running_images("engine-01", [base], {"api-backend": image})
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            MODULE.verify_running_images("engine-01", [base], {"api-backend": image})
+
     def test_development_mount_requires_local_opt_in(self):
         pod, container = {}, {}
         for enabled in (True, True, False, True):

@@ -20,7 +20,7 @@ func bootstrapContainerdCheckFixture() (string, []clusterbootstrap.ContainerdIma
 }
 
 func TestBootstrapContainerdCheck(t *testing.T) {
-	for _, mode := range []string{"valid", "command failed", "incomplete", "wrong digest", "not unpacked", "overflow", "ignored overflow", "claim lost", "pre-idle failed", "post-idle failed", "canceled"} {
+	for _, mode := range []string{"valid", "command failed", "incomplete", "wrong digest", "packed", "overflow", "ignored overflow", "claim lost", "pre-idle failed", "post-idle failed", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			host, identity := bootstrapHostCommandLocks(t)
 			ctx, cancel := context.WithCancel(context.Background())
@@ -61,7 +61,7 @@ func TestBootstrapContainerdCheck(t *testing.T) {
 					raw = strings.Replace(raw, "complete (3/3)", "incomplete (2/3)", 1)
 				case "wrong digest":
 					raw = strings.Replace(raw, strings.Repeat("a", 64), strings.Repeat("b", 64), 1)
-				case "not unpacked":
+				case "packed":
 					raw = strings.Replace(raw, " true", " false", 1)
 				case "overflow":
 					_, err := io.Copy(out, strings.NewReader(strings.Repeat("x", (256<<10)+1)))
@@ -78,10 +78,11 @@ func TestBootstrapContainerdCheck(t *testing.T) {
 				return err
 			}
 			got, err := runBootstrapContainerdCheckWith(ctx, targets, host, identity, host, identity, check, idle, run, func() { aborts++ })
-			if (err == nil) != (mode == "valid") || err != nil && got != nil {
+			valid := mode == "valid" || mode == "packed"
+			if (err == nil) != valid || err != nil && got != nil {
 				t.Fatalf("check outcome: %v %v", got, err)
 			}
-			if mode == "valid" && !slices.Equal(got, targets) {
+			if valid && !slices.Equal(got, targets) {
 				t.Fatal("unexpected target projection")
 			}
 			wantCalls, wantIdles := 1, 2

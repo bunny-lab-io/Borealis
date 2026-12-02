@@ -42,7 +42,7 @@ func containerdImportTargetDigest(targets []ContainerdImageTarget) (string, erro
 
 // ParseContainerdImportCheck consumes pinned ctr images check output for the
 // fixed k8s.io namespace and overlayfs snapshotter. Unlike exit status, each
-// complete row proves required content is available and IsUnpacked is true.
+// complete row proves required content is available. K3s can unpack it on first use.
 // Human-readable size is informational, not capacity or identity evidence.
 func ParseContainerdImportCheck(raw []byte, expected []ContainerdImageTarget) ([]ContainerdImageTarget, error) {
 	fail := func() ([]ContainerdImageTarget, error) { return nil, ErrImageArchive }
@@ -83,7 +83,7 @@ func ParseContainerdImportCheck(raw []byte, expected []ContainerdImageTarget) ([
 		if !required {
 			continue
 		}
-		if len(fields) < 7 || fields[2] != digest || fields[3] != "complete" || fields[len(fields)-1] != "true" {
+		if len(fields) < 7 || fields[2] != digest || fields[3] != "complete" {
 			return fail()
 		}
 		count, ok := strings.CutPrefix(fields[4], "(")

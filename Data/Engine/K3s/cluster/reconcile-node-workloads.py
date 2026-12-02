@@ -666,6 +666,61 @@ def promote_one(base: str, node: str, expected_revision: str) -> str:
     return active_name
 
 
+def verify_running_images(node: str, bases: list[str], images: dict[str, str]) -> None:
+    selector = f"borealis.io/engine-node={node},borealis.io/node-workload=true,borealis.io/update-candidate=false"
+    pods = json.loads(kubectl("-n", NAMESPACE, "get", "pods", "-l", selector,
+                              "--field-selector", f"spec.nodeName={node}", "-o", "json"))
+    observed = set()
+    for pod in pods["items"]:
+        meta = pod["metadata"]
+        base = meta.get("labels", {}).get("app.kubernetes.io/name")
+        if base not in bases or meta.get("deletionTimestamp"):
+            continue
+        status = pod["status"]
+        name = "controller" if base == "borealis-cluster-controller" else base
+        expected = images.get(DEPLOYMENT_SERVICES[base], "")
+        runtime = [c for c in status.get("containerStatuses", []) if c["name"] == name]
+        if (not re.fullmatch(r".+@sha256:[0-9a-f]{64}", expected)
+                or pod["spec"].get("nodeName") != node or status.get("phase") != "Running"
+                or not any(c["type"] == "Ready" and c["status"] == "True" for c in status.get("conditions", []))
+                or len(runtime) != 1 or not runtime[0].get("ready")
+                or "running" not in runtime[0].get("state", {}) or runtime[0].get("imageID") != expected):
+            raise RuntimeError(f"{base} on {node} lacks a ready container running the pinned image")
+        observed.add(base)
+    if observed != set(bases):
+        raise RuntimeError(f"Missing ready workloads on {node}: {', '.join(sorted(set(bases) - observed))}")
+
+
+def reconcile_route_image(image: str) -> None:
+    # This DaemonSet is shared across members. A rolling update can reach
+    # this point while other nodes still depend on the previous image.
+    resource = "daemonset/borealis-wireguard-routes"
+    routes = load_json(resource)
+    if not routes:
+        raise RuntimeError("Cluster WireGuard route DaemonSet is missing")
+    containers = routes["spec"]["template"]["spec"]["containers"]
+    if len(containers) != 1 or containers[0]["name"] != "route-reconciler":
+        raise RuntimeError("Unexpected cluster WireGuard route container")
+    if containers[0]["image"] != image:
+        nodes = json.loads(kubectl("get", "nodes", "-l", "borealis.io/engine-node=true", "-o", "json"))
+        members = {n["metadata"]["name"] for n in nodes["items"]}
+        selector = "app.kubernetes.io/name=wireguard-tunnel,borealis.io/node-workload=true,borealis.io/update-candidate=false"
+        pods = json.loads(kubectl("-n", NAMESPACE, "get", "pods", "-l", selector, "-o", "json"))
+        ready = set()
+        for pod in pods["items"]:
+            if pod["metadata"].get("deletionTimestamp"):
+                continue
+            for c in pod["status"].get("containerStatuses", []):
+                if c["name"] == "wireguard-tunnel" and c.get("ready") and c.get("imageID") == image:
+                    ready.add(pod["spec"]["nodeName"])
+        if not members or members != ready:
+            return
+        patch = {"metadata": {"resourceVersion": routes["metadata"]["resourceVersion"]},
+                 "spec": {"template": {"spec": {"containers": [{"name": "route-reconciler", "image": image}]}}}}
+        kubectl("-n", NAMESPACE, "patch", resource, "--type=strategic", "-p", json.dumps(patch))
+    kubectl("-n", NAMESPACE, "rollout", "status", resource, "--timeout=5m")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--node", required=True)
@@ -674,6 +729,8 @@ def main() -> int:
     parser.add_argument("--initialize", action="store_true")
     parser.add_argument("--candidate", action="store_true")
     parser.add_argument("--promote-candidate", action="store_true")
+    parser.add_argument("--verify-running-images", action="store_true")
+    parser.add_argument("--reconcile-route-image", action="store_true")
     parser.add_argument("--service", action="append", choices=sorted(set(DEPLOYMENT_SERVICES.values())))
     args = parser.parse_args()
     node = args.node.strip().lower()
@@ -719,6 +776,10 @@ def main() -> int:
     if args.initialize and not args.candidate and not args.promote_candidate:
         for base in selected_bases:
             kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")
+    if args.verify_running_images:
+        verify_running_images(node, selected_bases, images)
+    if args.reconcile_route_image and "wireguard-tunnel" in selected:
+        reconcile_route_image(images["wireguard-tunnel"])
     print(json.dumps({"node": node, "revision": revision, "deployments": reconciled}, sort_keys=True))
     return 0
 

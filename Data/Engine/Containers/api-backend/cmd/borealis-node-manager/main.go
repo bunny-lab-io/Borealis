@@ -1609,9 +1609,14 @@ func (m *manager) promoteCandidate(ctx context.Context, targetSHA, snapshot stri
 	var output string
 	promote := func() error {
 		var err error
-		output, err = run(ctx, m.repoRoot, "/usr/bin/python3", reconciler,
-			"--node", m.nodeName, "--revision", targetSHA,
-			"--image-manifest", imageManifest, "--promote-candidate")
+		args := []string{reconciler, "--node", m.nodeName, "--revision", targetSHA, "--image-manifest", imageManifest, "--promote-candidate"}
+		if snapshot != "" {
+			args = append(args, "--reconcile-route-image")
+		}
+		if snapshot != "" || ctx.Value(preparedAdmissionCheckKey{}) != nil {
+			args = append(args, "--verify-running-images")
+		}
+		output, err = run(ctx, m.repoRoot, "/usr/bin/python3", args...)
 		return err
 	}
 	var err error
