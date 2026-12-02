@@ -385,7 +385,14 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 	if err != nil || !reflect.DeepEqual(original, a.Source) {
 		return fail("original membership")
 	}
-	network, err := observeClusterSSHSourceNetworks(ctx, a, r.newSSHSourceNetworkRead(owner))
+	readNetwork := r.newSSHSourceNetworkRead(owner)
+	if joining && pairRecoveryOffset(a.payload) == 1 {
+		readNetwork = reobserveExpiredSourceJob(readNetwork)
+	}
+	network, err := observeClusterSSHSourceNetworks(ctx, a, readNetwork)
+	if err == errSSHSourceJobDeadline {
+		return fail("source network Job active deadline exceeded")
+	}
 	if err != nil {
 		return fail("source network")
 	}

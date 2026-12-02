@@ -55,7 +55,7 @@ func sourceActionPod(t *testing.T, job map[string]any, network clusterbootstrap.
 }
 
 func TestClusterSSHSourceActionFreshJobReceiptAndAuthority(t *testing.T) {
-	for _, mode := range []string{"success", "host projection", "source reader", "lost authority", "wrong controller", "foreign member", "mutable image", "collision", "lost POST", "job replaced", "job missing metadata", "job altered", "job image", "job failed", "duplicate conditions", "two pods", "paginated pods", "pod replaced", "wrong owner", "pod deleting", "wrong nonce", "wrong receipt pod", "private receipt", "wrong source", "wrong management link", "sidecar", "token mounted", "privileged", "logs fallback", "changed mounts", "pod retry", "pod failed", "cancel", "deadline", "VIP success", "VIP absent", "VIP wrong address", "VIP wrong command", "VIP wrong args", "VIP legacy receipt", "VIP distinct addresses", "VIP aliased authority"} {
+	for _, mode := range []string{"success", "host projection", "source reader", "lost authority", "wrong controller", "foreign member", "mutable image", "collision", "lost POST", "job replaced", "job missing metadata", "job altered", "job image", "job failed", "duplicate conditions", "two pods", "paginated pods", "pod replaced", "wrong owner", "pod deleting", "wrong nonce", "wrong receipt pod", "private receipt", "wrong source", "wrong management link", "sidecar", "token mounted", "privileged", "logs fallback", "changed mounts", "pod retry", "pod failed", "cancel", "deadline", "VIP success", "VIP absent", "VIP wrong address", "VIP wrong command", "VIP wrong args", "VIP legacy receipt", "VIP distinct addresses", "VIP aliased authority", "recover Job deadline", "repeat Job deadline", "lost authority after Job deadline", "cancel after Job deadline"} {
 		t.Run(mode, func(t *testing.T) {
 			cohort, source, lease, baseline := sshPreparationFixture(t)
 			current := clusterSSHPreparationAuthority{Cohort: cohort, Source: source, Lease: lease, Baseline: baseline, K3sVersion: "v1.36.3+k3s1"}
@@ -68,7 +68,11 @@ func TestClusterSSHSourceActionFreshJobReceiptAndAuthority(t *testing.T) {
 			}
 			member := source.Members[0]
 			network := sshSourceNetworkFixture(member, current.K3sVersion)
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			budget := time.Second
+			if strings.HasSuffix(mode, "Job deadline") {
+				budget = 4 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), budget)
 			defer cancel()
 			if mode == "deadline" {
 				var end context.CancelFunc
@@ -82,7 +86,7 @@ func TestClusterSSHSourceActionFreshJobReceiptAndAuthority(t *testing.T) {
 				if mode == "VIP aliased authority" && authorityCalls == 3 {
 					current.Cohort.Targets[1].Report.BootID = newClusterUUID()
 				}
-				if mode == "lost authority" && authorityCalls >= 3 {
+				if (mode == "lost authority" || mode == "lost authority after Job deadline") && authorityCalls >= 3 {
 					return clusterSSHPreparationAuthority{}, errors.New("private authority")
 				}
 				copy := current
@@ -149,6 +153,13 @@ func TestClusterSSHSourceActionFreshJobReceiptAndAuthority(t *testing.T) {
 				}
 				if strings.HasPrefix(request.URL.Path, "/apis/batch/") {
 					out := sourceActionCopy(t, job)
+					if strings.HasSuffix(mode, "Job deadline") && (posts.Load() == 1 || mode == "repeat Job deadline") {
+						kind := "FailureTarget"
+						if posts.Load() == 2 {
+							kind = "Failed"
+						}
+						out["status"] = map[string]any{"conditions": []any{map[string]any{"type": kind, "status": "True", "reason": "DeadlineExceeded"}}}
+					}
 					if mode == "job replaced" {
 						sourceActionMap(out, "metadata")["uid"] = newClusterUUID()
 					}
@@ -280,7 +291,12 @@ func TestClusterSSHSourceActionFreshJobReceiptAndAuthority(t *testing.T) {
 			defer server.Close()
 			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "synthetic-private", httpClient: server.Client()}, namespace: "borealis", controllerHolder: lease.ControllerHolder, actionImage: "registry.example/api@sha256:" + strings.Repeat("a", 64), jobPollInterval: time.Millisecond}
 			var rejection string
-			runner.sourceObservationRejected = func(phase string) { rejection = phase }
+			runner.sourceObservationRejected = func(phase string) {
+				rejection = phase
+				if mode == "cancel after Job deadline" && phase == "Job active deadline exceeded" {
+					cancel()
+				}
+			}
 			if mode == "wrong controller" {
 				runner.controllerHolder = "other"
 			}
@@ -328,7 +344,23 @@ func TestClusterSSHSourceActionFreshJobReceiptAndAuthority(t *testing.T) {
 				}
 				return
 			}
-			got, err := read(ctx, member)
+			got, err := reobserveExpiredSourceJob(read)(ctx, member)
+			if strings.HasSuffix(mode, "Job deadline") {
+				wantPosts := int64(2)
+				if mode == "lost authority after Job deadline" || mode == "cancel after Job deadline" {
+					wantPosts = 1
+				}
+				if posts.Load() != wantPosts || (err == nil) != (mode == "recover Job deadline") {
+					t.Fatalf("deadline reconciliation: posts %d, error %v", posts.Load(), err)
+				}
+				if wantPosts == 2 && <-names == <-names {
+					t.Fatal("reused Job name")
+				}
+				if err == nil && got != network || err != nil && got != (clusterbootstrap.SourceNetwork{}) {
+					t.Fatal("wrong network receipt")
+				}
+				return
+			}
 			if mode == "success" {
 				if err != nil || got != network {
 					t.Fatalf("observation failed: %v; posts=%d pods=%d authority=%d", err, posts.Load(), podReads.Load(), authorityCalls)

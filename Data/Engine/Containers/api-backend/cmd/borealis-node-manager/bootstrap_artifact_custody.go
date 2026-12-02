@@ -75,7 +75,7 @@ func verifyBootstrapArtifactPaths(root *os.Root, expected clusterbootstrap.Prepa
 		if runtime && directory != "var/lib/rancher/k3s/agent/images" {
 			continue
 		}
-		entries, err := bootstrapArtifactDirectory(root, directory, 36)
+		entries, err := bootstrapArtifactDirectory(root, directory, 37)
 		if err != nil {
 			return err
 		}
@@ -91,6 +91,13 @@ func verifyBootstrapArtifactPaths(root *os.Root, expected clusterbootstrap.Prepa
 				continue
 			}
 			name := entry.Name()
+			if name == clusterbootstrap.K3sImportCacheName {
+				info, err := root.Lstat(filepath.Join(directory, name))
+				if err != nil || !clusterbootstrap.ValidK3sImportCache(info, runtime) {
+					return errBootstrapSource
+				}
+				continue
+			}
 			if bootstrapArtifactScratch.MatchString(name) {
 				pending++
 			} else {

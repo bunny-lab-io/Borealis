@@ -2975,6 +2975,38 @@ label_k3s_nodes() {
   done
 }
 
+enable_k3s_conditional_image_imports() {
+  run_privileged python3 -I - "${K3S_IMAGE_IMPORT_DIR}" <<'PY'
+import os
+import stat
+import sys
+from pathlib import Path
+
+directory = Path(sys.argv[1])
+if not directory.is_absolute() or directory.resolve() != directory:
+    raise SystemExit("Unsafe K3s image import directory")
+os.umask(0o077)
+directory.mkdir(parents=True, exist_ok=True)
+fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    owner = os.fstat(fd)
+    if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
+        raise SystemExit("Unsafe K3s image import directory ownership or mode")
+    try:
+        marker = os.open(".cache.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+    except FileExistsError:
+        info = os.stat(".cache.json", dir_fd=fd, follow_symlinks=False)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & ~0o044 != 0o600):
+            raise SystemExit("Unsafe K3s image import cache")
+    else:
+        os.close(marker)
+        os.fsync(fd)
+finally:
+    os.close(fd)
+PY
+}
+
 ensure_k3s_cluster_baseline() {
   log_section "k3s Cluster"
   validate_k3s_baseline_settings
@@ -2995,6 +3027,7 @@ ensure_k3s_cluster_baseline() {
 
   ensure_k3s_api_firewall
 
+  enable_k3s_conditional_image_imports || die "Could not enable K3s conditional image imports."
   local installed_now=0
   if install_k3s_if_missing; then
     installed_now=1

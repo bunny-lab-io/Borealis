@@ -74,13 +74,31 @@ func TestDevelopmentMemberPublishesVerifiedGenerationWithoutReplacingServingMani
 	if err := os.WriteFile(last, good, 0600); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
+	for attempt := range 2 {
 		name, err := catalog.stageMemberImages(ctx, parent, imports, deploy, mutationAuthority)
 		if err != nil {
 			t.Fatal(err)
 		}
 		bound, err := catalog.MemberImageManifest(parent, deploy)
-		if err != nil || bound != name {
+		if err != nil {
+			t.Fatal(err)
+		}
+		cache := filepath.Join(imports, K3sImportCacheName)
+		data, err := os.ReadFile(cache)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempt == 0 {
+			if len(data) != 0 {
+				t.Fatal("new cache must be empty")
+			}
+			if err := os.WriteFile(cache, []byte("retained K3s metadata"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		} else if string(data) != "retained K3s metadata" {
+			t.Fatal("repeated staging overwrote native cache")
+		}
+		if bound != name {
 			t.Fatal("candidate manifest", err)
 		}
 	}

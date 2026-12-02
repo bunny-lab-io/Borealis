@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -22,6 +23,25 @@ func (r *kubernetesClusterStepRunner) newSSHSourceNetworkRead(authority clusterS
 	return func(ctx context.Context, member clusterSSHSourceMember) (clusterbootstrap.SourceNetwork, error) {
 		value, err := read(ctx, member)
 		return value.Network, err
+	}
+}
+
+var errSSHSourceJobDeadline = errors.New("source observation Job exceeded its active deadline")
+
+// Only a known, read-only observation Job may be replaced. A lost creation
+// acknowledgement, changed Pod, rejected receipt or expired authority stops here.
+func reobserveExpiredSourceJob(read clusterSSHSourceNetworkRead) clusterSSHSourceNetworkRead {
+	return func(ctx context.Context, member clusterSSHSourceMember) (clusterbootstrap.SourceNetwork, error) {
+		network, err := read(ctx, member)
+		if err != errSSHSourceJobDeadline {
+			return network, err
+		}
+		select {
+		case <-ctx.Done():
+			return clusterbootstrap.SourceNetwork{}, ctx.Err()
+		case <-time.After(time.Second):
+		}
+		return read(ctx, member)
 	}
 }
 
@@ -117,7 +137,7 @@ type clusterSSHHostObservationReceipt struct {
 
 func (r *kubernetesClusterStepRunner) readSSHHostObservation(ctx context.Context, host clusterSSHObservationHost, operationID, version, address string, inspectVIP bool, check func() bool) (clusterSSHHostObservationReceipt, error) {
 	started := time.Now()
-	fail := func(phase string) (clusterSSHHostObservationReceipt, error) {
+	recordRejection := func(phase string) {
 		// These labels are fixed. Never include the manager response, Kubernetes body or credentials.
 		if r != nil && r.sourceObservationRejected != nil {
 			r.sourceObservationRejected(phase)
@@ -127,6 +147,9 @@ func (r *kubernetesClusterStepRunner) readSSHHostObservation(ctx context.Context
 		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
 			emit(fmt.Sprintf("Source observation status=failed check=%s expected=verified_source_job observed=rejected context=%v elapsed_ms=%d", phase, ctx.Err(), elapsed.Milliseconds()))
 		}
+	}
+	fail := func(phase string) (clusterSSHHostObservationReceipt, error) {
+		recordRejection(phase)
 		return clusterSSHHostObservationReceipt{}, clusterbootstrap.ErrPreparationConfig
 	}
 	if r == nil || r.kube == nil || r.namespace != "borealis" || r.controllerHolder == "" || !clusterUUIDRE.MatchString(operationID) || !borealisOperatorImmutableImageRefPattern.MatchString(r.actionImage) || check == nil || ctx.Err() != nil {
@@ -189,7 +212,14 @@ func (r *kubernetesClusterStepRunner) readSSHHostObservation(ctx context.Context
 			return fail("observed Job identity")
 		}
 		status := nestedMap(job, "status")
-		if !sourceCount(status["failed"], 0) || !validSourceConditions(status) || sourceConditionTrue(status, "Failed") || sourceConditionTrue(status, "FailureTarget") {
+		if !validSourceConditions(status) {
+			return fail("Job failure or invalid conditions")
+		}
+		if sourceJobDeadlineExceeded(status) {
+			recordRejection("Job active deadline exceeded")
+			return clusterSSHHostObservationReceipt{}, errSSHSourceJobDeadline
+		}
+		if !sourceCount(status["failed"], 0) || sourceConditionTrue(status, "Failed") || sourceConditionTrue(status, "FailureTarget") {
 			return fail("Job failure or invalid conditions")
 		}
 		var pods clusterSSHJobPods
@@ -359,6 +389,24 @@ func sourceConditionTrue(status map[string]any, name string) bool {
 
 func sourceCount(value any, expected int) bool {
 	return (value == nil && expected == 0) || sourceJSONEqual(value, expected)
+}
+
+func sourceJobDeadlineExceeded(status map[string]any) bool {
+	if !sourceCount(status["succeeded"], 0) {
+		return false
+	}
+	expired := false
+	for _, raw := range anySlice(status["conditions"]) {
+		c, _ := raw.(map[string]any)
+		if c["status"] != "True" {
+			continue
+		}
+		if (c["type"] != "FailureTarget" && c["type"] != "Failed") || c["reason"] != "DeadlineExceeded" {
+			return false
+		}
+		expired = true
+	}
+	return expired
 }
 
 func validSourceConditions(status map[string]any) bool {

@@ -274,6 +274,11 @@ Multi-node mode is separate, gated conversion. Current release supports one or t
 
 `Engine.sh` installs K3s only when the K3s binary and `k3s.service` are missing. Later deploys reconcile the Borealis-owned K3s config, API firewall, service health, kubeconfig permissions, node readiness, node labels, and `borealis` namespace without tearing down cluster. Multi-node firewall rules permit only explicitly configured private peer CIDRs for K3s API, etcd, kubelet, Spegel, flannel, and WireGuard ports. Borealis replaces its own chain atomically in each of the IPv4 mangle and filter tables. The earlier mangle hook drops traffic from unapproved sources even when K3s prepends filter rules. Allowed peers continue through the remaining mangle rules.
 
+Borealis enables conditional image imports so K3s can start its kubelet without reimporting unchanged archives after every restart. K3s records each successful import itself. The first import of an archive still processes its contents.
+
+!!! note "Recovering a manually removed image"
+    If an image has been pruned from containerd, an unchanged local archive may be skipped at startup. Verify the retained archive against its release inventory, then update that archive’s modification time to request a native reimport. Confirm the required digest is present and that the affected workload becomes Ready. See [K3s conditional image imports](https://docs.k3s.io/installation/airgap/#enable-conditional-image-imports).
+
 K3s keeps bundled Traefik and ServiceLB disabled so Borealis-owned Traefik remains the only public ingress. Borealis also installs `borealis-k3s-api-firewall.service`, which applies a host iptables chain for TCP `6443`. The rule allows loopback and IPv4 K3s CNI/flannel traffic, then drops other inbound API traffic.
 
 The first K3s-hosted Borealis workload is `borealis-operator`. It is an internal bridge for cluster status and restricted lifecycle verbs, exposed as a ClusterIP service inside the `borealis` namespace. Runtime services do not receive kubeconfig or kubectl access; the K3s API backend and K3s job-scheduler reach the operator through `BOREALIS_OPERATOR_BASE_URL` and an HMAC-authenticated Borealis API.

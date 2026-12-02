@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -15,6 +16,41 @@ import (
 
 const k3sImageDirectory = "/var/lib/rancher/k3s/agent/images"
 const nodeDeployDirectory = "/opt/Borealis/Engine/Deploy"
+
+// K3s owns the contents of this file. Borealis only opts into conditional
+// archive import; the cache is never evidence of image integrity.
+const K3sImportCacheName = ".cache.json"
+
+func ValidK3sImportCache(info os.FileInfo, running bool) bool {
+	if info == nil || !info.Mode().IsRegular() || info.Mode() & ^os.FileMode(0044) != 0600 {
+		return false
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(owner.Uid) == os.Geteuid() && owner.Nlink == 1 && (running || info.Size() == 0)
+}
+
+func enableK3sImportCache(root *os.Root, name string, running bool) error {
+	f, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0600)
+	if errors.Is(err, os.ErrExist) {
+		info, err := root.Lstat(name)
+		if err != nil || !ValidK3sImportCache(info, running) {
+			return ErrImageArchive
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	dir, err := root.Open(filepath.Dir(name))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
 
 // PublishK3sArchives installs an already received complete image generation for
 // K3s's native importer. It never builds images, starts K3s or joins membership.

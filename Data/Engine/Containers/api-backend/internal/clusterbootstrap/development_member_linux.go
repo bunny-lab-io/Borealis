@@ -95,6 +95,12 @@ func (c *DevelopmentCatalog) stageMemberImages(ctx context.Context, parent, impo
 			return "", ErrImageArchive
 		}
 	}
+	if imageBoundary(ctx, check) != nil {
+		return "", ErrSessionAuthority
+	}
+	if err := enableK3sImportCache(images, K3sImportCacheName, true); err != nil {
+		return "", err
+	}
 	for _, proof := range missing {
 		name := memberArchiveName(proof)
 		err := publishImageFile(ctx, images, name, func(out io.Writer) error {

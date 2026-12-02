@@ -210,6 +210,9 @@ func observeClusterSSHSourceNetworks(ctx context.Context, authority clusterSSHPr
 			return nil, clusterbootstrap.ErrPreparationConfig
 		}
 		network, err := read(ctx, member)
+		if err == errSSHSourceJobDeadline && ctx.Err() == nil {
+			return nil, err
+		}
 		if err != nil || ctx.Err() != nil {
 			return nil, clusterbootstrap.ErrPreparationConfig
 		}

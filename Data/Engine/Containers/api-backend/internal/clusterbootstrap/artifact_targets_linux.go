@@ -123,7 +123,10 @@ func (t prejoinArtifactTargets) directories(ctx context.Context, check func(cont
 			return ErrImageArchive
 		}
 	}
-	return nil
+	if imageBoundary(ctx, check) != nil {
+		return ErrSessionAuthority
+	}
+	return enableK3sImportCache(t.system, filepath.Join("var/lib/rancher/k3s/agent/images", K3sImportCacheName), false)
 }
 
 func (t prejoinArtifactTargets) publish(ctx context.Context, plan prejoinArtifactPlan, input string, check func(context.Context) error) error {
@@ -209,14 +212,26 @@ func (t prejoinArtifactTargets) provePhase(ctx context.Context, plan prejoinArti
 		}
 		entries, readErr := dir.ReadDir(38)
 		closeErr := dir.Close()
-		if readErr != nil && !errors.Is(readErr, io.EOF) || closeErr != nil || len(entries) != len(names) {
+		if readErr != nil && !errors.Is(readErr, io.EOF) || closeErr != nil {
 			return ErrImageArchive
 		}
+		matched := 0
 		for _, entry := range entries {
+			if path == "var/lib/rancher/k3s/agent/images" && entry.Name() == K3sImportCacheName {
+				info, err := t.system.Lstat(filepath.Join(path, entry.Name()))
+				if err != nil || !ValidK3sImportCache(info, running) {
+					return ErrImageArchive
+				}
+				continue
+			}
+			matched++
 			directory, exists := names[entry.Name()]
 			if !exists || entry.IsDir() != directory || entry.Type()&os.ModeSymlink != 0 {
 				return ErrImageArchive
 			}
+		}
+		if matched != len(names) {
+			return ErrImageArchive
 		}
 		after, err := prejoinArtifactParents(t.system, filepath.Join(path, "observation"))
 		if err != nil || !reflect.DeepEqual(before, after) || imageBoundary(ctx, check) != nil {

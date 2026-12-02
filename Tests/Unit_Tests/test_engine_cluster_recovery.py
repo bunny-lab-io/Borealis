@@ -330,6 +330,28 @@ prepare_cluster_node_runtime
                         else:
                             self.assertFalse(path.exists())
 
+    def test_k3s_conditional_import_cache_preserves_native_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            images = pathlib.Path(directory) / "agent" / "images"
+            cache = images / ".cache.json"
+            def enable():
+                return self.run_engine_library(
+                    'run_privileged() { "$@"; }\nenable_k3s_conditional_image_imports',
+                    extra_env={"BOREALIS_K3S_IMAGE_IMPORT_DIR": str(images)},
+                )
+            self.assertEqual(enable().returncode, 0)
+            self.assertEqual((cache.read_bytes(), cache.stat().st_mode & 0o777), (b"", 0o600))
+            cache.write_bytes(b'{"native": "metadata"}')
+            before = cache.stat()
+            self.assertEqual(enable().returncode, 0)
+            self.assertEqual(cache.read_bytes(), b'{"native": "metadata"}')
+            self.assertEqual(cache.stat().st_mtime_ns, before.st_mtime_ns)
+            retained = images / "retained"
+            cache.rename(retained)
+            cache.symlink_to(retained)
+            self.assertNotEqual(enable().returncode, 0)
+            self.assertEqual(retained.read_bytes(), b'{"native": "metadata"}')
+
     def test_engine_redeploy_preserves_newer_installed_k3s(self):
         result = self.run_engine_library(
             r'''

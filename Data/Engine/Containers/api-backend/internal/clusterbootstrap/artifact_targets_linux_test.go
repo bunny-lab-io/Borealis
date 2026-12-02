@@ -65,6 +65,22 @@ func TestPreparationArtifactTargets(t *testing.T) {
 		if targets.prove(ctx, plan, input, check) != nil {
 			t.Fatal("complete proof failed")
 		}
+		cache := "var/lib/rancher/k3s/agent/images/.cache.json"
+		if info, err := targets.system.Lstat(cache); err != nil || !ValidK3sImportCache(info, false) {
+			t.Fatal("native import cache was not created empty", err)
+		}
+		if err := targets.system.WriteFile(cache, []byte(`{"fixture":"native import metadata"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if targets.prove(ctx, plan, input, check) == nil || targets.proveRunning(ctx, plan, input, check) != nil {
+			t.Fatal("populated native cache must be accepted only after K3s starts")
+		}
+		if err := targets.system.Link(cache, "foreign-link"); err != nil {
+			t.Fatal(err)
+		}
+		if targets.proveRunning(ctx, plan, input, check) == nil {
+			t.Fatal("linked native cache accepted")
+		}
 		if targets.fresh(ctx, plan, input, check) == nil || targets.publish(ctx, plan, input, check) == nil {
 			t.Fatal("existing effects admitted fresh")
 		}

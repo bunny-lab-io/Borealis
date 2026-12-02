@@ -92,6 +92,10 @@ func TestBootstrapStartingK3sPathCustody(t *testing.T) {
 					}
 				}
 				switch mode {
+				case "running":
+					if err := root.WriteFile("var/lib/rancher/k3s/agent/images/.cache.json", []byte("{}"), 0600); err != nil {
+						t.Fatal(err)
+					}
 				case "foreign archive":
 					if root.WriteFile("var/lib/rancher/k3s/agent/images/foreign.tar", []byte("foreign"), 0600) != nil {
 						t.Fatal("archive fixture")
