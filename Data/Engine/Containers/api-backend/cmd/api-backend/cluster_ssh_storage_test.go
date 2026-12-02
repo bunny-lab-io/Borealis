@@ -297,6 +297,26 @@ func TestClusterSSHReplicaListRequiresExplicitItemType(t *testing.T) {
 	}
 }
 
+func TestClusterSSHStorageRejectionIdentifiesPolicyAndRead(t *testing.T) {
+	f := newSSHStorageFixture(t, false)
+	clusterSSHStorageMap(f.objects[clusterSSHStoragePostgresPath], "status")["readyInstances"] = 0
+	_, reason := collectClusterSSHStorage(context.Background(), f.a.Source, f.get)
+	if reason != "PostgreSQL cluster sizing and readiness" {
+		t.Fatalf("unhealthy database: %q", reason)
+	}
+
+	get := func(ctx context.Context, path string, out any) error {
+		if path == clusterSSHWorkerSecretPath {
+			return errors.New("private fixture transport detail")
+		}
+		return f.get(ctx, path, out)
+	}
+	_, reason = collectClusterSSHStorage(context.Background(), f.a.Source, get)
+	if reason != "worker policy read failed" {
+		t.Fatalf("private read: %q", reason)
+	}
+}
+
 func TestClusterSSHStorageRejectsUnsupportedInventory(t *testing.T) {
 	cases := map[string]func(*sshStorageFixture){
 		"wrong namespace type": func(f *sshStorageFixture) { clusterSSHStorageMap(f.pv(0), "metadata")["namespace"] = nil },

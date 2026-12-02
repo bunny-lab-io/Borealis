@@ -115,12 +115,22 @@ func withBootstrapJoinedK3sClientAt(parent context.Context, root *os.Root, expec
 		}
 		defer client.CloseIdleConnections()
 		get := func(ctx context.Context, path string) ([]byte, error) {
-			if path != "/version" && path != "/api/v1/nodes/"+expected.Target.Hostname && (!membership || path != "/db/info") || refresh(ctx) != nil {
+			if path != "/version" && path != "/api/v1/nodes/"+expected.Target.Hostname && (!membership || path != "/db/info") {
 				return nil, errBootstrapSource
 			}
-			raw, err := sourceNetworkHTTPGetForNode(ctx, client, "https://127.0.0.1:6443", path, membership && path == "/api/v1/nodes/"+expected.Target.Hostname)
+			started := time.Now()
+			if refresh(ctx) != nil {
+				if membership {
+					startupObservationEvent(ctx, "startup.authority_or_custody", "failed", started)
+				}
+				return nil, errBootstrapSource
+			}
+			raw, err := sourceNetworkHTTPGetForNode(ctx, client, "https://127.0.0.1:6443", path, membership)
 			if refresh(ctx) != nil {
 				clear(raw)
+				if membership {
+					startupObservationEvent(ctx, "startup.authority_or_custody", "failed", started)
+				}
 				return nil, errBootstrapSource
 			}
 			return raw, err
@@ -232,31 +242,70 @@ func withBootstrapK3sObservationFilesForProof(ctx context.Context, root *os.Root
 }
 
 func observeBootstrapJoinedNodeWith(ctx context.Context, expected clusterbootstrap.PreparationExpected, check func(context.Context) error, get func(context.Context, string) ([]byte, error)) (clusterbootstrap.K3sJoinedNode, error) {
+	return observeBootstrapJoinedNodeRegistration(ctx, expected, check, get, nil)
+}
+
+// The startup observer retains the identity across successive registration
+// rounds. Once kubelet has published a complete identity it cannot regress.
+type bootstrapRegisteringNode struct {
+	uid      string
+	complete bool
+}
+
+func observeBootstrapJoinedNodeRegistration(ctx context.Context, expected clusterbootstrap.PreparationExpected, check func(context.Context) error, get func(context.Context, string) ([]byte, error), registration *bootstrapRegisteringNode) (clusterbootstrap.K3sJoinedNode, error) {
 	fail := func() (clusterbootstrap.K3sJoinedNode, error) {
 		return clusterbootstrap.K3sJoinedNode{}, errBootstrapSource
 	}
 	if expected.Validate() != nil || check == nil || get == nil || ctx.Err() != nil || check(ctx) != nil {
 		return fail()
 	}
-	version := func() bool {
+	version := func() error {
 		raw, err := get(ctx, "/version")
 		defer clear(raw)
-		return err == nil && clusterbootstrap.ValidateSourceVersion(raw, expected.K3sVersion) == nil
+		if err != nil {
+			return err
+		}
+		return clusterbootstrap.ValidateSourceVersion(raw, expected.K3sVersion)
 	}
-	if !version() {
-		return fail()
+	if err := version(); err != nil {
+		return clusterbootstrap.K3sJoinedNode{}, err
 	}
 	var first, last clusterbootstrap.K3sJoinedNode
 	for pass := 0; pass < 2; pass++ {
 		raw, err := get(ctx, "/api/v1/nodes/"+expected.Target.Hostname)
-		if pass == 0 && err == errBootstrapNodeNotRegistered {
+		if pass == 0 && err == errBootstrapNodeNotRegistered && (registration == nil || registration.uid == "") {
 			return clusterbootstrap.K3sJoinedNode{}, err
 		}
 		if err != nil {
 			clear(raw)
-			return fail()
+			if err == errBootstrapNodeNotRegistered {
+				return fail()
+			}
+			return clusterbootstrap.K3sJoinedNode{}, err
 		}
 		node, err := clusterbootstrap.ParseK3sJoinedNode(raw, expected)
+		if registration != nil {
+			uid := node.NodeUID
+			if err != nil && pass == 0 && !registration.complete {
+				id := clusterbootstrap.K3sJoinedNodeIdentity{Hostname: expected.Target.Hostname, MachineID: expected.Target.MachineID, BootID: expected.TargetBootID, Address: expected.Target.Address, K3sVersion: expected.K3sVersion}
+				uid, err = clusterbootstrap.ParseK3sRegisteringNode(raw, id)
+				if err == nil {
+					err = errBootstrapNodeRegistering
+				}
+			}
+			if uid == "" || (registration.uid != "" && registration.uid != uid) {
+				clear(raw)
+				return fail()
+			}
+			registration.uid = uid
+			if err == nil {
+				registration.complete = true
+			}
+			if err == errBootstrapNodeRegistering {
+				clear(raw)
+				return clusterbootstrap.K3sJoinedNode{}, err
+			}
+		}
 		clear(raw)
 		if err != nil || check(ctx) != nil {
 			return fail()
@@ -271,7 +320,10 @@ func observeBootstrapJoinedNodeWith(ctx context.Context, expected clusterbootstr
 			}
 		}
 	}
-	if !version() || ctx.Err() != nil || check(ctx) != nil {
+	if err := version(); err != nil {
+		return clusterbootstrap.K3sJoinedNode{}, err
+	}
+	if ctx.Err() != nil || check(ctx) != nil {
 		return fail()
 	}
 	return last, nil

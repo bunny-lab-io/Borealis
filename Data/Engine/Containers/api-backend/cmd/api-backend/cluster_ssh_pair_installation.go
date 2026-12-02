@@ -409,9 +409,9 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 	if err != nil {
 		return fail("inherited configuration")
 	}
-	storage, err := observeClusterSSHStorage(ctx, a.Source, get)
-	if err != nil {
-		return fail("source storage")
+	storage, rejected := collectClusterSSHStorage(ctx, a.Source, get)
+	if rejected != "" {
+		return fail("storage inventory: " + rejected)
 	}
 	usage := storage.Requirements
 	digest := usage.observation

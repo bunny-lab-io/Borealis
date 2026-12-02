@@ -147,7 +147,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 		if err != nil {
 			return report(request, "pair_executor_binding", err)
 		}
-		if bootstrapHostAction(request.Action) {
+		if bootstrapHostAction(request.Action) || request.Action == "start_prepared_k3s" || request.Action == "reconcile_prepared_k3s_start" {
 			observe := bootstrapHostStepObserver(func(phase bootstrapSourceStage, status string, elapsed time.Duration) {
 				writeBootstrapSessionEvent("/run/systemd/journal/socket", expected.Target, request.Action, phase, status, guard.FailureReason(), elapsed)
 			})

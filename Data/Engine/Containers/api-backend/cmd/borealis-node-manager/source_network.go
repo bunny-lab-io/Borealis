@@ -6,12 +6,15 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -86,7 +89,7 @@ func sourceNetworkHTTPGet(ctx context.Context, client *http.Client, base, path s
 	return sourceNetworkHTTPGetForNode(ctx, client, base, path, false)
 }
 
-func sourceNetworkHTTPGetForNode(ctx context.Context, client *http.Client, base, path string, allowMissing bool) ([]byte, error) {
+func sourceNetworkHTTPGetForNode(ctx context.Context, client *http.Client, base, path string, startup bool) ([]byte, error) {
 	if client == nil || !strings.HasPrefix(base, "https://") {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
@@ -95,7 +98,7 @@ func sourceNetworkHTTPGetForNode(ctx context.Context, client *http.Client, base,
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
 	request.Header.Set("Accept", "application/json")
-	return sourceNetworkHTTPRequestStatus(client, request, 128<<10, allowMissing)
+	return sourceNetworkHTTPRequestStatus(client, request, 128<<10, startup)
 }
 
 // Shared bounded response lifetime; callers construct their own fixed requests.
@@ -103,7 +106,7 @@ func sourceNetworkHTTPRequest(client *http.Client, request *http.Request, maximu
 	return sourceNetworkHTTPRequestStatus(client, request, maximum, false)
 }
 
-func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, maximum int64, allowMissing bool) (raw []byte, resultErr error) {
+func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, maximum int64, startup bool) (raw []byte, resultErr error) {
 	if client == nil || request == nil || request.URL == nil || request.URL.Scheme != "https" || maximum < 1 || maximum > 128<<10 {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
@@ -115,8 +118,18 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 		transport = http.DefaultTransport
 	}
 	copyClient.Transport = sourceNetworkResponseTransport{transport}
+	var authenticated atomic.Bool
+	if startup {
+		trace := &httptrace.ClientTrace{TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+			authenticated.Store(err == nil && len(state.VerifiedChains) > 0)
+		}}
+		request = request.WithContext(httptrace.WithClientTrace(ctx, trace))
+	}
 	response, err := copyClient.Do(request)
 	if err != nil {
+		if startup && authenticated.Load() && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+			return nil, errBootstrapStartupReadTimeout
+		}
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
 	defer func() {
@@ -125,7 +138,13 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 			raw, resultErr = nil, clusterbootstrap.ErrPreparationConfig
 		}
 	}()
-	if allowMissing && response.StatusCode == http.StatusNotFound {
+	if startup && response.TLS != nil && len(response.TLS.VerifiedChains) > 0 {
+		switch response.StatusCode {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return nil, errBootstrapStartupAPIUnavailable
+		}
+	}
+	if startup && strings.HasPrefix(request.URL.Path, "/api/v1/nodes/") && response.StatusCode == http.StatusNotFound {
 		return nil, errBootstrapNodeNotRegistered
 	}
 	if response.StatusCode != http.StatusOK {

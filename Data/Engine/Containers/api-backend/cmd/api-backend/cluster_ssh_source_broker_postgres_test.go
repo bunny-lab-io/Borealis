@@ -53,6 +53,7 @@ func TestClusterSSHSourceBrokerPostgresAuthorityAndPrivateTransfer(t *testing.T)
 		"expansion",
 		"replacement",
 		"qualification",
+		"qualification storage read failed",
 		"absent CNPG config",
 		"controller changed",
 		"worker expired",
@@ -200,7 +201,8 @@ func runSSHBrokerPostgresCases(t *testing.T, modes []string) {
 	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
 			f := newSSHPreparationAuthorityFixtureForTopology(t, mode == "replacement")
-			if mode == "qualification" {
+			qualification := mode == "qualification" || mode == "qualification storage read failed"
+			if qualification {
 				f.exec(t, `UPDATE engine.cluster_operations SET state='waiting',current_step='qualify_ssh_targets' WHERE id=$1`, f.op.ID)
 				f.exec(t, `UPDATE engine.cluster_onboarding_targets SET state='queued',current_step='inspection_complete',lease_holder='',lease_expires_at=0,lease_generation=inspected_generation WHERE operation_id=$1`, f.op.ID)
 				work, err := f.c.store.claimClusterSSHQualification(f.ctx, f.op.ID, newClusterUUID())
@@ -250,6 +252,10 @@ func runSSHBrokerPostgresCases(t *testing.T, modes []string) {
 					return
 				}
 				if r.Method == "GET" {
+					if mode == "qualification storage read failed" && r.URL.Path == clusterSSHWorkerSecretPath {
+						http.Error(w, "private fixture response", http.StatusServiceUnavailable)
+						return
+					}
 					if mode == "absent CNPG config" && clusterSSHCNPGOptionalConfigPath(r.URL.Path) {
 						kind := "configmaps"
 						if r.URL.Path == clusterSSHCNPGSecretPath {
@@ -635,12 +641,17 @@ func runSSHBrokerPostgresCases(t *testing.T, modes []string) {
 			})
 			read := client.preparationRead(f.read, f.lease, f.baseline, f.sealed)
 			expected, settings, err := read(f.ctx)
-			if mode == "qualification" {
-				// This storage fixture deliberately deploys 128 MiB application
-				// limits, inconsistent with the inherited Engine profile.
+			if qualification {
+				// The fixture's 128 MiB application limits differ from its inherited
+				// profile. A failed private GET must report its earlier check only.
+				stage := "active profile"
+				if mode == "qualification storage read failed" {
+					stage = "storage inventory: worker policy read failed"
+				}
+				want := "Host readiness check stopped during pair source " + stage + ": " + clusterbootstrap.ErrPreparationConfig.Error() + "."
 				var reason string
-				if err == nil || f.c.store.db.QueryRowContext(f.ctx, `SELECT message FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_worker_storage_blocked' ORDER BY created_at DESC LIMIT 1`, f.op.ID).Scan(&reason) != nil || !strings.Contains(reason, "pair source active profile") || jobs.Load() != 1 {
-					t.Fatal("pair accepted incompatible active workload profile or repeated source survey", reason, jobs.Load(), err)
+				if err == nil || f.c.store.db.QueryRowContext(f.ctx, `SELECT message FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_worker_storage_blocked' ORDER BY created_at DESC LIMIT 1`, f.op.ID).Scan(&reason) != nil || reason != want || jobs.Load() != 1 {
+					t.Fatal("pair rejection history", reason, jobs.Load(), err)
 				}
 				return
 			}
