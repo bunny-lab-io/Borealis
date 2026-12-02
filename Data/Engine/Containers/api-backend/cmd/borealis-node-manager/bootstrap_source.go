@@ -263,7 +263,9 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 					}
 					_, err = operation(ctx, journal, install, material, assets, request.PostgresReference,
 						func(ctx context.Context) error {
-							return proveBootstrapPreparedK3sStartHost(ctx, expected, install.Binding, join, authority)
+							return observeBootstrapHostStep(ctx, "startup.host_proof", func() error {
+								return proveBootstrapPreparedK3sStartHost(ctx, expected, install.Binding, join, authority)
+							})
 						},
 						join, bootstrapNativeK3sStartActions(expected, install.Binding, join, guard, executor, authority, false))
 				case "publish_prejoin_artifacts":

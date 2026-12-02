@@ -67,6 +67,7 @@ func preparedImageVerificationFixture(t *testing.T) (*PreparationInputs, *Mutati
 	}
 	started := startedK3sFixture(p.configuration.wire.Expected)
 	start := &prejoinK3sStartPhase{material: join, actions: PreparedK3sStartActions{Configured: check, CheckFresh: check,
+		AfterStart: func(context.Context, *os.File, *os.File) error { return nil },
 		Start: func(context.Context, *os.File, *os.File) error {
 			return os.MkdirAll(filepath.Join(system, "var/lib/rancher/k3s/server"), 0700)
 		}, Prove: func(context.Context) (K3sStartedObservation, error) { return started, nil }}}

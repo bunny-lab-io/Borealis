@@ -111,6 +111,18 @@ func TestPreparedK3sStartJournal(t *testing.T) {
 				}
 				return nil
 			}}}
+			afterStartCalls := 0
+			phase.actions.AfterStart = func(_ context.Context, hostLock, identityLock *os.File) error {
+				afterStartCalls++
+				if !started || calls != 1 || afterStartCalls != 1 || readMutationFixture(t, ledger).Steps["start_k3s"].State != "intent" {
+					t.Fatal("systemd refresh outside the single acknowledged original start")
+				}
+				requirePrejoinHostLock(t, hostLock, j.lock.Name())
+				if identityLock == nil || identityLock.Fd() == ^uintptr(0) {
+					t.Fatal("missing identity exclusion")
+				}
+				return nil
+			}
 			phase.actions.Start = func(_ context.Context, hostLock, identityLock *os.File) error {
 				calls++
 				if readMutationFixture(t, ledger).Steps["start_k3s"].State != "intent" {
@@ -173,6 +185,13 @@ func TestPreparedK3sStartJournal(t *testing.T) {
 			result, err = run(true)
 			if (err == nil) != (mode != "pending") || calls != 1 {
 				t.Fatal("wrong independent start proof", err)
+			}
+			wantAfterStart := 1
+			if mode == "lost acknowledgement" {
+				wantAfterStart = 0
+			}
+			if afterStartCalls != wantAfterStart {
+				t.Fatalf("mutating post-start hook called %d times, want %d", afterStartCalls, wantAfterStart)
 			}
 			if mode != "pending" && readMutationFixture(t, ledger).Steps["start_k3s"].ResultSHA256 != result {
 				t.Fatal("receipt changed")

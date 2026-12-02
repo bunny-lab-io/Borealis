@@ -13,6 +13,7 @@ type PreparedK3sStartActions struct {
 	Configured func(context.Context) error
 	CheckFresh func(context.Context) error
 	Start      func(context.Context, *os.File, *os.File) error
+	AfterStart func(context.Context, *os.File, *os.File) error
 	Prove      func(context.Context) (K3sStartedObservation, error)
 }
 

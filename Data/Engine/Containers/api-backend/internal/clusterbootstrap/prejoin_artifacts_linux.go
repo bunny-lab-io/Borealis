@@ -69,7 +69,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		}
 	}
 	if start != nil {
-		if runtime != nil || join != nil || start.material == nil || start.actions.Configured == nil || start.actions.Prove == nil || !reconcile && (start.actions.CheckFresh == nil || start.actions.Start == nil) {
+		if runtime != nil || join != nil || start.material == nil || start.actions.Configured == nil || start.actions.Prove == nil || !reconcile && (start.actions.CheckFresh == nil || start.actions.Start == nil || start.actions.AfterStart == nil) {
 			return "", ErrMutationJournal
 		}
 		step, maximum = "start_k3s", 9
@@ -300,8 +300,18 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		} else if !reconcile && (targets.fresh(ctx, plan, artifactInput, boundary) != nil || proveHost(ctx) != nil) {
 			return ErrMutationUnknown
 		}
-		prove := func(ctx context.Context, hostLock *os.File) (string, error) {
-			if proveSource(ctx) != nil || proveHost(ctx) != nil || provePlan(ctx, running) != nil ||
+		prove := func(ctx context.Context, hostLock *os.File, afterStart bool) (string, error) {
+			if proveSource(ctx) != nil {
+				return "", ErrMutationUnknown
+			}
+			// Only the original acknowledged start can refresh systemd. The
+			// subsequent host, runtime and membership observations stay strict.
+			if afterStart {
+				if err := start.actions.AfterStart(ctx, hostLock, identityLock); err != nil {
+					return "", errors.Join(ErrMutationUnknown, err)
+				}
+			}
+			if proveHost(ctx) != nil || provePlan(ctx, running) != nil ||
 				p.Verify(ctx, p.configuration.wire.Expected, j.authority) != nil {
 				return "", ErrMutationUnknown
 			}
@@ -343,7 +353,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		}
 		if activate {
 			activateIdentity := func(ctx context.Context, hostLock *os.File) (string, error) {
-				if _, err := prove(ctx, hostLock); err != nil {
+				if _, err := prove(ctx, hostLock, false); err != nil {
 					return "", err
 				}
 				// Only the original apply callback can install the service. Recovery
@@ -360,7 +370,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 					return "", ErrMutationUnknown
 				}
 				identity.markerReleased = true
-				return prove(ctx, hostLock)
+				return prove(ctx, hostLock, false)
 			}
 			if reconcile {
 				result, err = j.reconcileLocked(ctx, step, input, func(ctx context.Context) (string, error) { return activateIdentity(ctx, j.lock) }, "applied")
@@ -370,7 +380,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 			if err != nil {
 				return err
 			}
-			final, err := prove(ctx, j.lock)
+			final, err := prove(ctx, j.lock, false)
 			if err != nil || final != result {
 				return ErrMutationUnknown
 			}
@@ -403,14 +413,14 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		}
 		var err error
 		if reconcile {
-			result, err = j.reconcileLocked(ctx, step, input, func(ctx context.Context) (string, error) { return prove(ctx, j.lock) }, "applied")
+			result, err = j.reconcileLocked(ctx, step, input, func(ctx context.Context) (string, error) { return prove(ctx, j.lock, false) }, "applied")
 		} else {
 			result, err = j.applyLocked(ctx, step, input, func(ctx context.Context, hostLock *os.File) (string, error) {
 				if proveSource(ctx) != nil || proveHost(ctx) != nil {
 					return "", ErrMutationUnknown
 				}
 				if images != nil {
-					return prove(ctx, hostLock)
+					return prove(ctx, hostLock, false)
 				}
 				if start != nil {
 					if provePlan(ctx, false) != nil || start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || start.actions.Configured(ctx) != nil || start.actions.CheckFresh(ctx) != nil || start.actions.Start(ctx, hostLock, identityLock) != nil {
@@ -430,13 +440,13 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 						return "", ErrMutationUnknown
 					}
 				}
-				return prove(ctx, hostLock)
+				return prove(ctx, hostLock, start != nil)
 			})
 		}
 		if err != nil {
 			return err
 		}
-		final, err := prove(ctx, j.lock)
+		final, err := prove(ctx, j.lock, false)
 		if err != nil || final != result {
 			return ErrMutationUnknown
 		}

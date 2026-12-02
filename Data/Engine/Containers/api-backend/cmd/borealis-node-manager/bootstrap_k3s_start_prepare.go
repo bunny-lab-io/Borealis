@@ -19,6 +19,7 @@ func bootstrapNativeK3sStartActions(expected clusterbootstrap.PreparationExpecte
 			return nil
 		})
 	}
+	var acknowledged bootstrapK3sStartAck
 	return clusterbootstrap.PreparedK3sStartActions{
 		Configured: configured,
 		CheckFresh: func(ctx context.Context) error {
@@ -34,7 +35,34 @@ func bootstrapNativeK3sStartActions(expected clusterbootstrap.PreparationExpecte
 				if verifyBootstrapArtifactPaths(root, expected, "start_prepared_k3s", true) != nil || verifyBootstrapK3sFilePrefix(root, expected, true, false) != nil || verifyBootstrapK3sJoinFilePrefix(root, expected, plan, true, false) != nil || observeBootstrapInertK3s(ctx, true) != nil {
 					return errBootstrapSource
 				}
-				return runBootstrapHostCommand(ctx, bootstrapHostStartPreparedK3s, hostLock, identityLock, guard, executor, configured)
+				if err := runBootstrapHostCommand(ctx, bootstrapHostStartPreparedK3s, hostLock, identityLock, guard, executor, configured); err != nil {
+					return err
+				}
+				// A missed observation withholds only the optional systemd
+				// reload. The ordinary strict startup proof still runs.
+				if raw, err := readBootstrapK3sStartAck(ctx); err == nil {
+					if service, _, _, err := bootstrapK3sReloadState(raw); err == nil {
+						acknowledged = service
+					}
+				}
+				return nil
+			})
+		},
+		AfterStart: func(ctx context.Context, hostLock, identityLock *os.File) error {
+			return withBootstrapK3sJoinRoot(ctx, expected, source, material, check, func(root *os.Root, plan bootstrapK3sJoinFiles) error {
+				stable := bootstrapJoinedHostCheck(expected, func(ctx context.Context) error {
+					if check(ctx) != nil || verifyBootstrapK3sFilePrefix(root, expected, true, false) != nil || verifyBootstrapK3sJoinFilePhase(root, expected, plan, true, false, true) != nil {
+						return errBootstrapSource
+					}
+					return nil
+				})
+				return settleBootstrapStartedService(ctx, acknowledged, readBootstrapK3sStartAck,
+					func(ctx context.Context) error { return bootstrapSystemdGlobalReload(ctx, root) }, stable,
+					func(ctx context.Context, read func(context.Context) ([]byte, error), consume func(func(context.Context) error) error) error {
+						return withBootstrapStartedK3sProcess(ctx, "/proc", read, checkSourceKubeletExecutable, stable, consume)
+					}, func(ctx context.Context, refresh func(context.Context) error) error {
+						return runBootstrapHostCommand(ctx, bootstrapHostReloadUnits, hostLock, identityLock, guard, executor, refresh)
+					})
 			})
 		},
 		Prove: func(ctx context.Context) (clusterbootstrap.K3sStartedObservation, error) {
