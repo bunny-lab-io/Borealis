@@ -199,6 +199,9 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 		return ErrImageArchive
 	}
 	stage = "sync"
+	if filepath.Dir(destination) == "var/lib/rancher/k3s/agent/images" && stampImportArchive(f) != nil {
+		return ErrImageArchive
+	}
 	if f.Chmod(file.mode) != nil || f.Sync() != nil || boundary(ctx) != nil {
 		return ErrImageArchive
 	}

@@ -101,6 +101,9 @@ func (c *DevelopmentCatalog) stageMemberImages(ctx context.Context, parent, impo
 	if err := enableK3sImportCache(images, K3sImportCacheName, true); err != nil {
 		return "", err
 	}
+	if err := migrateImportArchiveTimes(ctx, images, check); err != nil {
+		return "", err
+	}
 	for _, proof := range missing {
 		name := memberArchiveName(proof)
 		err := publishImageFile(ctx, images, name, func(out io.Writer) error {

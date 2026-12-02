@@ -16,7 +16,6 @@ func bootstrapArtifactAction(action string) bool {
 }
 
 var bootstrapArtifactScratch = regexp.MustCompile(`^\.borealis-artifact-[a-f0-9]{64}$`)
-var bootstrapArtifactSuffix = regexp.MustCompile(`^[a-f0-9]{16}\.tar$`)
 
 // This bounded inert-path observation grants neither publication nor completion.
 // Exact archive identities/hashes and ordered source extras are proved by the
@@ -101,7 +100,7 @@ func verifyBootstrapArtifactPaths(root *os.Root, expected clusterbootstrap.Prepa
 			if bootstrapArtifactScratch.MatchString(name) {
 				pending++
 			} else {
-				role := bootstrapArtifactArchiveRole(name)
+				role := clusterbootstrap.PairedArchiveRole(name)
 				if role == "" || seen[role] {
 					return errBootstrapSource
 				}
@@ -153,23 +152,6 @@ func verifyBootstrapArtifactPaths(root *os.Root, expected clusterbootstrap.Prepa
 		return errBootstrapSource
 	}
 	return nil
-}
-
-func bootstrapArtifactArchiveRole(name string) string {
-	if name == clusterbootstrap.K3sArchiveName || name == "borealis-node-postgresql-linux-amd64.oci.tar" {
-		return name
-	}
-	for _, pin := range clusterbootstrap.ExternalImagePins() {
-		if name == clusterbootstrap.ExternalImageAssetName(pin.Reference) {
-			return name
-		}
-	}
-	for _, role := range clusterbootstrap.ImageRoles() {
-		if suffix, ok := strings.CutPrefix(name, "borealis-"+role+"-"); ok && bootstrapArtifactSuffix.MatchString(suffix) {
-			return role
-		}
-	}
-	return ""
 }
 
 func bootstrapArtifactDirectory(root *os.Root, path string, bound int) ([]os.DirEntry, error) {

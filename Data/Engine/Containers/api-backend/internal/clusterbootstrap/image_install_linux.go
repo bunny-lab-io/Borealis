@@ -7,9 +7,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"golang.org/x/sys/unix"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 )
@@ -50,6 +52,84 @@ func enableK3sImportCache(root *os.Root, name string, running bool) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+var pairedArchiveSuffix = regexp.MustCompile(`^[a-f0-9]{16}\.tar$`)
+
+func PairedArchiveRole(name string) string {
+	if name == K3sArchiveName || name == postgresArchiveName {
+		return name
+	}
+	for _, pin := range ExternalImagePins() {
+		if name == ExternalImageAssetName(pin.Reference) {
+			return name
+		}
+	}
+	for _, role := range ImageRoles() {
+		if suffix, ok := strings.CutPrefix(name, "borealis-"+role+"-"); ok && pairedArchiveSuffix.MatchString(suffix) {
+			return role
+		}
+	}
+	return ""
+}
+
+func managedImportArchive(name string) bool {
+	if digest, ok := strings.CutPrefix(name, "borealis-development-"); ok {
+		digest, ok = strings.CutSuffix(digest, ".tar")
+		return ok && digestPattern.MatchString(digest)
+	}
+	return PairedArchiveRole(name) != ""
+}
+
+// K3s stores archive modification times in metav1.Time JSON with second
+// precision but compares full file timestamps on the next boot. Round up so
+// that a changed archive can never be mistaken for the cached version.
+func stampImportArchive(file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0022 != 0 || int(st.Uid) != os.Geteuid() || st.Nlink != 1 {
+		return ErrImageArchive
+	}
+	if st.Mtim.Nsec == 0 {
+		return nil
+	}
+	return unix.UtimesNanoAt(int(file.Fd()), "", []unix.Timespec{{Nsec: unix.UTIME_OMIT}, {Sec: st.Mtim.Sec + 1}}, unix.AT_EMPTY_PATH)
+}
+
+func migrateImportArchiveTimes(ctx context.Context, images *os.Root, check func(context.Context) error) error {
+	dir, err := images.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return err
+	}
+	for _, name := range names {
+		if !managedImportArchive(name) {
+			continue
+		}
+		if imageBoundary(ctx, check) != nil {
+			return ErrSessionAuthority
+		}
+		file, err := images.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return err
+		}
+		err = stampImportArchive(file)
+		closeErr := file.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+	}
+	return nil
 }
 
 // PublishK3sArchives installs an already received complete image generation for
@@ -194,7 +274,7 @@ func publishImageFile(ctx context.Context, root *os.Root, name string, write fun
 	}
 	defer f.Close()
 	defer root.Remove(pending)
-	if write(f) != nil || f.Sync() != nil || imageBoundary(ctx, check) != nil {
+	if write(f) != nil || strings.HasSuffix(name, ".tar") && stampImportArchive(f) != nil || f.Sync() != nil || imageBoundary(ctx, check) != nil {
 		return ErrImageArchive
 	}
 	if root.Link(pending, name) != nil {

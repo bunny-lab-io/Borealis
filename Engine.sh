@@ -2976,35 +2976,8 @@ label_k3s_nodes() {
 }
 
 enable_k3s_conditional_image_imports() {
-  run_privileged python3 -I - "${K3S_IMAGE_IMPORT_DIR}" <<'PY'
-import os
-import stat
-import sys
-from pathlib import Path
-
-directory = Path(sys.argv[1])
-if not directory.is_absolute() or directory.resolve() != directory:
-    raise SystemExit("Unsafe K3s image import directory")
-os.umask(0o077)
-directory.mkdir(parents=True, exist_ok=True)
-fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-try:
-    owner = os.fstat(fd)
-    if owner.st_uid != os.geteuid() or owner.st_mode & 0o022:
-        raise SystemExit("Unsafe K3s image import directory ownership or mode")
-    try:
-        marker = os.open(".cache.json", os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-    except FileExistsError:
-        info = os.stat(".cache.json", dir_fd=fd, follow_symlinks=False)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
-                or stat.S_IMODE(info.st_mode) & ~0o044 != 0o600):
-            raise SystemExit("Unsafe K3s image import cache")
-    else:
-        os.close(marker)
-        os.fsync(fd)
-finally:
-    os.close(fd)
-PY
+  run_privileged python3 -I "${SCRIPT_DIR}/Data/Engine/K3s/k3s_image_import.py" enable "${K3S_IMAGE_IMPORT_DIR}" \
+    "${SCRIPT_DIR}/Data/Engine/Containers/api-backend/internal/clusterbootstrap/external_images.lock.json" "${BUILD_ROLES[@]}"
 }
 
 ensure_k3s_cluster_baseline() {
@@ -3640,6 +3613,7 @@ import_k3s_local_image_into_k3s() {
   local pending_archive="${pinned_archive}.pending.$$"
   run_privileged install -d -m 0755 "${K3S_IMAGE_IMPORT_DIR}"
   if ! run_privileged install -m 0644 "${image_archive}" "${pending_archive}" >> "${BUILD_LOG}" 2>&1 \
+    || ! run_privileged python3 -I "${SCRIPT_DIR}/Data/Engine/K3s/k3s_image_import.py" publish "${K3S_IMAGE_IMPORT_DIR}" "${pending_archive##*/}" "${pinned_archive##*/}" >> "${BUILD_LOG}" 2>&1 \
     || ! run_privileged mv "${pending_archive}" "${pinned_archive}" >> "${BUILD_LOG}" 2>&1; then
     find "${DEPLOY_DIR}" -maxdepth 1 -type f -name "$(basename -- "${image_archive}")" -delete
     if [[ -n "${status_row}" ]]; then

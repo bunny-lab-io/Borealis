@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDevelopmentMemberPublishesVerifiedGenerationWithoutReplacingServingManifest(t *testing.T) {
@@ -74,6 +75,17 @@ func TestDevelopmentMemberPublishesVerifiedGenerationWithoutReplacingServingMani
 	if err := os.WriteFile(last, good, 0600); err != nil {
 		t.Fatal(err)
 	}
+	legacy := filepath.Join(imports, "borealis-development-"+strings.Repeat("e", 64)+".tar")
+	operator := filepath.Join(imports, "operator.tar")
+	when := time.Unix(1700000000, 123456789)
+	for _, name := range []string{legacy, operator} {
+		if err := os.WriteFile(name, []byte("original"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(name, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for attempt := range 2 {
 		name, err := catalog.stageMemberImages(ctx, parent, imports, deploy, mutationAuthority)
 		if err != nil {
@@ -100,6 +112,21 @@ func TestDevelopmentMemberPublishesVerifiedGenerationWithoutReplacingServingMani
 		}
 		if bound != name {
 			t.Fatal("candidate manifest", err)
+		}
+	}
+	for name, want := range map[string]time.Time{legacy: when.Truncate(time.Second).Add(time.Second), operator: when} {
+		info, err := os.Stat(name)
+		if err != nil || !info.ModTime().Equal(want) {
+			t.Fatal("unexpected archive mtime", name, err)
+		}
+		if data, _ := os.ReadFile(name); string(data) != "original" {
+			t.Fatal("archive bytes changed")
+		}
+	}
+	for _, image := range w.Images {
+		info, err := os.Stat(filepath.Join(imports, "borealis-development-"+image.ArchiveSHA256+".tar"))
+		if err != nil || info.ModTime().Nanosecond() != 0 {
+			t.Fatal("candidate archive published with fractional time", image.Role)
 		}
 	}
 	if data, _ := os.ReadFile(prior); string(data) != "serving generation" {

@@ -346,6 +346,24 @@ prepare_cluster_node_runtime
             self.assertEqual(enable().returncode, 0)
             self.assertEqual(cache.read_bytes(), b'{"native": "metadata"}')
             self.assertEqual(cache.stat().st_mtime_ns, before.st_mtime_ns)
+            archive = images / ("borealis-api-backend-" + "a" * 16 + ".tar")
+            operator = images / "operator.tar"
+            when = 1_700_000_000_123_456_789
+            for file in (archive, operator):
+                file.write_bytes(b"original")
+                os.utime(file, ns=(when, when))
+            for _ in range(2):
+                self.assertEqual(enable().returncode, 0)
+                self.assertEqual(archive.stat().st_mtime_ns, 1_700_000_001_000_000_000)
+                self.assertEqual(archive.read_bytes(), b"original")
+                self.assertEqual(operator.stat().st_mtime_ns, when)
+            pending = images / (archive.name + ".pending.123")
+            pending.write_bytes(b"changed!")
+            os.utime(pending, ns=(when, when))
+            result = subprocess.run(["python3", "-I", str(REPO_ROOT / "Data/Engine/K3s/k3s_image_import.py"),
+                                     "publish", str(images), pending.name, archive.name], check=False)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(pending.stat().st_mtime_ns, 1_700_000_002_000_000_000)
             retained = images / "retained"
             cache.rename(retained)
             cache.symlink_to(retained)

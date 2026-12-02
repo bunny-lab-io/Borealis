@@ -86,6 +86,12 @@ func TestPreparationArtifactTargets(t *testing.T) {
 		}
 		for _, file := range plan.files {
 			root, path := targets.destination(file)
+			if filepath.Dir(path) == "var/lib/rancher/k3s/agent/images" {
+				info, err := root.Stat(path)
+				if err != nil || info.ModTime().Nanosecond() != 0 {
+					t.Fatal("archive timestamp was not rounded before publication", path)
+				}
+			}
 			if provePrejoinArtifactFile(ctx, root, path, file) != nil {
 				t.Fatal("missing complete artifact", path)
 			}
