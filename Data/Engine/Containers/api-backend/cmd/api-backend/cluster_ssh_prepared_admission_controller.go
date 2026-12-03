@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"sync/atomic"
 	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 const clusterSSHPreparedAdmissionRunning = "Prepared admission execution is in progress or interrupted; original action records must be reconciled before another execution."
@@ -31,6 +33,7 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	original, _, err := c.loadClusterSSHPreparedAuthority(preflight, operation)
 	phase := "original_prepared_authority"
 	effects := "admission_not_started_in_this_call"
+	marker := ""
 	blocked := func(cause error, scope context.Context) error {
 		reason := "check_rejected"
 		if errors.Is(cause, context.DeadlineExceeded) || errors.Is(scope.Err(), context.DeadlineExceeded) {
@@ -46,7 +49,7 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 			line += " " + *child
 		}
 		log.Printf("SSH admission blocked operation=%s attempt=%d step=%s %s", operation.ID, operation.Attempt, operation.CurrentStep, line)
-		return c.recordSSHPreparedAdmissionBlocked(parent, operation, line)
+		return c.recordSSHPreparedAdmissionBlocked(parent, operation, marker, line)
 	}
 	if err == nil && operation.CurrentStep == "verify_quorum" {
 		phase = "serving_endpoints"
@@ -69,9 +72,6 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	log.Printf("SSH admission operation=%s attempt=%d step=%s phase=%s status=completed elapsed_ms=%d", operation.ID, operation.Attempt, operation.CurrentStep, phase, time.Since(proofStarted).Milliseconds())
 	transition, stopTransition := context.WithTimeout(ctx, clusterSSHPreparedMembershipRoundTimeout)
 	defer stopTransition()
-	if operation.CurrentStep == clusterSSHPreparationOperationStep {
-		return c.beginClusterSSHPreparedAdmission(transition, operation, original, observation)
-	}
 	if operation.CurrentStep == "verify_quorum" {
 		// Independent whole-cohort quorum/identity proof is fresh here. Native
 		// promotion and every configured health/role soak already completed.
@@ -80,6 +80,9 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	if err = c.reserveClusterSSHPreparedAdmissionRun(transition, operation, original, observation); err != nil {
 		return err
 	}
+	fromPreparation := operation.CurrentStep == clusterSSHPreparationOperationStep
+	operation.CurrentStep = "apply_membership"
+	marker = clusterSSHPreparedAdmissionRunning
 	cancel()
 	// The bounded proof has closed. Long-running deployment/soak keeps its own
 	// original SQL/Job custody and exact native target fences, never a retained
@@ -92,6 +95,12 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 					effects = "admission_mutation_attempted_consult_jobs"
 				}
 			}()
+		}
+		if fromPreparation && !clusterbootstrap.IsPairExecutor() {
+			phase = "record_admission_intent"
+			if err := runner.recordClusterIntent(ctx, operation, clusterControllerStep{Name: operation.CurrentStep}); err != nil {
+				return err
+			}
 		}
 		projected := operation
 		projected.Payload = copyMap(operation.Payload)
@@ -134,7 +143,7 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	return c.advanceClusterSSHPreparedAdmission(ctx, operation, original)
 }
 
-func (c *clusterController) recordSSHPreparedAdmissionBlocked(parent context.Context, operation clusterControllerOperation, diagnostic string) error {
+func (c *clusterController) recordSSHPreparedAdmissionBlocked(parent context.Context, operation clusterControllerOperation, marker, diagnostic string) error {
 	if c == nil || c.store == nil || c.store.db == nil || operation.Kind != "ssh_onboarding" || operation.State != "running" || !clusterSSHPreparedAuthorityPhase(operation.CurrentStep) {
 		return errClusterConflict
 	}
@@ -153,8 +162,8 @@ func (c *clusterController) recordSSHPreparedAdmissionBlocked(parent context.Con
  FROM moment,engine.cluster_state s,engine.cluster_application_leases l
  WHERE o.id=$1 AND o.kind='ssh_onboarding' AND o.state='running' AND o.current_step=$2 AND o.attempt=$3
  AND s.id=1 AND s.active_operation_id=o.id AND l.name=$5 AND l.holder=$6 AND l.expires_at>moment.now
- AND COALESCE(o.error_text,'')<>$4 RETURNING floor(moment.now)::bigint`, operation.ID, operation.CurrentStep, operation.Attempt,
-		message, clusterControllerLeaseName, c.holder).Scan(&now)
+ AND COALESCE(o.error_text,'')=$7 RETURNING floor(moment.now)::bigint`, operation.ID, operation.CurrentStep, operation.Attempt,
+		message, clusterControllerLeaseName, c.holder, marker).Scan(&now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -149,7 +150,7 @@ func TestBootstrapMembershipQuorumParser(t *testing.T) {
 }
 
 func TestBootstrapMembershipQuorumNative(t *testing.T) {
-	for _, mode := range []string{"valid source", "valid target", "valid admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
+	for _, mode := range []string{"valid source", "valid target", "valid admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
 		t.Run(mode, func(t *testing.T) {
 			index := 0
 			if mode == "valid target" || strings.Contains(mode, "admitted") {
@@ -342,7 +343,20 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 				}
 				return scope, err
 			}
+			var sourceReadAfterGateways []int32
 			source := func(context.Context) (clusterbootstrap.SourceNetwork, error) {
+				gatewayCount := gateways.Load()
+				sourceReadAfterGateways = append(sourceReadAfterGateways, gatewayCount)
+				if gatewayCount == 2 {
+					switch mode {
+					case "closing source changed":
+						changed := request.Network
+						changed.Kubelet.StartTicks++
+						return changed, nil
+					case "closing source unavailable":
+						return clusterbootstrap.SourceNetwork{}, errBootstrapSource
+					}
+				}
 				if mode == "key late drift" && gateways.Load() == 2 {
 					root.Chmod(keyPath, 0644)
 				}
@@ -355,6 +369,11 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 				}
 			} else if err == nil || !reflect.DeepEqual(got, bootstrapMembershipObservation{}) {
 				t.Fatal("invalid quorum evidence returned", err)
+			}
+			if strings.HasPrefix(mode, "valid ") || strings.HasPrefix(mode, "closing source ") {
+				if !slices.Equal(sourceReadAfterGateways, []int32{0, 2}) {
+					t.Fatalf("source identity must bracket both quorum reads: %v", sourceReadAfterGateways)
+				}
 			}
 			if (mode == "CA mode changed" || mode == "CA replaced") && gateways.Load() != 1 {
 				t.Fatal("CA custody change must reject the first quorum read")

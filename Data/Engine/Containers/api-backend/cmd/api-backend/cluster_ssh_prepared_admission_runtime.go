@@ -89,6 +89,10 @@ func (c *clusterController) withClusterSSHPreparedAdmissionRuntime(parent contex
 	cleanupClient.Transport = cleanup
 	kube.httpClient, ownedRunner.kube = &client, &kube
 	cleanupKube.httpClient = &cleanupClient
+	marker := ""
+	if operation.CurrentStep == "apply_membership" {
+		marker = clusterSSHPreparedAdmissionRunning
+	}
 	serial := make(chan struct{}, 1)
 	check := func(parent context.Context) error {
 		ctx, cancel := context.WithTimeout(parent, 3*time.Second)
@@ -102,7 +106,7 @@ func (c *clusterController) withClusterSSHPreparedAdmissionRuntime(parent contex
 		if ctx.Err() != nil || effects.failed.Load() || cleanup.failed.Load() || c.holder != holder || c.runner != runner || runner.controllerHolder != holder {
 			return errClusterConflict
 		}
-		current, _, err := c.loadClusterSSHPreparedAuthority(ctx, operation)
+		current, _, err := c.loadClusterSSHPreparedAuthorityWithMarker(ctx, operation, marker)
 		if err != nil || ctx.Err() != nil || !reflect.DeepEqual(current, original) || effects.failed.Load() || cleanup.failed.Load() {
 			return errClusterConflict
 		}

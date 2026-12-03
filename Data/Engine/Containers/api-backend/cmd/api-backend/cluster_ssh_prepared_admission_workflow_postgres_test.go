@@ -21,8 +21,9 @@ import (
 // are doubled; SQL, action manifests, quorum parsing, soak and settlement execute
 // their production implementations.
 func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
-	for _, mode := range []string{"pair completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations"} {
+	for _, mode := range []string{"pair completes", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations"} {
 		t.Run(mode, func(t *testing.T) {
+			completes := mode == "pair completes" || mode == "legacy unreserved apply completes"
 			lateFailure := mode == "endpoints fail after both activations" || mode == "authority drifts after both activations"
 			f, source, targets := newSSHPreparedAuthorityFixture(t, false)
 			f = recoveryTransportSQLExercise(t, f)
@@ -139,6 +140,10 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					}
 					if !exact || command.StartBefore <= time.Now().Unix() || nestedMap(nestedMap(nestedMap(submitted, "spec"), "template"), "spec")["nodeName"] != name {
 						return nil, errors.New("native action lost exact settled identity or deadline")
+					}
+					var reserved bool
+					if err := f.c.store.db.QueryRowContext(request.Context(), `SELECT current_step='apply_membership' AND error_text=$2 FROM engine.cluster_operations WHERE id=$1`, f.op.ID, clusterSSHPreparedAdmissionRunning).Scan(&reserved); err != nil || !reserved || n.posts.Load() != 12 {
+						t.Fatal("application action lacked the original reservation or preceding two complete proof rounds", err)
 					}
 					actions = append(actions, name+":"+command.Action)
 					metadata := clusterSSHStorageMap(submitted, "metadata")
@@ -282,7 +287,11 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 			f.c.runner = n.runner
 			f.c.maxIdleConnections = 1
 			f.c.store.db.SetMaxOpenConns(1)
-			for _, expectedStep := range []string{"apply_membership", "verify_quorum", "complete"} {
+			if mode == "legacy unreserved apply completes" {
+				// Older controllers could stop between the step advance and the run reservation.
+				f.exec(t, `UPDATE engine.cluster_operations SET current_step='apply_membership' WHERE id=$1 AND COALESCE(error_text,'')=''`, f.op.ID)
+			}
+			for _, expectedStep := range []string{"verify_quorum", "complete"} {
 				if err := f.c.runOnce(f.ctx); err != nil {
 					t.Fatal("normal controller", expectedStep, err)
 				}
@@ -294,7 +303,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				if payload != original.payload || attempt != f.op.Attempt {
 					t.Fatal("normal path changed original operation custody")
 				}
-				if mode != "pair completes" && expectedStep == "verify_quorum" {
+				if !completes && expectedStep == "verify_quorum" {
 					wantActivated, wantFailed := 1, 1
 					if lateFailure {
 						wantActivated, wantFailed = 2, 0
@@ -316,7 +325,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				name := target.Prejoin.Receipt.Node.Hostname
 				labels := nestedMap(nestedMap(nodesByName[name], "metadata"), "labels")
 				wantApplication, wantRole, wantReplicas := "active", "true", int64(1)
-				if mode != "pair completes" {
+				if !completes {
 					wantApplication, wantRole, wantReplicas = "drained", "false", 0
 				}
 				if labels["borealis.io/application-state"] != wantApplication || coerceInt64(nestedMap(deployments[name], "spec")["replicas"]) != wantReplicas {
@@ -357,8 +366,8 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 			if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active'),(SELECT count(*) FROM engine.cluster_onboarding_targets WHERE operation_id=$1 AND state='joined' AND current_step='complete'),(SELECT count(*) FROM engine.cluster_onboarding_credentials p JOIN engine.cluster_onboarding_targets t ON t.id=p.target_id WHERE t.operation_id=$1),(SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='operation_soak_started'),(SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='operation_soak_elapsed')`, f.op.ID).Scan(&members, &joined, &credentials, &soakStarts, &soakElapsed); err != nil {
 				t.Fatal(err)
 			}
-			if mode == "pair completes" {
-				if members != 3 || joined != 2 || credentials != 0 || activated != 2 || failed != 0 || reconciled != 0 || n.posts.Load() != 36 || endpointReads != 2 || soakStarts != 6 || soakElapsed != 6 {
+			if completes {
+				if members != 3 || joined != 2 || credentials != 0 || activated != 2 || failed != 0 || reconciled != 0 || n.posts.Load() != 24 || endpointReads != 2 || soakStarts != 6 || soakElapsed != 6 {
 					t.Fatal("complete operation lacks full admission/soak/custody", members, joined, credentials, activated, failed, reconciled, n.posts.Load(), endpointReads, soakStarts, soakElapsed, actions)
 				}
 			} else {
@@ -366,7 +375,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				if lateFailure {
 					wantSoaks = 6
 				}
-				if members != 1 || joined != 0 || credentials != 2 || soakStarts != wantSoaks || soakElapsed != wantSoaks || n.posts.Load() != 24 {
+				if members != 1 || joined != 0 || credentials != 2 || soakStarts != wantSoaks || soakElapsed != wantSoaks || n.posts.Load() != 12 {
 					t.Fatal("partial operation released custody or claimed completion", members, joined, credentials, soakStarts, soakElapsed, n.posts.Load())
 				}
 			}

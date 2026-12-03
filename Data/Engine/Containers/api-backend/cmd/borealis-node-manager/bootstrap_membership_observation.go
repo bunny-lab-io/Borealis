@@ -233,16 +233,22 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 			return errBootstrapSource
 		}
 		after, err := readMembership()
-		if err != nil || !reflect.DeepEqual(before, after) || version() != nil || !prove() {
+		if err != nil || !reflect.DeepEqual(before, after) || version() != nil {
 			return errBootstrapSource
 		}
 		var proof *clusterbootstrap.MembershipQuorumRead
 		if quorum {
 			last, err := readBootstrapMembershipQuorum(ctx, files[4:], after.LocalID, refresh, listener.check, clientFor)
-			if err != nil || last.identity != firstQuorum.identity || last.revision < firstQuorum.revision || last.term < firstQuorum.term || !prove() || listener.check(ctx) != nil {
+			if err != nil || last.identity != firstQuorum.identity || last.revision < firstQuorum.revision || last.term < firstQuorum.term {
 				return errBootstrapSource
 			}
 			proof = &last.identity
+		}
+		// The listener and certificate checks bracket each loopback request.
+		// Compare the full source identity once after the last authenticated read
+		// while those same descriptors are still held.
+		if !prove() || quorum && listener.check(ctx) != nil {
+			return errBootstrapSource
 		}
 		result = bootstrapMembershipObservation{Source: request.Source, LocalNode: second, Membership: after, RequestSHA256: requestSHA256, Observer: request.Observer, Quorum: proof}
 		return nil

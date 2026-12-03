@@ -36,7 +36,7 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"success", "boot drift", "machine drift", "network drift", "stale Node version", "upgrade during read", "not ready", "wrong Node", "transport", "cancel", "path injection", "link failure", "wrong link IP", "MAC drift", "interface drift", "index drift", "namespace drift", "prefix drift", "Node drift", "Node IP drift", "kubelet failure", "kubelet reread failure", "kubelet drift", "kubelet namespace"} {
+	for _, mode := range []string{"success", "boot drift", "machine drift", "network drift", "stale Node version", "upgrade during read", "not ready", "wrong Node", "transport", "cancel", "path injection", "link failure", "wrong link IP", "MAC drift", "interface drift", "index drift", "namespace drift", "prefix drift", "Node drift", "Node IP drift", "kubelet failure", "kubelet reread failure", "kubelet drift", "kubelet namespace", "temporary version read", "repeated temporary version read", "temporary read with changed kubelet", "temporary read with changed Node", "temporary read with canceled parent"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -71,7 +71,7 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 					return config, nil
 				case "/api/v1/nodes/engine-01":
 					nodes++
-					if nodes > 1 && mode == "Node drift" {
+					if nodes > 1 && (mode == "Node drift" || mode == "temporary read with changed Node") {
 						return []byte(strings.ReplaceAll(string(node), `"True"`, `"False"`)), nil
 					}
 					if nodes > 1 && mode == "Node IP drift" {
@@ -86,6 +86,19 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 					return node, nil
 				case "/version":
 					versions++
+					if versions%2 == 0 {
+						switch mode {
+						case "temporary read with canceled parent":
+							cancel()
+							return nil, errBootstrapStartupAPIUnavailable
+						case "repeated temporary version read", "temporary read with changed kubelet", "temporary read with changed Node":
+							return nil, errBootstrapStartupAPIUnavailable
+						case "temporary version read":
+							if versions == 2 {
+								return nil, errBootstrapStartupAPIUnavailable
+							}
+						}
+					}
 					if mode == "stale Node version" || (mode == "upgrade during read" && versions > 1) {
 						return []byte(`{"gitVersion":"v1.36.4+k3s1"}`), nil
 					}
@@ -137,7 +150,7 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 				if mode == "kubelet namespace" {
 					v.NetworkNamespace++
 				}
-				if mode == "kubelet drift" && kubeletReads > 1 {
+				if (mode == "kubelet drift" || mode == "temporary read with changed kubelet") && kubeletReads > 1 {
 					v.StartTicks++
 				}
 				return v, nil
@@ -146,7 +159,29 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 			previous := log.Writer()
 			log.SetOutput(&diagnostic)
 			defer log.SetOutput(previous)
-			observed, err := observeSourceNetwork(ctx, name, identity, get, linkRead, kubeletRead)
+			attempts := 0
+			var originalDeadline time.Time
+			view, err := currentSourceNetwork(ctx, func(call context.Context) (map[string]any, error) {
+				attempts++
+				deadline, ok := call.Deadline()
+				if !ok || attempts > 1 && !deadline.Equal(originalDeadline) {
+					t.Fatal("source reobservation renewed its deadline")
+				}
+				originalDeadline = deadline
+				value, err := observeSourceNetwork(call, name, identity, get, linkRead, kubeletRead)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]any{"source_network": value}, nil
+			})
+			observed, _ := view["source_network"].(clusterbootstrap.SourceNetwork)
+			wantAttempts := 1
+			if mode == "temporary version read" || mode == "repeated temporary version read" {
+				wantAttempts = 2
+			}
+			if attempts != wantAttempts {
+				t.Fatalf("made %d complete observation attempts, want %d", attempts, wantAttempts)
+			}
 			if strings.Contains(diagnostic.String(), "private") {
 				t.Fatal("private observation error was logged")
 			}
@@ -154,8 +189,9 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 				mode == "kubelet drift" && !strings.Contains(diagnostic.String(), "phase=kubelet_identity_changed ") {
 				t.Fatal("failed read and changed identity must have distinct diagnostics")
 			}
-			if mode == "success" {
-				if err != nil || observed.Validate() != nil || observed.PodCIDR != "10.42.0.0/16" || identities != 2 || configs != 2 || versions != 2 || links != 2 || nodes != 2 || kubeletReads != 2 {
+			if mode == "success" || mode == "temporary version read" {
+				want := 2 * wantAttempts
+				if err != nil || observed.Validate() != nil || observed.PodCIDR != "10.42.0.0/16" || identities != want || configs != want || versions != want || links != want || nodes != want || kubeletReads != want {
 					t.Fatalf("incomplete observation: %v", err)
 				}
 			} else {
@@ -218,6 +254,47 @@ func TestSourceNetworkHTTPSRejectsRedirectsUntrustedTLSAndOversize(t *testing.T)
 	}
 }
 
+func TestSourceNetworkCompletedTemporaryHTTPSResponse(t *testing.T) {
+	var status int
+	var body string
+	var incomplete bool
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if incomplete {
+			w.Header().Set("Content-Length", "200")
+		}
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		name                  string
+		status                int
+		body                  string
+		incomplete, temporary bool
+	}{
+		{"too many", 429, "", false, true}, {"gateway", 502, "", false, true},
+		{"unavailable", 503, "private response", false, true}, {"gateway timeout", 504, "", false, true},
+		{"auth", 401, "", false, false}, {"forbidden", 403, "", false, false},
+		{"missing", 404, "", false, false}, {"unknown", 500, "", false, false},
+		{"truncated", 503, "abc", true, false}, {"oversize", 503, strings.Repeat("x", 128<<10+1), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, body, incomplete = tc.status, tc.body, tc.incomplete
+			raw, err := sourceNetworkReadGET(context.Background(), server.Client(), server.URL, "/version", sourceHTTPNetworkObservation)
+			if raw != nil || err == nil || (err == errBootstrapStartupAPIUnavailable) != tc.temporary {
+				t.Fatalf("wrong classification for HTTP %d", status)
+			}
+		})
+	}
+	status, body, incomplete = 503, "", false
+	if _, err := sourceNetworkReadGET(context.Background(), &http.Client{}, server.URL, "/version", sourceHTTPNetworkObservation); err != clusterbootstrap.ErrPreparationConfig {
+		t.Fatal("untrusted response authorized another observation")
+	}
+	if _, err := sourceNetworkHTTPGet(context.Background(), server.Client(), server.URL, "/version"); err != clusterbootstrap.ErrPreparationConfig {
+		t.Fatal("ordinary strict GET changed failure policy")
+	}
+}
+
 type sourceNetworkCleanupTransport struct {
 	roundTrip func(*http.Request) (*http.Response, error)
 	idle      atomic.Int32
@@ -242,7 +319,7 @@ func (b *sourceNetworkCleanupBody) Close() error {
 }
 
 func TestSourceNetworkHTTPJoinedCleanup(t *testing.T) {
-	for _, mode := range []string{"healthy timeout", "close error", "client expiry", "outer cancel", "blocked healthy", "blocked cancel", "status failure", "read failure"} {
+	for _, mode := range []string{"healthy timeout", "close error", "temporary close error", "client expiry", "outer cancel", "blocked healthy", "blocked cancel", "status failure", "read failure"} {
 		t.Run(mode, func(t *testing.T) {
 			outer, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
@@ -286,12 +363,17 @@ func TestSourceNetworkHTTPJoinedCleanup(t *testing.T) {
 						close(entered)
 						<-release
 					}
-					if mode == "close error" {
+					if mode == "close error" || mode == "temporary close error" {
 						return errors.New("private close failure")
 					}
 					return nil
 				}}
-				return &http.Response{StatusCode: status, Body: body, Header: make(http.Header)}, nil
+				response := &http.Response{StatusCode: status, Body: body, Header: make(http.Header)}
+				if call == 1 && mode == "temporary close error" {
+					response.StatusCode = http.StatusServiceUnavailable
+					response.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{{}}}}
+				}
+				return response, nil
 			}
 			redirectErr := errors.New("original redirect policy")
 			client := &http.Client{Transport: transport, Timeout: 250 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return redirectErr }}
@@ -313,7 +395,7 @@ func TestSourceNetworkHTTPJoinedCleanup(t *testing.T) {
 				}
 			}()
 			go func() {
-				raw, err := sourceNetworkHTTPGet(outer, client, "https://127.0.0.1:6443", "/v1-k3s/config")
+				raw, err := sourceNetworkReadGET(outer, client, "https://127.0.0.1:6443", "/v1-k3s/config", sourceHTTPNetworkObservation)
 				done <- result{raw, err}
 			}()
 			if strings.HasPrefix(mode, "blocked ") {

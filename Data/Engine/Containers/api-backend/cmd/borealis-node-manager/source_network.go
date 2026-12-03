@@ -25,8 +25,25 @@ var sourceNetworkHostname = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0
 // or response-supplied URL is used. The controller must independently compare
 // the public result with its current source roster and sole-operation lease.
 func (m *manager) inspectSourceNetwork(ctx context.Context) (map[string]any, error) {
+	return currentSourceNetwork(ctx, m.readSourceNetwork)
+}
+
+func currentSourceNetwork(ctx context.Context, read func(context.Context) (map[string]any, error)) (map[string]any, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	view, err := read(ctx)
+	if err == errBootstrapStartupAPIUnavailable && ctx.Err() == nil {
+		log.Print("source network observation repeating after temporary authenticated supervisor response")
+		view, err = read(ctx)
+	}
+	if err != nil || ctx.Err() != nil {
+		return nil, clusterbootstrap.ErrPreparationConfig
+	}
+	return view, nil
+}
+
+// Each attempt reopens credentials and owns its transport and executable proof.
+func (m *manager) readSourceNetwork(ctx context.Context) (map[string]any, error) {
 	root, err := os.OpenRoot("/var/lib/rancher/k3s/agent")
 	if err != nil {
 		return nil, clusterbootstrap.ErrPreparationConfig
@@ -60,7 +77,7 @@ func (m *manager) inspectSourceNetwork(ctx context.Context) (map[string]any, err
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 5 * time.Second}
 	get := func(ctx context.Context, path string) ([]byte, error) {
-		return sourceNetworkHTTPGet(ctx, client, "https://127.0.0.1:6443", path)
+		return sourceNetworkReadGET(ctx, client, "https://127.0.0.1:6443", path, sourceHTTPNetworkObservation)
 	}
 	identity := func() (string, string, error) {
 		machine, err := os.ReadFile("/etc/machine-id")
@@ -80,16 +97,31 @@ func (m *manager) inspectSourceNetwork(ctx context.Context) (map[string]any, err
 	}
 	observed, err := observeSourceNetwork(ctx, m.nodeName, identity, get, sourceManagementLink, kubelet)
 	if err != nil {
-		return nil, clusterbootstrap.ErrPreparationConfig
+		return nil, err
 	}
 	return map[string]any{"source_network": observed}, nil
 }
 
+type sourceHTTPReadPurpose uint8
+
+const (
+	sourceHTTPStrict sourceHTTPReadPurpose = iota
+	sourceHTTPStartup
+	sourceHTTPNetworkObservation
+)
+
 func sourceNetworkHTTPGet(ctx context.Context, client *http.Client, base, path string) (raw []byte, resultErr error) {
-	return sourceNetworkHTTPGetForNode(ctx, client, base, path, false)
+	return sourceNetworkReadGET(ctx, client, base, path, sourceHTTPStrict)
 }
 
 func sourceNetworkHTTPGetForNode(ctx context.Context, client *http.Client, base, path string, startup bool) ([]byte, error) {
+	if startup {
+		return sourceNetworkReadGET(ctx, client, base, path, sourceHTTPStartup)
+	}
+	return sourceNetworkHTTPGet(ctx, client, base, path)
+}
+
+func sourceNetworkReadGET(ctx context.Context, client *http.Client, base, path string, purpose sourceHTTPReadPurpose) ([]byte, error) {
 	if client == nil || !strings.HasPrefix(base, "https://") {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
@@ -98,15 +130,16 @@ func sourceNetworkHTTPGetForNode(ctx context.Context, client *http.Client, base,
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
 	request.Header.Set("Accept", "application/json")
-	return sourceNetworkHTTPRequestStatus(client, request, 128<<10, startup)
+	return sourceNetworkHTTPRequestStatus(client, request, 128<<10, purpose)
 }
 
 // Shared bounded response lifetime; callers construct their own fixed requests.
 func sourceNetworkHTTPRequest(client *http.Client, request *http.Request, maximum int64) (raw []byte, resultErr error) {
-	return sourceNetworkHTTPRequestStatus(client, request, maximum, false)
+	return sourceNetworkHTTPRequestStatus(client, request, maximum, sourceHTTPStrict)
 }
 
-func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, maximum int64, startup bool) (raw []byte, resultErr error) {
+func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, maximum int64, purpose sourceHTTPReadPurpose) (raw []byte, resultErr error) {
+	startup := purpose == sourceHTTPStartup
 	if client == nil || request == nil || request.URL == nil || request.URL.Scheme != "https" || maximum < 1 || maximum > 128<<10 {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
@@ -138,13 +171,22 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 			raw, resultErr = nil, clusterbootstrap.ErrPreparationConfig
 		}
 	}()
-	if startup && response.TLS != nil && len(response.TLS.VerifiedChains) > 0 {
+	networkGET := purpose == sourceHTTPNetworkObservation && request.Method == http.MethodGet && request.URL.Hostname() == "127.0.0.1"
+	if (startup || networkGET) && response.TLS != nil && len(response.TLS.VerifiedChains) > 0 {
 		switch response.StatusCode {
 		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			if networkGET {
+				// An incomplete or oversized error response is ambiguous. The deferred
+				// close also vetoes reobservation on cleanup failure or cancellation.
+				n, err := io.Copy(io.Discard, io.LimitReader(response.Body, maximum+1))
+				if err != nil || n > maximum {
+					return nil, clusterbootstrap.ErrPreparationConfig
+				}
+			}
 			return nil, errBootstrapStartupAPIUnavailable
 		case http.StatusInternalServerError:
 			// K3s returns 500 when its two-second etcd MemberList read expires.
-			if request.Method == http.MethodGet && request.URL.RequestURI() == "/db/info" {
+			if startup && request.Method == http.MethodGet && request.URL.RequestURI() == "/db/info" {
 				return nil, errBootstrapStartupAPIUnavailable
 			}
 		}
@@ -194,6 +236,13 @@ func observeSourceNetwork(ctx context.Context, name string, identity func() (str
 		log.Printf("source network observation rejected phase=%s elapsed=%s", phase, time.Since(started).Round(time.Millisecond))
 		return clusterbootstrap.SourceNetwork{}, clusterbootstrap.ErrPreparationConfig
 	}
+	readFailure := func(phase string, err error) (clusterbootstrap.SourceNetwork, error) {
+		empty, rejected := fail(phase)
+		if err == errBootstrapStartupAPIUnavailable {
+			return empty, err
+		}
+		return empty, rejected
+	}
 	// Validate name before constructing the only Node request path.
 	if !sourceNetworkHostname.MatchString(name) || identity == nil || get == nil || linkRead == nil || kubeletRead == nil || ctx.Err() != nil {
 		return fail("request")
@@ -204,11 +253,11 @@ func observeSourceNetwork(ctx context.Context, name string, identity func() (str
 	}
 	before, err := get(ctx, "/v1-k3s/config")
 	if err != nil {
-		return fail("supervisor_config")
+		return readFailure("supervisor_config", err)
 	}
 	rawNode, err := get(ctx, "/api/v1/nodes/"+name)
 	if err != nil {
-		return fail("node_read")
+		return readFailure("node_read", err)
 	}
 	var node struct {
 		Metadata struct{ UID string }
@@ -246,12 +295,15 @@ func observeSourceNetwork(ctx context.Context, name string, identity func() (str
 		return fail("node_identity")
 	}
 	version, err := get(ctx, "/version")
-	if err != nil || clusterbootstrap.ValidateSourceVersion(version, network.K3sVersion) != nil {
+	if err != nil {
+		return readFailure("server_version", err)
+	}
+	if clusterbootstrap.ValidateSourceVersion(version, network.K3sVersion) != nil {
 		return fail("server_version")
 	}
 	after, err := get(ctx, "/v1-k3s/config")
 	if err != nil {
-		return fail("supervisor_config_recheck")
+		return readFailure("supervisor_config_recheck", err)
 	}
 	rechecked, err := clusterbootstrap.ParseSourceNetwork(after, base)
 	version, versionErr := get(ctx, "/version")
@@ -266,16 +318,22 @@ func observeSourceNetwork(ctx context.Context, name string, identity func() (str
 		return fail("kubelet_recheck_failed")
 	case currentKubelet != kubelet:
 		return fail("kubelet_identity_changed")
-	case nodeErr != nil || clusterbootstrap.ValidateSourceNode(currentNode, network, address) != nil:
+	case nodeErr != errBootstrapStartupAPIUnavailable && (nodeErr != nil || clusterbootstrap.ValidateSourceNode(currentNode, network, address) != nil):
 		return fail("node_recheck")
 	case linkErr != nil || currentLink != link:
 		return fail("link_recheck")
 	case err != nil || rechecked != network:
 		return fail("configuration_changed")
-	case versionErr != nil || clusterbootstrap.ValidateSourceVersion(version, network.K3sVersion) != nil:
+	case versionErr != errBootstrapStartupAPIUnavailable && (versionErr != nil || clusterbootstrap.ValidateSourceVersion(version, network.K3sVersion) != nil):
 		return fail("version_recheck")
 	case identityErr != nil || currentMachine != machine || currentBoot != boot:
 		return fail("identity_recheck")
+	// A temporary GET response can justify a fresh attempt only after all other
+	// observations from this attempt have passed their independent checks.
+	case nodeErr != nil:
+		return readFailure("node_recheck", nodeErr)
+	case versionErr != nil:
+		return readFailure("version_recheck", versionErr)
 	}
 	return network, nil
 }

@@ -37,9 +37,10 @@ func assertPreparedAdmissionStoreState(t *testing.T, f sshPreparationAuthorityFi
 	var oldOp, newOp map[string]any
 	_ = json.Unmarshal(prior[0], &oldOp)
 	_ = json.Unmarshal(current[0], &newOp)
-	if newOp["current_step"] != "apply_membership" || newOp["kind"] != "ssh_onboarding" || newOp["state"] != "running" {
+	if newOp["error_text"] != clusterSSHPreparedAdmissionRunning || newOp["current_step"] != "apply_membership" || newOp["kind"] != "ssh_onboarding" || newOp["state"] != "running" {
 		t.Fatal("wrong transition")
 	}
+	oldOp["error_text"] = clusterSSHPreparedAdmissionRunning
 	oldOp["current_step"], oldOp["updated_at"] = newOp["current_step"], newOp["updated_at"]
 	if !reflect.DeepEqual(oldOp, newOp) {
 		t.Fatal("transition changed immutable operation payload or identity")
@@ -57,7 +58,7 @@ func assertPreparedAdmissionStoreState(t *testing.T, f sshPreparationAuthorityFi
 }
 
 func TestClusterSSHPreparedAdmissionStorePostgresTransition(t *testing.T) {
-	for _, mode := range []string{"pair", "replacement", "payload", "attempt", "phase", "kind", "controller", "controller expired", "credential", "credential expired", "Aegis", "target generation", "target lease", "target missing", "source member", "source queue", "baseline", "observation old", "observation future", "aggregate deadline", "unbounded", "cancelled", "mutated original"} {
+	for _, mode := range []string{"pair", "replacement", "payload", "attempt", "phase", "kind", "controller", "controller expired", "credential", "credential expired", "Aegis", "target generation", "target lease", "target missing", "source member", "source queue", "baseline", "observation old", "observation future", "aggregate deadline", "unbounded", "cancelled", "mutated original", "stopped", "reserved"} {
 		t.Run(mode, func(t *testing.T) {
 			f, _, _ := newSSHPreparedAuthorityFixture(t, mode == "replacement")
 			a, now, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)
@@ -90,6 +91,10 @@ func TestClusterSSHPreparedAdmissionStorePostgresTransition(t *testing.T) {
 				f.exec(t, `UPDATE engine.cluster_onboarding_targets SET lease_generation=lease_generation+1 WHERE id=$1`, f.targets[0].Binding.TargetID)
 			case "target lease":
 				f.exec(t, `UPDATE engine.cluster_onboarding_targets SET lease_holder='other' WHERE id=$1`, f.targets[0].Binding.TargetID)
+			case "stopped":
+				f.exec(t, `UPDATE engine.cluster_operations SET error_text=$2 WHERE id=$1`, f.op.ID, clusterSSHPreparedAdmissionBlocked)
+			case "reserved":
+				f.exec(t, `UPDATE engine.cluster_operations SET error_text=$2 WHERE id=$1`, f.op.ID, clusterSSHPreparedAdmissionRunning)
 			case "target missing":
 				f.exec(t, `DELETE FROM engine.cluster_onboarding_targets WHERE id=$1`, f.targets[0].Binding.TargetID)
 			case "source member":
@@ -117,7 +122,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresTransition(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = f.c.beginClusterSSHPreparedAdmission(ctx, f.op, a, observed)
+			err = f.c.reserveClusterSSHPreparedAdmissionRun(ctx, f.op, a, observed)
 			success := mode == "pair" || mode == "replacement"
 			if (err == nil) != success {
 				t.Fatal("wrong transaction outcome", err)
@@ -126,11 +131,14 @@ func TestClusterSSHPreparedAdmissionStorePostgresTransition(t *testing.T) {
 			if !success {
 				return
 			}
+			if _, found, err := f.c.claimOperation(f.ctx); err != nil || found {
+				t.Fatal("committed reservation was redispatched after a lost acknowledgement", err)
+			}
 			committed, err := preparedCohortSQLState(f.ctx, f)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if f.c.beginClusterSSHPreparedAdmission(ctx, f.op, a, observed) == nil {
+			if f.c.reserveClusterSSHPreparedAdmissionRun(ctx, f.op, a, observed) == nil {
 				t.Fatal("replayed admission transition")
 			}
 			assertPreparedAdmissionStoreState(t, f, committed, false)
@@ -170,16 +178,14 @@ func TestClusterSSHPreparedAdmissionStorePostgresLockWait(t *testing.T) {
 			ctx, cancel := context.WithTimeout(f.ctx, 10*time.Second)
 			defer cancel()
 			observed := preparedAdmissionStoreObservation(a, f.op, f.c.holder, now)
-			transition := f.c.beginClusterSSHPreparedAdmission
+			transition := f.c.reserveClusterSSHPreparedAdmissionRun
 			if mode == "reservation proof expiry" {
-				if err := transition(ctx, f.op, a, observed); err != nil {
-					t.Fatal(err)
-				}
+				// An older controller committed this phase before reserving its first action.
+				f.exec(t, `UPDATE engine.cluster_operations SET current_step='apply_membership' WHERE id=$1`, f.op.ID)
 				f.op, _, err = f.c.claimOperation(ctx)
 				if err != nil || f.op.CurrentStep != "apply_membership" {
 					t.Fatal("admission reservation fixture", err)
 				}
-				transition = f.c.reserveClusterSSHPreparedAdmissionRun
 			}
 			f.c.store.db.SetMaxOpenConns(4)
 			if mode == "controller expiry" {
@@ -383,7 +389,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 						return authority, now, err
 					}
 					observed, err = withClusterSSHPreparedMembershipScopeForProof(proofCtx, f.op, f.c.holder, n.runner, read, clusterbootstrap.MembershipQuorumProofVersion, consume)
-					if err != nil || observed.ObservedAt-first.ObservedAt <= 90 || f.c.beginClusterSSHPreparedAdmission(proofCtx, f.op, original, first) == nil {
+					if err != nil || observed.ObservedAt-first.ObservedAt <= 90 || f.c.reserveClusterSSHPreparedAdmissionRun(proofCtx, f.op, original, first) == nil {
 						t.Error("collector lost the completed round or SQL accepted stale initial evidence", err)
 						done <- errClusterConflict
 						return
@@ -397,7 +403,7 @@ func TestClusterSSHPreparedAdmissionStorePostgresProofCleanup(t *testing.T) {
 						done <- errClusterConflict
 						return
 					}
-					err = f.c.beginClusterSSHPreparedAdmission(proofCtx, f.op, original, observed)
+					err = f.c.reserveClusterSSHPreparedAdmissionRun(proofCtx, f.op, original, observed)
 				} else if !reflect.DeepEqual(observed, clusterSSHPreparedObservation{}) {
 					t.Error("incomplete proof returned a SQL observation")
 					done <- errClusterConflict

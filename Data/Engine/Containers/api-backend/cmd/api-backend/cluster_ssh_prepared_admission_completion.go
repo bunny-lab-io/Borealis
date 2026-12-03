@@ -5,38 +5,6 @@ import (
 	"time"
 )
 
-// Reuse the preparation cleanup-fence pattern before the first admission
-// effect. A process restart cannot blindly replay the runner's initial drains.
-func (c *clusterController) reserveClusterSSHPreparedAdmissionRun(ctx context.Context, operation clusterControllerOperation, original clusterSSHPreparedAuthority, observed clusterSSHPreparedObservation) error {
-	if operation.CurrentStep != "apply_membership" || !clusterSSHPreparedAdmissionSameObserved(operation, c.holder, original, observed) {
-		return errClusterConflict
-	}
-	b, err := readClusterSSHPreparedStoreBinding(ctx, c.store.db, original, operation, c.holder)
-	if err != nil {
-		return err
-	}
-	tx, err := c.store.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errClusterConflict
-	}
-	defer tx.Rollback()
-	now, err := b.lock(ctx, tx)
-	if err != nil {
-		return err
-	}
-	result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET error_text=$2,updated_at=$3 WHERE id=$1 AND COALESCE(error_text,'')=''`, operation.ID, clusterSSHPreparedAdmissionRunning, now)
-	if err != nil {
-		return errClusterConflict
-	}
-	if count, err := result.RowsAffected(); err != nil || count != 1 {
-		return errClusterConflict
-	}
-	if _, err := b.clock(ctx, tx, operation.CurrentStep, observed.ObservedAt); err != nil || ctx.Err() != nil || tx.Commit() != nil {
-		return errClusterConflict
-	}
-	return nil
-}
-
 func (c *clusterController) advanceClusterSSHPreparedAdmission(ctx context.Context, operation clusterControllerOperation, original clusterSSHPreparedAuthority) error {
 	return c.settleClusterSSHPreparedAdmission(ctx, operation, original, clusterSSHPreparedObservation{}, false)
 }

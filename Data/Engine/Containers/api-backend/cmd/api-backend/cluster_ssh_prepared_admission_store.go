@@ -23,13 +23,14 @@ func clusterSSHPreparedAuthorityPhase(step string) bool {
 // Private transaction inputs, never a receipt or a durable admission capability.
 // All parsing, encoding and credential hashing finish before BeginTx.
 type clusterSSHPreparedStoreBinding struct {
-	authority   clusterSSHPreparedAuthority
-	operation   clusterControllerOperation
-	holder      string
-	targets     []clusterSSHInspectedTarget
-	reports     map[string]string
-	keys        map[string]string
-	credentials [][2]string
+	authority      clusterSSHPreparedAuthority
+	operation      clusterControllerOperation
+	holder         string
+	requiredMarker string
+	targets        []clusterSSHInspectedTarget
+	reports        map[string]string
+	keys           map[string]string
+	credentials    [][2]string
 }
 
 func (clusterSSHPreparedStoreBinding) String() string { return "prepared SSH store binding [redacted]" }
@@ -113,11 +114,12 @@ func (b clusterSSHPreparedStoreBinding) clock(ctx context.Context, tx *sql.Tx, s
  SELECT floor(moment.now)::bigint FROM moment,engine.cluster_operations o,engine.cluster_application_leases l
  WHERE o.id=$1 AND o.kind='ssh_onboarding' AND o.state='running' AND o.current_step=$2 AND o.attempt=$3 AND o.payload_json=$4
  AND l.name=$5 AND l.holder=$6 AND l.expires_at>moment.now
+ AND ($9::text='' OR o.error_text=$9)
  AND (SELECT count(*) FROM engine.cluster_onboarding_targets WHERE operation_id=o.id)=$7
  AND NOT EXISTS(SELECT 1 FROM engine.cluster_onboarding_targets t LEFT JOIN engine.cluster_onboarding_credentials p ON p.target_id=t.id
  WHERE t.operation_id=o.id AND (p.expires_at>moment.now AND t.inspected_at<=moment.now) IS NOT TRUE)
  AND ($8::bigint=0 OR ($8::bigint<=moment.now AND $8::bigint>moment.now-60))`,
-		b.operation.ID, step, b.operation.Attempt, b.authority.payload, clusterControllerLeaseName, b.holder, len(b.targets), observed).Scan(&now) != nil || ctx.Err() != nil {
+		b.operation.ID, step, b.operation.Attempt, b.authority.payload, clusterControllerLeaseName, b.holder, len(b.targets), observed, b.requiredMarker).Scan(&now) != nil || ctx.Err() != nil {
 		return 0, errClusterConflict
 	}
 	return now, nil
@@ -142,14 +144,16 @@ func clusterSSHPreparedAdmissionObservationMatches(operation clusterControllerOp
 
 // Controller orchestration calls this only after withClusterSSHPreparedAdmissionProof
 // returns successfully, including its final native reads and joined cleanup.
-// Copy Prepared in the consumer; do not transition from inside that callback.
+// The final round supplies the observation. Reserve before the runner can act.
 // Reuse the same bounded outer context for proof and commit. No quorum-ready
 // receipt is persisted, and this store method cannot manufacture native proof.
-func (c *clusterController) beginClusterSSHPreparedAdmission(ctx context.Context, operation clusterControllerOperation,
+func (c *clusterController) reserveClusterSSHPreparedAdmissionRun(ctx context.Context, operation clusterControllerOperation,
 	original clusterSSHPreparedAuthority, observed clusterSSHPreparedObservation) error {
+	fromPreparation := operation.CurrentStep == clusterSSHPreparationOperationStep
 	deadline, bounded := ctx.Deadline()
 	if c == nil || c.store == nil || c.store.db == nil || ctx.Err() != nil || !bounded || time.Until(deadline) > 60*time.Second ||
-		!clusterSSHPreparedAdmissionObservationMatches(operation, c.holder, original, observed) {
+		(fromPreparation && !clusterSSHPreparedAdmissionObservationMatches(operation, c.holder, original, observed)) ||
+		(!fromPreparation && (operation.CurrentStep != "apply_membership" || !clusterSSHPreparedAdmissionSameObserved(operation, c.holder, original, observed))) {
 		return errClusterConflict
 	}
 	b, err := readClusterSSHPreparedStoreBinding(ctx, c.store.db, original, operation, c.holder)
@@ -166,23 +170,25 @@ func (c *clusterController) beginClusterSSHPreparedAdmission(ctx context.Context
 	if _, err := b.lock(ctx, tx); err != nil {
 		return errClusterConflict
 	}
-	now, err := b.clock(ctx, tx, clusterSSHPreparationOperationStep, observed.ObservedAt)
+	now, err := b.clock(ctx, tx, operation.CurrentStep, observed.ObservedAt)
 	if err != nil {
 		return errClusterConflict
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step='apply_membership',updated_at=$2
- WHERE id=$1 AND kind='ssh_onboarding' AND state='running' AND current_step=$3 AND attempt=$4 AND payload_json=$5`,
-		operation.ID, now, clusterSSHPreparationOperationStep, operation.Attempt, original.payload)
+	result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step='apply_membership',updated_at=$2,error_text=$6
+ WHERE COALESCE(error_text,'')='' AND id=$1 AND kind='ssh_onboarding' AND state='running' AND current_step=$3 AND attempt=$4 AND payload_json=$5`,
+		operation.ID, now, operation.CurrentStep, operation.Attempt, original.payload, clusterSSHPreparedAdmissionRunning)
 	if err != nil {
 		return errClusterConflict
 	}
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return errClusterConflict
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO engine.cluster_operation_events
+	if fromPreparation {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO engine.cluster_operation_events
  (operation_id,cluster_id,event_type,state,message,details_json,created_at) VALUES($1,$2,$3,'running',$4,$5,$6)`,
-		operation.ID, original.queue.ClusterID, "ssh_prepared_admission_started", "Prepared cohort entered admission.", details, now); err != nil {
-		return errClusterConflict
+			operation.ID, original.queue.ClusterID, "ssh_prepared_admission_started", "Prepared cohort entered admission.", details, now); err != nil {
+			return errClusterConflict
+		}
 	}
 	if _, err := b.clock(ctx, tx, "apply_membership", observed.ObservedAt); err != nil || c.holder != b.holder || ctx.Err() != nil || tx.Commit() != nil {
 		return errClusterConflict

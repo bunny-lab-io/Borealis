@@ -131,6 +131,10 @@ func parseClusterSSHPreparedAuthority(payload string, baseline clusterbootstrap.
 // All parsing and credential hashing occur outside the transaction. Existing
 // controller-first locks and a final database clock fence waited-on snapshots.
 func (c *clusterController) loadClusterSSHPreparedAuthority(ctx context.Context, operation clusterControllerOperation) (clusterSSHPreparedAuthority, int64, error) {
+	return c.loadClusterSSHPreparedAuthorityWithMarker(ctx, operation, "")
+}
+
+func (c *clusterController) loadClusterSSHPreparedAuthorityWithMarker(ctx context.Context, operation clusterControllerOperation, requiredMarker string) (clusterSSHPreparedAuthority, int64, error) {
 	fail := func() (clusterSSHPreparedAuthority, int64, error) {
 		return clusterSSHPreparedAuthority{}, 0, errClusterConflict
 	}
@@ -162,6 +166,7 @@ func (c *clusterController) loadClusterSSHPreparedAuthority(ctx context.Context,
 		return fail()
 	}
 	defer tx.Rollback()
+	binding.requiredMarker = requiredMarker
 	now, err := binding.lock(ctx, tx)
 	if err != nil || ctx.Err() != nil || tx.Commit() != nil {
 		return fail()

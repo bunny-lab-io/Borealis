@@ -31,15 +31,14 @@ func preparedAdmissionCompletionFixture(t *testing.T, replacement bool) (sshPrep
 	for _, target := range f.targets {
 		preparedAdmissionCompletionMemberCleanup(t, f, target.Binding.TargetID)
 	}
-	original, now, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)
+	original, _, err := f.c.loadClusterSSHPreparedAuthority(f.ctx, f.op)
 	if err != nil {
 		t.Fatal(err)
 	}
 	// SQL boundary fixtures start from genuine settled-v2 receipts. Lifecycle
 	// positives separately consume actual native quorum Jobs before final commit.
-	if err := f.c.beginClusterSSHPreparedAdmission(f.ctx, f.op, original, preparedAdmissionStoreObservation(original, f.op, f.c.holder, now)); err != nil {
-		t.Fatal(err)
-	}
+	// This fixture exercises an earlier controller's unreserved apply phase.
+	f.exec(t, `UPDATE engine.cluster_operations SET current_step='apply_membership' WHERE id=$1`, f.op.ID)
 	f.op, _, err = f.c.claimOperation(f.ctx)
 	if err != nil || f.op.CurrentStep != "apply_membership" || !reflect.DeepEqual(f.op.Payload, parseClusterJSON(original.payload)) {
 		t.Fatal("read exact admission operation", err)
@@ -236,15 +235,23 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresReservation(t *testing.T) 
 				t.Fatal("admission effect reservation replayed")
 			}
 			assertPreparedAdmissionStoreState(t, f, before, false)
+			if _, _, err := f.c.loadClusterSSHPreparedAuthorityWithMarker(f.ctx, f.op, clusterSSHPreparedAdmissionRunning); err != nil {
+				t.Fatal("reserved runner lost its per-effect authority", err)
+			}
+			// A concurrent failed read did not acquire the reservation and cannot revoke it.
+			if err := f.c.recordSSHPreparedAdmissionBlocked(f.ctx, f.op, "", "stale read"); err != nil {
+				t.Fatal(err)
+			}
+			assertPreparedAdmissionStoreState(t, f, before, false)
 			if mode == "blocked fence" {
-				if err := f.c.recordSSHPreparedAdmissionBlocked(f.ctx, f.op, "fixture rejection"); err != nil {
+				if err := f.c.recordSSHPreparedAdmissionBlocked(f.ctx, f.op, clusterSSHPreparedAdmissionRunning, "fixture rejection"); err != nil {
 					t.Fatal(err)
 				}
 				before, err = preparedCohortSQLState(f.ctx, f)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := f.c.recordSSHPreparedAdmissionBlocked(f.ctx, f.op, "fixture rejection"); err != nil {
+				if err := f.c.recordSSHPreparedAdmissionBlocked(f.ctx, f.op, clusterSSHPreparedAdmissionRunning, "fixture rejection"); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -252,8 +259,13 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresReservation(t *testing.T) 
 				t.Fatal("durable uncertain admission became selectable", found, err)
 			}
 			assertPreparedAdmissionStoreState(t, f, before, false)
-			if mode == "blocked fence" && f.c.advanceClusterSSHPreparedAdmission(f.ctx, f.op, original) == nil {
-				t.Fatal("blocked admission advanced")
+			if mode == "blocked fence" {
+				if _, _, err := f.c.loadClusterSSHPreparedAuthorityWithMarker(f.ctx, f.op, clusterSSHPreparedAdmissionRunning); err == nil {
+					t.Fatal("revoked reservation retained runtime mutation authority")
+				}
+				if f.c.advanceClusterSSHPreparedAdmission(f.ctx, f.op, original) == nil {
+					t.Fatal("blocked admission advanced")
+				}
 			}
 			assertPreparedAdmissionStoreState(t, f, before, false)
 		})

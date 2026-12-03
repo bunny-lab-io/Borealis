@@ -56,7 +56,13 @@ func TestClusterSSHPreparedAdmissionControllerPostgresEntry(t *testing.T) {
 				defer mu.Unlock()
 				code := http.StatusServiceUnavailable
 				var result any = map[string]any{"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "ServiceUnavailable", "message": "synthetic unrelated observer unavailable", "code": code}
-				if path == collection || path == resource || path == resource+"/status" {
+				if (mode == "pair" || mode == "replacement") && path == resource && request.Method == http.MethodGet && n.posts.Load() == 12 {
+					// Stop exactly at the first guarded runtime read after the atomic reservation.
+					var marker string
+					if err := f.c.store.db.QueryRowContext(request.Context(), `SELECT error_text FROM engine.cluster_operations WHERE id=$1 AND current_step='apply_membership'`, f.op.ID).Scan(&marker); err != nil || marker != clusterSSHPreparedAdmissionRunning {
+						t.Fatal("missing admission reservation at the first runtime read", err)
+					}
+				} else if path == collection || path == resource || path == resource+"/status" {
 					switch request.Method {
 					case http.MethodGet:
 						if object == nil {
@@ -122,7 +128,7 @@ func TestClusterSSHPreparedAdmissionControllerPostgresEntry(t *testing.T) {
 				t.Fatal("normal loop lost authority, intent or cleanup")
 			}
 			if success {
-				if step != "apply_membership" || reason != "" || n.posts.Load() != 12 {
+				if step != "apply_membership" || reason != clusterSSHPreparedAdmissionBlocked || n.posts.Load() != 12 {
 					t.Fatal("normal loop skipped complete native admission proof", step, reason, n.posts.Load())
 				}
 			} else {
