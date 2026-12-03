@@ -79,6 +79,10 @@ func lockClusterSSHQualification(ctx context.Context, tx *sql.Tx, operationID st
 // Membership mutations serialize on cluster_state. Lock the retained members
 // as well, then compare the exact released source snapshot before any commit.
 func checkClusterSSHQualificationSource(ctx context.Context, tx *sql.Tx, work clusterSSHQualificationWork) error {
+	return checkClusterSSHSourceBinding(ctx, tx, work, 1)
+}
+
+func checkClusterSSHSourceBinding(ctx context.Context, tx *sql.Tx, work clusterSSHQualificationWork, version int) error {
 	members := slices.Clone(work.Proof.Source.Members)
 	slices.SortFunc(members, func(a, b clusterSSHSourceMember) int { return strings.Compare(a.NodeID, b.NodeID) })
 	for _, member := range members {
@@ -89,6 +93,10 @@ func checkClusterSSHQualificationSource(ctx context.Context, tx *sql.Tx, work cl
 		}
 	}
 	current, err := readClusterSSHQueueSource(ctx, tx)
+	if err != nil {
+		return err
+	}
+	current, err = current.approvalSource(version)
 	if err != nil || current != work.Source {
 		return errClusterConflict
 	}

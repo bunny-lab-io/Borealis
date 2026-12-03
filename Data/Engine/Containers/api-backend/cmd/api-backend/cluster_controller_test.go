@@ -543,7 +543,7 @@ func admissionCNPGFixture(uid string, policy any) map[string]any {
 		spec["postgresql"] = map[string]any{"synchronous": policy}
 	}
 	return map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": "42"}, "spec": spec,
-		"status": map[string]any{"instances": 3, "readyInstances": 3, "currentPrimary": "borealis-postgres-1",
+		"status": map[string]any{"phase": "Cluster in healthy state", "instances": 3, "readyInstances": 3, "currentPrimary": "borealis-postgres-1",
 			"instancesReportedState": map[string]any{"borealis-postgres-1": map[string]any{"isPrimary": true},
 				"borealis-postgres-2": map[string]any{"isPrimary": false}, "borealis-postgres-3": map[string]any{"isPrimary": false}}}}
 }

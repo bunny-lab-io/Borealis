@@ -125,7 +125,11 @@ func parseClusterSSHPreparedAuthority(payload string, baseline clusterbootstrap.
 		}
 		seenNodes[p.Receipt.Node.NodeUID], seenMembers[p.Receipt.MemberID] = true, true
 	}
-	return clusterSSHPreparedAuthority{payload, baseline, proof, receipt, queue, authorization, version}, nil
+	stableQueue, err := queue.approvalSource(authorization.Version)
+	if err != nil {
+		return fail()
+	}
+	return clusterSSHPreparedAuthority{payload, baseline, proof, receipt, stableQueue, authorization, version}, nil
 }
 
 // All parsing and credential hashing occur outside the transaction. Existing

@@ -21,8 +21,9 @@ import (
 // are doubled; SQL, action manifests, quorum parsing, soak and settlement execute
 // their production implementations.
 func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
-	for _, mode := range []string{"pair completes", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations"} {
+	for _, mode := range []string{"pair completes", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations", "final operator config", "final malformed observation", "final asynchronous policy", "final missing standby", "final credential expiry"} {
 		t.Run(mode, func(t *testing.T) {
+			finalFailure := strings.HasPrefix(mode, "final ")
 			completes := mode == "pair completes" || mode == "legacy unreserved apply completes"
 			lateFailure := mode == "endpoints fail after both activations" || mode == "authority drifts after both activations"
 			f, source, targets := newSSHPreparedAuthorityFixture(t, false)
@@ -63,8 +64,13 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 			var activated, failed, reconciled, artifactPatches, cnpgPatches, endpointReads int
 			cnpgUID := newClusterUUID()
 			var cnpgPolicy any
+			var missingStandby bool
 			n.runner.admissionReplicationRead = func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
-				return admissionReplicationFixture(cnpgPolicy != nil), nil
+				rows := admissionReplicationFixture(cnpgPolicy != nil)
+				if missingStandby {
+					rows = rows[:1]
+				}
+				return rows, nil
 			}
 			artifactReplicas := int64(1)
 			const volume = "pvc-admission-artifacts"
@@ -304,6 +310,25 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				f.exec(t, `UPDATE engine.cluster_operations SET current_step='apply_membership' WHERE id=$1 AND COALESCE(error_text,'')=''`, f.op.ID)
 			}
 			for _, expectedStep := range []string{"verify_quorum", "complete"} {
+				if expectedStep == "complete" {
+					runtime, err := n.runner.runtimeDatabaseState(f.ctx, 1)
+					if err != nil || activated != 2 || cnpgPatches != 2 {
+						t.Fatal("database and workloads before final observation", err)
+					}
+					f.exec(t, clusterRuntimeDatabaseUpdateSQL, "Healthy", marshalClusterJSON(runtime), time.Now().Unix())
+					switch mode {
+					case "final operator config":
+						f.exec(t, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{future,identifier}','9007199254740992'::jsonb)::text WHERE id=1`)
+					case "final malformed observation":
+						f.exec(t, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{database_runtime,ready_instances}','"3"'::jsonb)::text WHERE id=1`)
+					case "final asynchronous policy":
+						cnpgPolicy = nil
+					case "final missing standby":
+						missingStandby = true
+					case "final credential expiry":
+						f.exec(t, `UPDATE engine.cluster_onboarding_credentials SET expires_at=0 WHERE target_id=$1`, f.targets[0].Binding.TargetID)
+					}
+				}
 				if err := f.c.runOnce(f.ctx); err != nil {
 					t.Fatal("normal controller", expectedStep, err)
 				}
@@ -312,10 +337,30 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT o.state,o.current_step,COALESCE(o.error_text,''),COALESCE(s.active_operation_id,''),o.payload_json,o.attempt FROM engine.cluster_operations o CROSS JOIN engine.cluster_state s WHERE o.id=$1 AND s.id=1`, f.op.ID).Scan(&state, &step, &reason, &pointer, &payload, &attempt); err != nil {
 					t.Fatal(err)
 				}
+				if finalFailure && expectedStep == "complete" {
+					var members, credentials int
+					err := f.c.store.db.QueryRowContext(f.ctx, `SELECT (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active'),(SELECT count(*) FROM engine.cluster_onboarding_credentials)`).Scan(&members, &credentials)
+					if err != nil || state != "running" || step != "verify_quorum" || reason != clusterSSHPreparedAdmissionBlocked || pointer != f.op.ID || payload != original.payload || members != 1 || credentials != 2 || activated != 2 {
+						t.Fatal("unsafe final settlement", mode, state, step, members, credentials, err)
+					}
+					wantPosts := int64(12)
+					wantPhase := "original_prepared_authority"
+					if mode == "final asynchronous policy" || mode == "final missing standby" {
+						wantPosts = 24
+						wantPhase = "final_database_replication"
+					}
+					var message string
+					err = f.c.store.db.QueryRowContext(f.ctx, `SELECT message FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_prepared_admission_blocked' ORDER BY id DESC LIMIT 1`, f.op.ID).Scan(&message)
+					if err != nil || int64(n.posts.Load()) != wantPosts || !strings.Contains(message, "phase="+wantPhase+" ") {
+						t.Fatal("unexpected rejection boundary", mode, n.posts.Load(), message, err)
+					}
+
+					return
+				}
 				if payload != original.payload || attempt != f.op.Attempt {
 					t.Fatal("normal path changed original operation custody")
 				}
-				if !completes && expectedStep == "verify_quorum" {
+				if !completes && !finalFailure && expectedStep == "verify_quorum" {
 					wantActivated, wantFailed := 1, 1
 					if lateFailure {
 						wantActivated, wantFailed = 2, 0
@@ -379,6 +424,16 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			if completes {
+				// The ordinary next controller pass observes all three active members
+				// and the expanded database after the reservation has cleared.
+				if err := f.c.runOnce(f.ctx); err != nil {
+					t.Fatal("post-admission reconciliation", err)
+				}
+				var status string
+				var active, desired int
+				if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT status,active_size,desired_size FROM engine.cluster_state WHERE id=1 AND active_operation_id IS NULL`).Scan(&status, &active, &desired); err != nil || status != "Healthy" || active != 3 || desired != 3 {
+					t.Fatal("final cluster", status, active, desired, err)
+				}
 				if members != 3 || joined != 2 || credentials != 0 || activated != 2 || failed != 0 || reconciled != 0 || n.posts.Load() != 24 || endpointReads != 2 || soakStarts != 6 || soakElapsed != 6 {
 					t.Fatal("complete operation lacks full admission/soak/custody", members, joined, credentials, activated, failed, reconciled, n.posts.Load(), endpointReads, soakStarts, soakElapsed, actions)
 				}

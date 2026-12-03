@@ -75,6 +75,12 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 	if operation.CurrentStep == "verify_quorum" {
 		// Independent whole-cohort quorum/identity proof is fresh here. Native
 		// promotion and every configured health/role soak already completed.
+		phase = "final_database_replication"
+		if err := c.withClusterSSHPreparedAdmissionRuntime(transition, operation, original, func(ctx context.Context, runner *kubernetesClusterStepRunner) error {
+			return runner.verifyAdmissionDatabase(ctx)
+		}); err != nil {
+			return blocked(err, transition)
+		}
 		return c.finishClusterSSHPreparedAdmission(transition, operation, original, observation)
 	}
 	if err = c.reserveClusterSSHPreparedAdmissionRun(transition, operation, original, observation); err != nil {

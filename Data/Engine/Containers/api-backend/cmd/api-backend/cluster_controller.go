@@ -709,7 +709,7 @@ func (c *clusterController) reconcileRuntimeRoles(ctx context.Context, runner *k
 		nextStatus = "Degraded Quorum"
 	}
 	if beforeDatabaseRuntime != marshalClusterJSON(databaseRuntime) || nextStatus != clusterStatus {
-		if _, err := conn.ExecContext(ctx, `UPDATE engine.cluster_state SET status=$1,config_json=jsonb_set(COALESCE(NULLIF(config_json,''),'{}')::jsonb,'{database_runtime}',$2::jsonb,true)::text,updated_at=$3 WHERE id=1`, nextStatus, marshalClusterJSON(databaseRuntime), c.now().UTC().Unix()); err != nil {
+		if _, err := conn.ExecContext(ctx, clusterRuntimeDatabaseUpdateSQL, nextStatus, marshalClusterJSON(databaseRuntime), c.now().UTC().Unix()); err != nil {
 			conn.Close()
 			return err
 		}
@@ -772,6 +772,8 @@ func clusterDatabaseRuntimeState(cluster map[string]any, activeSize int64) map[s
 		"primary_pod":                   cleanText(status["currentPrimary"]),
 	}
 }
+
+const clusterRuntimeDatabaseUpdateSQL = `UPDATE engine.cluster_state SET status=$1,config_json=jsonb_set(COALESCE(NULLIF(config_json,''),'{}')::jsonb,'{database_runtime}',$2::jsonb,true)::text,updated_at=$3 WHERE id=1`
 
 func clusterRuntimeDatabaseStatus(current string, database map[string]any) string {
 	if current != "Healthy" && current != "Degraded Database" {
@@ -2710,12 +2712,6 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 	if !clusterUUIDRE.MatchString(uid) {
 		return errClusterConflict
 	}
-	read := r.admissionReplicationRead
-	if read == nil {
-		read = func(ctx context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
-			return readClusterAutomaticRecoveryDatabaseSQL(ctx, r.db)
-		}
-	}
 	policy := requiredCNPGSynchronousPolicy()
 	policyRequested := false
 	interval := r.jobPollInterval
@@ -2740,7 +2736,7 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 			return errClusterConflict
 		}
 		if coerceInt64(status["instances"]) == 3 && coerceInt64(status["readyInstances"]) == 3 {
-			rows, err := read(ctx)
+			rows, err := r.readAdmissionReplication(ctx)
 			if err != nil {
 				return err
 			}
@@ -2770,6 +2766,36 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 		case <-ticker.C:
 		}
 	}
+}
+
+func (r *kubernetesClusterStepRunner) readAdmissionReplication(ctx context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+	if r.admissionReplicationRead != nil {
+		return r.admissionReplicationRead(ctx)
+	}
+	return readClusterAutomaticRecoveryDatabaseSQL(ctx, r.db)
+}
+
+// Final settlement consumes a fresh CNPG and primary SQL observation. The
+// cached database_runtime display is never evidence for application admission.
+func (r *kubernetesClusterStepRunner) verifyAdmissionDatabase(ctx context.Context) error {
+	var pg map[string]any
+	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
+	if err := r.kube.getJSON(ctx, path, &pg); err != nil {
+		return err
+	}
+	spec, status := nestedMap(pg, "spec"), nestedMap(pg, "status")
+	if coerceInt64(spec["instances"]) != 3 || coerceInt64(status["instances"]) != 3 || coerceInt64(status["readyInstances"]) != 3 ||
+		!sourceJSONEqual(nestedMap(spec, "postgresql")["synchronous"], requiredCNPGSynchronousPolicy()) {
+		return errClusterConflict
+	}
+	rows, err := r.readAdmissionReplication(ctx)
+	if err != nil {
+		return err
+	}
+	if !admissionStandbysReady(status, rows, true) {
+		return errClusterConflict
+	}
+	return nil
 }
 
 func admissionStandbysReady(status map[string]any, rows []clusterAutomaticRecoveryDatabaseRow, required bool) bool {

@@ -84,7 +84,7 @@ func readClusterSSHPreparedStoreBinding(ctx context.Context, db *sql.DB, a clust
 func (b clusterSSHPreparedStoreBinding) lock(ctx context.Context, tx *sql.Tx) (int64, error) {
 	a, operation := b.authority, b.operation
 	if lockClusterSSHQualification(ctx, tx, operation.ID, b.targets) != nil ||
-		checkClusterSSHQualificationSource(ctx, tx, clusterSSHQualificationWork{Proof: a.proof, Source: a.queue}) != nil {
+		checkClusterSSHSourceBinding(ctx, tx, clusterSSHQualificationWork{Proof: a.proof, Source: a.queue}, a.authorization.Version) != nil {
 		return 0, errClusterConflict
 	}
 	for i, target := range a.proof.Cohort.Targets {

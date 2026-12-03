@@ -27,7 +27,7 @@ func validClusterSSHPreparationDigest(value string) bool {
 }
 
 func clusterSSHPreparationPlanDigest(a clusterSSHPreparationAuthorization) (string, error) {
-	if a.Version != 1 || !clusterUUIDRE.MatchString(a.OperationID) || a.Attempt < 1 ||
+	if (a.Version != 1 && a.Version != 2) || !clusterUUIDRE.MatchString(a.OperationID) || a.Attempt < 1 ||
 		a.ControllerHolder == "" || len(a.ControllerHolder) > 1024 || len(a.Targets) < 1 || len(a.Targets) > 2 {
 		return "", errClusterConflict
 	}

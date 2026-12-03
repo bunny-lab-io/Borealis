@@ -327,7 +327,7 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresRejectsDrift(t *testing.T)
 }
 
 func TestClusterSSHPreparedAdmissionCompletionPostgresWaitRollback(t *testing.T) {
-	for _, mode := range []string{"event proof expiry", "credential deletion proof expiry", "credential deletion controller expiry", "member insert conflict"} {
+	for _, mode := range []string{"event proof expiry", "credential deletion proof expiry", "credential deletion controller expiry", "member insert conflict", "cancel during final settlement"} {
 		t.Run(mode, func(t *testing.T) {
 			f, _, original, _ := preparedAdmissionCompletionFixture(t, false)
 			preparedAdmissionCompletionAdvance(t, &f, original)
@@ -349,7 +349,7 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresWaitRollback(t *testing.T)
 			defer lock.Rollback()
 			pattern := "%INSERT INTO engine.cluster_operation_events%"
 			if mode != "member insert conflict" {
-				if mode != "credential deletion controller expiry" {
+				if mode != "credential deletion controller expiry" && mode != "cancel during final settlement" {
 					observed.ObservedAt -= 58
 				}
 				if mode == "event proof expiry" {
@@ -378,7 +378,9 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresWaitRollback(t *testing.T)
 				t.Fatal(err)
 			}
 			done := make(chan error, 1)
-			go func() { done <- f.c.finishClusterSSHPreparedAdmission(ctx, f.op, original, observed) }()
+			settlement, stop := context.WithCancel(ctx)
+			defer stop()
+			go func() { done <- f.c.finishClusterSSHPreparedAdmission(settlement, f.op, original, observed) }()
 			for {
 				var waiting bool
 				if err := f.c.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() AND wait_event_type='Lock' AND query LIKE $1)`, pattern).Scan(&waiting); err != nil {
@@ -395,7 +397,9 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresWaitRollback(t *testing.T)
 				case <-time.After(5 * time.Millisecond):
 				}
 			}
-			if mode != "member insert conflict" {
+			if mode == "cancel during final settlement" {
+				stop()
+			} else if mode != "member insert conflict" {
 				for {
 					var expired bool
 					query, args := `SELECT extract(epoch FROM clock_timestamp()) >= $1::bigint+60`, []any{observed.ObservedAt}

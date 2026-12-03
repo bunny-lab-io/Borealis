@@ -115,14 +115,14 @@ func (s *postgresOperatorStore) readClusterSSHPreparationProposal(ctx context.Co
 		return fail()
 	}
 	a := &w.Authorization
-	a.Version, a.OperationID, a.Attempt, a.ControllerHolder = 1, operation.ID, operation.Attempt, holder
+	a.Version, a.OperationID, a.Attempt, a.ControllerHolder = 2, operation.ID, operation.Attempt, holder
 	if a.InspectionSHA256, err = clusterSSHPreparationDigest(w.Proof); err != nil {
 		return fail()
 	}
 	if a.QualificationSHA256, err = clusterSSHPreparationDigest(report); err != nil {
 		return fail()
 	}
-	if a.SourceSHA256, err = clusterSSHPreparationDigest(w.Source); err != nil {
+	if a.SourceSHA256, err = w.Source.approvalDigest(a.Version); err != nil {
 		return fail()
 	}
 	for _, target := range w.Proof.Cohort.Targets {

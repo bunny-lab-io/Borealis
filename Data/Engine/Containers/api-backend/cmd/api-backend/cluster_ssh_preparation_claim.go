@@ -90,9 +90,9 @@ func parseClusterSSHPreparationAuthorizationContent(raw, qualificationRaw, confi
 	qualification, qualificationErr := parseClusterSSHQualificationReport(string(qualificationRaw), proof.Cohort.Attempt)
 	inspectionDigest, inspectionErr := clusterSSHPreparationDigest(proof)
 	qualificationDigest, digestErr := clusterSSHPreparationDigest(qualification)
-	sourceDigest, sourceErr := clusterSSHPreparationDigest(source)
+	sourceDigest, sourceErr := source.approvalDigest(authorization.Version)
 	if err != nil || !sameClusterSSHStoredJSON(raw, canonical, 0) || qualificationErr != nil || !completedClusterSSHQualification(qualification) ||
-		inspectionErr != nil || digestErr != nil || sourceErr != nil || authorization.Version != 1 ||
+		inspectionErr != nil || digestErr != nil || sourceErr != nil || (authorization.Version != 1 && authorization.Version != 2) ||
 		authorization.OperationID != proof.Cohort.OperationID || authorization.Attempt != proof.Cohort.Attempt ||
 		authorization.ControllerHolder != proof.Cohort.ControllerHolder || authorization.InspectionSHA256 != inspectionDigest ||
 		authorization.QualificationSHA256 != qualificationDigest || authorization.SourceSHA256 != sourceDigest ||

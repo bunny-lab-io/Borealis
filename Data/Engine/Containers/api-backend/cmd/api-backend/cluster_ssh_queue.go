@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"strings"
 )
 
@@ -15,6 +16,10 @@ type clusterSSHQueueSource struct {
 	Release, SHA, ConfigJSON, ControlVIP, EdgeVIP  string
 	Enabled, ActiveSize, DesiredSize               int64
 	Members, Drained, PendingAdmissions            int64
+	// Both are database observations from the same SELECT. Legacy wire hashes
+	// continue to serialize only the original exported fields.
+	databaseSystemID string
+	stableConfigJSON string
 }
 
 func readClusterSSHQueueSource(ctx context.Context, reader clusterSSHParentReader) (clusterSSHQueueSource, error) {
@@ -24,10 +29,11 @@ func readClusterSSHQueueSource(ctx context.Context, reader clusterSSHParentReade
  COALESCE(control_plane_vip,''),COALESCE(edge_vip,''),
  (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active'),
  (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active' AND application_state<>'active'),
- (SELECT count(*) FROM engine.cluster_admissions WHERE cluster_id=c.cluster_id AND state IN ('Pending Quorum','Approved','Recovery Required'))
+ (SELECT count(*) FROM engine.cluster_admissions WHERE cluster_id=c.cluster_id AND state IN ('Pending Quorum','Approved','Recovery Required')), (SELECT system_identifier::text FROM pg_catalog.pg_control_system() WHERE NOT pg_catalog.pg_is_in_recovery()),
+ CASE WHEN octet_length(config_json)<=65536 THEN (config_json::jsonb - 'database_runtime')::text ELSE '' END
  FROM engine.cluster_state c WHERE id=1`).Scan(&source.ClusterID, &source.Enabled, &source.Status, &source.ActiveSize, &source.DesiredSize,
 		&source.HMRState, &source.ActiveOperationID, &source.Release, &source.SHA, &source.ConfigJSON, &source.ControlVIP, &source.EdgeVIP,
-		&source.Members, &source.Drained, &source.PendingAdmissions)
+		&source.Members, &source.Drained, &source.PendingAdmissions, &source.databaseSystemID, &source.stableConfigJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return source, errClusterConflict
 	}
@@ -35,6 +41,67 @@ func readClusterSSHQueueSource(ctx context.Context, reader clusterSSHParentReade
 		return source, errClusterUnavailable
 	}
 	return source, nil
+}
+
+// New approvals bind all operator configuration, including unknown nested fields.
+// JSONB may reorder keys and whitespace when the controller publishes database health.
+func (source clusterSSHQueueSource) approvalSource(version int) (clusterSSHQueueSource, error) {
+	if version == 1 {
+		return source, nil
+	}
+	if version != 2 || source.databaseSystemID == "" || source.stableConfigJSON == "" || len(source.ConfigJSON) > 64<<10 {
+		return source, errClusterConflict
+	}
+	decoder := json.NewDecoder(strings.NewReader(source.ConfigJSON))
+	decoder.UseNumber()
+	value, err := clusterSSHPrivateJSONValue(decoder, 0)
+	config, ok := value.(map[string]any)
+	if err != nil || !ok {
+		return source, errClusterConflict
+	}
+	if _, err = decoder.Token(); err != io.EOF {
+		return source, errClusterConflict
+	}
+	if v, present := config["database_runtime"]; present {
+		runtime, ok := v.(map[string]any)
+		if !ok || !validSSHApprovalDatabaseRuntime(runtime) {
+			return source, errClusterConflict
+		}
+	}
+	source.ConfigJSON = source.stableConfigJSON
+	return source, nil
+}
+
+func validSSHApprovalDatabaseRuntime(runtime map[string]any) bool {
+	configured, ok := runtime["configured_instances"].(json.Number)
+	if !ok {
+		return false
+	}
+	n, err := configured.Int64()
+	if err != nil || n < 1 || n > 3 {
+		return false
+	}
+	primary, ok := runtime["primary_pod"].(string)
+	phase, phaseOK := runtime["phase"].(string)
+	if !ok || !clusterSSHStorageInstanceRE.MatchString(primary) || !phaseOK || phase != "Cluster in healthy state" {
+		return false
+	}
+	cluster := map[string]any{"spec": map[string]any{"instances": n}, "status": map[string]any{"phase": phase, "currentPrimary": primary, "readyInstances": n}}
+	return sourceJSONEqual(runtime, clusterDatabaseRuntimeState(cluster, n))
+}
+
+func (source clusterSSHQueueSource) approvalDigest(version int) (string, error) {
+	stable, err := source.approvalSource(version)
+	if err != nil {
+		return "", err
+	}
+	if version == 1 {
+		return clusterSSHPreparationDigest(stable)
+	}
+	return clusterSSHPreparationDigest(struct {
+		Source           clusterSSHQueueSource
+		DatabaseSystemID string
+	}{stable, stable.databaseSystemID})
 }
 
 func (source clusterSSHQueueSource) validate() (int, error) {

@@ -18,9 +18,26 @@ func newSSHPreparationApprovalFixture(t *testing.T, replacement bool) (sshPrepar
 	f.op.State, f.op.CurrentStep = "waiting", clusterSSHQualificationStep
 	f.exec(t, `UPDATE engine.cluster_operations SET state='waiting',current_step=$2,payload_json=$3 WHERE id=$1`,
 		f.op.ID, clusterSSHQualificationStep, marshalClusterJSON(f.op.Payload))
+	// The live source is healthy before approval, with a sole writable primary.
+	if !replacement {
+		one := map[string]any{"spec": map[string]any{"instances": 1}, "status": map[string]any{
+			"readyInstances": 1, "phase": "Cluster in healthy state", "currentPrimary": "borealis-postgres-1"}}
+		f.exec(t, clusterRuntimeDatabaseUpdateSQL, "Healthy", marshalClusterJSON(clusterDatabaseRuntimeState(one, 1)), time.Now().Unix())
+		// Persist compact deployment JSON, including unknown, precision-sensitive
+		// operator values. PostgreSQL rewrites the exponent and spacing later.
+		f.exec(t, `UPDATE engine.cluster_state SET config_json='{"future":{"quantity":1e3,"identifier":9007199254740993},' || substr(config_json,2) WHERE id=1`)
+	}
 	snapshot, now, err := f.c.loadClusterSSHPreparationApproval(f.ctx, f.op)
 	if err != nil {
 		t.Fatal("load approval", err)
+	}
+	if snapshot.work.Authorization.Version != 2 {
+		t.Fatal("expected a stable source approval")
+	}
+	otherDB := snapshot.work.Source
+	otherDB.databaseSystemID = "1" + otherDB.databaseSystemID
+	if digest, err := otherDB.approvalDigest(2); err != nil || digest == snapshot.work.Authorization.SourceSHA256 {
+		t.Fatal("database system identifier was not bound", err)
 	}
 	plan, err := clusterSSHPreparationPlanDigest(snapshot.work.Authorization)
 	if err != nil {
