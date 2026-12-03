@@ -724,7 +724,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
 
         def fake_kubectl(*args: str, stdin: str | None = None) -> str:
             calls.append((args, stdin))
-            return ""
+            return "cHVibGlj" if "secret/borealis-traefik-edge-runtime-env" in args else ""
 
         with mock.patch.object(
             MODULE,
@@ -741,6 +741,9 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             )
 
         manifest = json.loads(next(stdin for args, stdin in calls if args[:2] == ("apply", "--server-side")))
+        pod_spec = manifest["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["serviceAccountName"], "borealis-public-edge")
+        self.assertTrue(pod_spec["automountServiceAccountToken"])
         self.assertEqual(manifest["spec"]["replicas"], 0)
         self.assertGreaterEqual(manifest["spec"]["minReadySeconds"], 15)
         self.assertEqual(

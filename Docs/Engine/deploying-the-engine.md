@@ -16,7 +16,7 @@ You can follow the instructions on this page to install the Borealis Engine onto
     - Choose an Engine FQDN before deployment. Agents and browsers must use this FQDN, not a raw IP address.
     - Choose one Engine network mode before deployment and keep using that network mode on redeploys.
     - Public network mode needs public DNS and an email address for Let's Encrypt certificate registration (e.g. `infrastructure@bunny-lab.io`).
-    - Public TCP `443` must reach Borealis Traefik end-to-end with TLS and ALPN unchanged. An outer reverse proxy must use TCP/TLS pass-through for Borealis hostname; it must not terminate Borealis TLS. Borealis uses Let's Encrypt TLS-ALPN-01 so upstream HTTP challenge routing is not required.
+    - Public TCP `443` must reach Borealis Traefik end-to-end with TLS and ALPN unchanged. An outer reverse proxy must use TCP/TLS pass-through for Borealis hostname; it must not terminate Borealis TLS. Standalone Public installations use Let's Encrypt TLS-ALPN-01. When enabling a Public cluster, also make TCP `80` reachable for cert-manager HTTP-01 renewal. Follow [cluster public ingress requirements](managing-engine-clusters.md#validate-the-outer-proxy).
     - Local network mode should use private DNS when possible. Agent install commands also carry an Engine IP fallback so agents without private DNS can still connect while validating the Engine FQDN. Every deployment mode records the Engine host IP for authenticated Linux WireGuard session recovery when a public endpoint cannot hairpin back to the same host.
 
     **Firewall Preparation**:

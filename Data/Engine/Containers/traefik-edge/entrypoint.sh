@@ -15,6 +15,7 @@ NETWORK_MODE_LABEL="${BOREALIS_ENGINE_NETWORK_MODE_LABEL:-Public}"
 DEPLOYMENT_PROFILE="${BOREALIS_ENGINE_DEPLOYMENT_PROFILE:-externally-accessible}"
 DEPLOYMENT_PROFILE_LABEL="${BOREALIS_ENGINE_DEPLOYMENT_PROFILE_LABEL:-Externally Accessible}"
 ACME_EMAIL="${BOREALIS_ACME_EMAIL:-}"
+CLUSTER_PUBLIC="${BOREALIS_CLUSTER_PUBLIC_TLS:-0}"
 LOCAL_CA_ENABLED="${BOREALIS_LOCAL_CA_ENABLED:-0}"
 LOCAL_CA_CERT_PATH="${BOREALIS_LOCAL_CA_CERT_PATH:-}"
 LOCAL_TLS_CERT_PATH="${BOREALIS_LOCAL_TLS_CERT_PATH:-}"
@@ -156,12 +157,31 @@ EOF
 append_trusted_ips_section "forwardedHeaders" "${FORWARDED_HEADERS_TRUSTED_IPS}" "${CONFIG_DIR}/traefik.yml"
 append_trusted_ips_section "proxyProtocol" "${PROXY_PROTOCOL_TRUSTED_IPS}" "${CONFIG_DIR}/traefik.yml"
 cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
+EOF
+if [ "${CLUSTER_PUBLIC}" = "1" ]; then
+  cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
+  borealis-http01:
+    address: "127.0.0.1:${BOREALIS_CLUSTER_HTTP01_LOOPBACK_PORT:-18081}"
+EOF
+fi
+cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
 ping:
   entryPoint: borealis-health
 providers:
   file:
     directory: "${DYNAMIC_CONFIG_DIR}"
     watch: true
+EOF
+if [ "${CLUSTER_PUBLIC}" = "1" ]; then
+  cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
+  kubernetesIngress:
+    namespaces: [borealis-public-edge]
+    ingressClass: borealis-public-edge
+    disableClusterScopeResources: true
+    crossProviderNamespaces: []
+EOF
+fi
+cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
 log:
   level: INFO
   filePath: "${LOG_DIR}/traefik.log"
@@ -176,7 +196,7 @@ if [ "${DEPLOYMENT_PROFILE}" = "internal-only" ] && [ "${LOCAL_CA_ENABLED}" = "1
   fi
   TLS_BLOCK="      tls: {}"
   TLS_STATIC_BLOCK="tls:\n  stores:\n    default:\n      defaultCertificate:\n        certFile: \"${LOCAL_TLS_CERT_PATH}\"\n        keyFile: \"${LOCAL_TLS_KEY_PATH}\""
-elif [ -n "${ACME_EMAIL}" ] && [ "${HOSTNAME}" != "localhost" ]; then
+elif [ "${CLUSTER_PUBLIC}" != "1" ] && [ -n "${ACME_EMAIL}" ] && [ "${HOSTNAME}" != "localhost" ]; then
   cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
 certificatesResolvers:
   letsencrypt:
@@ -245,5 +265,28 @@ $(printf "%b" "${TLS_BLOCK}")
         servers:
           - url: "http://127.0.0.1:${BOREALIS_VNC_WS_PORT:-4823}"
 EOF
+
+# A frontend may redirect public HTTP to HTTPS before the request reaches us.
+# Send only RFC 8555 token-shaped requests to the native HTTP solver router.
+# The loopback-only entry point returns 404 when no exact token is active.
+if [ "${CLUSTER_PUBLIC}" = "1" ]; then
+  cat > "${DYNAMIC_CONFIG_DIR}/public-http01.yml" <<EOF
+http:
+  routers:
+    borealis-http01-redirected:
+      entryPoints: [websecure]
+      rule: '(${HOST_RULE}) && PathRegexp(\`^/[.]well-known/acme-challenge/[A-Za-z0-9_-]+$\`)'
+      priority: 10000
+      tls: {}
+      service: borealis-http01
+  services:
+    borealis-http01:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:${BOREALIS_CLUSTER_HTTP01_LOOPBACK_PORT:-18081}"
+EOF
+else
+  rm -f "${DYNAMIC_CONFIG_DIR}/public-http01.yml"
+fi
 
 exec traefik --configFile="${CONFIG_DIR}/traefik.yml"

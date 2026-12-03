@@ -299,7 +299,15 @@ curl --resolve engine.example.com:443:192.168.50.10 \
 
 Confirm the request returns HTTP `200`.  Then verify normal FQDN login, live updates, remote desktop, and a fresh Agent WireGuard handshake through the outer proxy.
 
-Port `80` remains the HTTP/ACME and redirect entrypoint.  The HTTPS router must continue using TCP `443`.
+Clustered Public mode requires internet reachability on TCP `80` for every configured public certificate name. Forward HTTP to the VIP or redirect it to HTTPS on the same hostname with the original path. Keep TCP `443` in TLS pass-through mode. Ordinary HTTP requests redirect to HTTPS. During renewal, only the exact active HTTP-01 token routes to cert-manager’s temporary ClusterIP solver. An authenticated application request always uses HTTPS.
+
+Conversion adopts the existing trusted public certificate. Cert-manager owns issuance and renewal, and Traefik watches the serving Secret on each eligible Engine. An interrupted order leaves the previous serving certificate available until expiry. To check the public route and compare the certificate at the VIP with the current issued leaf, run on the original Engine:
+
+```sh
+sudo python3 /opt/Borealis/Data/Engine/K3s/cluster/public-edge-tls.py verify /opt/Borealis/Engine/Deploy/runtime.env
+```
+
+For disaster recovery, preserve the coordinated Engine checkpoint, including the K3s datastore and server token. It contains the ClusterIssuer, its ACME account Secret in `cert-manager`, and the Certificate, Ingress and serving Secret in `borealis-public-edge`. With native embedded-etcd backup, protect the snapshot and the matching server token in encrypted, access-controlled backup storage. Restore them together using the supported K3s procedure, then run the certificate check above and verify fresh authenticated HTTPS on each member. The Engine configuration export alone omits these Kubernetes resources. [K3s backup and restore](https://docs.k3s.io/datastore/backup-restore)
 
 ## Add or Replace Nodes
 

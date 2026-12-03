@@ -378,6 +378,17 @@ def reconcile_one(
     if base in {"api-backend", "borealis-cluster-controller"}:
         mount_cluster_scratch(pod_spec, containers[0])
         mount_development_catalog(pod_spec, containers[0], development_catalog_enabled())
+    if base == "traefik-edge":
+        encoded = kubectl("-n", NAMESPACE, "get", "secret/borealis-traefik-edge-runtime-env",
+                          "-o", "jsonpath={.data.BOREALIS_ENGINE_NETWORK_MODE}").strip()
+        network = base64.b64decode(encoded, validate=True)
+        if network not in (b"public", b"local"):
+            raise RuntimeError("cannot determine edge network mode")
+        if network == b"public":
+            pod_spec["serviceAccountName"] = "borealis-public-edge"
+            pod_spec["automountServiceAccountToken"] = True
+            set_container_environment(containers[0], "BOREALIS_CLUSTER_PUBLIC_TLS", "1")
+            set_container_environment(containers[0], "BOREALIS_ACME_EMAIL", "")
     if base == "webui-frontend" and candidate:
         enforce_webui_production_candidate(pod_spec, containers[0])
     if base == "job-scheduler":

@@ -70,6 +70,8 @@ def kubectl(*args,stdin=None):
         return ''
     assert args[:2]==('-n','borealis'),args
     action=args[2]
+    if args[2:]==('get','secret/borealis-traefik-edge-runtime-env','-o','jsonpath={.data.BOREALIS_ENGINE_NETWORK_MODE}'):
+        return 'cHVibGlj'
     if action=='scale':
         key=args[3]
         state[key]['spec']['replicas']=int(args[4].split('=')[1])
