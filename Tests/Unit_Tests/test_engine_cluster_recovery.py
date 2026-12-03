@@ -1080,6 +1080,8 @@ esac
             "\napply_deploy_env_file_permissions()", ownership_start
         )
         ownership = engine[ownership_start:ownership_end]
+        self.assertIn('path="${RUNTIME_ROOT}/Services/wireguard-tunnel"', ownership)
+        self.assertIn('chmod g+x -- "${path}"', ownership)
         for directory in ("secrets", "config"):
             self.assertIn(
                 f'chmod 0770 "${{RUNTIME_ROOT}}/Services/wireguard-tunnel/{directory}"',
@@ -1094,6 +1096,46 @@ esac
             ownership,
         )
         self.assertIn("-type f -exec chmod 0640 {} +", ownership)
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires root or a mapped-root test namespace")
+    def test_wireguard_control_socket_after_private_join_preparation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_engine_library(
+                r'''
+RUNTIME_ROOT="$TEST_DIRECTORY"
+BOREALIS_ENGINE_RUNTIME_OWNER_UID=64646
+BOREALIS_ENGINE_RUNTIME_OWNER_GID=64646
+umask 077
+mkdir -m 0755 "$RUNTIME_ROOT/Services"
+service="$RUNTIME_ROOT/Services/wireguard-tunnel"
+mkdir -p "$service"/{config,secrets,logs,run}
+touch "$service/secrets/server_private.key"
+chown -R 64646:64646 "$service"
+chmod 0775 "$service/run"
+bind_control_socket() {
+  setpriv --regid=64646 --clear-groups --bounding-set=-all python3 -I -c '
+import socket, sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.bind(sys.argv[1])
+' "$service/run/control.sock"
+}
+[[ "$(stat -c %a "$service")" == 700 ]]
+if bind_control_socket 2>"$RUNTIME_ROOT/denied"; then exit 1; fi
+grep -q 'PermissionError' "$RUNTIME_ROOT/denied"
+apply_runtime_service_ownership
+[[ "$(stat -c %a "$service")" == 710 ]]
+[[ "$(stat -c %a "$service/run")" == 775 && "$(stat -c %a "$service/logs")" == 775 ]]
+[[ "$(stat -c %a "$service/config")" == 770 && "$(stat -c %a "$service/secrets")" == 770 ]]
+[[ "$(stat -c %a "$service/secrets/server_private.key")" == 640 && "$(umask)" == 0077 ]]
+bind_control_socket
+[[ -S "$service/run/control.sock" ]]
+chmod 0755 "$service"
+apply_runtime_service_ownership
+[[ "$(stat -c %a "$service")" == 755 ]]
+''',
+                extra_env={"TEST_DIRECTORY": directory},
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_wireguard_retry_resets_stale_progress_deadline(self):
         engine = (REPO_ROOT / "Engine.sh").read_text(encoding="utf-8")

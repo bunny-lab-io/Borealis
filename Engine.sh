@@ -7999,6 +7999,12 @@ apply_runtime_service_ownership() {
   chmod 0750 "${RUNTIME_ROOT}/Services/api-backend/secrets" 2>/dev/null || true
   chmod 0750 "${RUNTIME_ROOT}/Services/api-backend/secrets/Auth_Tokens" 2>/dev/null || true
   chmod 0750 "${RUNTIME_ROOT}/Services/api-backend/secrets/Certificates" 2>/dev/null || true
+  # The control Pod uses the runtime group without DAC override. Joining hosts
+  # create this parent under umask 077, so the group must be able to traverse it.
+  path="${RUNTIME_ROOT}/Services/wireguard-tunnel"
+  if [[ -d "${path}" && ! -L "${path}" ]]; then
+    chmod g+x -- "${path}" || die "Could not enable WireGuard runtime group traversal."
+  fi
   chmod 0770 "${RUNTIME_ROOT}/Services/wireguard-tunnel/secrets" 2>/dev/null || true
   chmod 0770 "${RUNTIME_ROOT}/Services/wireguard-tunnel/config" 2>/dev/null || true
   find "${RUNTIME_ROOT}/Services/api-backend/secrets" \
