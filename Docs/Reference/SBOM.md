@@ -101,7 +101,7 @@ Use `shared-engine` for dependencies that support host deployment, build orchest
 | site-worker | ansible.posix collection | [GPL-3.0-or-later](https://github.com/ansible-collections/ansible.posix/blob/main/LICENSE) |
 | site-worker | community.general collection | [GPL-3.0-or-later](https://github.com/ansible-collections/community.general/blob/main/COPYING) |
 | site-worker | WireGuard tools | [GPL-2.0-only](https://spdx.org/licenses/GPL-2.0-only.html) |
-| traefik-edge | Traefik container image (`traefik:v3.7`) | [MIT](https://github.com/traefik/traefik/blob/master/LICENSE.md) |
+| traefik-edge | Traefik container image (`traefik:v3.7`; offline AMD64 development builds use 3.7.20, manifest `sha256:cb035e329ea90292290e0199a062aa9bbc78e427356a63a0f8d31e40b058b3bb`) | [MIT](https://github.com/traefik/traefik/blob/master/LICENSE.md) |
 | traefik-edge | Traefik (Borealis-managed local HTTPS edge and ACME client) | [MIT](https://github.com/traefik/traefik/blob/master/LICENSE.md) |
 | webui-frontend | Node.js container base image (`node:22-alpine`), with Linux AMD64 manifest `sha256:12f54cafa58d0e96554ae05871e29663ff7241836377dc9a7916449b8adb062c` for offline development builds. An empty `scratch` stage supplies the default npm cache mount. | [MIT plus Alpine package licenses](https://github.com/nodejs/node/blob/main/LICENSE) |
 | webui-frontend | @emotion/react 11.14.0 | [MIT](https://spdx.org/licenses/MIT.html) |

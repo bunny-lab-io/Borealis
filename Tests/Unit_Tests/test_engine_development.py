@@ -121,6 +121,19 @@ class DevelopmentSnapshotTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "cache for this npm lockfile"):
                     command()
 
+    def test_offline_edge_requires_pinned_traefik_layout(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            item = {"dockerfile": "Data/Engine/Containers/traefik-edge/Dockerfile"}
+            pin = dev.images.TRAEFIK_AMD64_SHA256
+            with patch.object(dev.images, "WEBUI_BUILD_INPUTS", root), patch.dict("os.environ", BOREALIS_BUILD_INPUTS_OFFLINE="1"):
+                args = (["buildctl"], root, root / "Dockerfile", item, "image:dev", root / "image.oci", [])
+                with self.assertRaisesRegex(ValueError, "pinned Traefik"):
+                    dev.images.development_image_command(*args)
+                (root / pin).mkdir()
+                (root / pin / "oci-layout").touch()
+                self.assertIn("context:traefik:v3.7=oci-layout://traefik@sha256:" + pin, dev.images.development_image_command(*args))
+
     def test_upgrade_history_fast_forwards_existing_member_without_origin(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

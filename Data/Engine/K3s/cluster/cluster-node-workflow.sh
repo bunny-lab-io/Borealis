@@ -331,12 +331,10 @@ baseline_revision="${BOREALIS_CLUSTER_BASELINE_SHA:-}"
 # baseline without changing worktree or global Git safe.directory configuration.
 revision="$(git -c "safe.directory=${repo_root}" -C "${repo_root}" rev-parse "${baseline_revision}^{commit}")"
 [[ "${revision}" == "${baseline_revision}" ]] || { printf 'Pinned cluster baseline commit unavailable.\n' >&2; exit 1; }
-python3 "${script_dir}/public-edge-tls.py" prepare "${repo_root}/Engine/Deploy/runtime.env"
 python3 "${script_dir}/reconcile-node-workloads.py" \
   --node "${node_name}" \
   --revision "${revision}" \
   --image-manifest "${repo_root}/Engine/Deploy/image-manifest.json" \
   --initialize
-python3 "${script_dir}/public-edge-tls.py" configure "${repo_root}/Engine/Deploy/runtime.env"
 
 printf 'Cluster foundation active. Old PostgreSQL PVC and encrypted dump retained at %s.\n' "${migration_dump}"

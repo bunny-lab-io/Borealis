@@ -756,6 +756,13 @@ def main() -> int:
     selected_bases = [base for base, service in DEPLOYMENT_SERVICES.items() if service in selected]
     if "api-backend" in selected_bases:
         ensure_aegis_trust_bundle()
+    initialize_edge = args.initialize and not args.candidate and not args.promote_candidate and "traefik-edge" in selected_bases
+    if initialize_edge:
+        # Both conversion and a clustered Engine redeploy enter here. On a
+        # fresh conversion, adopt the standalone leaf before stopping its edge.
+        tls_setup = [sys.executable, str(pathlib.Path(__file__).with_name("public-edge-tls.py"))]
+        runtime = str(args.image_manifest.parent / "runtime.env")
+        subprocess.run([*tls_setup, "prepare", runtime], check=True)
     stopped_generic_host_workloads: list[tuple[str, int]] = []
     try:
         for base in selected_bases:
@@ -787,6 +794,8 @@ def main() -> int:
     if args.initialize and not args.candidate and not args.promote_candidate:
         for base in selected_bases:
             kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")
+    if initialize_edge:
+        subprocess.run([*tls_setup, "configure", runtime], check=True)
     if args.verify_running_images:
         verify_running_images(node, selected_bases, images)
     if args.reconcile_route_image and "wireguard-tunnel" in selected:

@@ -115,6 +115,7 @@ def build_runtime(source: Path, go_bin: str) -> Path:
 DEV_BUILDKIT = Path("/run/borealis-buildkit/buildkitd.sock")
 WEBUI_BUILD_INPUTS = Path("/build-inputs/webui")
 # linux/amd64 manifest from the Node 22 Alpine index used by the Engine.
+TRAEFIK_AMD64_SHA256 = "cb035e329ea90292290e0199a062aa9bbc78e427356a63a0f8d31e40b058b3bb"
 WEBUI_NODE_SHA256 = "12f54cafa58d0e96554ae05871e29663ff7241836377dc9a7916449b8adb062c"
 
 
@@ -148,6 +149,13 @@ def development_image_command(builder, context, dockerfile, item, reference, exp
                      "--opt", f"context:node:22-alpine=oci-layout://node@sha256:{WEBUI_NODE_SHA256}",
                      "--local", f"npm-seed={npm}", "--opt", "context:borealis-npm-seed=local:npm-seed",
                      "--opt", "build-arg:NPM_CONFIG_OFFLINE=true"])
+    if (item.get("dockerfile") == "Data/Engine/Containers/traefik-edge/Dockerfile"
+            and os.environ.get("BOREALIS_BUILD_INPUTS_OFFLINE") == "1"):
+        layout = WEBUI_BUILD_INPUTS / TRAEFIK_AMD64_SHA256
+        if not (layout / "oci-layout").is_file():
+            raise ValueError("offline edge build requires the pinned Traefik OCI layout")
+        args.extend(["--oci-layout", f"traefik={layout}", "--opt",
+                     f"context:traefik:v3.7=oci-layout://traefik@sha256:{TRAEFIK_AMD64_SHA256}"])
     return args
 
 
