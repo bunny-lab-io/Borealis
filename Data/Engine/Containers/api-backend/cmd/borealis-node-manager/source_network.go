@@ -262,8 +262,10 @@ func observeSourceNetwork(ctx context.Context, name string, identity func() (str
 	switch {
 	case ctx.Err() != nil:
 		return fail("scope_closed")
-	case kubeletErr != nil || currentKubelet != kubelet:
-		return fail("kubelet_recheck")
+	case kubeletErr != nil:
+		return fail("kubelet_recheck_failed")
+	case currentKubelet != kubelet:
+		return fail("kubelet_identity_changed")
 	case nodeErr != nil || clusterbootstrap.ValidateSourceNode(currentNode, network, address) != nil:
 		return fail("node_recheck")
 	case linkErr != nil || currentLink != link:

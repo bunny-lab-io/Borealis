@@ -4,6 +4,7 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -195,64 +196,75 @@ func findSourceUnixBinding(raw []byte, owned map[uint64]string, suffix string) (
 	return foundBinding, foundInode, nil
 }
 
+func rejectSourceKubelet(read, check string) (clusterbootstrap.SourceKubelet, error) {
+	log.Printf("source kubelet observation rejected read=%s check=%s", read, check)
+	return clusterbootstrap.SourceKubelet{}, clusterbootstrap.ErrPreparationConfig
+}
+
 func observeSourceKubelet(ctx context.Context, proc string, serviceRead func(context.Context) ([]byte, error), executableCheck func(context.Context, *os.File) error, listenerCapture sourceCSIListenerCapture) (clusterbootstrap.SourceKubelet, error) {
-	fail := func() (clusterbootstrap.SourceKubelet, error) {
-		return clusterbootstrap.SourceKubelet{}, clusterbootstrap.ErrPreparationConfig
-	}
 	if serviceRead == nil || executableCheck == nil || listenerCapture == nil || ctx.Err() != nil {
-		return fail()
+		return rejectSourceKubelet("initial", "scope")
 	}
 	raw, err := serviceRead(ctx)
 	if err != nil {
-		return fail()
+		return rejectSourceKubelet("initial", "service_read")
 	}
 	service, err := parseSourceKubeletService(raw)
 	if err != nil {
-		return fail()
+		return rejectSourceKubelet("initial", "service_state")
 	}
-	before, err := sourceKubeletProcess(ctx, proc, service, executableCheck, listenerCapture)
+	before, err := sourceKubeletProcess(ctx, proc, service, executableCheck, listenerCapture, "initial")
 	if err != nil {
-		return fail()
+		return clusterbootstrap.SourceKubelet{}, err
 	}
 	afterRaw, err := serviceRead(ctx)
 	if err != nil {
-		return fail()
+		return rejectSourceKubelet("repeat", "service_read")
 	}
 	afterService, err := parseSourceKubeletService(afterRaw)
-	if err != nil || afterService != service {
-		return fail()
+	if err != nil {
+		return rejectSourceKubelet("repeat", "service_state")
 	}
-	after, err := sourceKubeletProcess(ctx, proc, service, executableCheck, listenerCapture)
-	if err != nil || after != before || ctx.Err() != nil {
-		return fail()
+	if afterService != service {
+		return rejectSourceKubelet("repeat", "service_identity_changed")
+	}
+	after, err := sourceKubeletProcess(ctx, proc, service, executableCheck, listenerCapture, "repeat")
+	if err != nil {
+		return clusterbootstrap.SourceKubelet{}, err
+	}
+	if after != before {
+		return rejectSourceKubelet("repeat", "process_identity_changed")
+	}
+	if ctx.Err() != nil {
+		return rejectSourceKubelet("repeat", "scope")
 	}
 	return before, nil
 }
 
-func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubeletService, executableCheck func(context.Context, *os.File) error, listenerCapture sourceCSIListenerCapture) (clusterbootstrap.SourceKubelet, error) {
-	fail := func() (clusterbootstrap.SourceKubelet, error) {
-		return clusterbootstrap.SourceKubelet{}, clusterbootstrap.ErrPreparationConfig
+func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubeletService, executableCheck func(context.Context, *os.File) error, listenerCapture sourceCSIListenerCapture, read string) (clusterbootstrap.SourceKubelet, error) {
+	fail := func(check string) (clusterbootstrap.SourceKubelet, error) {
+		return rejectSourceKubelet(read, check)
 	}
 	if ctx.Err() != nil {
-		return fail()
+		return fail("scope")
 	}
 	pidPath := filepath.Join(proc, strconv.FormatUint(service.pid, 10))
 	process, err := os.OpenRoot(pidPath)
 	if err != nil {
-		return fail()
+		return fail("process_open")
 	}
 	defer process.Close()
 	stat, err := sourceKubeletRead(process, "stat", 4096)
 	if err != nil {
-		return fail()
+		return fail("process_stat_read")
 	}
 	start, err := sourceKubeletStart(stat, service.pid)
 	if err != nil {
-		return fail()
+		return fail("process_start")
 	}
 	status, err := sourceKubeletRead(process, "status", 64<<10)
 	if err != nil || !sourceKubeletRootUID(status) {
-		return fail()
+		return fail("process_uid")
 	}
 	// The manager has its own protected mount namespace. Bind the observed K3s
 	// process directly to PID1's root/mount/network, without entering a namespace.
@@ -277,45 +289,45 @@ func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubele
 	}
 	host, err := sameHost()
 	if err != nil {
-		return fail()
+		return fail("host_namespace")
 	}
 	// Follow only the fixed kernel procfs executable link; keep its descriptor
 	// through all process/listener rechecks so pathname replacement cannot stand
 	// in for the bytes that were authenticated.
 	executable, err := os.Open(filepath.Join(pidPath, "exe"))
 	if err != nil {
-		return fail()
+		return fail("executable_open")
 	}
 	defer executable.Close()
 	exe, err := executable.Stat()
 	if err != nil || !sourceKubeletExecutableUnchanged(exe, exe) || executableCheck == nil || executableCheck(ctx, executable) != nil {
-		return fail()
+		return fail("executable_proof")
 	}
 	exestat := exe.Sys().(*syscall.Stat_t)
 	fdDir, err := process.Open("fd")
 	if err != nil {
-		return fail()
+		return fail("descriptors_open")
 	}
 	entries, readErr := fdDir.ReadDir(16385)
 	fdDir.Close()
 	if readErr != nil && readErr != io.EOF || len(entries) > 16384 {
-		return fail()
+		return fail("descriptor_inventory")
 	}
 	owned := map[uint64]string{}
 	for _, entry := range entries {
 		if ctx.Err() != nil {
-			return fail()
+			return fail("scope")
 		}
 		name := entry.Name()
 		if _, err := strconv.ParseUint(name, 10, 31); err != nil {
-			return fail()
+			return fail("descriptor_name")
 		}
 		target, err := process.Readlink("fd/" + name)
 		if os.IsNotExist(err) {
 			continue
 		}
 		if err != nil {
-			return fail()
+			return fail("descriptor_read")
 		}
 		number, ok := strings.CutPrefix(target, "socket:[")
 		if !ok {
@@ -323,22 +335,22 @@ func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubele
 		}
 		number, ok = strings.CutSuffix(number, "]")
 		if !ok {
-			return fail()
+			return fail("socket_descriptor")
 		}
 		inode, err := strconv.ParseUint(number, 10, 64)
 		if err != nil || inode == 0 {
-			return fail()
+			return fail("socket_descriptor")
 		}
 		owned[inode] = name
 	}
 	table, err := sourceKubeletRead(process, "net/unix", 1<<20)
 	if err != nil {
-		return fail()
+		return fail("unix_listener_table_read")
 	}
 	binding, inode, err := findSourceUnixBinding(table, owned, clusterbootstrap.KubeletPodResourcesSuffix)
 	root, _ := sourceListenerRoot(binding, clusterbootstrap.KubeletPodResourcesSuffix)
 	if err != nil {
-		return fail()
+		return fail("pod_resources_listener")
 	}
 	hostRoot := filepath.Join(pidPath, "root")
 	canonical := root + clusterbootstrap.KubeletPodResourcesSuffix
@@ -346,16 +358,16 @@ func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubele
 	if binding != canonical {
 		endpoint, err := captureSourceSocketPath(ctx, hostRoot, canonical)
 		if err != nil {
-			return fail()
+			return fail("pod_resources_path")
 		}
 		defer endpoint.close()
 		peer, err := connectSourceCSIPeer(ctx, endpoint)
 		if err != nil {
-			return fail()
+			return fail("pod_resources_connect")
 		}
 		defer peer.close()
 		if uint64(peer.cred.Pid) != service.pid || peer.cred.Uid != 0 || !peer.matchesBinding(binding) {
-			return fail()
+			return fail("pod_resources_peer")
 		}
 		// Recheck the held endpoint after all other observations.
 		recheckPodResources = func() bool {
@@ -364,67 +376,70 @@ func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubele
 	}
 	csi, err := captureSourceCSIPath(ctx, hostRoot, root)
 	if err != nil {
-		return fail()
+		return fail("csi_path")
 	}
 	defer csi.close()
 	if csi.nodes[0].Device != host[2] || csi.nodes[0].Inode != host[3] {
-		return fail()
+		return fail("csi_host_root")
 	}
 	listener, err := listenerCapture(ctx, proc, csi)
 	if err != nil {
-		return fail()
+		return fail("csi_listener_capture")
 	}
 	defer listener.close()
 	// Recheck the owning descriptor and kernel socket inode, not filesystem inode.
 	fdName := "fd/" + owned[inode]
 	target, err := process.Readlink(fdName)
 	if err != nil || target != "socket:["+strconv.FormatUint(inode, 10)+"]" {
-		return fail()
+		return fail("pod_resources_descriptor")
 	}
 	afterTable, err := sourceKubeletRead(process, "net/unix", 1<<20)
 	if err != nil {
-		return fail()
+		return fail("unix_listener_table_recheck")
 	}
 	afterBinding, afterInode, err := findSourceUnixBinding(afterTable, owned, clusterbootstrap.KubeletPodResourcesSuffix)
 	if err != nil || afterBinding != binding || afterInode != inode {
-		return fail()
+		return fail("pod_resources_listener_recheck")
 	}
 	afterStat, err := sourceKubeletRead(process, "stat", 4096)
 	if err != nil {
-		return fail()
+		return fail("process_stat_recheck")
 	}
 	afterStart, err := sourceKubeletStart(afterStat, service.pid)
 	if err != nil || afterStart != start {
-		return fail()
+		return fail("process_start_recheck")
 	}
 	afterStatus, err := sourceKubeletRead(process, "status", 64<<10)
 	if err != nil || !sourceKubeletRootUID(afterStatus) {
-		return fail()
+		return fail("process_uid_recheck")
 	}
 	afterHost, err := sameHost()
 	if err != nil || afterHost != host {
-		return fail()
+		return fail("host_namespace_recheck")
 	}
 	afterExe, err := os.Stat(filepath.Join(pidPath, "exe"))
 	heldExe, heldErr := executable.Stat()
 	if err != nil || heldErr != nil || !sourceKubeletExecutableUnchanged(exe, afterExe) || !sourceKubeletExecutableUnchanged(exe, heldExe) {
-		return fail()
+		return fail("executable_recheck")
 	}
 	target, err = process.Readlink(fdName)
 	if err != nil || target != "socket:["+strconv.FormatUint(inode, 10)+"]" || ctx.Err() != nil {
-		return fail()
+		return fail("pod_resources_descriptor_recheck")
 	}
 	if csi.recheck(ctx, filepath.Join(pidPath, "root"), root) != nil {
-		return fail()
+		return fail("csi_path_recheck")
 	}
-	if listener.recheck(ctx) != nil || (recheckPodResources != nil && !recheckPodResources()) {
-		return fail()
+	if listener.recheck(ctx) != nil {
+		return fail("csi_listener_recheck")
+	}
+	if recheckPodResources != nil && !recheckPodResources() {
+		return fail("pod_resources_peer_recheck")
 	}
 	socket := csi.projection(root)
 	socket.Listener = listener.value
 	result := clusterbootstrap.SourceKubelet{CSISocket: socket, ExecutableSHA256: clusterbootstrap.K3sPins().ServerExecutable.SHA256, Root: root, PID: service.pid, StartTicks: start, Invocation: service.invocation, ListenerInode: inode, NetworkNamespace: host[0], MountNamespace: host[1], HostRootDevice: host[2], HostRootInode: host[3], ExecutableDevice: uint64(exestat.Dev), ExecutableInode: exestat.Ino}
 	if result.Validate() != nil {
-		return fail()
+		return fail("projection")
 	}
 	return result, nil
 }

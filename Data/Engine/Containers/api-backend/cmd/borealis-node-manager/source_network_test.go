@@ -2,11 +2,13 @@ package main
 
 import (
 	"borealis/api-backend/internal/clusterbootstrap"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -34,7 +36,7 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, mode := range []string{"success", "boot drift", "machine drift", "network drift", "stale Node version", "upgrade during read", "not ready", "wrong Node", "transport", "cancel", "path injection", "link failure", "wrong link IP", "MAC drift", "interface drift", "index drift", "namespace drift", "prefix drift", "Node drift", "Node IP drift", "kubelet failure", "kubelet drift", "kubelet namespace"} {
+	for _, mode := range []string{"success", "boot drift", "machine drift", "network drift", "stale Node version", "upgrade during read", "not ready", "wrong Node", "transport", "cancel", "path injection", "link failure", "wrong link IP", "MAC drift", "interface drift", "index drift", "namespace drift", "prefix drift", "Node drift", "Node IP drift", "kubelet failure", "kubelet reread failure", "kubelet drift", "kubelet namespace"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -129,7 +131,7 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 			kubeletRead := func(context.Context) (clusterbootstrap.SourceKubelet, error) {
 				kubeletReads++
 				v := clusterbootstrap.SourceKubelet{CSISocket: clusterbootstrap.SourceCSISocket{Listener: clusterbootstrap.SourceCSIListener{PodUID: "11111111-1111-4111-8111-111111111111", ContainerID: strings.Repeat("d", 64), IdentitySHA256: strings.Repeat("e", 64)}, DirectoryDevice: 8, DirectoryInode: 12, DirectoryMount: 1, SocketDevice: 8, SocketInode: 13, SocketMount: 1, PathSHA256: strings.Repeat("c", 64)}, ExecutableSHA256: clusterbootstrap.K3sPins().ServerExecutable.SHA256, Root: "/var/lib/kubelet", PID: 42, StartTicks: 100, Invocation: strings.Repeat("a", 32), ListenerInode: 5678, NetworkNamespace: 1234, MountNamespace: 1235, ExecutableDevice: 8, ExecutableInode: 9012, HostRootDevice: 8, HostRootInode: 2}
-				if mode == "kubelet failure" {
+				if mode == "kubelet failure" || mode == "kubelet reread failure" && kubeletReads > 1 {
 					return v, errors.New("private native failure")
 				}
 				if mode == "kubelet namespace" {
@@ -140,7 +142,18 @@ func TestSourceNetworkObserverRechecksRunningSupervisorAndHost(t *testing.T) {
 				}
 				return v, nil
 			}
+			var diagnostic bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&diagnostic)
+			defer log.SetOutput(previous)
 			observed, err := observeSourceNetwork(ctx, name, identity, get, linkRead, kubeletRead)
+			if strings.Contains(diagnostic.String(), "private") {
+				t.Fatal("private observation error was logged")
+			}
+			if mode == "kubelet reread failure" && !strings.Contains(diagnostic.String(), "phase=kubelet_recheck_failed ") ||
+				mode == "kubelet drift" && !strings.Contains(diagnostic.String(), "phase=kubelet_identity_changed ") {
+				t.Fatal("failed read and changed identity must have distinct diagnostics")
+			}
 			if mode == "success" {
 				if err != nil || observed.Validate() != nil || observed.PodCIDR != "10.42.0.0/16" || identities != 2 || configs != 2 || versions != 2 || links != 2 || nodes != 2 || kubeletReads != 2 {
 					t.Fatalf("incomplete observation: %v", err)

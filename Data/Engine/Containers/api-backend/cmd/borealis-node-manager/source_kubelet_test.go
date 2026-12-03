@@ -2,11 +2,13 @@ package main
 
 import (
 	"borealis/api-backend/internal/clusterbootstrap"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -110,7 +112,33 @@ func TestSourceKubeletServiceAndListenerBoundaries(t *testing.T) {
 }
 
 func TestSourceKubeletObserverRechecksProcessAndService(t *testing.T) {
-	for _, mode := range []string{"valid", "custom root", "CSI socket replaced", "CSI directory replaced", "CSI permissions changed", "service failure", "service restart", "service stopped", "process restarted", "socket replaced", "socket closed", "root changed", "mount namespace changed", "network namespace changed", "executable changed", "process UID changed", "host root changed", "zombie", "missing process", "executable proof rejected", "executable replaced during hash", "canceled"} {
+	for mode, want := range map[string]string{
+		"valid":                           "",
+		"custom root":                     "",
+		"service failure":                 "initial service_read",
+		"repeat service failure":          "repeat service_read",
+		"service restart":                 "repeat service_identity_changed",
+		"service stopped":                 "repeat service_state",
+		"process restarted":               "repeat process_identity_changed",
+		"socket replaced":                 "repeat process_identity_changed",
+		"CSI socket replaced":             "repeat process_identity_changed",
+		"CSI directory replaced":          "repeat process_identity_changed",
+		"CSI permissions changed":         "repeat process_identity_changed",
+		"root changed":                    "repeat csi_path",
+		"socket closed":                   "repeat pod_resources_listener",
+		"mount namespace changed":         "repeat host_namespace",
+		"network namespace changed":       "repeat host_namespace",
+		"executable changed":              "repeat executable_proof",
+		"process UID changed":             "repeat process_uid",
+		"host root changed":               "repeat csi_path",
+		"zombie":                          "repeat process_start",
+		"missing process":                 "repeat process_stat_read",
+		"executable proof rejected":       "initial executable_proof",
+		"executable replaced during hash": "initial executable_recheck",
+		"CSI listener failure":            "initial csi_listener_capture",
+		"CSI listener recheck failure":    "initial csi_listener_recheck",
+		"canceled":                        "repeat scope",
+	} {
 		t.Run(mode, func(t *testing.T) {
 			proc := t.TempDir()
 			root := "/var/lib/kubelet"
@@ -164,7 +192,7 @@ func TestSourceKubeletObserverRechecksProcessAndService(t *testing.T) {
 			read := func(context.Context) ([]byte, error) {
 				calls++
 				raw := sourceKubeletServiceFixture
-				if mode == "service failure" {
+				if mode == "service failure" || mode == "repeat service failure" && calls == 2 {
 					return nil, errors.New("private service diagnostic")
 				}
 				if calls == 2 {
@@ -246,15 +274,35 @@ func TestSourceKubeletObserverRechecksProcessAndService(t *testing.T) {
 				}
 				return err
 			}
+			var diagnostic bytes.Buffer
+			previous := log.Writer()
+			log.SetOutput(&diagnostic)
+			defer log.SetOutput(previous)
 			got, err := observeSourceKubelet(ctx, proc, read, check, func(context.Context, string, *sourceCSIPath) (*sourceCSIListenerObservation, error) {
-				return &sourceCSIListenerObservation{value: sourceCSIListenerFixture(), recheck: func(context.Context) error { return nil }, close: func() {}}, nil
+				if mode == "CSI listener failure" {
+					return nil, errors.New("private listener diagnostic")
+				}
+				recheck := func(context.Context) error {
+					if mode == "CSI listener recheck failure" {
+						return errors.New("private listener diagnostic")
+					}
+					return nil
+				}
+				return &sourceCSIListenerObservation{value: sourceCSIListenerFixture(), recheck: recheck, close: func() {}}, nil
 			})
-			if mode == "valid" || mode == "custom root" {
-				if err != nil || got.Validate() != nil || got.Root != root || got.PID != 42 || got.StartTicks != 100 || got.ListenerInode != 123 || calls != 2 || checks != 2 {
+			if want == "" {
+				if diagnostic.Len() != 0 || err != nil || got.Validate() != nil || got.Root != root || got.PID != 42 || got.StartTicks != 100 || got.ListenerInode != 123 || calls != 2 || checks != 2 {
 					t.Fatalf("native projection %+v %v", got, err)
 				}
-			} else if err != clusterbootstrap.ErrPreparationConfig || got != (clusterbootstrap.SourceKubelet{}) {
+				return
+			}
+			if err != clusterbootstrap.ErrPreparationConfig || got != (clusterbootstrap.SourceKubelet{}) {
 				t.Fatalf("unsafe observation: %+v %v", got, err)
+			}
+			wantRead, wantCheck, _ := strings.Cut(want, " ")
+			suffix := "source kubelet observation rejected read=" + wantRead + " check=" + wantCheck + "\n"
+			if !strings.HasSuffix(diagnostic.String(), suffix) || strings.Count(diagnostic.String(), "\n") != 1 || strings.Contains(diagnostic.String(), "private") {
+				t.Errorf("expected one sanitized rejection %q; got %q", suffix, diagnostic.String())
 			}
 		})
 	}
