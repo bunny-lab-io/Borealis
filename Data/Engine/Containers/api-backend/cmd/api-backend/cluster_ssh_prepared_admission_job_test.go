@@ -13,7 +13,7 @@ import (
 )
 
 func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
-	for _, mode := range []string{"success", "cancel contains"} {
+	for _, mode := range []string{"pod succeeds first", "job completes first", "pod replaced", "job replaced", "running exit failed", "pending terminated", "terminated reason changed", "cancel contains"} {
 		t.Run(mode, func(t *testing.T) {
 			_, authority, _ := sshMembershipAuthorityFixture(t, false)
 			prepared := authority.receipt.Targets[0]
@@ -30,7 +30,9 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			var posts, deletes, reconciles atomic.Int64
+			var posts, deletes, reconciles, podReads atomic.Int64
+			var diagnostic atomic.Pointer[string]
+			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(line string) { diagnostic.CompareAndSwap(nil, &line) })
 			originalUID, originalPodUID := newClusterUUID(), newClusterUUID()
 			reconcileUID, reconcilePodUID := newClusterUUID(), newClusterUUID()
 			var original, reconcile map[string]any
@@ -56,7 +58,7 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 						if !validClusterSSHSourceJob(job, manifest, originalUID) {
 							t.Error("fixture Job differs from submitted manifest", validateClusterActionJobIdentity(job, manifest), nestedMap(job, "spec"), nestedMap(manifest, "spec"))
 						}
-						if mode == "success" {
+						if mode == "job completes first" {
 							job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
 						} else {
 							job["status"] = map[string]any{"active": 1}
@@ -73,6 +75,10 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 						w.WriteHeader(http.StatusConflict)
 						return
 					}
+					if mode == "job replaced" {
+						w.WriteHeader(http.StatusConflict) // API rejects deletion with the original UID.
+						return
+					}
 					deletes.Add(1)
 					deleted = true
 					_ = json.NewEncoder(w).Encode(map[string]any{})
@@ -84,6 +90,15 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 							if deleted {
 								w.WriteHeader(http.StatusNotFound)
 								_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "code": 404})
+								return
+							}
+							if mode == "pod succeeds first" && podReads.Load() >= 2 {
+								original["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
+							}
+							if mode == "job replaced" && podReads.Load() > 0 {
+								replacement := sourceActionCopy(t, original)
+								clusterSSHStorageMap(replacement, "metadata")["uid"] = newClusterUUID()
+								_ = json.NewEncoder(w).Encode(replacement)
 								return
 							}
 							_ = json.NewEncoder(w).Encode(original)
@@ -102,12 +117,31 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 								_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": []any{}})
 								return
 							}
-							if mode == "cancel contains" {
+							if mode == "cancel contains" && podReads.Load() > 0 {
 								cancel()
 								w.WriteHeader(http.StatusServiceUnavailable)
 								return
 							}
-							_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": []any{sshJoinSourcePod(t, original, originalPodUID, "")}})
+							pod := sshJoinSourcePod(t, original, originalPodUID, "")
+							status := clusterSSHStorageMap(pod, "status")
+							if podReads.Add(1) == 1 {
+								// First observation from the live failure: the action exited cleanly
+								// before kubelet reported the Pod terminal.
+								status["phase"] = "Running"
+								container := anySlice(status["containerStatuses"])[0].(map[string]any)
+								terminated := clusterSSHStorageMap(clusterSSHStorageMap(container, "state"), "terminated")
+								switch mode {
+								case "running exit failed":
+									terminated["exitCode"] = 1
+								case "pending terminated":
+									status["phase"] = "Pending"
+								case "terminated reason changed":
+									terminated["reason"] = "private-process-message"
+								}
+							} else if mode == "pod replaced" {
+								clusterSSHStorageMap(pod, "metadata")["uid"] = newClusterUUID()
+							}
+							_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": []any{pod}})
 							return
 						case "batch.kubernetes.io/controller-uid=" + reconcileUID:
 							_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": []any{sshJoinSourcePod(t, reconcile, reconcilePodUID, "")}})
@@ -126,12 +160,41 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 			bound := &clusterSSHPreparedAdmissionRuntime{authority: authority, cleanupKube: kube}
 			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
 			err := runner.runClusterSSHPreparedAdmissionJob(ctx, operation, step, node, manifest, request)
-			if mode == "success" {
+			if mode == "pod succeeds first" || mode == "job completes first" {
 				if err != nil || posts.Load() != 1 || deletes.Load() != 0 || reconciles.Load() != 0 {
 					t.Fatal("successful Job custody failed", err, posts.Load(), deletes.Load(), reconciles.Load())
 				}
-			} else if err == nil || posts.Load() != 2 || deletes.Load() != 1 || reconciles.Load() != 1 {
-				t.Fatal("cancelled Job not contained and reconciled", err, posts.Load(), deletes.Load(), reconciles.Load())
+				wantReads := int64(2)
+				if mode == "pod succeeds first" {
+					wantReads = 3
+				}
+				if podReads.Load() != wantReads || diagnostic.Load() != nil {
+					t.Fatal("Job accepted without both final states or generated a spurious rejection", podReads.Load())
+				}
+			} else {
+				if mode == "job replaced" {
+					if err == nil || posts.Load() != 1 || deletes.Load() != 0 || reconciles.Load() != 0 {
+						t.Fatal("replacement Job was adopted or removed")
+					}
+				} else if err == nil || posts.Load() != 2 || deletes.Load() != 1 || reconciles.Load() != 1 {
+					t.Fatal("rejected Job not contained and reconciled", err, posts.Load(), deletes.Load(), reconciles.Load())
+				}
+				check := "admission_action_container_termination"
+				switch mode {
+				case "pod replaced":
+					check = "admission_pod_uid_continuity"
+				case "job replaced":
+					check = "admission_job_identity"
+				case "cancel contains":
+					check = "admission_pods_read"
+				}
+				line := diagnostic.Load()
+				if line == nil {
+					t.Fatal("missing Job rejection diagnostic")
+				}
+				if !strings.HasPrefix(*line, "check="+check+" job_uid="+originalUID+" elapsed_ms=") || strings.Contains(*line, "private") {
+					t.Fatal("wrong Job rejection diagnostic", *line)
+				}
 			}
 		})
 	}

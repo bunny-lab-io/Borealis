@@ -80,29 +80,42 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	started := time.Now()
+	reject := func(check string, err error) error {
+		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
+			emit(fmt.Sprintf("check=%s job_uid=%s elapsed_ms=%d", check, uid, time.Since(started).Milliseconds()))
+		}
+		return err
+	}
 	observedPodUID := ""
 	for {
 		var job map[string]any
-		if kube.getJSON(ctx, path, &job) != nil || !validClusterSSHSourceJob(job, manifest, uid) {
-			return errClusterConflict
+		if err := kube.getJSON(ctx, path, &job); err != nil {
+			return reject("admission_job_read", errClusterConflict)
+		}
+		if !validClusterSSHSourceJob(job, manifest, uid) {
+			return reject("admission_job_identity", errClusterConflict)
 		}
 		status := nestedMap(job, "status")
 		if !sourceCount(status["failed"], 0) || !validSourceConditions(status) || sourceConditionTrue(status, "Failed") || sourceConditionTrue(status, "FailureTarget") {
-			return errClusterConflict
+			return reject("admission_job_conditions", errClusterConflict)
 		}
 		var pods clusterSSHJobPods
 		if kube.getJSON(ctx, podsPath, &pods) != nil {
-			return errClusterConflict
+			return reject("admission_pods_read", errClusterConflict)
 		}
 		if len(pods) == 1 {
 			podUID := cleanText(nestedMap(pods[0], "metadata")["uid"])
 			if observedPodUID != "" && podUID != observedPodUID {
-				return errClusterConflict
+				return reject("admission_pod_uid_continuity", errClusterConflict)
 			}
 			observedPodUID = podUID
 			complete, err := validClusterSSHPreparedAdmissionPod(pods[0], manifest, uid)
 			if err != nil {
-				return err
+				if err == errAdmissionPodTermination {
+					return reject("admission_action_container_termination", err)
+				}
+				return reject("admission_pod_contract", err)
 			}
 			if complete && sourceConditionTrue(status, "Complete") && sourceCount(status["succeeded"], 1) && sourceCount(status["active"], 0) {
 				return nil
@@ -110,11 +123,13 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return reject("admission_job_wait_context", ctx.Err())
 		case <-ticker.C:
 		}
 	}
 }
+
+var errAdmissionPodTermination = fmt.Errorf("prepared admission action container termination rejected: %w", errClusterConflict)
 
 func validClusterSSHPreparedAdmissionPod(pod, manifest map[string]any, jobUID string) (bool, error) {
 	metadata, spec, status := nestedMap(pod, "metadata"), nestedMap(pod, "spec"), nestedMap(pod, "status")
@@ -150,10 +165,12 @@ func validClusterSSHPreparedAdmissionPod(pod, manifest map[string]any, jobUID st
 	if len(terminated) == 0 && phase != "Succeeded" {
 		return false, nil
 	}
-	if !sourceCount(terminated["exitCode"], 0) || terminated["exitCode"] == nil || terminated["reason"] != "Completed" || phase != "Succeeded" {
-		return false, errClusterConflict
+	if !sourceCount(terminated["exitCode"], 0) || terminated["exitCode"] == nil || terminated["reason"] != "Completed" || phase == "Pending" {
+		return false, errAdmissionPodTermination
 	}
-	return true, nil
+	// Kubelet can report a clean container exit while the Pod is still Running.
+	// Keep polling the same Pod and Job for their terminal acknowledgements.
+	return phase == "Succeeded", nil
 }
 
 func (r *kubernetesClusterStepRunner) containClusterSSHPreparedAdmissionJob(ctx context.Context, kube *kubernetesAPIClient,
