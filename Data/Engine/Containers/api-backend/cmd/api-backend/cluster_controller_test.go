@@ -537,6 +537,132 @@ func TestPostgresPrimaryTransferWaitsForSynchronizedCluster(t *testing.T) {
 	}
 }
 
+func admissionCNPGFixture(uid string, policy any) map[string]any {
+	spec := map[string]any{"instances": 3}
+	if policy != nil {
+		spec["postgresql"] = map[string]any{"synchronous": policy}
+	}
+	return map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": "42"}, "spec": spec,
+		"status": map[string]any{"instances": 3, "readyInstances": 3, "currentPrimary": "borealis-postgres-1",
+			"instancesReportedState": map[string]any{"borealis-postgres-1": map[string]any{"isPrimary": true},
+				"borealis-postgres-2": map[string]any{"isPrimary": false}, "borealis-postgres-3": map[string]any{"isPrimary": false}}}}
+}
+
+func admissionReplicationFixture(required bool) []clusterAutomaticRecoveryDatabaseRow {
+	value := func(s string) sql.NullString { return sql.NullString{String: s, Valid: true} }
+	rows := make([]clusterAutomaticRecoveryDatabaseRow, 2)
+	for i := range rows {
+		rows[i] = clusterAutomaticRecoveryDatabaseRow{Application: value(fmt.Sprintf("borealis-postgres-%d", i+2)),
+			State: value("streaming"), Flush: value("0/1000"), Commit: value("on"), Sync: value("async")}
+		if required {
+			rows[i].Standbys = value(`ANY 1 ("borealis-postgres-2","borealis-postgres-3","borealis-postgres-1")`)
+			rows[i].Sync = value("quorum")
+		}
+	}
+	return rows
+}
+
+func TestAdmissionCNPGStagedDurability(t *testing.T) {
+	for _, mode := range []string{"delayed standbys and reload", "existing required policy", "stronger existing policy", "cancel before streaming", "replication read fails", "no effective quorum", "resource version conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			uid := newClusterUUID()
+			var policy any
+			switch mode {
+			case "existing required policy":
+				policy = requiredCNPGSynchronousPolicy()
+			case "stronger existing policy":
+				policy = map[string]any{"method": "any", "number": 2, "dataDurability": "required"}
+			}
+			patches, reads, beforeQuorum, afterQuorum := 0, 0, 0, 0
+			runner := &kubernetesClusterStepRunner{namespace: "borealis", jobPollInterval: time.Millisecond}
+			// The production call and this transport are synchronous, so the
+			// policy patch cannot race ahead of the corresponding SQL observation.
+			runner.kube = &kubernetesAPIClient{baseURL: "https://kubernetes.fixture", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != clusterSSHStoragePostgresPath {
+					t.Fatal("unexpected cluster path", req.URL.Path)
+				}
+				if req.Method == http.MethodPatch {
+					patches++
+					var patch map[string]any
+					if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
+						t.Fatal(err)
+					}
+					if patches == 1 {
+						if !sourceJSONEqual(patch, map[string]any{"spec": map[string]any{"instances": 3}}) {
+							t.Fatal("initial scale changed database policy", patch)
+						}
+					} else {
+						wanted := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": "42"}, "spec": map[string]any{"postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}}}
+						if beforeQuorum == 0 || !sourceJSONEqual(patch, wanted) {
+							t.Fatal("policy patch preceded both streaming standbys or lost CR custody", patch)
+						}
+						if mode == "resource version conflict" && patches == 2 {
+							return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+						}
+						policy = requiredCNPGSynchronousPolicy()
+					}
+				} else {
+					reads++
+				}
+				cluster := admissionCNPGFixture(uid, policy)
+				if mode == "delayed standbys and reload" && reads == 1 {
+					clusterSSHStorageMap(cluster, "status")["readyInstances"] = 1
+				}
+				raw, _ := json.Marshal(cluster)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+			})}}
+			runner.admissionReplicationRead = func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+				if mode == "replication read fails" {
+					return nil, errors.New("replication unavailable")
+				}
+				if policy == nil {
+					beforeQuorum++
+					if mode == "cancel before streaming" || mode == "delayed standbys and reload" && beforeQuorum == 1 {
+						if mode == "cancel before streaming" {
+							cancel()
+						}
+						return admissionReplicationFixture(false)[:1], nil
+					}
+				} else {
+					afterQuorum++
+					if mode == "no effective quorum" || mode == "delayed standbys and reload" && afterQuorum == 1 {
+						if mode == "no effective quorum" {
+							cancel()
+						}
+						return admissionReplicationFixture(false), nil
+					}
+				}
+				return admissionReplicationFixture(policy != nil), nil
+			}
+			err := runner.expandSingleCNPGForAdmission(ctx)
+			switch mode {
+			case "delayed standbys and reload":
+				if err != nil || patches != 2 || beforeQuorum != 2 || afterQuorum != 2 || reads != 5 {
+					t.Fatal("failed to wait for both native stages", err, patches, beforeQuorum, afterQuorum, reads)
+				}
+			case "existing required policy":
+				if err != nil || patches != 1 || afterQuorum != 1 {
+					t.Fatal("existing required policy was overwritten or unverified", err, patches)
+				}
+			case "resource version conflict":
+				if err != nil || patches != 3 || beforeQuorum != 2 || afterQuorum != 1 {
+					t.Fatal("resourceVersion conflict did not reobserve both standbys", err, patches)
+				}
+			case "no effective quorum":
+				if err == nil || patches != 2 || afterQuorum != 1 {
+					t.Fatal("accepted requested policy without an effective quorum", err, patches)
+				}
+			default:
+				if err == nil || patches != 1 {
+					t.Fatal("failed or canceled observation changed existing policy", err, patches)
+				}
+			}
+		})
+	}
+}
+
 func TestSafeRemovalMovesPostgresPrimaryToSurvivorBeforeScaleDown(t *testing.T) {
 	nodes := []clusterControllerNode{
 		{ID: "11111111-1111-4111-8111-111111111111", Name: "borealis-engine-01", ApplicationState: "active"},

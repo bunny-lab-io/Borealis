@@ -280,6 +280,7 @@ type kubernetesClusterStepRunner struct {
 	jobPollInterval               time.Duration
 	clusterInitAuthorizationGrace time.Duration
 	postgresReplicationProbe      func(context.Context, string, int64) (bool, error)
+	admissionReplicationRead      clusterAutomaticRecoveryDatabaseRead
 	persistRemovalFence           func(context.Context, clusterControllerOperation, clusterRemovalFence) error
 	recordOperationSoak           clusterOperationSoakRecorder
 
@@ -2426,7 +2427,11 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 			return contain(err)
 		}
 	}
-	if err := r.scaleCNPG(ctx, newSize); err != nil {
+	if len(activeNodes) == 1 {
+		if err := r.expandSingleCNPGForAdmission(ctx); err != nil {
+			return contain(err)
+		}
+	} else if err := r.scaleCNPG(ctx, newSize); err != nil {
 		return contain(err)
 	}
 	storageNodes := append(append(make([]clusterControllerNode, 0, newSize), activeNodes...), pending...)
@@ -2681,6 +2686,115 @@ func validateCNPGMembershipSize(size int) error {
 	return nil
 }
 
+func requiredCNPGSynchronousPolicy() map[string]any {
+	return map[string]any{"method": "any", "number": int64(1), "dataDurability": "required"}
+}
+
+// Scaling a sole primary and requiring a synchronous standby in the same patch
+// blocks commits, including controller lease renewals, while the replica copies.
+func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.Context) (resultErr error) {
+	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
+	check := "admission_cnpg_scale_instances"
+	started := time.Now()
+	defer func() {
+		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok && resultErr != nil {
+			emit(fmt.Sprintf("check=%s elapsed_ms=%d", check, time.Since(started).Milliseconds()))
+		}
+	}()
+	var cluster map[string]any
+	if err := r.kube.doJSON(ctx, http.MethodPatch, path, map[string]any{"spec": map[string]any{"instances": 3}},
+		"application/merge-patch+json", &cluster, 30*time.Second); err != nil {
+		return err
+	}
+	uid := cleanText(nestedMap(cluster, "metadata")["uid"])
+	if !clusterUUIDRE.MatchString(uid) {
+		return errClusterConflict
+	}
+	read := r.admissionReplicationRead
+	if read == nil {
+		read = func(ctx context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+			return readClusterAutomaticRecoveryDatabaseSQL(ctx, r.db)
+		}
+	}
+	policy := requiredCNPGSynchronousPolicy()
+	policyRequested := false
+	interval := r.jobPollInterval
+	if interval <= 0 || interval > 3*time.Second {
+		interval = 3 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		check = "admission_cnpg_streaming_standbys"
+		if policyRequested {
+			check = "admission_cnpg_required_quorum"
+		}
+		cluster = nil
+		if err := r.kube.getJSON(ctx, path, &cluster); err != nil {
+			return err
+		}
+		metadata, spec, status := nestedMap(cluster, "metadata"), nestedMap(cluster, "spec"), nestedMap(cluster, "status")
+		present := nestedMap(spec, "postgresql")["synchronous"]
+		required := sourceJSONEqual(present, policy)
+		if metadata["uid"] != uid || coerceInt64(spec["instances"]) != 3 || present != nil && !required || policyRequested && !required {
+			return errClusterConflict
+		}
+		if coerceInt64(status["instances"]) == 3 && coerceInt64(status["readyInstances"]) == 3 {
+			rows, err := read(ctx)
+			if err != nil {
+				return err
+			}
+			if admissionStandbysReady(status, rows, required) {
+				if required {
+					return nil
+				}
+				version := cleanText(metadata["resourceVersion"])
+				if version == "" || ctx.Err() != nil {
+					return errClusterConflict
+				}
+				check = "admission_cnpg_set_required_quorum"
+				patch := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": version},
+					"spec": map[string]any{"postgresql": map[string]any{"synchronous": policy}}}
+				err = r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", nil, 30*time.Second)
+				if err != nil && !kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
+					return err
+				}
+				// A resourceVersion conflict applied nothing. Reobserve the CR
+				// and both standbys before another guarded policy request.
+				policyRequested = err == nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func admissionStandbysReady(status map[string]any, rows []clusterAutomaticRecoveryDatabaseRow, required bool) bool {
+	members := nestedMap(status, "instancesReportedState")
+	primary := cleanText(status["currentPrimary"])
+	if len(members) != 3 || len(rows) != 2 || !clusterSSHStorageInstanceRE.MatchString(primary) || nestedMap(members, primary)["isPrimary"] != true {
+		return false
+	}
+	quorum := false
+	for i, row := range rows {
+		name := row.Application.String
+		if !clusterSSHStorageInstanceRE.MatchString(name) || name == primary || nestedMap(members, name)["isPrimary"] != false ||
+			i > 0 && rows[0].Application.String == name || row.Recovery || row.State.String != "streaming" || !row.Flush.Valid {
+			return false
+		}
+		if required {
+			if row.Commit.String != "on" || !strings.HasPrefix(row.Standbys.String, "ANY 1 (") {
+				return false
+			}
+			quorum = quorum || row.Sync.String == "quorum"
+		}
+	}
+	return !required || quorum
+}
+
 func (r *kubernetesClusterStepRunner) scaleCNPG(ctx context.Context, size int) error {
 	if err := validateCNPGMembershipSize(size); err != nil {
 		return err
@@ -2688,7 +2802,7 @@ func (r *kubernetesClusterStepRunner) scaleCNPG(ctx context.Context, size int) e
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
 	var synchronous any
 	if size > 1 {
-		synchronous = map[string]any{"method": "any", "number": int64(1), "dataDurability": "required"}
+		synchronous = requiredCNPGSynchronousPolicy()
 	}
 	patch := map[string]any{"spec": map[string]any{"instances": size, "postgresql": map[string]any{"synchronous": synchronous}}}
 	var result map[string]any

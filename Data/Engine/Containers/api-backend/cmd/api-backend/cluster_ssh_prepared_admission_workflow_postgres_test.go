@@ -61,6 +61,11 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 			var actions []string
 			var operationObject map[string]any
 			var activated, failed, reconciled, artifactPatches, cnpgPatches, endpointReads int
+			cnpgUID := newClusterUUID()
+			var cnpgPolicy any
+			n.runner.admissionReplicationRead = func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+				return admissionReplicationFixture(cnpgPolicy != nil), nil
+			}
 			artifactReplicas := int64(1)
 			const volume = "pvc-admission-artifacts"
 			const operationCollection = "/apis/engine.borealis.io/v1alpha1/namespaces/borealis/borealisclusteroperations"
@@ -224,12 +229,19 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					return respond(request, http.StatusOK, operationObject)
 				case path == "/apis/postgresql.cnpg.io/v1/namespaces/borealis/clusters/borealis-postgres":
 					if method == http.MethodPatch {
-						if coerceInt64(nestedMap(submitted, "spec")["instances"]) != 3 || nestedMap(nestedMap(nestedMap(submitted, "spec"), "postgresql"), "synchronous")["dataDurability"] != "required" {
-							return nil, errors.New("database scaling lost required durability")
-						}
 						cnpgPatches++
+						if cnpgPatches == 1 {
+							if !sourceJSONEqual(submitted, map[string]any{"spec": map[string]any{"instances": 3}}) {
+								return nil, errors.New("database scaling changed durability before standbys existed")
+							}
+						} else {
+							cnpgPolicy = nestedMap(nestedMap(submitted, "spec"), "postgresql")["synchronous"]
+							if !sourceJSONEqual(cnpgPolicy, requiredCNPGSynchronousPolicy()) || nestedMap(submitted, "metadata")["uid"] != cnpgUID {
+								return nil, errors.New("database scaling lost required durability or original resource")
+							}
+						}
 					}
-					return respond(request, http.StatusOK, map[string]any{"spec": map[string]any{"instances": 3}, "status": map[string]any{"instances": 3, "readyInstances": 3}})
+					return respond(request, http.StatusOK, admissionCNPGFixture(cnpgUID, cnpgPolicy))
 				case path == "/api/v1/namespaces/borealis/persistentvolumeclaims/"+clusterSharedArtifactPVCName:
 					return respond(request, http.StatusOK, map[string]any{"spec": map[string]any{"volumeName": volume, "accessModes": []any{"ReadWriteMany"}}, "status": map[string]any{"phase": "Bound"}})
 				case path == "/api/v1/persistentvolumes/"+volume:
@@ -379,7 +391,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					t.Fatal("partial operation released custody or claimed completion", members, joined, credentials, soakStarts, soakElapsed, n.posts.Load())
 				}
 			}
-			if artifactPatches != 1 || artifactReplicas != 3 || cnpgPatches != 1 || n.active.Load() != 0 || f.c.store.db.Stats().InUse != 0 {
+			if artifactPatches != 1 || artifactReplicas != 3 || cnpgPatches != 2 || n.active.Load() != 0 || f.c.store.db.Stats().InUse != 0 {
 				t.Fatal("admission lost storage scaling or HTTP/SQL cleanup", artifactPatches, artifactReplicas, cnpgPatches, n.active.Load(), f.c.store.db.Stats().InUse)
 			}
 		})

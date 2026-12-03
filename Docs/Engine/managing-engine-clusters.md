@@ -381,7 +381,7 @@ Joining hosts may use a restrictive administrator umask. The node-manager instal
 After approval, members remain application-drained and role-ineligible while Borealis:
 
 * Runs probe conformance pinned to each joining node
-* Expands CloudNativePG
+* Adds two CloudNativePG replicas under the existing database durability settings, waits for both standbys to stream, then requires and verifies one synchronous acknowledgement before deploying applications
 * Deploys isolated pinned candidates
 * Probes and soaks the candidates
 * Promotes them into active workloads
