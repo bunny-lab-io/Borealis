@@ -5,10 +5,92 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+// GitHub includes full attachment metadata even though the release picker
+// only decodes summary fields. A real release can occupy more than 70 KiB.
+func TestClusterReleaseCatalogWithAssetHeavyPages(t *testing.T) {
+	const count = 35
+	const fieldBytes = 75 << 10
+	var pages int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/releases") {
+			http.NotFound(w, r)
+			return
+		}
+		size, _ := strconv.Atoi(r.URL.Query().Get("per_page"))
+		page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+		if size < 1 || size > 100 || page != pages+1 {
+			http.Error(w, "invalid page", http.StatusBadRequest)
+			return
+		}
+		pages++
+		items := []map[string]any{}
+		for index := (page - 1) * size; index < page*size && index < count; index++ {
+			// Ignore drafts as in production; the last entry stays visible as
+			// an unselectable release when its independent tag lookup fails.
+			items = append(items, map[string]any{"draft": index != count-1, "tag_name": "2026.11.1-rc.30",
+				"prerelease": true, "assets": []map[string]string{{"label": strings.Repeat("a", fieldBytes)}}})
+		}
+		_ = json.NewEncoder(w).Encode(items)
+	}))
+	defer server.Close()
+	t.Setenv("BOREALIS_GITHUB_API_BASE_URL", server.URL)
+	releases, err := fetchClusterReleaseCatalog(context.Background(), "dev-123456789abc", strings.Repeat("a", 40), "v1.36.3+k3s1")
+	if err != nil || pages < 2 || len(releases) != 1 || releases[0]["tag"] != "2026.11.1-rc.30" || releases[0]["selectable"] != false {
+		t.Fatalf("pages %d releases %#v error %v", pages, releases, err)
+	}
+}
+
+func TestInitialDevelopmentAncestor(t *testing.T) {
+	installed, ancestor := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	tag, k3s := "2026.11.1-rc.30", "v1.36.3+k3s1"
+	for _, mode := range []string{"ancestor", "diverged", "mutable", "wrong K3s"} {
+		t.Run(mode, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var result any
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/releases"):
+					result = []clusterGitHubRelease{{TagName: tag, Immutable: mode != "mutable", Prerelease: true, PublishedAt: "2026-11-24T00:00:00Z"}}
+				case strings.HasSuffix(r.URL.Path, "/git/ref/tags/"+tag):
+					result = map[string]any{"object": map[string]string{"type": "commit", "sha": ancestor}}
+				case strings.HasSuffix(r.URL.Path, ancestor+"/Data/Engine/release-manifest.json"):
+					version := k3s
+					if mode == "wrong K3s" {
+						version = "v1.35.1+k3s1"
+					}
+					result = clusterReleaseManifest{SchemaVersion: 1, ClusterCompatible: true, AllowedReleaseChannels: []string{"qualification"}, MinimumRollingVersion: "2026.08.0", DatabaseMigration: "expand-contract", RequiredK3sBaseline: version, RequiredK3sConformance: "pod-restart-policy-liveness-delay-guard-v1"}
+				case strings.HasSuffix(r.URL.Path, "/compare/"+ancestor+"..."+installed):
+					status := "ahead"
+					if mode == "diverged" {
+						status = "diverged"
+					}
+					result = map[string]string{"status": status}
+				default:
+					t.Errorf("unexpected path %s", r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(result)
+			}))
+			defer server.Close()
+			t.Setenv("BOREALIS_GITHUB_API_BASE_URL", server.URL)
+			t.Setenv("BOREALIS_GITHUB_RAW_BASE_URL", server.URL)
+			release, sha, err := initialDevelopmentAncestor(context.Background(), installed, k3s)
+			if mode == "ancestor" {
+				if err != nil || release != tag || sha != ancestor {
+					t.Fatalf("floor provenance: %s %s %v", release, sha, err)
+				}
+			} else if err == nil || release != "" || sha != "" {
+				t.Fatal("incompatible release established a floor")
+			}
+		})
+	}
+}
 
 type clusterTestStore struct {
 	profile       operatorProfile
@@ -194,6 +276,10 @@ func TestClusterEnableRemainsProbeConformanceGated(t *testing.T) {
 }
 
 func TestClusterEnableDerivesAMD64NodeIdentityAndSynchronizesVIPStorage(t *testing.T) {
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE", "Enterprise Clustered")
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "2")
+	t.Setenv("BOREALIS_DEPLOYMENT_HOST_VCPU", "16")
+	t.Setenv("BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB", "44690")
 	t.Setenv("BOREALIS_K3S_PROBE_CONFORMANCE", "passed")
 	t.Setenv("BOREALIS_ENGINE_RELEASE_VERSION", "dev-aaaaaaaaaaaa")
 	t.Setenv("BOREALIS_ENGINE_SOURCE_SHA", strings.Repeat("a", 40))
@@ -205,6 +291,20 @@ func TestClusterEnableDerivesAMD64NodeIdentityAndSynchronizesVIPStorage(t *testi
 	mux := http.NewServeMux()
 	registerServerClusterRoutes(mux, auth)
 	recorder := httptest.NewRecorder()
+
+	for _, tc := range []struct{ key, value string }{
+		{"BOREALIS_DEPLOYMENT_PROFILE", "Small Business"}, {"BOREALIS_DEPLOYMENT_PROFILE_RANK", "1"},
+		{"BOREALIS_DEPLOYMENT_HOST_VCPU", "15"}, {"BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB", "44689"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			t.Setenv(tc.key, tc.value)
+			rejected := httptest.NewRecorder()
+			mux.ServeHTTP(rejected, clusterTestRequest(t, http.MethodPost, "/api/server/cluster/enable", `{"cluster_vip":"10.20.30.10"}`, token))
+			if rejected.Code != http.StatusBadRequest || !strings.Contains(rejected.Body.String(), "deployment_profile") || store.mutation.Kind != "" {
+				t.Fatalf("conversion gate: %d %s", rejected.Code, rejected.Body.String())
+			}
+		})
+	}
 
 	mux.ServeHTTP(recorder, clusterTestRequest(t, http.MethodPost, "/api/server/cluster/enable", `{"cluster_vip":"10.20.30.10"}`, token))
 

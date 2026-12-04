@@ -1,5 +1,6 @@
 import os
 import base64
+import hashlib
 import json
 import pathlib
 import socket
@@ -30,6 +31,120 @@ class EngineClusterRecoveryTests(unittest.TestCase):
             text=True,
             check=False,
         )
+
+    def test_joining_host_prerequisites_exit_before_engine_setup(self):
+        result = self.run_engine_library(
+            '''
+ensure_git_dependency() { echo verified-git; }
+run_privileged() { [[ "$*" == "systemctl daemon-reload" ]] || exit 79; echo reloaded-systemd; }
+ensure_gum_bootstrap() { exit 77; }
+sync_and_reexec_if_needed() { exit 78; }
+main --joining-host-prerequisites
+'''
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines()[-2:], ["verified-git", "reloaded-systemd"])
+
+    def test_runtime_secret_publishes_sizing_without_pinning_standalone_installer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_engine_library(r'''
+RUNTIME_ENV="$TEST_DIRECTORY/runtime.env"
+COMPOSE_ENV="$TEST_DIRECTORY/compose.env"
+for inputs in "16 44690" "24 65536 2 32768"; do
+  load_profile_tuning $inputs
+  printf 'PRESERVED=yes\n' > "$RUNTIME_ENV"
+  write_profile_environments
+  printf 'local=%s/%s\n' "$(read_env_value BOREALIS_CLUSTER_SIZING_RANK)" "$(read_env_value BOREALIS_CLUSTER_SIZING_MEMORY_MIB)"
+  borealis_runtime_env_secret_data "$RUNTIME_ENV"
+done
+''', extra_env={"TEST_DIRECTORY":directory})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([s for s in result.stdout.splitlines() if s.startswith("local=")],
+                         ["local=/", "local=2/32768"])
+        for key, value in (("PRESERVED", "yes"), ("BOREALIS_CLUSTER_SIZING_RANK", "2"),
+                           ("BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "32768")):
+            encoded = base64.b64encode(value.encode()).decode()
+            self.assertEqual(result.stdout.count(f'  {key}: "{encoded}"\n'), 2)
+
+    def test_cluster_sizing_preserves_source_tuning_on_larger_target(self):
+        def tuning(cpu, memory, rank="", reference=""):
+            result = self.run_engine_library(
+                r'''load_profile_tuning "$TEST_CPU" "$TEST_MEMORY" "$TEST_RANK" "$TEST_REFERENCE"
+for key in PROFILE_RANK PROFILE_NAME PROFILE_DB_POOL_SIZE PROFILE_SITE_WORKER_CONCURRENCY PROFILE_POSTGRES_SHARED_BUFFERS PROFILE_POSTGRES_EFFECTIVE_CACHE_SIZE PROFILE_POSTGRES_DB_MEMORY_LIMIT PROFILE_API_BACKEND_MEMORY_LIMIT PROFILE_SITE_WORKER_MEMORY_LIMIT PROFILE_CPU_RANK PROFILE_MEMORY_RANK PROFILE_HOST_VCPU PROFILE_HOST_MEMORY_MIB PROFILE_CLUSTER_SIZING_RANK PROFILE_CLUSTER_SIZING_MEMORY_MIB; do
+  printf '%s=%s\n' "$key" "${!key}"
+done
+''', extra_env={"TEST_CPU":str(cpu), "TEST_MEMORY":str(memory), "TEST_RANK":rank, "TEST_REFERENCE":reference})
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return dict(line.split("=", 1) for line in result.stdout.splitlines())
+
+        for rank, cpu, memory in (("0", 16, 15989), ("1", 8, 24576), ("1", 16, 44689), ("2", 16, 44690), ("2", 24, 98304)):
+            with self.subTest(rank=rank):
+                source = tuning(cpu, memory)
+                reference = "32768" if rank == "2" else str(memory)
+                target = tuning(32, 131072, rank, reference)
+                self.assertEqual(source["PROFILE_RANK"], rank)
+                for key in source:
+                    if key.startswith("PROFILE_HOST_") or key in ("PROFILE_CPU_RANK", "PROFILE_MEMORY_RANK", "PROFILE_CLUSTER_SIZING_RANK", "PROFILE_CLUSTER_SIZING_MEMORY_MIB"):
+                        continue
+                    self.assertEqual(target[key], source[key], key)
+                self.assertEqual(target["PROFILE_HOST_VCPU"], "32")
+                self.assertEqual(target["PROFILE_HOST_MEMORY_MIB"], "131072")
+                self.assertEqual(target["PROFILE_CLUSTER_SIZING_RANK"], rank)
+                self.assertEqual(target["PROFILE_CLUSTER_SIZING_MEMORY_MIB"], reference)
+        # A CPU-limited source can have far more RAM than its profile needs.
+        # A smaller target can retain exact capped tuning if capacity fits.
+        target = tuning(8, 32768, "0", "131072")
+        self.assertEqual(target["PROFILE_POSTGRES_DB_MEMORY_LIMIT"], "4608m")
+
+    def test_cluster_sizing_rejects_partial_invalid_or_insufficient_contract(self):
+        cases = (
+            (16, 32768, "0", ""), (16, 32768, "", "15989"),
+            (16, 32768, "4", "15989"), (16, 32768, "00", "15989"),
+            (16, 32768, "0", "015989"), (16, 32768, "0", "-1"),
+            (16, 32768, "0", "1000000000"), (16, 32768, "0", "1+2"),
+            (16, 32768, "2", "15989"), (8, 32768, "2", "32768"),
+            (16, 16384, "2", "32768"), (1, 1024, "0", "15989"),
+            (0, 32768, "0", "15989"), (16, 0, "0", "15989"),
+        )
+        for cpu, memory, rank, reference in cases:
+            with self.subTest(cpu=cpu, memory=memory, rank=rank, reference=reference):
+                result = self.run_engine_library(
+                    'load_profile_tuning "$TEST_CPU" "$TEST_MEMORY" "$TEST_RANK" "$TEST_REFERENCE"\nprintf "UNSAFE SUCCESS\\n"',
+                    extra_env={"TEST_CPU":str(cpu), "TEST_MEMORY":str(memory), "TEST_RANK":rank, "TEST_REFERENCE":reference})
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("UNSAFE SUCCESS", result.stdout)
+
+    def test_cluster_sizing_contract_survives_hydration_and_redeploy(self):
+        for mode in ("standalone", "legacy cluster", "retained", "prejoin", "partial", "missing source", "changed host"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp_dir:
+                env_file = pathlib.Path(temp_dir) / "compose.env"
+                lines = []
+                if mode in ("legacy cluster", "retained", "changed host"):
+                    lines += ["BOREALIS_DEPLOYMENT_PROFILE_RANK=0", "BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB=15989"]
+                if mode in ("retained", "prejoin", "changed host", "partial"):
+                    lines += ["BOREALIS_CLUSTER_SIZING_RANK=0"]
+                    if mode != "partial":
+                        lines += ["BOREALIS_CLUSTER_SIZING_MEMORY_MIB=15989"]
+                if mode == "changed host":
+                    lines[0:2] = ["BOREALIS_DEPLOYMENT_PROFILE_RANK=2", "BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB=32768"]
+                env_file.write_text("\n".join(lines) + "\n")
+                result = self.run_engine_library(r'''
+COMPOSE_ENV="$TEST_ENV_FILE"
+cluster_mode_enabled() { [[ "$TEST_MODE" != standalone && "$TEST_MODE" != prejoin ]]; }
+detect_host_vcpu() { printf '16\n'; }
+detect_host_memory_mib() { printf '32768\n'; }
+# Ambient process variables must not override controller-hydrated file.
+BOREALIS_CLUSTER_SIZING_RANK=3
+BOREALIS_CLUSTER_SIZING_MEMORY_MIB=131072
+load_deployment_profile_tuning
+printf '%s:%s:%s:%s\n' "$PROFILE_RANK" "$PROFILE_CLUSTER_SIZING_RANK" "$PROFILE_CLUSTER_SIZING_MEMORY_MIB" "$PROFILE_HOST_MEMORY_MIB"
+''', extra_env={"TEST_ENV_FILE":str(env_file), "TEST_MODE":mode})
+                if mode in ("partial", "missing source"):
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    expected = "1:::32768" if mode == "standalone" else "0:0:15989:32768"
+                    self.assertEqual(result.stdout.strip(), expected)
 
     def test_join_preparation_provisions_identity_and_build_dependencies(self):
         for case in ("fresh", "existing", "joined_group", "missing_python", "uid_collision", "package_failure", "docker_unreachable"):
@@ -217,6 +332,46 @@ prepare_cluster_node_runtime
                         else:
                             self.assertFalse(path.exists())
 
+    def test_k3s_conditional_import_cache_preserves_native_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            images = pathlib.Path(directory) / "agent" / "images"
+            cache = images / ".cache.json"
+            def enable():
+                return self.run_engine_library(
+                    'run_privileged() { "$@"; }\nenable_k3s_conditional_image_imports',
+                    extra_env={"BOREALIS_K3S_IMAGE_IMPORT_DIR": str(images)},
+                )
+            self.assertEqual(enable().returncode, 0)
+            self.assertEqual((cache.read_bytes(), cache.stat().st_mode & 0o777), (b"", 0o600))
+            cache.write_bytes(b'{"native": "metadata"}')
+            before = cache.stat()
+            self.assertEqual(enable().returncode, 0)
+            self.assertEqual(cache.read_bytes(), b'{"native": "metadata"}')
+            self.assertEqual(cache.stat().st_mtime_ns, before.st_mtime_ns)
+            archive = images / ("borealis-api-backend-" + "a" * 16 + ".tar")
+            operator = images / "operator.tar"
+            when = 1_700_000_000_123_456_789
+            for file in (archive, operator):
+                file.write_bytes(b"original")
+                os.utime(file, ns=(when, when))
+            for _ in range(2):
+                self.assertEqual(enable().returncode, 0)
+                self.assertEqual(archive.stat().st_mtime_ns, 1_700_000_001_000_000_000)
+                self.assertEqual(archive.read_bytes(), b"original")
+                self.assertEqual(operator.stat().st_mtime_ns, when)
+            pending = images / (archive.name + ".pending.123")
+            pending.write_bytes(b"changed!")
+            os.utime(pending, ns=(when, when))
+            result = subprocess.run(["python3", "-I", str(REPO_ROOT / "Data/Engine/K3s/k3s_image_import.py"),
+                                     "publish", str(images), pending.name, archive.name], check=False)
+            self.assertEqual(result.returncode, 0)
+            self.assertEqual(pending.stat().st_mtime_ns, 1_700_000_002_000_000_000)
+            retained = images / "retained"
+            cache.rename(retained)
+            cache.symlink_to(retained)
+            self.assertNotEqual(enable().returncode, 0)
+            self.assertEqual(retained.read_bytes(), b'{"native": "metadata"}')
+
     def test_engine_redeploy_preserves_newer_installed_k3s(self):
         result = self.run_engine_library(
             r'''
@@ -242,7 +397,7 @@ k3s --version
         result = self.run_engine_library(
             r'''
 systemd_unit_file_exists() { return 0; }
-run_privileged() { return 0; }
+run_privileged() { echo active; }
 classify_longhorn_multipath_maps() {
   [[ "$1" == "other" ]] && printf '%s\n' 'production-san'
 }
@@ -269,9 +424,15 @@ run_privileged() {
     : >"$BOREALIS_TEST_STATE"
     return 0
   fi
-  if [[ "$1" == "systemctl" && ("$2" == "is-active" || "$2" == "is-enabled") ]]; then
-    [[ ! -e "$BOREALIS_TEST_STATE" ]]
-    return
+  if [[ "$2" == "show" ]]; then
+    if [[ ! -e "$BOREALIS_TEST_STATE" ]]; then
+      echo active
+    elif [[ "$4" == "--property=ActiveState" ]]; then
+      echo inactive
+    elif [[ "$4" == "--property=UnitFileState" ]]; then
+      echo disabled
+    fi
+    return 0
   fi
   return 70
 }
@@ -288,6 +449,40 @@ ensure_longhorn_multipath_compatibility
                 calls.read_text(encoding="utf-8").strip(),
                 "systemctl disable --now multipathd.service multipathd.socket",
             )
+
+    def test_longhorn_static_multipath_socket_requires_no_activation(self):
+        for activity, dependency, success in [
+            ("inactive", "", True),
+            ("active", "", False),
+            ("inactive", "sockets.target", False),
+        ]:
+            with self.subTest(activity=activity, dependency=dependency), tempfile.TemporaryDirectory() as tmp:
+                result = self.run_engine_library(
+                    r'''
+BUILD_LOG="$TEST_LOG"
+systemd_unit_file_exists() { return 0; }
+classify_longhorn_multipath_maps() { return 0; }
+run_privileged() {
+  case "$2/$3/$4" in
+    show/multipathd.service/--property=ActiveState) echo inactive ;;
+    show/multipathd.service/--property=UnitFileState) echo disabled ;;
+    show/multipathd.socket/--property=ActiveState) echo "$TEST_ACTIVITY" ;;
+    show/multipathd.socket/--property=UnitFileState) echo static ;;
+    show/multipathd.socket/--value) echo "$TEST_DEPENDENCY" ;;
+    disable/--now/*) echo 'disable attempted' ;;
+    *) exit 91 ;;
+  esac
+}
+ensure_longhorn_multipath_compatibility
+''',
+                    extra_env={"TEST_ACTIVITY": activity, "TEST_DEPENDENCY": dependency,
+                               "TEST_LOG": str(pathlib.Path(tmp) / "build.log")},
+                )
+                self.assertEqual(result.returncode == 0, success, result.stdout + result.stderr)
+                if success:
+                    self.assertFalse((pathlib.Path(tmp) / "build.log").exists())
+                else:
+                    self.assertIn("multipathd.socket did not reach a quiescent state", result.stderr)
 
     def test_debian_longhorn_dependency_install_waits_for_apt_lock(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -383,6 +578,31 @@ fi
 '''
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_unattended_source_bootstrap_preserves_input_and_uses_account_home(self):
+        with tempfile.TemporaryDirectory() as directory:
+            target = pathlib.Path(directory) / "Engine.sh"
+            target.write_text('#!/bin/bash\nread -r line\nprintf "%s\\n" "$HOME" "$line" "$@"\n')
+            target.chmod(0o755)
+            env = dict(os.environ, BOREALIS_ENGINE_LIBRARY_MODE="1")
+            env.pop("HOME", None)
+            account = subprocess.check_output(["getent", "passwd", str(os.geteuid())], text=True)
+            result = subprocess.run(
+                ["bash", "-c", '''
+source "$1"
+source_available() { return 1; }
+sync_repo() { :; }
+log() { :; }
+INSTALL_DIR="$2"
+LAUNCH_ARGS=(deploy prod)
+sync_and_reexec_if_needed
+''', "bootstrap-test", str(REPO_ROOT / "Engine.sh"), directory],
+                env=env, input="piped input\n", capture_output=True, text=True, start_new_session=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines(), [account.split(":")[5], "piped input", "deploy", "prod"])
+            preserved = self.run_engine_library('printf "%s" "$HOME"', extra_env={"HOME": directory})
+            self.assertEqual(preserved.stdout, directory)
 
     def test_engine_release_version_uses_clean_commit_backed_development_identity(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -506,7 +726,9 @@ engine_release_version''',
         final_reconcile = main_function.rindex(
             '  reconcile_install_checkout_owner "${SCRIPT_DIR}"'
         )
-        self.assertGreater(final_reconcile, main_function.rindex("  esac"))
+        dispatch_start = main_function.index('  case "${command}" in\n    deploy)')
+        dispatch_end = main_function.index("\n  esac\n", dispatch_start)
+        self.assertGreater(final_reconcile, dispatch_end)
 
     def test_cnpg_runtime_url_is_preserved_only_for_cluster_service(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -861,6 +1083,8 @@ esac
             "\napply_deploy_env_file_permissions()", ownership_start
         )
         ownership = engine[ownership_start:ownership_end]
+        self.assertIn('path="${RUNTIME_ROOT}/Services/wireguard-tunnel"', ownership)
+        self.assertIn('chmod g+x -- "${path}"', ownership)
         for directory in ("secrets", "config"):
             self.assertIn(
                 f'chmod 0770 "${{RUNTIME_ROOT}}/Services/wireguard-tunnel/{directory}"',
@@ -875,6 +1099,46 @@ esac
             ownership,
         )
         self.assertIn("-type f -exec chmod 0640 {} +", ownership)
+
+    @unittest.skipUnless(os.geteuid() == 0, "requires root or a mapped-root test namespace")
+    def test_wireguard_control_socket_after_private_join_preparation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = self.run_engine_library(
+                r'''
+RUNTIME_ROOT="$TEST_DIRECTORY"
+BOREALIS_ENGINE_RUNTIME_OWNER_UID=64646
+BOREALIS_ENGINE_RUNTIME_OWNER_GID=64646
+umask 077
+mkdir -m 0755 "$RUNTIME_ROOT/Services"
+service="$RUNTIME_ROOT/Services/wireguard-tunnel"
+mkdir -p "$service"/{config,secrets,logs,run}
+touch "$service/secrets/server_private.key"
+chown -R 64646:64646 "$service"
+chmod 0775 "$service/run"
+bind_control_socket() {
+  setpriv --regid=64646 --clear-groups --bounding-set=-all python3 -I -c '
+import socket, sys
+with socket.socket(socket.AF_UNIX) as s:
+    s.bind(sys.argv[1])
+' "$service/run/control.sock"
+}
+[[ "$(stat -c %a "$service")" == 700 ]]
+if bind_control_socket 2>"$RUNTIME_ROOT/denied"; then exit 1; fi
+grep -q 'PermissionError' "$RUNTIME_ROOT/denied"
+apply_runtime_service_ownership
+[[ "$(stat -c %a "$service")" == 710 ]]
+[[ "$(stat -c %a "$service/run")" == 775 && "$(stat -c %a "$service/logs")" == 775 ]]
+[[ "$(stat -c %a "$service/config")" == 770 && "$(stat -c %a "$service/secrets")" == 770 ]]
+[[ "$(stat -c %a "$service/secrets/server_private.key")" == 640 && "$(umask)" == 0077 ]]
+bind_control_socket
+[[ -S "$service/run/control.sock" ]]
+chmod 0755 "$service"
+apply_runtime_service_ownership
+[[ "$(stat -c %a "$service")" == 755 ]]
+''',
+                extra_env={"TEST_DIRECTORY": directory},
+            )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_wireguard_retry_resets_stale_progress_deadline(self):
         engine = (REPO_ROOT / "Engine.sh").read_text(encoding="utf-8")
@@ -1210,6 +1474,111 @@ verify_cnpg_cutover_runtime "$cnpg_url"
         self.assertIn('--source-root "${SCRIPT_DIR}"', engine)
         self.assertIn("--on-active=5s", engine)
         self.assertNotIn('/bin/sh -c', engine[engine.index("schedule_borealis_node_manager_refresh() {"):function_start])
+
+    def test_prepared_redeploy_uses_published_images_and_hydrates_runtime(self):
+        roles = "api-backend borealis-operator job-scheduler postgres-db remote-desktop-guacd site-worker traefik-edge webui-frontend wireguard-tunnel".split()
+        revision = "d" * 40
+        services, listing, content = {}, [], []
+        for role in roles:
+            digest = "sha256:" + hashlib.sha256(role.encode()).hexdigest()
+            repository = "borealis-engine/" + role
+            image = "docker.io/" + repository + "@" + digest
+            tag = "docker.io/" + repository + ":release-" + revision
+            services[role] = {"image": image, "archive_reference": tag, "manifest_digest": digest}
+            listing.append(f"{image} type {digest}")
+            content.append(f"{digest} containerd.io/distribution.source.docker.io={repository}")
+        for channel in ("stable", "development"):
+            with self.subTest(channel=channel), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                manifest = {"source_sha": revision, "release": "2026.12.1", "services": services}
+                if channel == "development":
+                    manifest.update(channel=channel, release="dev-" + "a" * 64)
+                raw = json.dumps(manifest).encode()
+                path = root / "Engine/Deploy/image-manifest.json"
+                path.parent.mkdir(parents=True)
+                path.write_bytes(raw)
+                (root / "images").write_text("\n".join(listing))
+                (root / "content").write_text("\n".join(content))
+                workflow = root / "cluster-node-workflow.sh"
+                workflow.write_text('#!/bin/bash\n[[ "$1" == redeploy && "$BOREALIS_CLUSTER_API_IMAGE" == "$TEST_API_IMAGE" ]]\n')
+                workflow.chmod(0o755)
+                env = {"TEST_DIRECTORY": directory, "TEST_REVISION": revision,
+                       "TEST_API_IMAGE": services["api-backend"]["image"], "TEST_DIGEST": hashlib.sha256(raw).hexdigest()}
+                script = r'''
+SCRIPT_DIR="$TEST_DIRECTORY"
+IMAGE_MANIFEST="$SCRIPT_DIR/Engine/Deploy/image-manifest.json"
+CLUSTER_STAGED_REVISION_FILE="$TEST_DIRECTORY/missing"
+K3S_CLUSTER_ASSET_DIR="$TEST_DIRECTORY"
+BOREALIS_CLUSTER_DEPLOYMENT_MODE=candidate
+BOREALIS_CLUSTER_NODE_NAME=borealis-node-02
+validate_cluster_node_revision() { [[ "$CLUSTER_TARGET_REVISION" == "$TEST_REVISION" ]]; }
+ensure_gum_bootstrap() { exit 61; }
+sync_and_reexec_if_needed() { exit 62; }
+stage_cluster_node_revision_images() { exit 63; }
+schedule_borealis_node_manager_refresh() { exit 64; }
+prepare_cluster_node_runtime() { echo hydrated; }
+k3s_ctr() {
+  case "$*" in "images ls") cat "$TEST_DIRECTORY/images";; "content ls") cat "$TEST_DIRECTORY/content";; *) exit 65;; esac
+}
+python3() {
+  if [[ "$1" == "$TEST_DIRECTORY/reconcile-node-workloads.py" ]]; then
+    [[ "$*" == *"--image-manifest $IMAGE_MANIFEST --candidate" ]] && echo reconciled
+  else
+    command python3 "$@"
+  fi
+}
+main --cluster-node-redeploy --revision "$TEST_REVISION" "$TEST_DIGEST"
+'''
+                result = self.run_engine_library(script, extra_env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), ["hydrated", "reconciled"])
+                path.write_bytes(raw + b" ")
+                result = self.run_engine_library(script, extra_env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("hydrated", result.stdout)
+                self.assertIn("Prepared image manifest changed", result.stderr)
+                path.write_bytes(raw)
+                (root / "images").write_text(listing[0].rsplit(" ", 1)[0] + " sha256:" + "0" * 64)
+                result = self.run_engine_library(script, extra_env=env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("hydrated", result.stdout)
+                self.assertIn("conflicts with an existing digest reference", result.stderr)
+
+    def test_development_refresh_selects_packaged_helper_even_with_matching_marker(self):
+        # Exercise the real dispatcher and hash a running executable. Only the
+        # privileged service/socket and marker operations are simulated.
+        script = r"""
+revision="$(git rev-parse HEAD)"
+BOREALIS_NODE_MANAGER_BINARY="$(readlink /proc/$$/exe)"
+BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE="dev-$(printf '%064d' 1)"
+BOREALIS_CLUSTER_SNAPSHOT_MANAGER_SHA256="$(sha256sum "$BOREALIS_NODE_MANAGER_BINARY" | cut -d' ' -f1)"
+marker="$revision"
+run_privileged() {
+  case "$1" in
+    cat) printf '%s\n' "$marker";;
+    systemctl) case "$*" in *MainPID*) echo "$$";; *NeedDaemonReload*) echo no;; *) return 0;; esac;;
+    cmp) return 0;;
+    test) if [[ "$2" == -S ]]; then return 0; fi; command test "${@:2}";;
+    systemd-run) printf '%s\n' "$*";;
+    *) "$@";;
+  esac
+}
+record_borealis_node_manager_revision() { echo "record $1"; }
+schedule_borealis_node_manager_refresh "$revision"
+marker=older
+schedule_borealis_node_manager_refresh "$revision"
+marker="$revision"
+BOREALIS_CLUSTER_SNAPSHOT_MANAGER_SHA256="$(printf '%064d' 0)"
+schedule_borealis_node_manager_refresh "$revision"
+"""
+        result = self.run_engine_library(script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = result.stdout.strip().splitlines()
+        self.assertEqual(len(outputs), 2, outputs)
+        self.assertTrue(outputs[0].startswith("record "))
+        self.assertIn("--development-candidate dev-", outputs[1])
+        self.assertIn("EnvironmentFile=/etc/borealis/development-catalog.env", outputs[1])
+        self.assertNotIn("api-backend/dist", outputs[1])
 
     def test_pair_approval_notifies_every_joiner(self):
         store = (

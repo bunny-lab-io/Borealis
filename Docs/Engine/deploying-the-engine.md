@@ -1,291 +1,172 @@
 # Deploying the Engine
-You can follow the instructions on this page to install the Borealis Engine onto a Linux host which acts as the heart of the automation platform.
 
-!!! info "System Requirements"
+Install your first Borealis Engine on a dedicated Linux host, then sign in through its WebUI. If you plan to add two more Engines, review [Managing Engine Clusters](managing-engine-clusters.md#webui-cluster-deployment) before installing the first one.
 
-    **Engine Host**:
+## Prepare the host
 
-    - Use a Linux server for the Engine. Ubuntu Server 24.04 LTS or newer is the preferred baseline.
-    - Stable release bootstrap supports Linux AMD64 and ARM64 and requires `curl`, Python 3, and GNU Coreutils. Multi-node clusters remain AMD64-only.
-    - While you can use something else like Fedora/Rocky Linux, it has not been tested as extensively yet.
-    - Run `Install-Engine.sh` and later `Engine.sh` with `sudo` unless shell user can access `/var/run/docker.sock`.
+Use an updated Linux host with a sudo-capable operator account. Ubuntu Server 24.04 LTS or newer is the preferred baseline. The stable installer supports AMD64 and ARM64. Use a dedicated host because deployment prunes unused Docker images and build cache.
 
-    **DNS Records & Certificate Considerations**:
+Choose the Engine’s fully qualified domain name (FQDN) and network mode before installation. Use the same mode on subsequent deployments.
 
-    - Choose an Engine FQDN before deployment. Agents and browsers must use this FQDN, not a raw IP address.
-    - Choose one Engine network mode before deployment and keep using that network mode on redeploys.
-    - Public network mode needs public DNS and an email address for Let's Encrypt certificate registration (e.g. `infrastructure@bunny-lab.io`).
-    - Public TCP `443` must reach Borealis Traefik end-to-end with TLS and ALPN unchanged. An outer reverse proxy must use TCP/TLS pass-through for Borealis hostname; it must not terminate Borealis TLS. Borealis uses Let's Encrypt TLS-ALPN-01 so upstream HTTP challenge routing is not required.
-    - Local network mode should use private DNS when possible. Agent install commands also carry an Engine IP fallback so agents without private DNS can still connect while validating the Engine FQDN. Every deployment mode records the Engine host IP for authenticated Linux WireGuard session recovery when a public endpoint cannot hairpin back to the same host.
+- **Public** — Point public DNS at your ingress. Allow TCP 443 through to the built-in Traefik with TLS and ALPN intact so it can obtain a Let’s Encrypt certificate. Have a registration email ready. If you already run Traefik, configure the [optional outer proxy](#using-borealis-behind-an-existing-traefik-proxy) before installation.
+- **Local** — Point private DNS at the Engine. Borealis issues a certificate from its own local CA. Import that CA into the trust store on devices you use to access the WebUI.
 
-    **Firewall Preparation**:
+Allow UDP 30000 to reach the Engine for Agent WireGuard connections.
 
-    - Keep WireGuard `UDP/30000` reachable to the Linux host for remote agent operations.
+### Engine deployment profiles
 
-## Engine Deployment Profiles
-The Engine container deployment system auto-detects host CPU and RAM specs on every engine deployment or redeployment. Borealis scores CPU and RAM separately, selects the lower sizing profile, writes profile tuning into `Engine/Deploy/compose.env`, and applies database plus site-worker scheduled task-slot settings through K3s workload manifests. This sizing profile is separate from the network mode selected during install.
+Borealis selects tuning from the CPU and RAM visible to Linux. When CPU and RAM fall into different bands, it uses the lower profile. Disk size does not select the profile.
 
-=== "Homelab"
-    | Typical use | Endpoints | Active operators | vCPU | RAM | Scheduled task slots | NVMe storage |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-    | Personal labs, testing, feature development, very small sites | Up to 250 | 1-3 | < 8 | < 16 GiB | 5 | 80-150 GiB |
+| Profile | vCPUs | Guest-visible RAM | System disk per Engine |
+| --- | ---: | ---: | --- |
+| Homelab | Below 8 | Below 17.18 GB | 86–161 GB for standalone planning |
+| Small Business | 8–15 | 17.18 GB to below 46.86 GB | 161–268 GB for standalone planning |
+| Enterprise Clustered | 16 or more | 46.86 GB or more | 240 GB minimum |
 
-=== "Small Business"
-    | Typical use | Endpoints | Active operators | vCPU | RAM | Scheduled task slots | NVMe storage |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-    | Smaller production environments | Up to 1,000 | 2-4 | 8-15 | 16-31 GiB | 8 | 150-250 GiB |
+Homelab and Small Business run one Engine. For a new three-Engine cluster, provision all three hosts for **Enterprise Clustered**. The first Engine starts standalone. Cluster conversion is a separate WebUI action. The installer measures the memory Ubuntu can see. For example, a Proxmox assignment of 49,152 MiB previously exposed about 49.4 GB in this lab. A VM configured with exactly 46.86 GB can fall below the guest-visible minimum.
 
-=== "MSP / Production"
-    | Typical use | Endpoints | Active operators | vCPU | RAM | Scheduled task slots | NVMe storage |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-    | Main Borealis target for SMB and managed-service usage | Up to 2,000 | 4-8 | 16-23 | 32-63 GiB | 12 | 500 GiB |
-
-=== "Enterprise"
-    | Typical use | Endpoints | Active operators | vCPU | RAM | Scheduled task slots | NVMe storage |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-    | Larger single-node environments on current architecture | Up to 10,000 | 10-20 | 24+ | 64 GiB+ | 16 | 500 GiB-1 TiB |
-
-=== "Enterprise Clustered"
-    | Typical use | Endpoints | Active operators | vCPU | RAM | Scheduled task slots | NVMe storage |
-    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-    | Roadmap-only multi-node planning placeholder | 10,000+ | 20+ per node | 24+ per node | 64 GiB+ per node | 16 per node | 500 GiB-1 TiB per node |
-
-!!! info "Scheduled task slots"
-
-    Site-worker scheduled task slots limit active scheduled-lane work items per site worker. They are not a hard count of remote devices. A shared Ansible playbook batch uses one slot for its site batch and may target multiple devices inside that Ansible process. Individual Ansible mode uses one slot per target while active.
-
-## Profile-Managed Container Limits
-`Engine.sh` writes least-privilege runtime settings during every deploy. Normal Engine services and K3s pods run as the `borealis-engine` system user/group where supported, with read-only root filesystems, dropped Linux capabilities, `no-new-privileges`, profile-scaled CPU/memory caps, and fixed read-only host timezone data. PostgreSQL runs in K3s as the official non-root PostgreSQL UID on a Longhorn-backed PVC so imported database state keeps compatible ownership. Limits are caps, not reservations. K3s `remote-desktop-guacd` stays ClusterIP-only and does not mount the Docker socket.
-
-Site-worker memory is per active worker. If 500 workers are active at once, aggregate memory pressure is roughly `500 x site-worker cap` plus Engine service overhead. Tune active worker concurrency and per-worker caps together before scaling large environments.
-
-Scheduled task slots control claimed work items. Ansible controller concurrency has separate `BOREALIS_SITE_WORKER_ANSIBLE_CONCURRENCY` limit and defaults to `2` per site worker so individual playbooks cannot consume worker memory for every claimed slot at once.
-
-=== "Homelab"
-    | Setting | Default |
-    | --- | ---: |
-    | Site-worker memory cap | `256m` |
-    | Site-worker CPU cap | `1.00` |
-    | Site-worker PID cap | `128` |
-
-=== "Small Business"
-    | Setting | Default |
-    | --- | ---: |
-    | Site-worker memory cap | `384m` |
-    | Site-worker CPU cap | `1.00` |
-    | Site-worker PID cap | `128` |
-
-=== "MSP / Production"
-    | Setting | Default |
-    | --- | ---: |
-    | Site-worker memory cap | `512m` |
-    | Site-worker CPU cap | `1.50` |
-    | Site-worker PID cap | `128` |
-
-=== "Enterprise"
-    | Setting | Default |
-    | --- | ---: |
-    | Site-worker memory cap | `512m` |
-    | Site-worker CPU cap | `2.00` |
-    | Site-worker PID cap | `128` |
-
-PostgreSQL memory caps derive from the selected PostgreSQL profile so `shared_buffers`, cache sizing, and container caps move together. WebUI gets separate production and dev-mode defaults so Vite dev mode has more headroom than static production serving.
-
-Override any limit before redeploy by exporting the matching env var, for example:
-```sh
-BOREALIS_SITE_WORKER_MEMORY_LIMIT=768m \
-BOREALIS_API_BACKEND_MEMORY_LIMIT=2g \
-bash Engine.sh --network-mode public deploy prod
-```
+Allow additional disk space for your data and growth.
 
 ## Configure the Timezone
-Borealis reads the Linux host timezone during every `Engine.sh --network-mode public|local deploy` or redeploy and passes that value into Borealis K3s pods as `TZ` and `BOREALIS_ENGINE_HOST_TIMEZONE`. Engine-managed pods also receive read-only host timezone data mounts so minimal images resolve the same local timezone as the host. Server Info uses that propagated timezone for Engine-local clock displays.
 
-Set the timezone before deploying the Engine:
+Set the host timezone before deployment so the Engine displays local time correctly. Substitute your own timezone.
 
 ```sh
 sudo timedatectl set-timezone America/Denver
-```
-
-If the host timezone changes after deployment, redeploy the Engine with the same network mode (explained further below) so containers receive the updated timezone value:
-
-=== "Public"
-
-    ```sh
-    sudo timedatectl set-timezone America/Denver
-    sudo bash Engine.sh --network-mode public deploy prod
-    ```
-
-=== "Local"
-
-    ```sh
-    sudo timedatectl set-timezone America/Denver
-    sudo bash Engine.sh --network-mode local deploy prod
-    ```
-
-If the time itself is somehow off despite having the correct timezone, correct it with the following command:
-
-```sh
-date -s "1 JAN 2025 03:30:00"
+timedatectl show --property=Timezone --value
 ```
 
 ## Deploy the Engine
-When deploying Borealis, choose an exact stable release and Engine network mode first. Download `Install-Engine.sh` from that release, inspect it, then run it from disk. Installer verifies published release, GitHub asset digests, Borealis manifest, release tag, and source commit before deployment. Public and Local deployments use different TLS and network assumptions, so every deployment command must include `--network-mode`.
 
-!!! warning "Network Mode Required"
+Run the following commands **on the host that will become the Engine**. Choose either a published release or a development checkout. Before running an install command, review the scripts for your selected release or commit using your preferred viewer.
 
-    `Engine.sh` does not assume Public or Local mode. If `--network-mode` or `BOREALIS_ENGINE_NETWORK_MODE` is missing, deployment stops with a warning before repo sync, dependency setup, or container changes.
+### Install a published release
 
-=== "Public"
+Start in your home directory. The stable installer creates `/opt/Borealis`, installs Git if needed, verifies the release and checks out its exact source there. A manual clone is unnecessary for this path.
 
-    Use this when Borealis serves multiple sites, operators, or managed environments through public DNS. Public mode is the MSP-friendly architecture: agents and operators reach the Engine through a public FQDN, Traefik requests public Let's Encrypt certificates, and clients trust the Engine through normal public CA validation.
+On Ubuntu Minimal, install the bootstrap tools:
 
-    ```sh
-    BOREALIS_RELEASE="YYYY.MM.REVISION"
-    curl --fail --location --proto '=https' --tlsv1.2 \
-      --output Install-Engine.sh \
-      "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh"
-
-    # Inspect downloaded bootstrap before granting root access.
-    less Install-Engine.sh
-    sudo bash Install-Engine.sh --release "${BOREALIS_RELEASE}" --network-mode public
-    ```
-
-    If Borealis sits behind an outer/nested reverse proxy, set `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS` to the outer proxy IP/CIDR so Traefik preserves client IP metadata.  Dont worry, if you don't configure environment variables, you will be prompted during engine deployment for this information.
-
-=== "Local"
-
-    Use this when Borealis stays inside one local environment, such as a homelab, one company / small business, or VPN-only deployment. Local mode does not request public certificates. Traefik serves a Borealis-managed local CA leaf certificate for the Engine FQDN.
-
-    ```sh
-    BOREALIS_RELEASE="YYYY.MM.REVISION"
-    curl --fail --location --proto '=https' --tlsv1.2 \
-      --output Install-Engine.sh \
-      "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh"
-
-    # Inspect downloaded bootstrap before granting root access.
-    less Install-Engine.sh
-    sudo bash Install-Engine.sh --release "${BOREALIS_RELEASE}" --network-mode local
-    ```
-
-    Agent install commands include the local CA bundle automatically (this makes the command larger). Automatically-generated agent install commands also include the Engine IP fallback from deployment metadata. The Agent first tries the FQDN normally, then uses that IP only as a connection route hint while keeping FQDN TLS validation. Linux WireGuard tunnel setup also falls back to that IP when `wg-quick` cannot resolve the Engine FQDN. Browsers need the Borealis local CA imported into the operator's device or managed trust store before they show the Engine as trusted. Local deployments do not ask for an outer reverse proxy during interactive deployment and assume that there is none.
-
-Replace example value with exact stable release tag shown on GitHub, using `YYYY.MM.REVISION` or `YYYY.MM.REVISION.HOTFIX`. Installer does not accept `latest`, branches, release candidates, GitHub prereleases, drafts, or mutable releases.
-
-During deployment, Borealis starts with verified release bootstrap, installs pinned Gum terminal renderer when missing, reconciles single-node K3s baseline, prepares runtime configuration, builds Engine-hosted Agent installer cache from `Data/Agent`, builds changed service container images, applies K3s-owned workloads, and keeps retired Docker Compose manifest empty.
-
-Public deployment does not report WebUI accessible until Traefik serves hostname certificate trusted by host CA store. Certificate failure leaves Traefik diagnostics in `Engine/Deploy/build.log`; fix DNS, TCP `443`, or outer TLS pass-through and rerun same release deployment.
-
-!!! info "Fresh host package activity"
-    Ubuntu may still be running its automatic package updater when first deployment starts. Borealis waits up to five minutes for the package-manager lock instead of failing immediately or stopping that updater.
-
-### Local Redeploy Commands
-After first install, rerun checked-out release without changing version. Keep same network mode. Use [Updating the Engine](updating-the-engine.md) when moving to another stable release.
-
-Verified installation keeps `/opt/Borealis` Git metadata and source writable by operator account that invoked `sudo`. Engine restores that ownership after successful deployment because root-run Git identity checks can refresh index metadata. Root-owned Engine and Agent runtime state stays excluded from ownership change, so development `git checkout` and `git pull` commands need no `sudo`.
-
-=== "Public"
-
-    ```sh
-    cd /opt/Borealis
-
-    sudo bash Engine.sh --network-mode public deploy prod
-    ```
-
-=== "Local"
-
-    ```sh
-    cd /opt/Borealis
-
-    sudo bash Engine.sh --network-mode local deploy prod
-    ```
-
-!!! warning
-
-    Do not enroll agents with raw IP `--server-url` values. Use the Engine FQDN as the URL. Local-mode agents will automatically attempt to use the generated `--server-ip-fallback` route hint when DNS is unavailable.
-
-### K3s Cluster
-Every full Engine deploy now creates or repairs a single-node K3s cluster baseline before retired Docker Compose reconciliation. K3s owns PostgreSQL, API backend, job-scheduler, WireGuard tunnel, Traefik edge, WebUI, remote-desktop-guacd, site-worker pods, and per-worker ClusterIP Services.
-
-Multi-node mode is separate, gated conversion. Current release supports one or three homogeneous AMD64 Ubuntu nodes, per-node application workloads, one Cluster Virtual IP, CloudNativePG, paired quorum admission, existing HMR isolation recovery, and one-node-at-time release updates. API and WebUI fence odd-numbered expansion or shrinking beyond three nodes; that work remains future roadmap scope. Read [Managing Engine Clusters](managing-engine-clusters.md) before attempting conversion. If Engine FQDN uses outer or nested reverse proxy, include [Cluster Virtual IP upstream cutover](managing-engine-clusters.md#cut-over-the-outer-reverse-proxy) in conversion plan. Production conversion requires explicit operator checkpoint after stable-K3s conformance and disposable three-node qualification.
-
-`Engine.sh` installs K3s only when the K3s binary and `k3s.service` are missing. Later deploys reconcile the Borealis-owned K3s config, API firewall, service health, kubeconfig permissions, node readiness, node labels, and `borealis` namespace without tearing down cluster. Multi-node firewall rules permit only explicitly configured private peer CIDRs for K3s API, etcd, kubelet, Spegel, flannel, and WireGuard ports.
-
-K3s keeps bundled Traefik and ServiceLB disabled so Borealis-owned Traefik remains the only public ingress. Borealis also installs `borealis-k3s-api-firewall.service`, which applies a host iptables chain for TCP `6443`. The rule allows loopback and IPv4 K3s CNI/flannel traffic, then drops other inbound API traffic.
-
-The first K3s-hosted Borealis workload is `borealis-operator`. It is an internal bridge for cluster status and restricted lifecycle verbs, exposed as a ClusterIP service inside the `borealis` namespace. Runtime services do not receive kubeconfig or kubectl access; the K3s API backend and K3s job-scheduler reach the operator through `BOREALIS_OPERATOR_BASE_URL` and an HMAC-authenticated Borealis API.
-
-`postgres-db`, `api-backend`, `job-scheduler`, `wireguard-tunnel`, `traefik-edge`, `webui-frontend`, and `remote-desktop-guacd` workloads are reconciled into K3s. PostgreSQL is the authoritative database after Stage 9, uses one Longhorn-backed PVC, stays ClusterIP-only at `postgres-db.borealis.svc`, and is initialized through a K3s schema Job. The API backend owns traffic through the `api-backend.borealis.svc.cluster.local:5001` ClusterIP Service, and production/dev WebUI traffic is routed by K3s `traefik-edge` to the K3s `webui-frontend` ClusterIP after that Service is ready. The K3s `remote-desktop-guacd` Service is the guacd target for API and site-worker VNC flows. Site-worker routes target per-worker ClusterIP Services, so site-worker pods do not need host-network loopback. The K3s WireGuard tunnel pod creates or reuses server identity, raises its host-network UDP listener and protected peer route, then becomes Ready before API deployment. K3s `traefik-edge` owns HTTP/HTTPS, ACME or local CA certificate state, and watched dynamic route files under `Engine/Services/traefik-edge/config/dynamic/`. Later deploys remove stale retired Compose containers instead of recreating them. Scoped WebUI, API, scheduler, PostgreSQL, guacd, WireGuard, and Traefik rebuilds refresh K3s workloads so they follow the current image manifest before the next full deploy.
-
-If WireGuard does not become Ready, `Engine/Deploy/build.log` includes Deployment state, Pod events, current and previous container logs, host interface/listener state, and WireGuard control log. Fresh deployment requires no manual key or interface preparation.
-
-Quick checks after a deploy:
 ```sh
-sudo systemctl is-active k3s
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get nodes
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get namespace borealis --show-labels
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/borealis-operator
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status statefulset/postgres-db
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/api-backend
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/job-scheduler
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/wireguard-tunnel
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/traefik-edge
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/webui-frontend
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/remote-desktop-guacd
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis get service postgres-db api-backend webui-frontend remote-desktop-guacd
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis exec deployment/api-backend -- borealis-api-backend-go api-healthcheck
-sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis exec deployment/job-scheduler -- sh -lc 'case "$BOREALIS_INTERNAL_API_BASE_URL" in http://api-backend.borealis.svc.cluster.local:5001) echo scheduler-api-url=k3s ;; *) exit 1 ;; esac'
-curl -fsS http://127.0.0.1:8082/ping
-rg "BOREALIS_POSTGRES_TRAFFIC_OWNER|BOREALIS_DATABASE_URL|BOREALIS_API_BACKEND_UPSTREAM_HOST|BOREALIS_INTERNAL_API_BASE_URL|BOREALIS_WEBUI_TRAFFIC_OWNER|BOREALIS_WEBUI_UPSTREAM_HOST|BOREALIS_TRAEFIK_EDGE_RUNTIME_OWNER" Engine/Deploy/compose.env
-sudo iptables -C INPUT -p tcp --dport 6443 -j BOREALIS-K3S-API
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl git python3 coreutils
 ```
 
-### Docker Storage Cleanup
-Every Engine deploy cleans Docker storage after the stack has reconciled successfully. Borealis prunes inactive non-Borealis Docker images, removes stale Borealis service tags, and clears Docker builder cache while keeping timestamped per-service Buildx cache exports for 7 days under `Engine/Deploy/cache/buildkit/<service>/`. Each retained export is a complete Buildx cache snapshot from that service build, so source-only rebuilds can reuse dependency layers without letting cache directories grow forever.
+Choose an exact immutable [Borealis release](https://github.com/bunny-lab-io/Borealis/releases). Replace `YYYY.MM.REVISION` with its tag and set `NETWORK_MODE` to `public` or `local`.
 
-Borealis service images are handled carefully because K3s pods may need current images after Docker build cleanup. Borealis keeps current `io.borealis.service` images available for K3s import and removes stale service tags only when no Docker container still references them.
+```sh
+cd ~ && BOREALIS_RELEASE="YYYY.MM.REVISION" && NETWORK_MODE=public && curl --fail --location --proto '=https' --tlsv1.2 --output Install-Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh" && sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode "$NETWORK_MODE"
+```
 
-!!! warning "Shared Docker Hosts"
-    Engine hosts should be dedicated to Borealis. Docker cleanup removes unused images and build cache from the host, which may affect unrelated Docker workloads if you co-host them. Set `BOREALIS_SKIP_DOCKER_PRUNE=1` before deploy only when you intentionally need to preserve unused Docker images or build cache.
+### Install a published prerelease
 
-### Configure the Engine
-You will be asked as series of questions during initial setup for a new engine.  The questions will be generally straight-forward and not too complicated.
+Use this path on a clean host for a qualification RC that includes the standalone installer. Install the Ubuntu bootstrap tools listed above. Copy the exact RC tag from GitHub Releases. The installer creates `/opt/Borealis` and runs the production serving stack. A published RC supplies its own onboarding artifacts.
 
-## Development Considerations
+```bash
+cd ~ && read -r -p 'Published RC tag: ' RC && curl --fail --location --proto '=https' --tlsv1.2 --output Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${RC}/Engine.sh" && sudo bash Engine.sh --network-mode public --prerelease "$RC"
+```
 
-!!! warning "Local Changes (Developer-Focused)"
+Use `local` for a Local installation. Older RCs without installer assets support their original cluster update workflow.
 
-    Production release checkouts should remain unmodified. `Engine.sh` reports development identity instead of stable release identity when tracked or untracked source changes exist.
+### Install from a development branch
 
-??? note "Optional: Development and Branch Installs"
-    Use these commands only when testing changes or validating a specific release channel.  *Do not use in Production.*
+For unpublished development work, select the full 40-character Git commit that passed validation on your branch. Use a trusted copy of a launcher that supports `--dev-commit` (for example, `Engine.sh` from an installer-capable RC). On a fresh host, the launcher fetches the specified commit into `/opt/Borealis` and starts the production serving stack.
+
+```bash
+read -r -p 'Validated full commit SHA: ' REV && sudo bash Engine.sh --network-mode public --dev-commit "$REV"
+```
+
+For an Engine that will consume a retained local development candidate, use its installation base and [enable the development catalog](managing-engine-clusters.md#before-installing-a-development-baseline) before installing.
+
+??? note "Manual checkout or an older launcher"
+
+    **1. Get the source.** Start on a fresh host with an empty or absent `/opt/Borealis`. Install Git and create the checkout directory for your operator account. Run Git as that account.
 
     ```sh
-    # Deploy the development stack with WebUI Vite HMR behind Traefik for Local validation.
-    ./Engine.sh --network-mode local deploy dev
-
-    # Download bootstrap from exact development commit, then inspect it.
-    BOREALIS_DEV_REF="40-character-commit-sha"
-    curl --fail --location --proto '=https' --tlsv1.2 \
-      --output Engine.sh \
-      "https://raw.githubusercontent.com/bunny-lab-io/Borealis/${BOREALIS_DEV_REF}/Engine.sh"
-    less Engine.sh
-
-    # Non-release source sync requires explicit unstable channel.
-    sudo bash Engine.sh --network-mode local --release-channel unstable \
-      --repo-branch "${BOREALIS_DEV_REF}" deploy dev
+    sudo apt-get update && sudo apt-get install -y ca-certificates git && sudo mkdir -p /opt/Borealis && sudo chown "$(id -u):$(id -g)" /opt/Borealis && cd /opt/Borealis && git clone --no-checkout --branch issue/cluster-central-ssh-onboarding --single-branch https://github.com/bunny-lab-io/Borealis.git .
     ```
 
-## First Run Checklist
-After deployment finishes:
+    **2. Check out the approved revision.** In Bash, paste the full, validated 40-character SHA when prompted. These commands check that the commit belongs to the fetched branch and that the checkout matches it.
 
-1. Navigate to: `https://<your-engine-fqdn>`.
-2. Confirm the Borealis Aegis Cipher page loads and configure a passphrase to encrypt all Engine secrets like machine credentials, passkeys, Github tokens, etc.
+    ```bash
+    cd /opt/Borealis && read -r -p 'Validated full commit SHA: ' BOREALIS_DEV_SHA && [[ "$BOREALIS_DEV_SHA" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$BOREALIS_DEV_SHA" origin/issue/cluster-central-ssh-onboarding && git checkout --detach "$BOREALIS_DEV_SHA" && test "$(git rev-parse HEAD)" = "$BOREALIS_DEV_SHA"
+    ```
 
-!!! warning "Do not Lose Aegis Cipher"
-    If you lose the Aegis Cipher, you can forcefully reset it from the WebUI, but you will lose all stored credentials in the Engine, requiring you to manually re-enter all of them.
+    **3. Start the Engine installer.** In the same shell, run the command below. Use `local` in place of `public` for a Local deployment. The unstable channel selects development source. `deploy prod` starts the production serving stack.
 
-    Thankfully all affected credentials are clearly indicated and all scheduled jobs requiring the lost credentials are suspended until the credentials are re-entered.
+    ```bash
+    cd /opt/Borealis && test "$(git rev-parse HEAD)" = "${BOREALIS_DEV_SHA:?Select the approved revision first}" && sudo bash Engine.sh --network-mode public --release-channel unstable --ref "$BOREALIS_DEV_SHA" deploy prod
+    ```
+
+## Complete first-run setup
+
+1. At the installer prompts, enter the Engine FQDN and, for Public mode, your Let’s Encrypt registration email. Leave **Outer reverse proxy IP/CIDR** blank for direct connections. If you have an outer proxy, enter the source IP it uses to reach the Engine.
+2. When the installer finishes, the terminal displays `Borealis Engine Successfully Deployed: https://<your-engine-fqdn>`. Earlier installers, including `2026.12.1-rc.1`, show the URL in the **WebUI Accessible** dashboard row. Public deployment verifies the certificate for your hostname. If that check fails, see `/opt/Borealis/Engine/Deploy/build.log` and check DNS, TCP 443 reachability and any outer TLS passthrough.
+3. Open the displayed URL. Initialize Aegis, create the first administrator, enroll MFA and confirm you can sign in to the dashboard.
+
+!!! warning "Keep your Aegis Cipher safe"
+    Store the cipher securely. Resetting a lost cipher requires re-entering the credentials it protected. Jobs that depend on those credentials are suspended until you restore them.
+
+For a later version change, use [Updating the Engine](updating-the-engine.md).
+
+### Using Borealis behind an existing Traefik proxy
+
+This optional setup is for Public deployments where your existing Traefik receives traffic for the Engine hostname. The example uses `borealis.bunny-lab.io`, an outer proxy at `192.168.3.17` and a standalone Engine at `192.168.3.18`. Substitute your own hostname and addresses.
+
+1. **On your existing Traefik**, forward traffic to the Engine. The example uses the static entrypoints `web` (TCP 80), `websecure` (TCP 443) and `borealis-wireguard` (UDP 30000). Match the names to your entrypoints and place the YAML below in a file watched by your Traefik file provider.
+2. **On Borealis**, enter the outer proxy’s source address as seen by the Engine at the installer’s **Outer reverse proxy IP/CIDR** prompt. The equivalent setting in this example is `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS=192.168.3.17`. This lets the built-in Traefik trust client addresses reported by that proxy. Clients still verify the Engine hostname against the certificate served by Borealis.
+
+??? note "Example dynamic configuration for your existing Traefik"
+
+    ```yaml
+    http:
+      routers:
+        borealis-web:
+          entryPoints:
+            - web
+          rule: "Host(`borealis.bunny-lab.io`)"
+          service: borealis-web
+          priority: 100
+
+      services:
+        borealis-web:
+          loadBalancer:
+            servers:
+              - url: "http://192.168.3.18:80"
+            passHostHeader: true
+
+    tcp:
+      routers:
+        borealis-websecure:
+          entryPoints:
+            - websecure
+          rule: "HostSNI(`borealis.bunny-lab.io`)"
+          service: borealis-websecure
+          tls:
+            passthrough: true
+
+      services:
+        borealis-websecure:
+          loadBalancer:
+            proxyProtocol:
+              version: 2
+            servers:
+              - address: "192.168.3.18:443"
+
+    udp:
+      routers:
+        borealis-wireguard:
+          entryPoints:
+            - borealis-wireguard
+          service: borealis-wireguard
+
+      services:
+        borealis-wireguard:
+          loadBalancer:
+            servers:
+              - address: "192.168.3.18:30000"
+    ```
+
+HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certificate issuance. PROXY protocol v2 carries the client address. The HTTP route preserves the Host header so Borealis can redirect ordinary HTTP requests to HTTPS.
 
 ??? example "Detailed Codex Breakdown"
 
@@ -296,6 +177,7 @@ After deployment finishes:
 
     ### Related documentation
 
+    - [Managing Engine Clusters](managing-engine-clusters.md#webui-cluster-deployment)
     - [Architecture Overview](../Reference/architecture-overview.md)
     - [Engine Runtime](../Reference/Core%20Runtimes/engine-runtime.md)
     - [Docker Stack Breakdown](../Reference/Core%20Runtimes/Stack_Breakdown.md)
@@ -304,8 +186,51 @@ After deployment finishes:
     - [Security Whitepaper](../Reference/security-whitepaper.md)
     - [Engine Log Access](../Using%20the%20Platform/engine-log-management.md)
 
+    ### Deploy a development version by commit SHA
+
+    Prefer the native `--prerelease TAG` and `--dev-commit FULL_SHA` commands above for fresh hosts. Stable installs retain their explicit `--release` contract. With an older launcher, a fresh Engine can still run a published Git commit without a release tag. For a standalone test, select the requested commit on the development branch and verify its required CI checks. If the operator intends to promote a retained development candidate, select the verified package’s exact `--base-sha` for installation and record its descendant source SHA for the later upgrade. Use the current package and CI evidence each time. [Development baseline requirements](managing-engine-clusters.md#before-installing-a-development-baseline)
+
+    **On the control workstation**, confirm the selected full SHA belongs to the intended remote branch in an up-to-date trusted checkout. Compute the launcher checksum from that Git object with `(set -o pipefail; git show "${REV}:Engine.sh" | sha256sum)`. Give the operator the full SHA and the resulting SHA-256 together.
+
+    **Only for a fresh lab Engine that will consume managed development candidates**, configure its catalog before the first deployment:
+
+    ```bash
+    (
+      set -e -o pipefail
+      sudo install -d -o root -g root -m 0755 /etc/borealis
+      sudo install -d -o root -g 64646 -m 0750 /var/lib/borealis-artifacts/candidates
+      printf '%s\n' 'BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES=/var/lib/borealis-artifacts/candidates' |
+        sudo install -o root -g root -m 0644 /dev/stdin /etc/borealis/development-catalog.env
+    )
+    ```
+
+    This opts the Engine in with an empty catalog. Import the verified candidate with the matched native verifier before selecting it for promotion. [Candidate import and managed deployment](publishing-engine-releases.md#deploy-a-retained-development-snapshot)
+
+    **On the clean Engine host**, the following is the direct-download alternative to the manual Git checkout above. Supply the verified values at the prompts. Use the operator’s chosen network mode (`public` below). The launcher creates `/opt/Borealis` and fetches the exact commit. `--release-channel unstable` permits development source, while `deploy prod` selects the normal production serving stack.
+
+    ```bash
+    (
+      set -e -o pipefail
+      read -r -p 'Validated full commit SHA: ' REV
+      read -r -p 'Expected Engine.sh SHA-256: ' DIGEST
+      [[ "$REV" =~ ^[0-9a-f]{40}$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+      sudo apt-get update
+      sudo apt-get install -y ca-certificates curl git python3
+      workdir=$(mktemp -d)
+      launcher="$workdir/Engine.sh"
+      trap 'rm -f -- "$launcher"; rmdir -- "$workdir"' EXIT
+      curl --fail --location --proto '=https' --tlsv1.2 --output "$launcher" \
+        "https://raw.githubusercontent.com/bunny-lab-io/Borealis/${REV}/Engine.sh"
+      printf '%s  %s\n' "$DIGEST" "$launcher" | sha256sum --check -
+      sudo bash "$launcher" --network-mode public --release-channel unstable --ref "$REV" deploy prod
+    )
+    ```
+
     ### Bootstrap and runtime separation
 
+    - On an existing standalone install, run `cd /opt/Borealis` before `sudo bash Engine.sh --network-mode public deploy prod` to redeploy the checked-out version. Use the original network mode. A redeploy propagates a changed host timezone. For development-only Vite serving, see [WebUI HMR Development](webui-hmr-development.md).
+
+    - During source bootstrap, the installer reopens a controlling terminal when available and otherwise preserves the launcher's standard input. When a service launcher omits `HOME`, the installer uses the account's home directory so kubectl discovery caches stay outside the checkout. Cluster conversion requires a clean source tree.
     - Stable fresh installs start with release asset `Install-Engine.sh`, never raw branch content. Bootstrap reads exact GitHub release, requires `draft=false`, `prerelease=false`, and `immutable=true`, validates GitHub SHA-256 asset digests, validates manifest repository/release/platform/asset URL/hash/size identity, resolves tag to full commit SHA, and passes exact release/SHA pair to `Engine.sh`.
     - `Engine.sh` fetches exact tag ref, verifies tag commit and checked-out `HEAD` against bootstrap-provided SHA, then re-executes checked-out script. Stable sync has no latest-tag lookup and no fallback to `main`.
     - Mutable branch/ref sync is development-only and requires explicit `--release-channel unstable`. Existing local `Engine.sh` execution performs no Git sync unless repo/release options request it.
@@ -326,7 +251,9 @@ After deployment finishes:
     - `Engine.sh --network-mode public|local deploy dev` runs the same service set but sets the WebUI frontend to Vite HMR behind Traefik and refreshes the runtime HMR source from staged WebUI source. Switching between prod and dev should only recreate WebUI after the stack is already current.
     - `Engine.sh` owns runtime identity setup for Linux Engine containers. It creates/repairs `borealis-engine`, chowns writable service paths under `Engine/Services/`, and writes resource cap env vars into `Engine/Deploy/compose.env`.
     - Stage 1 K3s baseline writes Borealis-owned config to `/etc/rancher/k3s/config.yaml.d/10-borealis.yaml`, records the config hash in `Engine/Deploy/k3s-baseline.sha256`, installs K3s only when missing, restarts K3s only when the Borealis config changes, and never calls K3s teardown or uninstall helpers.
+    - For the pinned default Longhorn install with instance-manager bounds, standalone setup applies the namespace, service account and RBAC, then checks the same CREATE policy used by cluster conversion through a server dry run as Longhorn. It starts the manager only after the probe receives the configured bounds. Existing storage processes retain their applied resources. [Storage-process bounds](managing-engine-clusters.md#set-storage-process-bounds)
     - Fresh Longhorn apply first waits initial manifest workloads, then waits for controller-created `daemonset/longhorn-csi-plugin` before applying required 200-second liveness guard. Second rollout inventory catches CSI controller Deployments and DaemonSets created after initial manifest snapshot before storage-class reconciliation continues.
+    - [Technical debt #546](https://github.com/bunny-lab-io/Borealis/issues/546) tracks the pinned K3s watcher timestamp precision and the condition for removing normalization.
     - Stage 1 K3s baseline owns `borealis-k3s-api-firewall.service`, which reapplies the TCP `6443` iptables guard on boot and deploy.
     - Stage 2 deploys `borealis-operator` into the `borealis` namespace as a single-replica Deployment, ClusterIP Service, Secret, ServiceAccount, Role, and RoleBinding.
     - Stage 3 keeps runtime services Kubernetes-blind by routing lifecycle work through `borealis-operator`. Its API is `POST /v1/command` with `X-Borealis-Operator-Token`.
@@ -345,24 +272,6 @@ After deployment finishes:
     - Production (`Engine.sh --network-mode public|local deploy prod`) runs the Engine API behind the K3s `api-backend` Service, serves the static WebUI from the K3s `webui-frontend` workload, and publishes the app through K3s Traefik.
     - Engine and Agent dependency checks live in their domain launchers.
     - `Engine/Deploy/image-manifest.json` records image hashes and tags. `Engine/Deploy/deploy-manifest.json` records mode, Compose/env hashes, service image hashes, changed services, and whether Compose ran or was skipped.
-
-    ### Configuration precedence
-
-    Site-worker config is assembled by `Data/Engine/Containers/site-worker/data/config.py` in this order:
-
-    1. Explicit overrides passed to the app factory.
-    2. Environment variables prefixed with `BOREALIS_`.
-    3. Defaults baked into `config.py`.
-
-    Key defaults:
-
-    - Database: `BOREALIS_DATABASE_URL` (required PostgreSQL connection URL)
-    - Managed official assemblies: `Engine/Services/api-backend/cache/Aurora/` (generated Aurora checkout)
-    - Aurora checkout: `Engine/Services/api-backend/cache/Aurora/`
-    - Logs: `Engine/Services/api-backend/logs/engine.log`, `Engine/Services/api-backend/logs/error.log`, `Engine/Services/api-backend/logs/api.log`
-    - WireGuard: UDP 30000, engine virtual IP `10.255.0.1/32`, peer network `10.255.0.0/16`, shell port 47002
-
-    WireGuard overlay overrides must stay private IPv4. The Engine virtual IP must be a `/32`, and the peer network must be `/16` through `/30` with the Engine address inside it.
 
     ### Public edge and trust
 
@@ -386,3 +295,49 @@ After deployment finishes:
     - Use `GET /health` to confirm the API is alive.
     - Use `GET /api/server/time` after login to verify session auth and API reachability.
     - Confirm WebSockets by opening the UI and checking that toasts and live updates work.
+
+    On the affected Ubuntu 26.04.1 AppArmor package, a standard installation verifies the enforcing host policies before starting Engine workloads. It installs scoped rules for the affected K3s runtime and WireGuard. On a standalone Engine, the listener can reread its existing key after restart. In a cluster, it reads the same named key from Kubernetes’ numeric Secret generations. Both rules grant read access only. If an existing local policy conflicts, deployment stops and identifies its path. Original policy evidence and exact diffs are kept under `/var/lib/borealis/apparmor`. Review the removal criteria before upgrading a host carrying these corrections. [PostgreSQL signaling](https://github.com/bunny-lab-io/Borealis/issues/543) · [WireGuard startup](https://github.com/bunny-lab-io/Borealis/issues/544)
+
+    ### Standalone K3s diagnostics
+
+    Borealis enables conditional image imports so K3s can start its kubelet without reimporting unchanged archives after every restart. K3s records each successful import itself. The first import of an archive still processes its contents. When upgrading, existing Borealis archives with fractional-second timestamps can import once more as Borealis rounds their modification times up to match the precision of the K3s cache.
+
+    !!! note "Recovering a manually removed image"
+        If an image has been pruned from containerd, an unchanged local archive may be skipped at startup. Verify the retained archive against its release inventory, then set that archive’s modification time to a whole second later than its previous timestamp to request a native reimport. For a verified archive with a past timestamp, `touch -m -d "@$(($(date +%s) + 1))" -- "$archive"` does this. Confirm the required digest is present and that the affected workload becomes Ready. See [K3s conditional image imports](https://docs.k3s.io/installation/airgap/#enable-conditional-image-imports).
+
+    K3s keeps bundled Traefik and ServiceLB disabled so Borealis-owned Traefik remains the only public ingress. Borealis also installs `borealis-k3s-api-firewall.service`, which applies a host iptables chain for TCP `6443`. The rule allows loopback and IPv4 K3s CNI/flannel traffic, then drops other inbound API traffic.
+
+    The first K3s-hosted Borealis workload is `borealis-operator`. It is an internal bridge for cluster status and restricted lifecycle verbs, exposed as a ClusterIP service inside the `borealis` namespace. Runtime services do not receive kubeconfig or kubectl access; the K3s API backend and K3s job-scheduler reach the operator through `BOREALIS_OPERATOR_BASE_URL` and an HMAC-authenticated Borealis API.
+
+    `postgres-db`, `api-backend`, `job-scheduler`, `wireguard-tunnel`, `traefik-edge`, `webui-frontend`, and `remote-desktop-guacd` workloads are reconciled into K3s. PostgreSQL is the authoritative database after Stage 9, uses one Longhorn-backed PVC, stays ClusterIP-only at `postgres-db.borealis.svc`, and is initialized through a K3s schema Job. The API backend owns traffic through the `api-backend.borealis.svc.cluster.local:5001` ClusterIP Service, and production/dev WebUI traffic is routed by K3s `traefik-edge` to the K3s `webui-frontend` ClusterIP after that Service is ready. The K3s `remote-desktop-guacd` Service is the guacd target for API and site-worker VNC flows. Site-worker routes target per-worker ClusterIP Services, so site-worker pods do not need host-network loopback. The K3s WireGuard tunnel pod creates or reuses server identity, raises its host-network UDP listener and protected peer route, then becomes Ready before API deployment. K3s `traefik-edge` owns HTTP/HTTPS, ACME or local CA certificate state, and watched dynamic route files under `Engine/Services/traefik-edge/config/dynamic/`. Later deploys remove stale retired Compose containers instead of recreating them. Scoped WebUI, API, scheduler, PostgreSQL, guacd, WireGuard, and Traefik rebuilds refresh K3s workloads so they follow the current image manifest before the next full deploy.
+
+    If WireGuard does not become Ready, `Engine/Deploy/build.log` includes Deployment state, Pod events, current and previous container logs, host interface/listener state, and WireGuard control log. Fresh deployment requires no manual key or interface preparation.
+
+    Quick checks after a deploy:
+    ```sh
+    sudo systemctl is-active k3s
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get nodes
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml get namespace borealis --show-labels
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/borealis-operator
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status statefulset/postgres-db
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/api-backend
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/job-scheduler
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/wireguard-tunnel
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/traefik-edge
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/webui-frontend
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis rollout status deployment/remote-desktop-guacd
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis get service postgres-db api-backend webui-frontend remote-desktop-guacd
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis exec deployment/api-backend -- borealis-api-backend-go api-healthcheck
+    sudo k3s kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml -n borealis exec deployment/job-scheduler -- sh -lc 'case "$BOREALIS_INTERNAL_API_BASE_URL" in http://api-backend.borealis.svc.cluster.local:5001) echo scheduler-api-url=k3s ;; *) exit 1 ;; esac'
+    curl -fsS http://127.0.0.1:8082/ping
+    rg "BOREALIS_POSTGRES_TRAFFIC_OWNER|BOREALIS_DATABASE_URL|BOREALIS_API_BACKEND_UPSTREAM_HOST|BOREALIS_INTERNAL_API_BASE_URL|BOREALIS_WEBUI_TRAFFIC_OWNER|BOREALIS_WEBUI_UPSTREAM_HOST|BOREALIS_TRAEFIK_EDGE_RUNTIME_OWNER" Engine/Deploy/compose.env
+    sudo iptables -C INPUT -p tcp --dport 6443 -j BOREALIS-K3S-API
+    ```
+
+    ### Docker Storage Cleanup
+    Every Engine deploy cleans Docker storage after the stack has reconciled successfully. Borealis prunes inactive non-Borealis Docker images, removes stale Borealis service tags, and clears Docker builder cache while keeping timestamped per-service Buildx cache exports for 7 days under `Engine/Deploy/cache/buildkit/<service>/`. Each retained export is a complete Buildx cache snapshot from that service build, so source-only rebuilds can reuse dependency layers without letting cache directories grow forever.
+
+    Borealis service images are handled carefully because K3s pods may need current images after Docker build cleanup. Borealis keeps current `io.borealis.service` images available for K3s import and removes stale service tags only when no Docker container still references them.
+
+    !!! warning "Shared Docker Hosts"
+        Engine hosts should be dedicated to Borealis. Docker cleanup removes unused images and build cache from the host, which may affect unrelated Docker workloads if you co-host them. Set `BOREALIS_SKIP_DOCKER_PRUNE=1` before deploy only when you intentionally need to preserve unused Docker images or build cache.
