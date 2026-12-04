@@ -54,7 +54,7 @@ Status means productized support in current Borealis codebase and docs, not long
     | Reporting | Track device activity history, scheduled job run history, alerts, and ansible recap data. |
 
 ## Getting Started
-Deploy the Borealis Engine to a Linux host with [Deploying the Engine](Engine/deploying-the-engine.md). To expand to three Engines, follow [Enabling Clustering](Engine/managing-engine-clusters.md#enable-the-cluster-and-add-two-engines).
+Deploy the Borealis Engine to a Linux host with [Deploying the Engine](Engine/deploying-the-engine.md). To expand to three Engines, follow [Managing Engine Clusters](Engine/managing-engine-clusters.md#enable-the-cluster-and-add-two-engines).
 
 ??? example "Detailed Codex Breakdown"
 
