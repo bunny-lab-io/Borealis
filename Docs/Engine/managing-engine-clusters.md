@@ -6,22 +6,44 @@ tags:
   - Kubernetes
 ---
 
-## Purpose
+# Managing Engine Clusters
 
-This document describes how to manage Borealis Engine clustering across the supported cluster lifecycle, including initial enablement, ingress cutover, node admission and removal, maintenance, Cluster-Wide Node Isolation, Engine and K3s updates, and recovery.  Borealis clustering runs application workloads, K3s control-plane services, embedded etcd, and PostgreSQL across homogeneous Engine nodes.
+Start with one healthy standalone Engine and add two clean Ubuntu hosts through Cluster Management. This guide follows that installation through conversion, ingress cutover and paired admission. It also covers maintenance, updates and recovery for an existing cluster.
 
-For the initial one-to-three workflow, start with [Enabling Clustering](enabling-clustering.md).
+## Enable the cluster and add two Engines
 
-The current release supports one or three active Ubuntu nodes on the same Layer 2 network.  Temporary `2 active / 3 desired` membership is supported only as `Degraded Quorum` while replacing an externally fenced failed node.  Expansion or shrinking beyond three active nodes remains future roadmap work and is blocked by the current API, WebUI, and transactional store.
+1. [Install the first Engine](deploying-the-engine.md). Complete Aegis and administrator setup and verify authenticated access. Leave the other two hosts clean for SSH onboarding.
+2. Verify the recovery point, network allowlist, resource settings and exact-version K3s conformance required for conversion. On the first Engine, open **Admin → Cluster Management → Enable Cluster**, enter the reserved VIP and confirm. Wait for a healthy one-member cluster. [Conversion requirements and procedure](#convert-the-first-engine)
+3. Once the VIP is reachable, direct incoming traffic to it. Verify HTTPS through the Engine FQDN and Agent WireGuard forwarding. If you installed an untagged development baseline, promote the verified development candidate before submitting the pair. A published qualification RC supplies its own onboarding artifacts. [Validate ingress](#validate-the-outer-proxy)
+4. From the original Engine, inspect both hosts, verify their SSH fingerprints, review capacity and approve the pair. Follow **Cluster Events** through preparation, consecutive joins and application admission. Verify Healthy 3/3, database replication, storage placement and five continuous healthy minutes. [Paired onboarding](#inspect-and-approve-both-joining-hosts)
 
-!!! danger "Cluster Qualification Gate"
-Cluster conversion remains disabled until the exact installed stable K3s version passes Borealis guarded-probe conformance and disposable three-node qualification.  Do not copy or fabricate a conformance record, use a release candidate, fork Kubernetes, or bypass this gate.  Production conversion also requires separate operator approval.
+## Before installing the first Engine
+
+Homelab and Small Business support one or three Engines. Plan three for MSP / Production and Enterprise. Joining hosts inherit the first Engine’s tuning and must pass capacity checks against their available resources.
+
+For Public mode, keep TCP 443 reachable with TLS passthrough and UDP 30000 reachable for WireGuard. Clustered Public certificate renewal also requires public TCP 80. If you use an outer proxy, switch its three routes to the VIP after conversion.
+
+### Example lab addresses
+
+The deployment and clustering examples use the same lab network throughout. For another installation, substitute your own hostname and addresses consistently.
+
+| Role | Hostname or endpoint | IPv4 address |
+| --- | --- | --- |
+| First Engine | `borealis-node-01` | `192.168.3.18` |
+| Joining Engine | `borealis-node-02` | `192.168.3.19` |
+| Joining Engine | `borealis-node-03` | `192.168.3.20` |
+| Cluster VIP | Shared Engine address after conversion | `192.168.3.10` |
+| Optional outer proxy | Receives traffic for `borealis.bunny-lab.io` | `192.168.3.17` |
+
+### Before installing a development baseline
+
+If you are using a development branch for paired onboarding, choose a verified, complete immutable candidate and use its exact `--base-sha` for the first Engine. The candidate must be a distinct descendant of that base. Verify it with its matched native helper and configure the local catalog and its root-owned opt-in before the first `deploy prod`. The release guide gives the catalog path, permissions and import procedure. [Deploy a retained development snapshot](publishing-engine-releases.md#deploy-a-retained-development-snapshot)
 
 ## Requirements
 
-* Ubuntu 24.04 or newer on every node
+* Ubuntu 24.04 Noble or 26.04 Resolute on AMD64 for paired onboarding
 * A system disk of at least **240 GB per clustered Engine**, including the first node and each joining or replacement node. Size larger for workloads that need additional replica, rebuild or installation space.
-* AMD64/Intel server architecture using the same Borealis sizing profile; ARM nodes are not supported
+* The same inherited Borealis sizing profile on all three Engines
 * Static private IPv4 addresses on the same Layer 2 network
 * One unused private IPv4 address on the same Layer 2 network for the Cluster Virtual IP
 * An explicit `BOREALIS_K3S_PEER_CIDRS` allowlist covering every current and planned cluster management address; prefer one `/32` entry per Engine node
@@ -36,6 +58,11 @@ Cluster conversion remains disabled until the exact installed stable K3s version
 * Supported odd active membership of one or three nodes
 * A content-addressed `rancher/k3s-upgrade` image configured in `BOREALIS_K3S_UPGRADE_IMAGE` before requesting a K3s control-plane update
 
+The current release supports one or three active Ubuntu nodes on the same Layer 2 network.  Temporary `2 active / 3 desired` membership is supported only as `Degraded Quorum` while replacing an externally fenced failed node.  Expansion or shrinking beyond three active nodes remains future roadmap work and is blocked by the current API, WebUI, and transactional store.
+
+!!! danger "Cluster Qualification Gate"
+    Cluster conversion remains disabled until the exact installed stable K3s version passes Borealis guarded-probe conformance and disposable three-node qualification.  Use a stable K3s release and the conformance result from the installed node. Copied or fabricated results, K3s release candidates and Kubernetes forks do not satisfy this gate.  Production conversion also requires separate operator approval.
+
 ### Verify guest storage after a VM resize or rollback
 
 Check disk, partition and mounted filesystem sizes inside each guest with `lsblk`, `findmnt /` and `df -h /`. A virtual disk resize can leave the partition and filesystem at their previous sizes. After restoring a snapshot, check all three sizes again and repeat only the growth steps the guest needs.
@@ -44,18 +71,100 @@ For a directly mounted ext4 root on the final partition, preview the change with
 
 ## Enable the First Cluster Node
 
-!!! info "Existing-member identity recovery still needs live qualification"
-    Confirmed recovery requests verify one explicitly selected, maintenance-drained member over pinned SSH. The original controller can then authorize journaled delivery of shared identity from the selected source Engine, which must remain available with Aegis unlocked. Interrupted delivery requires proof-based reconciliation, not blind replay. Successful recovery leaves operator maintenance in effect and retains rollback journals. Exit maintenance through its normal guarded workflow after recovery completes; recovery does not restart services or change membership itself.
+Verify your recovery point and review the [controller](#set-controller-resource-bounds), [storage service](#set-storage-service-bounds) and [storage-process](#set-storage-process-bounds) resource bounds before conversion.
 
-### Check a Joining Host from the Existing Engine
+### Convert the First Engine
 
-Install the first Engine normally. Additional Engine hosts are intended to be prepared and joined remotely over SSH from that Engine; operators should not install Borealis or run joining scripts locally on each target.
+Run probe conformance against the installed stable K3s release before requesting cluster conversion. The script announces the ten trials at startup and prints a pass message after all ten succeed.
 
-In Cluster Management, select **Connect Joining Host**, enter its private IPv4 address and SSH port, then select **Discover host key**. Verify the displayed SHA256 fingerprint against your host inventory before approving it. Discovery does not send login credentials.
+Run these commands on the first Engine from any working directory. Use your installed checkout path if it differs from `/opt/Borealis`. If the check already passed for the currently installed K3s version, continue with the redeploy below.
 
-After approval, provide the target's Linux administration username and password or SSH private key, then select **Check SSH access**. The Engine verifies the same host key before authentication and reports host identity, OS, CPU/RAM, filesystem capacity and existing installation indicators. Changing the address or port discards the previous approval. Closing the dialog cancels its connection check; submitted credentials are cleared from the form and are not saved for this check.
+```sh
+sudo bash /opt/Borealis/Data/Engine/K3s/cluster/run-probe-conformance.sh
+```
 
-Ubuntu 24.04 or newer on AMD64 is required. Remote bootstrap sessions also require the host systemd manager and unified cgroup hierarchy; the normal Ubuntu installation provides both. A detected or unknown Borealis/K3s installation requires further inspection before preparation. Filesystem figures describe the filesystem containing `/opt`, falling back to the root filesystem when `/opt` is unavailable; they do not verify Longhorn storage or its replica capacity.
+Redeploy from the installed checkout to apply the peer allowlist and publish the probe result to the API. Use the first Engine’s management IPv4 address and the two joining hosts’ management addresses, each with `/32`, separated by commas. The VIP and outer proxy are separate endpoints. Use the same network mode as the original install. Invoking `bash Engine.sh` from your home directory can run the downloaded bootstrap launcher and trigger a release-sync error.
+
+For the [example lab](#example-lab-addresses), enter `192.168.3.18/32,192.168.3.19/32,192.168.3.20/32` at the peer prompt and `public` at the network mode prompt.
+
+```bash
+read -r -p 'Three Engine management IPv4 CIDRs (comma-separated): ' BOREALIS_K3S_PEER_CIDRS && read -r -p 'Installed network mode (public or local): ' NETWORK_MODE && test -n "$BOREALIS_K3S_PEER_CIDRS" && test -n "$NETWORK_MODE" && export BOREALIS_K3S_PEER_CIDRS && sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS bash /opt/Borealis/Engine.sh --network-mode "$NETWORK_MODE" deploy prod
+```
+
+After the redeploy succeeds, open **Admin → Cluster Management → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. The API derives the Kubernetes node name and management IPv4 from Pod metadata and checks the AMD64 runtime.
+
+??? note "Convert using the CLI instead of the WebUI"
+    Supply the current Engine API URL, a recently issued Admin token, and the reserved VIP. This performs the same conversion as the WebUI confirmation.
+
+    ```bash
+    read -r -p 'Engine API URL (lab example: https://borealis.bunny-lab.io): ' BOREALIS_CLUSTER_API_URL
+    read -rs -p 'Admin token: ' BOREALIS_CLUSTER_ADMIN_TOKEN && printf '\n'
+    read -r -p 'Cluster VIP: ' CLUSTER_VIP
+    export BOREALIS_CLUSTER_API_URL BOREALIS_CLUSTER_ADMIN_TOKEN
+    sudo --preserve-env=BOREALIS_CLUSTER_API_URL,BOREALIS_CLUSTER_ADMIN_TOKEN,BOREALIS_CLUSTER_CA_FILE bash /opt/Borealis/Engine.sh --cluster-enable --cluster-vip "$CLUSTER_VIP"
+    ```
+
+A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline. A published immutable RC installed with the qualification installer retains its exact RC tag, commit and qualification channel. Its published node assets support paired onboarding without a local development catalog.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.
+
+For paired SSH installation, each AMD64 target must run Ubuntu 24.04 Noble or 26.04 Resolute. The controller selects the frozen package inventory for each inspected host. An older release carrying only Noble packages can prepare Noble hosts. A Resolute host requires a release or development snapshot carrying its matching inventory and archive.
+
+A fresh, untagged development Engine with its local catalog enabled verifies a compatible, published release ancestor when you enable the cluster. It records that ancestor’s calendar version for rolling compatibility. After conversion, select a complete development snapshot built from a descendant of the installed commit and acknowledge the one-member maintenance outage. Once promotion and health checks finish, the serving snapshot supplies the onboarding artifacts.
+
+Before admitting additional nodes from a development baseline, push the development commit to the configured origin so every host can fetch the same object.  Probe conformance remains required for both stable and development baseline types.
+
+Enablement creates the cluster CRDs, controller RBAC, node manager, fixed Cluster Virtual IP resources, per-node workloads, application availability policies, and CloudNativePG migration workflow.  Existing standalone PostgreSQL remains authoritative until logical import validates and traffic cuts over. CloudNativePG inherits the deployed database CPU/memory requests and limits, including profile-derived limits and explicit overrides. Missing, unsupported or changing resource bounds stop enablement; repair the source deployment before retrying.
+
+During database cutover, Borealis stops scheduler and operator assignments, gracefully drains site workers, and then pauses remaining database clients before the dump.  The old PVC and encrypted dump remain retained after the old StatefulSet scales down.
+
+If the API restarts while the CLI watches enablement, the CLI reconnects for one minute without submitting a second request.  If the connection remains unavailable, copy the displayed operation ID and inspect "**Admin > Cluster Management > Cluster Events**" before attempting another action.  The accepted operation continues running server-side.
+
+!!! warning "One-Way Database Cutover"
+Cluster enablement does not automatically move database traffic back into the standalone StatefulSet.  Restoring from the retained old PVC or encrypted dump is explicit recovery work.
+
+!!! warning "Split-VIP Preview Clusters"
+In-place conversion from earlier preview clusters that use separate control-plane and edge VIPs is not supported.  Complete release qualification from fresh standalone Engine nodes.  Do not redeploy the unified-VIP release over a split-VIP cluster without a separate migration plan and proxy/K3s certificate cutover.
+
+## Cut Over the Outer Reverse Proxy
+
+If you already route Borealis traffic through a reverse proxy, update its backends during conversion. Deployments that receive traffic directly can skip the proxy configuration below.
+
+Cluster conversion moves K3s API, public application ingress, and WireGuard ownership from the standalone Engine node address to the fixed Cluster Virtual IP.  Any outer or nested proxy that remains pinned to a standalone node address can lose Borealis WebUI, API, WebSocket, remote-desktop, or Agent tunnel access when that node enters maintenance, updates, or fails.  A healthy cluster does not make a node-address upstream highly available.
+
+!!! warning "Plan Ingress Cutover Before Conversion"
+Pre-stage the Cluster Virtual IP upstream as a disabled backend when the proxy supports it.  Enable or switch the backend immediately after cluster enablement advertises the Cluster Virtual IP and before draining the first Engine node.  Missing this cutover causes an operator-facing outage even while the cluster remains healthy.
+
+After the Cluster Virtual IP becomes reachable, replace the standalone node address in every Borealis outer-proxy service. For a complete example, see [Using Borealis behind an existing Traefik proxy](deploying-the-engine.md#using-borealis-behind-an-existing-traefik-proxy).
+
+* HTTP router: `<CLUSTER_VIP>:80`, preserving the Engine FQDN as the `Host` header
+* HTTPS TCP passthrough router: `<CLUSTER_VIP>:443`, preserving TLS SNI and any configured PROXY protocol version
+* WireGuard UDP router: `<CLUSTER_VIP>:30000`
+
+Keep WebSocket upgrades enabled.  When the outer proxy sends forwarded headers or PROXY protocol, include its source IP address or CIDR in `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS`.
+
+The K3s API uses the same Cluster Virtual IP on TCP `6443`.  Application and WireGuard proxy routes remain on ports `80`, `443`, and `30000`.
+
+### Validate the Outer Proxy
+
+From the outer proxy host, test the Engine FQDN against the cluster VIP. This command uses the [example lab addresses](#example-lab-addresses); substitute your own FQDN and VIP when testing another installation.
+
+```sh
+curl --resolve borealis.bunny-lab.io:443:192.168.3.10 \
+  https://borealis.bunny-lab.io/health
+```
+
+Confirm the request returns HTTP `200`.  Then verify normal FQDN login, live updates, remote desktop, and a fresh Agent WireGuard handshake through the outer proxy.
+
+Clustered Public mode requires internet reachability on TCP `80` for every configured public certificate name. Forward HTTP to the VIP or redirect it to HTTPS on the same hostname with the original path. Keep TCP `443` in TLS pass-through mode. Ordinary HTTP requests redirect to HTTPS. During renewal, only the exact active HTTP-01 token routes to cert-manager’s temporary ClusterIP solver. An authenticated application request always uses HTTPS.
+
+Conversion adopts the existing trusted public certificate. Cert-manager owns issuance and renewal, and Traefik watches the serving Secret on each eligible Engine. An interrupted order leaves the previous serving certificate available until expiry. To check the public route and compare the certificate at the VIP with the current issued leaf, run on the original Engine:
+
+```sh
+sudo python3 /opt/Borealis/Data/Engine/K3s/cluster/public-edge-tls.py verify /opt/Borealis/Engine/Deploy/runtime.env
+```
+
+For disaster recovery, preserve the coordinated Engine checkpoint, including the K3s datastore and server token. It contains the ClusterIssuer, its ACME account Secret in `cert-manager`, and the Certificate, Ingress and serving Secret in `borealis-public-edge`. With native embedded-etcd backup, protect the snapshot and the matching server token in encrypted, access-controlled backup storage. Restore them together using the supported K3s procedure, then run the certificate check above and verify fresh authenticated HTTPS on each member. The Engine configuration export alone omits these Kubernetes resources. [K3s backup and restore](https://docs.k3s.io/datastore/backup-restore)
+
+## Add two Engines through the WebUI
 
 ### Provision a Minimal joining host
 
@@ -68,6 +177,16 @@ sudo bash Engine.sh --joining-host-prerequisites
 This command also reloads the host’s systemd unit definitions after package setup. If an OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the command before inspecting both hosts again.
 
 During preparation, the installer checks for existing multipath maps before changing multipath services. An inactive Ubuntu vendor `multipathd.socket` can remain static if systemd reports no units that pull it in. A host using multipath storage requires operator review.
+
+### Check a Joining Host from the Existing Engine
+
+Install the first Engine normally. Additional Engine hosts are intended to be prepared and joined remotely over SSH from that Engine; operators should not install Borealis or run joining scripts locally on each target.
+
+In Cluster Management, select **Connect Joining Host**, enter its private IPv4 address and SSH port, then select **Discover host key**. Verify the displayed SHA256 fingerprint against your host inventory before approving it. Discovery does not send login credentials.
+
+After approval, provide the target's Linux administration username and password or SSH private key, then select **Check SSH access**. The Engine verifies the same host key before authentication and reports host identity, OS, CPU/RAM, filesystem capacity and existing installation indicators. Changing the address or port discards the previous approval. Closing the dialog cancels its connection check; submitted credentials are cleared from the form and are not saved for this check.
+
+Paired onboarding supports Ubuntu 24.04 Noble and 26.04 Resolute on AMD64. Remote bootstrap sessions also require the host systemd manager and unified cgroup hierarchy; the normal Ubuntu installation provides both. A detected or unknown Borealis/K3s installation requires further inspection before preparation. Filesystem figures describe the filesystem containing `/opt`, falling back to the root filesystem when `/opt` is unavailable; they do not verify Longhorn storage or its replica capacity.
 
 ### Inspect and approve both joining hosts
 
@@ -90,6 +209,29 @@ Borealis encrypts the submitted SSH credentials and sets their expiry to eight h
     Qualify both fresh hosts through the WebUI steps above. Record the source and helper identity, operation ID, stage timings, membership changes and five-minute soak evidence. Use the new installation’s database, shared identity and journals throughout. The previous lab’s executor-only package, boot-ID handoff and stopped-pair authorizations are retired.
 
 The replacement workflow retains its surviving-source selection and readiness checks. The paired workflow still needs live qualification on the integration candidate. [Clustering tracker](https://github.com/bunny-lab-io/Borealis/issues/530)
+
+### Expand from One Node to Three
+
+Normal `1 -> 3` expansion requires a complete pair of joining nodes.  Temporary even K3s membership during pair admission does not disable healthy existing nodes.
+
+Joining hosts may use a restrictive administrator umask. The node-manager installer preserves its existing authentication token and restores the group access required by cluster action Jobs.
+
+After approval, members remain application-drained and role-ineligible while Borealis:
+
+* Runs probe conformance pinned to each joining node
+* Adds two CloudNativePG replicas under the existing database durability settings, waits for both standbys to stream, then requires and verifies one synchronous acknowledgement before deploying applications. Final admission checks the original writable database, both named streaming standbys and the effective synchronous replication policy again after workload activation.
+* Deploys isolated pinned candidates
+* Probes and soaks the candidates
+* Promotes them into active workloads
+* Enables normal HA role eligibility
+* Verifies active workload and WireGuard health through another soak
+* Clears application drain
+* Records restored three-node membership
+
+!!! info "Current Membership Limit"
+Three active nodes is the current release maximum.  Cluster Management disables invitation, admission approval, and pair-expansion controls after three nodes become active.  The public API and transactional store enforce the same limit, including stale invitation and pending-admission races.
+
+## Conversion resource settings
 
 ### Set Controller Resource Bounds
 
@@ -139,12 +281,6 @@ python3 Data/Engine/K3s/cluster/render-system-upgrade.py config \
 ```
 
 Successful validation prints canonical resource JSON. Missing or invalid configuration stops conversion before host mutation. Keep all nine source files unchanged during conversion; changed bounds stop dependency preparation. Each component’s first applied Deployment or DaemonSet includes its bounds. Existing installations are not changed by editing these files, and reconciliation requires separate approval. Joining hosts do not need operator-local setup for these files. Capacity checks include declared demand from all three cert-manager components and one kube-vip instance per joining Engine. Kube-vip checks require matching source DaemonSet and Pod bounds and supported placement; missing or changed evidence blocks qualification. Longhorn checks also require matching source DaemonSet and active Pod bounds and supported placement, and include both persistent manager containers once per joining Engine. Longhorn UI checks require matching Deployment, owner and active Pod bounds and supported placement. Each joining Engine budgets the larger of desired replicas plus rollout surge or observed running Pods; spreading does not reduce that budget. Driver-deployer checks also require matching main and completed wait-init bounds across Deployment, owner and active Pods. Each replica budgets the larger main or init CPU request and memory cap, then uses the same conservative replica/surge count. Remaining infrastructure and host reserves still gate readiness.
-
-### Recover after a storage interruption
-
-Check the backing storage and let Longhorn reconcile the original engine and replicas. Wait for the serving volume to attach healthy and verify its actual filesystem mount, PostgreSQL read/write access and database identity before resuming operations. An ext4 journal abort or emergency read-only mount requires an integrity assessment. Preserve the affected disk and the last verified recovery point before repairs.
-
-Joining nodes use the original cluster’s Longhorn settings. The V1 timeout takes effect when an engine starts. Verify the running engine’s `--engine-replica-timeout` argument during a planned reattachment or restart. A longer timeout can bridge a temporary stall and still report an error when the last replica stays unavailable.
 
 ### Set Storage Service Bounds
 
@@ -226,102 +362,11 @@ Qualification now checks installed protection and one healthy, owned storage-pro
 
 Before preparation, each joining node must have room for the installation, provisioned replicas, recovery and Longhorn’s minimum free space. Allow an additional 1 GiB and 4,096 free inodes on the supported root filesystem for temporary writes and service startup. The controller checks every target at approval. The worker checks its target again before its first write. If either check finds a shortage, free space or expand the filesystem before retrying.
 
-### Convert the First Engine
-
-Run probe conformance against the installed stable K3s release before requesting cluster conversion. The script announces the ten trials at startup and prints a pass message after all ten succeed.
-
-Run these commands on the first Engine from any working directory. Use your installed checkout path if it differs from `/opt/Borealis`. If the check already passed for the currently installed K3s version, continue with the redeploy below.
-
-```sh
-sudo bash /opt/Borealis/Data/Engine/K3s/cluster/run-probe-conformance.sh
-```
-
-Redeploy from the installed checkout to apply the peer allowlist and publish the probe result to the API. Use the first Engine’s management IPv4 address and the two joining hosts’ management addresses, each with `/32`, separated by commas. The VIP and outer proxy are separate endpoints. Use the same network mode as the original install. Invoking `bash Engine.sh` from your home directory can run the downloaded bootstrap launcher and trigger a release-sync error.
-
-For the [example lab](enabling-clustering.md#example-lab-addresses), enter `192.168.3.18/32,192.168.3.19/32,192.168.3.20/32` at the peer prompt and `public` at the network mode prompt.
-
-```bash
-read -r -p 'Three Engine management IPv4 CIDRs (comma-separated): ' BOREALIS_K3S_PEER_CIDRS && read -r -p 'Installed network mode (public or local): ' NETWORK_MODE && test -n "$BOREALIS_K3S_PEER_CIDRS" && test -n "$NETWORK_MODE" && export BOREALIS_K3S_PEER_CIDRS && sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS bash /opt/Borealis/Engine.sh --network-mode "$NETWORK_MODE" deploy prod
-```
-
-After the redeploy succeeds, open **Admin → Cluster Management → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. The API derives the Kubernetes node name and management IPv4 from Pod metadata and checks the AMD64 runtime.
-
-??? note "Convert using the CLI instead of the WebUI"
-    Supply the current Engine API URL, a recently issued Admin token, and the reserved VIP. This performs the same conversion as the WebUI confirmation.
-
-    ```bash
-    read -r -p 'Engine API URL (lab example: https://borealis.bunny-lab.io): ' BOREALIS_CLUSTER_API_URL
-    read -rs -p 'Admin token: ' BOREALIS_CLUSTER_ADMIN_TOKEN && printf '\n'
-    read -r -p 'Cluster VIP: ' CLUSTER_VIP
-    export BOREALIS_CLUSTER_API_URL BOREALIS_CLUSTER_ADMIN_TOKEN
-    sudo --preserve-env=BOREALIS_CLUSTER_API_URL,BOREALIS_CLUSTER_ADMIN_TOKEN,BOREALIS_CLUSTER_CA_FILE bash /opt/Borealis/Engine.sh --cluster-enable --cluster-vip "$CLUSTER_VIP"
-    ```
-
-A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline. A published immutable RC installed with the qualification installer retains its exact RC tag, commit and qualification channel. Its published node assets support paired onboarding without a local development catalog.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.
-
-For paired SSH installation, each AMD64 target must run Ubuntu 24.04 Noble or 26.04 Resolute. The controller selects the frozen package inventory for each inspected host. An older release carrying only Noble packages can prepare Noble hosts. A Resolute host requires a release or development snapshot carrying its matching inventory and archive.
-
-A fresh, untagged development Engine with its local catalog enabled verifies a compatible, published release ancestor when you enable the cluster. It records that ancestor’s calendar version for rolling compatibility. After conversion, select a complete development snapshot built from a descendant of the installed commit and acknowledge the one-member maintenance outage. Once promotion and health checks finish, the serving snapshot supplies the onboarding artifacts.
-
-Before admitting additional nodes from a development baseline, push the development commit to the configured origin so every host can fetch the same object.  Probe conformance remains required for both stable and development baseline types.
-
-Enablement creates the cluster CRDs, controller RBAC, node manager, fixed Cluster Virtual IP resources, per-node workloads, application availability policies, and CloudNativePG migration workflow.  Existing standalone PostgreSQL remains authoritative until logical import validates and traffic cuts over. CloudNativePG inherits the deployed database CPU/memory requests and limits, including profile-derived limits and explicit overrides. Missing, unsupported or changing resource bounds stop enablement; repair the source deployment before retrying.
-
-During database cutover, Borealis stops scheduler and operator assignments, gracefully drains site workers, and then pauses remaining database clients before the dump.  The old PVC and encrypted dump remain retained after the old StatefulSet scales down.
-
-If the API restarts while the CLI watches enablement, the CLI reconnects for one minute without submitting a second request.  If the connection remains unavailable, copy the displayed operation ID and inspect "**Admin > Cluster Management > Cluster Events**" before attempting another action.  The accepted operation continues running server-side.
-
-!!! warning "One-Way Database Cutover"
-Cluster enablement does not automatically move database traffic back into the standalone StatefulSet.  Restoring from the retained old PVC or encrypted dump is explicit recovery work.
-
-!!! warning "Split-VIP Preview Clusters"
-In-place conversion from earlier preview clusters that use separate control-plane and edge VIPs is not supported.  Complete release qualification from fresh standalone Engine nodes.  Do not redeploy the unified-VIP release over a split-VIP cluster without a separate migration plan and proxy/K3s certificate cutover.
-
-## Cut Over the Outer Reverse Proxy
-
-If you already route Borealis traffic through a reverse proxy, update its backends during conversion. Deployments that receive traffic directly can skip the proxy configuration below.
-
-Cluster conversion moves K3s API, public application ingress, and WireGuard ownership from the standalone Engine node address to the fixed Cluster Virtual IP.  Any outer or nested proxy that remains pinned to a standalone node address can lose Borealis WebUI, API, WebSocket, remote-desktop, or Agent tunnel access when that node enters maintenance, updates, or fails.  A healthy cluster does not make a node-address upstream highly available.
-
-!!! warning "Plan Ingress Cutover Before Conversion"
-Pre-stage the Cluster Virtual IP upstream as a disabled backend when the proxy supports it.  Enable or switch the backend immediately after cluster enablement advertises the Cluster Virtual IP and before draining the first Engine node.  Missing this cutover causes an operator-facing outage even while the cluster remains healthy.
-
-After the Cluster Virtual IP becomes reachable, replace the standalone node address in every Borealis outer-proxy service. For a complete example, see [Using Borealis behind an existing Traefik proxy](deploying-the-engine.md#using-borealis-behind-an-existing-traefik-proxy).
-
-* HTTP router: `<CLUSTER_VIP>:80`, preserving the Engine FQDN as the `Host` header
-* HTTPS TCP passthrough router: `<CLUSTER_VIP>:443`, preserving TLS SNI and any configured PROXY protocol version
-* WireGuard UDP router: `<CLUSTER_VIP>:30000`
-
-Keep WebSocket upgrades enabled.  When the outer proxy sends forwarded headers or PROXY protocol, include its source IP address or CIDR in `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS`.
-
-The K3s API uses the same Cluster Virtual IP on TCP `6443`.  Application and WireGuard proxy routes remain on ports `80`, `443`, and `30000`.
-
-### Validate the Outer Proxy
-
-From the outer proxy host, test the Engine FQDN against the cluster VIP. This command uses the [example lab addresses](enabling-clustering.md#example-lab-addresses); substitute your own FQDN and VIP when testing another installation.
-
-```sh
-curl --resolve borealis.bunny-lab.io:443:192.168.3.10 \
-  https://borealis.bunny-lab.io/health
-```
-
-Confirm the request returns HTTP `200`.  Then verify normal FQDN login, live updates, remote desktop, and a fresh Agent WireGuard handshake through the outer proxy.
-
-Clustered Public mode requires internet reachability on TCP `80` for every configured public certificate name. Forward HTTP to the VIP or redirect it to HTTPS on the same hostname with the original path. Keep TCP `443` in TLS pass-through mode. Ordinary HTTP requests redirect to HTTPS. During renewal, only the exact active HTTP-01 token routes to cert-manager’s temporary ClusterIP solver. An authenticated application request always uses HTTPS.
-
-Conversion adopts the existing trusted public certificate. Cert-manager owns issuance and renewal, and Traefik watches the serving Secret on each eligible Engine. An interrupted order leaves the previous serving certificate available until expiry. To check the public route and compare the certificate at the VIP with the current issued leaf, run on the original Engine:
-
-```sh
-sudo python3 /opt/Borealis/Data/Engine/K3s/cluster/public-edge-tls.py verify /opt/Borealis/Engine/Deploy/runtime.env
-```
-
-For disaster recovery, preserve the coordinated Engine checkpoint, including the K3s datastore and server token. It contains the ClusterIssuer, its ACME account Secret in `cert-manager`, and the Certificate, Ingress and serving Secret in `borealis-public-edge`. With native embedded-etcd backup, protect the snapshot and the matching server token in encrypted, access-controlled backup storage. Restore them together using the supported K3s procedure, then run the certificate check above and verify fresh authenticated HTTPS on each member. The Engine configuration export alone omits these Kubernetes resources. [K3s backup and restore](https://docs.k3s.io/datastore/backup-restore)
-
 ## Add or Replace Nodes
 
-Create an invitation in "**Admin > Cluster Management**", then copy the K3s server token to a root-only file on each new host through a trusted management channel.
+For an invitation-based admission, create an invitation in "**Admin > Cluster Management**", then copy the K3s server token to a root-only file on each new host through a trusted management channel.
 
-On each joining host, use its own node name and management IP. The command below shows Node02 in the [example lab](enabling-clustering.md#example-lab-addresses). Borealis supplies the Cluster Virtual IP, pinned K3s version, and private peer allowlist after approval:
+On each joining host, use its own node name and management IP. The command below shows Node02 in the [example lab](#example-lab-addresses). Borealis supplies the Cluster Virtual IP, pinned K3s version, and private peer allowlist after approval:
 
 ```sh
 sudo borealis-node-manager join \
@@ -388,28 +433,10 @@ Optional `--k3s-server`, `--k3s-version`, and `--peer-cidrs` flags assert expect
 
     Failure restores previous environment bytes and metadata. Keep the journal and private backups; they can contain credentials and must not be copied into issue comments. Rerunning an interrupted repair restores its backup first and reports `rolled_back`; inspect that result, then run check/apply again. If restoration or node-manager startup fails, keep the target drained and report the journal path to the maintainer. Do not delete the journal, force a new operation, clear drain or restart K3s.
 
-### Expand from One Node to Three
-
-Normal `1 -> 3` expansion requires a complete pair of joining nodes.  Temporary even K3s membership during pair admission does not disable healthy existing nodes.
-
-Joining hosts may use a restrictive administrator umask. The node-manager installer preserves its existing authentication token and restores the group access required by cluster action Jobs.
-
-After approval, members remain application-drained and role-ineligible while Borealis:
-
-* Runs probe conformance pinned to each joining node
-* Adds two CloudNativePG replicas under the existing database durability settings, waits for both standbys to stream, then requires and verifies one synchronous acknowledgement before deploying applications Final admission checks the original writable database, both named streaming standbys and the effective synchronous replication policy again after workload activation.
-* Deploys isolated pinned candidates
-* Probes and soaks the candidates
-* Promotes them into active workloads
-* Enables normal HA role eligibility
-* Verifies active workload and WireGuard health through another soak
-* Clears application drain
-* Records restored three-node membership
-
-!!! info "Current Membership Limit"
-Three active nodes is the current release maximum.  Cluster Management disables invitation, admission approval, and pair-expansion controls after three nodes become active.  The public API and transactional store enforce the same limit, including stale invitation and pending-admission races.
-
 ### Replace an Externally Fenced Failed Node
+
+!!! info "Existing-member identity recovery still needs live qualification"
+    Confirmed recovery requests verify one explicitly selected, maintenance-drained member over pinned SSH. The original controller can then authorize journaled delivery of shared identity from the selected source Engine, which must remain available with Aegis unlocked. Interrupted delivery requires proof-based reconciliation, not blind replay. Successful recovery leaves operator maintenance in effect and retains rollback journals. Exit maintenance through its normal guarded workflow after recovery completes; recovery does not restart services or change membership itself.
 
 After emergency removal records `2 active / 3 desired` `Degraded Quorum`, create one invitation and approve one replacement admission.  Single-invitation replacement is available only in this recorded recovery state.
 
@@ -861,6 +888,12 @@ sudo k3s kubectl -n borealis create configmap borealis-aegis-trust \
 * Kubernetes VolumeSnapshot data sources are namespace-scoped.  Keep the validation cluster in the same namespace with unique Services and PVCs, verify restored data without changing production, and remove only the validation resources after recording evidence.
 * The Aegis key remains memory-only.  An all-cold restart requires operator unlock.
 
+### Recover after a storage interruption
+
+Check the backing storage and let Longhorn reconcile the original engine and replicas. Wait for the serving volume to attach healthy and verify its actual filesystem mount, PostgreSQL read/write access and database identity before resuming operations. An ext4 journal abort or emergency read-only mount requires an integrity assessment. Preserve the affected disk and the last verified recovery point before repairs.
+
+Joining nodes use the original cluster’s Longhorn settings. The V1 timeout takes effect when an engine starts. Verify the running engine’s `--engine-replica-timeout` argument during a planned reattachment or restart. A longer timeout can bridge a temporary stall and still report an error when the last replica stays unavailable.
+
 ### Scheduler Recovery
 
 Scheduler ownership expires independently of script, Ansible, patch-install, and Agent-maintenance execution limits. After a scheduler loss, healthy ownership can recover queued work without waiting for a long-running job's execution timeout.
@@ -872,6 +905,165 @@ Before upgrading from a release without this ownership protocol, let active work
 ## Detailed Implementation Reference
 
 ??? example "Detailed Codex Breakdown"
+
+    ### Tuning and capacity reference
+    Standalone deployments detect host CPU and RAM, score them separately, and select the lower sizing profile. Cluster preparation retains the source Engine's profile and memory tuning so stronger joining hosts do not silently choose another profile. Each host still reports its own CPU and RAM. Preparation fails when a target falls below the inherited profile or cannot fit either its calculated PostgreSQL memory cap or its effective override. A smaller override does not bypass the calculated cap. Storage and aggregate workload capacity need separate qualification.
+
+    Borealis writes profile tuning into `Engine/Deploy/compose.env` and applies database plus site-worker scheduled task-slot settings through K3s workload manifests. This sizing profile is separate from the network mode selected during install.
+
+    Homelab and Small Business can use one non-clustered Engine or three clustered Engines. MSP / Production and Enterprise are clustered deployment profiles: plan three Engines. Install the first Engine before adding its two peers through the cluster workflow. Profile selection alone does not create a cluster; existing single-Engine installations retain their tuning until an approved topology change.
+
+    The CPU and RAM bands below describe current automatic profile selection **per Engine**. They are not validated minimum or recommended hardware for SSH cluster onboarding. Homelab's open lower band does not establish a safe minimum. Endpoint figures are planning estimates: Homelab about 30-40 devices, Small Business about 100-200 devices, and MSP/Enterprise hundreds of devices per managed site. They are not enforced device limits or measured capacity. Operator counts describe the whole environment; do not multiply them by node count. Storage figures are per-Engine planning ranges; actual data, replicas, installation, scratch, free-space and inode requirements still need measurement.
+
+    === "Homelab"
+        | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
+        | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+        | Non-clustered (1 Engine) or clustered (3 Engines) | Personal labs, testing, feature development, very small sites | About 30-40 | 1-3 | < 8 | < 16 GiB | 5 | Standalone 80-150 GiB / clustered 240 GB minimum |
+
+    === "Small Business"
+        | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
+        | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+        | Non-clustered (1 Engine) or clustered (3 Engines) | Smaller production environments | About 100-200 | 2-4 | 8-15 | 16-31 GiB | 8 | Standalone 150-250 GiB / clustered 240 GB minimum |
+
+        During standalone setup or redeployment, this profile fills in missing cluster infrastructure resource files under `Engine/Deploy`. Existing files retain the operator’s values. With Longhorn enabled, deployment also fills missing entries in its shared [CSI resource setting](#set-storage-service-bounds). Existing component overrides are preserved and joining Engines use the effective cluster setting. Review the [controller and storage-process defaults](#set-controller-resource-bounds) before enabling clustering.
+
+    A fresh Longhorn installation on any Borealis profile waits 30 seconds for an outstanding V1 replica request and up to 60 seconds for the last active replica. Slow replicas can therefore hold up I/O longer when another healthy copy is available. Existing installations and explicit Longhorn settings keep their values. To tune an existing system, use Longhorn’s **Engine Replica Timeout** setting. A newly started engine picks up the value. [Longhorn setting reference](https://longhorn.io/docs/1.12.0/references/settings/#engine-replica-timeout)
+
+
+    === "MSP / Production (Clustered)"
+        | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
+        | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+        | Clustered (3 Engines) | SMB and managed-service production environments | Hundreds per managed site | 4-8 | 16-23 | 32-63 GiB | 12 | 240 GB minimum |
+
+        This profile starts with the same ten controller and storage-process resource files and seven CSI component settings as Small Business. Deployment fills missing values and preserves operator overrides. Application limits and PostgreSQL tuning follow the MSP / Production profile. [Cluster infrastructure defaults](#set-controller-resource-bounds)
+
+    === "Enterprise (Clustered)"
+        | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
+        | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+        | Clustered (3 Engines) | Larger production environments | Hundreds per managed site | 10-20 | 24+ | 64 GiB+ | 16 | 500 GiB-1 TiB |
+
+    !!! info "Scheduled task slots"
+
+        Site-worker scheduled task slots limit active scheduled-lane work items per site worker. They are not a hard count of remote devices. A shared Ansible playbook batch uses one slot for its site batch and may target multiple devices inside that Ansible process. Individual Ansible mode uses one slot per target while active.
+
+    ### Resident workers and active work
+
+    Keep one resident worker per site. An idle worker keeps its site sessions available; it must not be removed merely to free an active-work slot. New primary worker launches reserve one Pod and Service per immutable site identity, including concurrent requests during a site rename. Existing workers keep their names. Temporary old/replacement overlap is reserved for recovery or rebuild while Agents transition. Passive workers still need memory, connections and other resources. Mixed old/new operator versions and live replacement behavior remain unqualified.
+
+    The active-work policy targets **4, 8, 12 and 16 concurrently busy site workers per Engine** for Homelab, Small Business, MSP / Production and Enterprise respectively. These counts double the original 2/4/6/8 proposal and are separate from scheduled task slots within each worker. Additional sites wait for an active-work slot; finishing actual work returns the slot without tearing down the resident worker. Repository admission now charges supported scheduled and direct work to its original Engine and worker incarnation. Missing placement, incompatible Agents or uncertain completion blocks new work or retains its charge. This implementation still needs integrated runtime qualification; these counts do not establish measured capacity.
+
+    !!! warning "Active-work rollout limits"
+
+        Tracked SYSTEM/root scripts, Engine-side Ansible, service controls, software/patch inventory refresh, synchronous file/process/registry operations and bound remote shells have completion tracking. Asynchronous uploads and downloads also track completion when both Engine and Agent support the transfer contract; older Agents remain blocked before transfer work. Upload staging and browser download streaming keep their own active-work references until request closure. Transfer progress or a cancellation acknowledgement cannot free capacity or make a download ready before its exact terminal receipt commits.
+
+        Shell restart tracks the original listener and every accepted session until their owned work closes, then verifies a replacement listener. Each old shell keeps its own completion receipt and capacity charge. A blocked or uncertain child exit prevents restart completion; an Agent process crash cannot authorize replay. Older Agents reject unsupported tracked restart before effects.
+
+        Windows current-user PowerShell and Batch jobs also retain their active-work reference until the original SYSTEM-launched process exits and owned cleanup finishes. A termination request alone cannot release it. Older Agents reject unsupported tracked current-user work before effects; Linux current-user execution remains unsupported.
+
+        Patch installation/reboot, Agent maintenance/update, new remote desktop sessions and VNC service or credential controls remain blocked before dispatch until their lifetime adapters are complete. Patch policy registry commands have tracked completion, but automatic policy-enforcement dispatch remains incomplete. RDP readiness commands now retain capacity through original command and probe cleanup; they do not authorize a browser desktop session. Existing passive connections and health reporting remain available. Preserve unresolved activity and Agent journal files; restart, disconnection or elapsed time does not prove work stopped. Repository completion tests do not qualify live transfer or shell recovery behavior, current-user cross-session execution, registry policy application, Windows power-loss durability or resident-worker RAM placement.
+
+    For paired SSH expansion, each joining host also needs a 240 GB system disk. Qualification checks the inherited profile against measured CPU and memory. Compare actual free space with installation, replica, rebuild and reserve demand on that host before approving the pair. [Cluster onboarding](#inspect-and-approve-both-joining-hosts)
+
+    Before counting worker capacity, reserve **7.5 GB per Engine** for the host: Ubuntu Server's 1.5-GB ISO minimum, K3s server's 2-GB minimum, and the operator-selected 4-GB allowance. GB here means decimal bytes. Borealis application and infrastructure envelopes, every resident worker, and replacement overlap are charged separately. The SSH workload-fit check now subtracts this reserve from measured host RAM. Published installation minima plus this policy allowance are not measured runtime demand or proof of readiness. [Ubuntu Server requirements](https://ubuntu.com/server/docs/reference/installation/system-requirements/) and [K3s requirements](https://docs.k3s.io/installation/requirements) provide the baseline figures.
+
+    ### Cluster onboarding profile checks
+
+    The four sizing profiles remain Homelab, Small Business, MSP / Production and Enterprise. “Clustered” describes topology, not a fifth tuning rank. Joining hosts inherit the source profile and reference memory; larger hosts keep that tuning. Clustered and non-clustered variants use the same per-service tuning at a given rank/reference; cluster infrastructure and replicas require additional capacity.
+
+    Scheduled task slots must match the inherited profile: **5, 8, 12 or 16**, respectively. Explicit database pool, overflow and PostgreSQL profile settings must also match the values deployment derives from that profile and its inherited reference memory. Use the renderer's canonical spellings, including PostgreSQL `15min` checkpoint timeout. Conflicting values block the inherited hardware check because deployment would replace them. Reconcile source configuration through an approved maintenance procedure, then inspect the targets again. Omitted optional settings continue to derive from the inherited profile. Existing service-limit checks and explicitly preserved timeout and Ansible concurrency overrides remain in force; this compatibility check does not bound the total number of workers.
+
+    The SSH preview's application-budget check covers **all four profiles with their inherited source reference memory, default scheduled slots and explicit default application CPU/memory caps**. Source configuration and observed workloads must agree. PostgreSQL keeps its calculated source-profile cap; larger joining hosts do not change it. Missing limits, unsupported overrides or changed workloads block this check. Review source deployment settings and reconcile unsupported tuning through approved maintenance before inspecting again.
+
+    Validated onboarding hardware minimums, workload recommendations, complete allowed tuning and full release/profile capacity budgets remain pending for every profile. Meeting a selection band or passing the application check does not authorize preparation or admission. See [paired host inspection](#inspect-and-approve-both-joining-hosts) for current readiness gates.
+
+    Agent redeployment keeps old workers running until all replacement workers are ready. The SSH preview includes this overlap for observed and currently demanded workers. It does not cap future worker creation or establish complete host capacity.
+
+    ### Profile-managed container limits
+    `Engine.sh` writes least-privilege runtime settings during every deploy. Normal Engine services and K3s pods run as the `borealis-engine` system user/group where supported, with read-only root filesystems, dropped Linux capabilities, `no-new-privileges`, profile-scaled CPU/memory caps, and fixed read-only host timezone data. PostgreSQL runs in K3s as the official non-root PostgreSQL UID on a Longhorn-backed PVC so imported database state keeps compatible ownership. Limits are caps, not reservations. K3s `remote-desktop-guacd` stays ClusterIP-only and does not mount the Docker socket.
+
+    Site-worker memory is per resident Pod, including idle workers and temporary replacements. Do not count idle workers as zero memory or subtract their caps merely because an active-work slot was released. New workers created by the updated operator use the effective deployment CPU and memory limits below. Existing Pods retain their observed limits until approved replacement. These caps do not reserve node memory or prove that workers fit.
+
+    Scheduled task slots control claimed work items. Ansible controller concurrency has separate `BOREALIS_SITE_WORKER_ANSIBLE_CONCURRENCY` limit and defaults to `2` per site worker so individual playbooks cannot consume worker memory for every claimed slot at once.
+
+    The profile values below supply CPU and memory caps to new worker main and startup containers. The separate `small`, `standard` and `large` worker choices retain their existing requests; the scheduler defaults to `standard`. Missing, malformed or below-request limits block launch. SSH preparation checks require explicit supported overrides to agree with inherited source configuration. The PID setting is retained for configuration checks; it is not enforced as a Kubernetes Pod PID cap.
+
+    During a mixed-version rollout, source settings alone do not prove which limits the running operator uses. Prospective sizing therefore keeps the larger of the declared limits and the existing legacy worker envelope. For example, a Small Business declaration of 384 MiB still carries at least the legacy standard-worker 512-MiB prospective allowance. Existing workers and replacement copies retain their actual bounds. Complete producer, node-memory and placement qualification remains required.
+
+    === "Homelab"
+        | Setting | Default |
+        | --- | ---: |
+        | Site-worker memory cap | `256m` |
+        | Site-worker CPU cap | `1.00` |
+        | Site-worker PID setting | `128` |
+
+    === "Small Business"
+        | Setting | Default |
+        | --- | ---: |
+        | Site-worker memory cap | `384m` |
+        | Site-worker CPU cap | `1.00` |
+        | Site-worker PID setting | `128` |
+
+        These application caps illustrate **16 GiB source reference memory**. They apply per Engine in either topology. Other inherited reference memory changes the calculated PostgreSQL cap; the SSH preview checks that calculated value against source configuration and observed workloads.
+
+        | Application | Memory cap | CPU cap (cores) |
+        | --- | ---: | ---: |
+        | API backend | 1 GiB | 2 |
+        | Job scheduler | 512 MiB | 1.5 |
+        | Production WebUI | 512 MiB | 1 |
+        | Traefik edge | 512 MiB | 1.5 |
+        | PostgreSQL instance | 6 GiB | 2 |
+        | Remote desktop guacd | 512 MiB | 1 |
+        | WireGuard tunnel | 256 MiB | 1 |
+
+        These application caps exclude infrastructure, workers and host reserves. They are not minimum RAM or CPU requirements for the host.
+
+    === "MSP / Production (Clustered)"
+        | Setting | Default |
+        | --- | ---: |
+        | Site-worker memory cap | `512m` |
+        | Site-worker CPU cap | `1.50` |
+        | Site-worker PID setting | `128` |
+
+    === "Enterprise (Clustered)"
+        | Setting | Default |
+        | --- | ---: |
+        | Site-worker memory cap | `512m` |
+        | Site-worker CPU cap | `2.00` |
+        | Site-worker PID setting | `128` |
+
+    PostgreSQL memory caps derive from the selected PostgreSQL profile so `shared_buffers`, cache sizing, and container caps move together. WebUI gets separate production and dev-mode defaults so Vite dev mode has more headroom than static production serving.
+
+    Existing deployments accept explicit service-limit overrides such as `BOREALIS_SITE_WORKER_MEMORY_LIMIT` and `BOREALIS_API_BACKEND_MEMORY_LIMIT`. Paired onboarding checks the selected profile’s default application caps.
+
+    ### Cluster sizing inheritance
+
+    - Deployment profile tables label ranks2/3 as clustered and ranks0/1 as either topology. This is the operator-approved support direction, not automatic topology enforcement in `load_profile_tuning`. Preserve first-Engine installation and existing standalone tuning; only the original controller changes membership. Keep topology labels, per-Engine selection bands and per-worker slots synchronized when supported configurations change. The former separate Enterprise Clustered roadmap row is consolidated into rank3; no additional profile or capacity claim is introduced.
+
+    - `load_deployment_profile_tuning` reads controller-hydrated or retained private environment fields `BOREALIS_CLUSTER_SIZING_RANK` and `BOREALIS_CLUSTER_SIZING_MEMORY_MIB`. Ambient process variables cannot override these fields. Rank is exactly0through3; reference memory is a canonical positive integer with at most9digits. Missing halves or invalid values fail before environment rendering.
+    - An enabled legacy cluster without explicit sizing fields derives them once from its hydrated `BOREALIS_DEPLOYMENT_PROFILE_RANK` and `BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB`; missing source fields fail closed. Fresh standalone deployment with no inherited contract keeps automatic sizing. A fresh joining workflow must deliver the verified source contract before calling preparation, even before K3s exists locally; no target-local profile selection is permitted.
+    - `load_profile_tuning` keeps actual host observations separate from the reference memory used for PostgreSQL buffers/cache and profile defaults. Target CPU/memory ranks must support inherited rank, reference memory must support that rank, and inherited PostgreSQL memory cap must fit actual target RAM. A CPU-limited source can have more RAM than necessary; a smaller target may retain exact capped tuning when these checks pass.
+    - Both sizing fields persist through generated runtime/compose environments and existing runtime Secret mirroring. Local host telemetry cannot replace the retained memory reference during subsequent redeploys. Existing explicit service-limit settings keep their documented precedence; full aggregate capacity/storage checks remain separate prerequisites. This runtime consumer does not publish a release, deliver SSH configuration, authorize preparation or qualify enrollment by itself.
+    - The central SSH capacity gate uses fresh CPU/RAM from every original target and requires the source's explicit effective PostgreSQL cap, preserving service-limit precedence without inventing release defaults. It rechecks the entire source configuration around observation and consumption. It mirrors `load_profile_tuning`'s pre-override computed-profile guard and checks the explicit effective cap; both must fit. Aggregate workload/storage qualification and preparation authorization remain separate. See [paired host inspection](#inspect-and-approve-both-joining-hosts) for this gate’s lifecycle and supported quantities.
+    - `PreparationConfiguration.Sizing` validates all 23 unconditional profile-derived settings against `Engine.sh`: database pool/overflow, scheduled slots and 20 PostgreSQL tuning fields. `preparation_sizing_tuning.go` mirrors inherited rank/reference calculations, including shared-buffer and cache clamps and canonical memory spelling. Explicit mismatches reject; omitted optional fields retain derivation. Generic configuration import accepts bounded PostgreSQL integer-minute durations, including the actual `15min` default, while retaining existing duration forms. This compatibility check supplies no worker allowance or new hardware minimum. Isolated production Bash parity covers all ranks, integer truncation, clamps and every field; native scope tests reject drift before and after consumption.
+    - `Tests/Unit_Tests/test_engine_cluster_recovery.py` exercises actual Bash library functions for all profiles, larger targets, capped memory, unchanged standalone detection, missing/malformed/insufficient contracts, inherited prejoin configuration and subsequent host telemetry changes. Go sizing tests independently compare profile boundaries, inherited shared-buffer clamps plus extra memory, pre-override rejection and effective quantity conversion with isolated pure functions extracted from `Engine.sh`; they do not execute its startup or deployment path. No lab runtime is modified.
+
+    ### Configuration precedence
+
+    Site-worker config is assembled by `Data/Engine/Containers/site-worker/data/config.py` in this order:
+
+    1. Explicit overrides passed to the app factory.
+    2. Environment variables prefixed with `BOREALIS_`.
+    3. Defaults baked into `config.py`.
+
+    Key defaults:
+
+    - Database: `BOREALIS_DATABASE_URL` (required PostgreSQL connection URL)
+    - Managed official assemblies: `Engine/Services/api-backend/cache/Aurora/` (generated Aurora checkout)
+    - Aurora checkout: `Engine/Services/api-backend/cache/Aurora/`
+    - Logs: `Engine/Services/api-backend/logs/engine.log`, `Engine/Services/api-backend/logs/error.log`, `Engine/Services/api-backend/logs/api.log`
+    - WireGuard: UDP 30000, engine virtual IP `10.255.0.1/32`, peer network `10.255.0.0/16`, shell port 47002
+
+    WireGuard overlay overrides must stay private IPv4. The Engine virtual IP must be a `/32`, and the peer network must be `/16` through `/30` with the Engine address inside it.
 
     ### Historical stopped-pair development recovery
 
@@ -1550,7 +1742,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     Remote `file_transfer_upload` / `file_transfer_download` references bind original activity/token/Agent to the actual server-owned transfer record. Agent callback follows actual transfer-loop return and owned HTTP request/body closure; Engine independently seals new requests and waits for all original WSGI streams to close before committing the terminal receipt. These are separate lifetime proofs. Status/cancel projections suppress `completed` and `download_ready` until exact original transfer custody commits. Browser artifact GET then acquires a separate empty-Agent `file_content` reference, permits one active read, and settles only after actual iterable closure and transfer cleanup attempts. Local stage/content references share their worker's active slot with any remote transfer; closing one cannot release another unresolved reference. File I/O, transport and stream guards run without a database connection. Missing/replaced transfer records, interrupted staging, failed local terminal persistence and process loss retain uncertain charges; no automatic recovery proof is inferred.
 
-    The [worker rollout limits](enabling-clustering.md#resident-workers-and-active-work) list supported and deliberately blocked adapters. `connect_agent` advertises private version1 only when its journal is usable; the transfer capability is optional and cannot be inferred from base version1. Older Agents may remain passively connected but cannot receive unsupported tracked work. See [Agent journal behavior](../Reference/Core%20Runtimes/agent-runtime.md#execution-journal) for durable intent, reconnect and five-second receipt replay, and storage limits. Exact already-committed receipts remain replayable after in-memory transfer custody disappears. New schemas, public routes, authentication grants and Node read permissions are not introduced.
+    The [worker rollout limits](#resident-workers-and-active-work) list supported and deliberately blocked adapters. `connect_agent` advertises private version1 only when its journal is usable; the transfer capability is optional and cannot be inferred from base version1. Older Agents may remain passively connected but cannot receive unsupported tracked work. See [Agent journal behavior](../Reference/Core%20Runtimes/agent-runtime.md#execution-journal) for durable intent, reconnect and five-second receipt replay, and storage limits. Exact already-committed receipts remain replayable after in-memory transfer custody disappears. New schemas, public routes, authentication grants and Node read permissions are not introduced.
 
     Worker HTTP and Socket.IO errors project only fixed literal codes. Known admission reasons retain their existing response status and shape; unknown exception diagnostics return `worker_operation_unavailable`. Exception strings, chained causes and paths are not response fields.
 
@@ -1993,317 +2185,317 @@ Before upgrading from a release without this ownership protocol, let active work
     ```
 
     During next-CA-only qualification, use only the new CA as client verification trust and inspect the server's presented certificate; successful full mutual authentication must use the new chain. Retired-client rejection needs a separately retained lab test identity under the old CA. Do not retain or expose production private keys for this probe. Confirm a newly started locked API replica receives the verified key while exactly one other replica remains unlocked. Then prove an all-cold test restart requires operator unlock. Record served serials, trust digests, Pod identities, release SHA, and outcomes in Q01 evidence. Portable TLS tests exercise these boundaries without modifying the deployed cluster.
-### API Endpoints
-- Cluster state and events: `GET /api/server/cluster`, `GET /api/server/cluster/events`
-- Lightweight banner state: `GET /api/server/cluster/banner`
-- Includes `hmr_node_name`
-- Includes release channel and baseline
-- Includes last stable identity
-- Includes pending schema-finalization state
-- Allows the global shell to display isolation or qualification risk without loading the Admin-only cluster snapshot
-- Enable, invitation, admission, and scaling:
-- `POST /api/server/cluster/enable`
-- `POST /api/server/cluster/invitations`
-- `POST /api/server/cluster/admissions/{id}/approve`
-- `POST /api/server/cluster/admissions/{id}/cancel` — Admin session, canonical UUID, bounded JSON containing only exact `CANCEL ADMISSION` confirmation. UI sends this fixed enum; server rejects unknown fields and other values. Focused boundary tests live in `cluster_admission_test.go`.
-- `POST /api/server/cluster/membership/scale`
-- The enable body permits only `cluster_vip`.  The API derives node name and host management IPv4 from Downward API environment and architecture from the AMD64 Go runtime.
-- Stable, qualification `*-rc.N`, or exact `dev-<12-character SHA prefix>` baseline must pair with the full lowercase commit SHA.
-- The current release accepts pair preparation and `desired_size=3` while active size is one, or one replacement while state is exactly `2 active / 3 desired` `Degraded Quorum`.  Size-five and stale invitation/admission paths fail closed.
-- Node and database operations:
-- `POST /api/server/cluster/nodes/{id}/maintenance`
-- `POST /api/server/cluster/nodes/{id}/remove`
-- `POST /api/server/cluster/postgres/switchover`
-- `POST /api/server/cluster/postgres/emergency-failover`
-- Safe `3 -> 1` removal requires canonical `paired_node_id` plus `REMOVE NODE PAIR`.
-- Emergency removal requires `TARGET IS POWERED OFF` plus `EMERGENCY REMOVE NODE`.
-- Release, HMR, and operation endpoints:
-- `GET /api/server/cluster/releases`
-- `POST /api/server/cluster/hmr/start` — legacy bounded contract; returns `409 cluster_hmr_entry_disabled` after Admin/input validation.
-- `POST /api/server/cluster/hmr/exit`
-- `POST /api/server/cluster/updates`
-- `POST /api/server/cluster/operations/{id}/retry`
-- `POST /api/server/cluster/operations/{id}/cancel`
-- Catalog entries include `channel=stable|qualification`.  Tag syntax and GitHub prerelease status must agree.
-- Engine qualification update requires all scope and exact `DEPLOY QUALIFICATION`.
-- Stable update requires exact `UPDATE CLUSTER`.
-- The K3s form uses all scope, a stable 32-character-bounded version class, exact `UPDATE K3S`, and one-node outage acknowledgement.
-- Bootstrap endpoints:
-- `POST /api/bootstrap/cluster/join`
-- `GET /api/bootstrap/cluster/join/{id}/events`
-- Public handlers validate canonical UUIDs, dotted-numeric release tags up to 32 characters, DNS hostnames up to 253 characters, node names up to 63 characters, single-line reasons up to 256 characters, authenticated invitation bundles up to 16 KiB, and fixed acknowledgements.
 
-```
-### Source Map
-- API, store, and controller: `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster*.go`, `cluster_controller.go`
-- Fixed root helper: `Data/Engine/Containers/api-backend/cmd/borealis-node-manager/`
-- Route daemon: `Data/Engine/Containers/api-backend/cmd/wireguard-route-daemon/`
-- CRDs, controller, RBAC, and availability: `Data/Engine/K3s/cluster/`
-- WebUI: `Data/Engine/Containers/webui-frontend/data/web-interface/src/Admin/Cluster_Management.jsx`
-- Enable dialog uses shared glass overlay, input, and pill-action tokens from `Data/Engine/Containers/webui-frontend/data/web-interface/src/DialogStyles.jsx`.  It contains one `cluster_vip` field and no typed confirmation.
-- WebUI tab keys are `overview`, `nodes`, `database`, `operations`, and `maintenance` through `?tab=` URL state.  `operations` appears as Cluster Events, and Engine release controls live under Maintenance.
-- Nodes and Cluster Events use Quartz AG Grid with 44px headers, 20-row default pagination, and `20`, `50`, and `100` selectors. Nodes retain 44px rows; Cluster Events rows grow to fit their Details timeline.
-- Nodes derives Database text from `leaders.postgres_primary` with `roles.postgres_primary` fallback plus aggregate CloudNativePG readiness.
-- Primary displays linked `Active`.
-- Non-primary active members display `Replica Healthy` only when configured instances equal active membership, every configured instance is Ready, and `fully_ready` is not false.  Otherwise replicas display `Not Ready`.
-- Inactive historical rows display `Not Active`.
-- Aggregate readiness cannot identify one failed replica, so degraded state marks every passive replica `Not Ready`.
-- Cluster Events incrementally consumes cursor-paginated `/api/server/cluster/events` records and joins them to operation rows for hostname resolution, lifecycle timelines, and copied diagnostics.
-- Node row actions use shared `Grid_Row_Context_Menu_Button.jsx` and `Row_Context_Menu.jsx` components.
-- Release compatibility: `Data/Engine/release-manifest.json`
-- Initial cluster baseline: `Engine.sh` prefers an exact dotted-numeric tag.  A clean untagged checkout emits `dev-<FIRST_12_COMMIT_CHARACTERS>`; API, controller, CRD, and node manager require the identity to match the full SHA.  A dirty checkout emits no baseline.
-- The development commit must be reachable from the configured origin for cross-node fetch and HMR restoration.
-- Release catalog traversal does not assume GitHub publication order matches version order.  It skips drafts, malformed tags, GitHub-channel mismatches, and downgrade-class entries, then continues until the exact current tagged release appears.
-- Development baselines stop after the newest page.
-- Every target uses the GitHub compare API with the full baseline and target SHAs.  Only `ahead` or `identical` remains selectable.
-- The manifest must explicitly allow the target channel.
+    ### API Endpoints
 
-### State Ownership
-- `BorealisCluster`, `BorealisNodeAdmission`, `BorealisNodeRuntime`, and `BorealisClusterOperation` hold desired/runtime Kubernetes state.  PostgreSQL remains the durable audit and operation-event source.
-- The controller reconciles cluster size, Cluster Virtual IP, baseline, HMR state, recent admissions, recent operations, and one `BorealisNodeRuntime` per active Engine node.
-- CR specs carry desired state.  Status carries observed phase, approval, operation, Kubernetes node, runtime owner, probe, release, and drain state.
-- `BorealisCluster` accepts active size two only for `2 active / 3 desired` `Degraded Quorum` replacement recovery.
-- PostgreSQL retains legacy `control_plane_vip` and `edge_vip` columns during transition.  New enable operations write the same `cluster_vip` into both, and the controller rejects unequal values.
-- The ten-second repair loop recreates missing resources, patches drift, and avoids unchanged status writes.
-- PostgreSQL tables `cluster_state`, `cluster_nodes`, `cluster_admissions`, `cluster_operations`, `cluster_operation_events`, `cluster_audit_events`, `cluster_invitations`, `realtime_outbox`, `cluster_application_leases`, and `cluster_schema_phases` hold audit data, events, invitations, outbox state, singleton leases, and immutable schema-phase completion.
-- The controller observes CloudNativePG configured and Ready counts, current primary Pod, phase, full-readiness, and synchronous durability quorum.
-- Database observation persists under `cluster_state.config_json.database_runtime`, appears as top-level `database` in the cluster snapshot, and drives recoverable `Degraded Database` status.
-- Transactional mutation gates also read observed database runtime directly, so `Mixed Version` or another higher-priority lifecycle status cannot mask reduced database readiness.
-- Historical failed operations remain immutable.  The snapshot annotates globally superseded cluster-enable and membership failures, and the retry path rejects them transactionally after a later same-kind success.
-- Retry records the failed durable step under `payload_json.retry_resume_step`, increments the attempt, and re-enters normal preflight.
-- A successful preflight jumps to the recorded checkpoint instead of replaying completed drain, update, or membership steps.
-- A preflight failure retains the checkpoint for the next attempt.  A missing or no-longer-valid checkpoint fails closed.
-- This prevents a failed rolling update with one node already drained from restarting at the first node and temporarily draining two application nodes.
-- The first controller claim pins its current immutable node-action image under `payload_json.action_image`.
-- Every later controller holder uses that same image for operation-attempt Jobs, including after target-controller promotion.
-- The source action image already exists on every current Engine node, so later targets do not depend on target-image distribution before their own staging step.
-- Older operations without a pin use the current controller image until the next claim records it.
-- Planned primary movement does not trust Pod Ready alone.
-- The controller queries the current primary's `pg_stat_replication`, matches the exact target Pod `application_name`, requires `state=streaming`, requires `sync_state=sync|quorum`, and requires target `flush_lsn` at or beyond the query-time `pg_current_wal_flush_lsn()`.
-- CloudNativePG manages application-role membership in the built-in read-only `pg_read_all_stats` role so PostgreSQL does not mask these replication fields.  The role does not grant table-data access or database mutation.
-- After CloudNativePG changes primary, the controller requires healthy phase, every configured instance Ready, every expected replica streaming through current flushed WAL, and at least one synchronous replica before application-role eligibility changes.
-- HMR step replay repeats the complete post-switchover gate even when the target already became primary.
-- Safe paired removal resolves one active survivor and completes the same synchronized primary-transfer gate before reducing CloudNativePG membership.
-- Step replay therefore repeats safe-survivor proof instead of allowing CloudNativePG to retain a primary on a removal target.
-- If the survivor has no healthy synchronized replica, the operation fails before changing `spec.instances`.
-- Planned removal records `payload_json.removal_fences` intent before creating the fixed `PrepareMemberRemoval` Job. Each record binds operation UUID, durable node UUID/name, Kubernetes UID, K3s etcd member name, action attempt and immutable action image.
-- The node-manager validates expected Node UID/member identity before writing its persistent marker. Marker and restart-policy drop-in are atomically replaced and synced before successful acknowledgement. A marker from another operation or target fails closed. The action client checks the returned identity, fixed fence paths, service state and timestamp before reporting Job success; old helpers returning unbound success cannot establish proof. Upgrade installed node managers before planned removal.
-- Controller acknowledgement requires the exact successful Job contract and matching observed Node identity. Intent/acknowledgement writes verify live PostgreSQL controller lease, active operation, current attempt/step and active target; they preserve existing payload fields and append `member_fence_intent` / `member_fence_acknowledged` events.
-- Retry skips already-completed target drain/fence work only with matching durable acknowledgement. Missing Node is accepted only after acknowledgement exists. A completed exact Job can recover acknowledgement lost before database commit when the original Node identity is still observable; intent alone and NotReady never authorize removal.
-- Both removal targets are checked before relaxing shared-artifact retry readiness. Managed etcd removal keeps the recorded member identity across polling; mutation uses Node UID/resourceVersion, and Node deletion uses the same identity plus UID/resourceVersion preconditions. Hostname reuse and stale confirmation cannot redirect removal.
-- Source: `cluster_removal_fence.go` and `cluster_removal_fence_test.go` beside the controller; fixed host contract: `cmd/borealis-node-manager/member_removal.go` and its tests. H01 child #496 / PR #498 carries current validation; live failure qualification remains #480/#482.
-- Fixed internal node-manager parameters `operation_id`, `node_id`, and `node_uid` are canonical lowercase 36-character UUIDs; `node_name` is a lowercase Kubernetes node identifier capped at 63 characters; `etcd_member_name` is 1-128 lowercase letters, digits or hyphens with alphanumeric first character. Controller constructs arguments from persisted identity; client and manager validate types/formats, and manager validates local identity before host work. These fields have no WebUI text entry or public API input. Focused controller/manager tests cover missing, malformed and stale identity plus unbound legacy acknowledgements; PostgreSQL inventory includes persistence/lease rejection.
-- Fence wait tolerates temporary Kubernetes API errors through the bounded step timeout, then resumes delete and verification from the durable operation plan.
-- Member verification scales the removed node's resident Borealis Operator and WireGuard deployments to zero before the final voter-health soak, preventing unschedulable infrastructure Pods from surviving successful removal.
-- Controller preflight admits only replacement admission, emergency PostgreSQL failover, and maintenance exit while durable membership is temporarily two-of-three.
-- The store also permits externally fenced emergency removal from a failed-operation `Degraded Quorum` state only while three active members remain recorded.  Normal removal and a second removal from replacement state remain rejected.
-- Emergency PostgreSQL failover intentionally omits the pre-change backup so a failed primary cannot block promotion.  Planned switchover retains the mandatory backup.
-- The controller persists `cluster_nodes.application_state` when node drain and exit steps cross their safe boundary.
-- Enter-drain failure records a conservative drained state because the node manager writes the drain label before scaling workloads, preventing the API and UI from presenting a failed update target as active.
-- During steady state, an unexpected Kubernetes `drained` label also records durable `k3s_restart_label_drift` drain and `Degraded Quorum`.  The controller never promotes an observed `active` label into durable active state without explicit verified recovery.
-- The Cluster Virtual IP DaemonSet requires both existing control-plane and edge eligibility labels so the same node owns K3s API, application ingress, and WireGuard address.
-- Before maintenance or HMR changes those labels, fixed node-manager reconciliation initializes both from current Kubernetes application-state labels, applies the combined selector, and waits for rollout.
-- Labels are written before selector migration, preventing a migration-created VIP outage.
-- Joined-node K3s configuration persists both eligibility labels across restart.
-- The maintenance store validates active membership and current application state, permits one drained application node at a time, and accepts exit only for a drained target.
-- Independent store and WebUI application-capacity gates keep normal operations closed while a durable active-member drain exists.
-- HMR exit, emergency PostgreSQL failover, maintenance exit, and externally fenced emergency removal remain available.
-- The store blocks independent maintenance mutation while HMR state is active.
-- The WebUI therefore reroutes drained-node "**Exit Maintenance Mode**" during isolation to `/hmr/exit` after an explicit warning and `EXIT HMR`; the controller restores full pinned-production placement.
-- Completion preserves `2/3` quorum degradation and remaining database degradation.  Verified three-node recovery returns Healthy only when no recorded active node remains drained.
-- The node manager accepts fixed verbs only, including persistent K3s membership fence, exact-version probe conformance, drained application preparation, and `RunSchemaPhase` limited to `expand|finalize` plus the recorded target SHA.
-- `PreflightRelease` first checks exact release/source identity, configured origin, clean checkout and ancestry. If a shallow boundary prevents ancestry proof, it fetches missing history for that exact target through the same verified origin and retries. Original HEAD and clean worktree must remain unchanged. Unrelated targets, unavailable history or concurrent checkout changes still reject; preflight never resets, checks out or merges source.
-- `installLocalNodeManagerService` retains the authentication token at `/etc/borealis/node-manager.token`, normalizes mode `0640` through `ensureNodeManagerToken`, and assigns owner/group `root:64646`. Explicit chmod is required because `os.WriteFile` creation mode is filtered by caller umask and does not repair existing modes. Action Jobs remain UID/GID `64646`; root-only `0600` breaks their read-only token mount. Linux filesystem regression covers fresh creation and retained tokens under umask `077`, exact group-read permissions, removal of world access, and no rotation on rerun. For an older affected lab installation, verify root ownership and group `64646`, restore mode `0640` on that file only, then retry the same failed admission through Cluster Management; do not run action Jobs as root or grant world access. Tracked in #509.
-- Preparation scales named node workloads and waits for rollouts without changing `borealis.io/application-state`.
-- Operation retry also accepts an already-active state because an earlier attempt may have completed activation before a later step failed.  Any other state still fails closed.
-- Only final activation clears drain after controller health gates.
-- Joined-server configuration initially persists drained, role-ineligible labels.
-- Every successful enter/exit drain transition atomically rewrites those runtime labels in `20-borealis-cluster-join.yaml`, preventing a later K3s restart from undoing controller-approved activation or maintenance fencing.
-- The manager never exposes arbitrary command or remote-shell execution and remains active across controlled K3s restarts so enrollment and one-node-at-a-time K3s upgrades can wait for control-plane recovery without losing the operation process.
-- Systemd `ExecStop` invokes local-only `shutdown-handoff`.  The exact `systemctl is-system-running=stopping` gate makes an ordinary service restart or update a no-op.
-- A real host shutdown with a Ready peer temporarily labels the local node `borealis.io/engine-node=false`, waits up to 25 seconds for the fixed Cluster Virtual IP lease to name an alternate holder, and then allows K3s to stop.
-- Persistent K3s configuration restores the Engine-node label after reboot.
-- The installer precreates the exact `/etc/systemd/system/k3s.service.d` path, and the service sandbox grants only that systemd subtree for the persistent member-removal fence.  `ProtectSystem=strict` remains enabled.
-- This ordering prevents a surviving kube-vip containerd shim from renewing a dead ingress lease after Traefik exits.
-- Rolling schema work runs the target revision's `site-worker` image in a non-root, tokenless, node-pinned Job.
-- Expand follows target-image build/import and precedes the first candidate health gate.
-- Finalize runs only after every active `cluster_nodes.release_sha` equals the target.
-- `cluster_schema_phases` makes both fixed phases restart-safe and idempotent.  Finalize refuses a missing expand record.
-- The Agent-path update probe sends a credential-free `POST /api/agent/heartbeat` and requires exact `401 Unauthorized`.
-- The candidate probe targets the isolated Pod IP.  The active probe targets the shared API Service.
-- The expected authentication rejection proves the Agent route is registered and reachable without mutating Agent/device state or storing test credentials.
-- A missing route returning `404`, accepting unauthenticated traffic, timeout, or any other status fails node health.
-- Blank-node join requires an HTTPS origin and rejects every redirect for both POST submission and invitation-header polling. TLS verification remains enabled with system roots or an explicit private CA.
-- Admission polling reads authoritative state and the latest 500 events scoped to the exact admission, consumed invitation, cluster, node and bearer hash. Approval does not depend on event presence or global history length.
-- Initial unconsumed/pending invitation expiry remains 15 minutes; signed accepted-join access and stored creation timestamp impose a 24-hour bound for approved/admitted/recovery targets. Admin renewal swaps only the original admission's invitation binding and revokes previous access.
-- Approval and original-operation retry pin `join_config` from `cluster_state.control_plane_vip`, `config_json.k3s_version`, active member addresses and the selected admission cohort. Exactly three private IPv4 peers are required. Client flags can assert those settings but cannot override them.
-- The node manager validates settings, runs fixed `Engine.sh --cluster-prepare-node` only after approval, then rechecks approval/configuration before installing K3s. Preparation may outlast initial invitation lifetime without consuming an unapproved invitation.
-- The root-only preparation entrypoint runs `ensure_cluster_node_host_dependencies` before writing join configuration or firewall state. It reuses the normal deployment identity and dependency helpers, including UID/GID collision checks and Docker daemon verification. Required account/package changes finish before the installed node-manager service runs with `ProtectSystem=strict`; do not grant that service write access to `/etc/passwd` or package-manager paths. Existing prepared hosts retain their identity and skip unnecessary package installation. See [Engine launch mechanics](deploying-the-engine.md#launch-mechanics) for the shared deployment contract.
-- Controller reconciliation requires current lease ownership. Expired pending records release capacity only without approval, operation or non-removed member evidence. Failed/cancelled membership operations mark approved admissions `Recovery Required`; retry retains the original cohort and operation. No schema or automatic member deletion is involved.
-- Expansion-pair approval records the same authenticated approval event for both admission IDs so both waiting joiners proceed.
-- Degraded-quorum replacement records the same compatible approval event for one admission.
-- Join installation replaces the running node-manager executable through atomic rename before enabling the service, avoiding in-place executable overwrite failures.
-- Membership-admit completion reconciles `cluster_nodes` by unique `node_name`.
-- Re-admitting a safely removed hostname revives the retained node row, preserves durable node ID and creation time, refreshes mutable host/release/probe state, clears the removal drain reason, and advances the new admission record to `Admitted` in the same transaction.
-- Do not delete retained node history or replace durable node identity with the admission UUID.
-- The cluster controller exposes distinct `/startup`, `/ready`, and `/live` contracts.
-- Startup proves local initialization completed, readiness depends on PostgreSQL operation-store access, and liveness proves only local HTTP process responsiveness.
-- Long database bootstrap, node redeploy, or Kubernetes reconciliation never makes liveness depend on controller-loop progress or external dependencies.
-- The cluster controller renews its 20-second PostgreSQL ownership lease every five seconds through an independent heartbeat while operation steps run.
-- Each acquisition has a five-second deadline.
-- Lease requests use dedicated PostgreSQL connections. Cancellation directly closes each request's active socket and any `lib/pq` cancellation socket, including blackholed authentication or query reads; ordinary application pools keep their existing transport.
-- Lease expiry has its own watchdog goroutine. A blocked renewal cannot delay step cancellation or guard shutdown; late renewal responses cannot revive expired ownership. Successful renewal extends the deadline from request start, not response arrival.
-- Before beginning operation work after acquisition, the controller discards idle operation-store connections to the former primary.
-- Live HMR partition recovery remains tracked in [issue #466](https://github.com/bunny-lab-io/Borealis/issues/466).
-- Explicit ownership loss cancels step context immediately.
-- Transient database errors during primary-Service handoff are retried for at most 15 seconds.  Persistent failure cancels before lease expiry.
-- Claim, advance, failure, and completion transactions lock and verify the same live lease row before changing durable operation state, so a former holder cannot record progress after fencing.
-- Node-action Job names retain operation-attempt identity while human-readable step labels replace illegal separators and hash-truncate values beyond Kubernetes' 63-character limit.
-- The full unsanitized step remains in PostgreSQL and `BorealisClusterOperation` state for audit.
-- Node-action Job creation is idempotent across controller restart and create races.
-- The controller treats `409 AlreadyExists` as a resume candidate only after re-reading the Job and matching namespace, operation label, full step annotation, normalized step label, target node, ServiceAccount boundary, immutable image, command, and arguments.
-- Engine-update replay alone may retain an existing Job's different immutable Borealis action image when the source controller created the exact operation, attempt, and step before the target controller acquired the lease in the middle of rollout.
-- Every other image or identity mismatch fails closed without waiting on or replacing the existing Job.
-- Node-action Job polling treats bounded Kubernetes API `429`, `5xx`, timeout, connection refusal/reset, and wrapped `io.EOF` failures as transient until step context ends.
-- Authorization and TLS trust failures remain terminal.
-- This prevents temporary control-plane restart transport loss from failing an action that remains active or completes successfully.
-- Engine manages explicit `docker.io`, `ghcr.io`, `quay.io`, and `registry.k8s.io` entries in K3s `registries.yaml`.
-- `embedded-registry: true` alone does not activate Spegel exchange.  Each source registry must be enabled on every node.
-- Joined nodes receive mirror configuration before K3s starts.
-- Borealis images are atomically staged under `/var/lib/rancher/k3s/agent/images` and imported by K3s.
-- K3s pins these archives and adds the containerd distribution-source labels required by Spegel.
-- Engine waits for both local image presence and the matching source label.  Direct `ctr images import` is not accepted because imported content can remain invisible to peers.
-- Successful cluster-revision staging retains the current archive plus one rollback predecessor per managed service and deletes older service archives.
-- This bounds restart-time preload work without removing the current or immediate rollback image.  Separately named operation-action and recovery archives remain untouched.
-- The WireGuard route DaemonSet uses initialization-only startup, route-aware readiness, and local-process liveness.
-- Cluster Virtual IP owner routes Agent CIDRs directly through `borealis-wg`.  Standby nodes route the same CIDRs through the fixed Cluster Virtual IP, so VIP movement changes next-hop ownership without rewriting every host route.
-- A missing interface or temporary VIP convergence keeps readiness false while reconciliation remains alive.
-- Full deploys and scoped WireGuard rebuild/reconcile operations apply the same DaemonSet renderer and wait for every Engine node to become ready.
-- The WireGuard control Deployment remains running on every active Engine node.
-- The controller checks the fixed Cluster Virtual IP on the host every second.  A non-owner suppresses validated activation mutations and withdraws any stale interface; the owner bootstraps a missing listener, interface, address, route, and firewall from shared identity and requires the live interface for readiness.
-- The lifecycle withdrawal marker prevents the ownership loop from undoing `preStop` before the Pod exits.
-- API replicas store active tunnel identity, readiness callbacks, transport timestamps, operator association, endpoint, expiry, and allowed ports in PostgreSQL with optimistic generation checks.
-- The Cluster Virtual IP owner replays active session rows plus durable IP/key leases every three seconds, so a newly elected owner rebuilds only live listener peers and any API replica can answer status or scheduler readiness.
-- Short-lived signed tokens remain derived rather than stored.
-- Cluster conversion copies the existing server keypair into `borealis-wireguard-server-keys`.  API and WireGuard Pods mount the same read-only Secret on every node.
-- The control process accepts Kubernetes projected-file symlinks only when the resolved key remains a regular file inside the mounted Secret directory.
-- Before publishing the inactive K3s service, paired installation applies the same version-checked host AppArmor policy as standalone deployment. The affected Ubuntu 26.04 `wg` profile grants read access to `server_private.key` at its exact standalone path and under the tunnel Secret’s numeric generation directory. The installer verifies the compiled and loaded enforcing policy, including when updating its previous projected-key rule. [WireGuard technical debt #544](https://github.com/bunny-lab-io/Borealis/issues/544)
-- The API peer manager and Engine deployment both preserve `0770` on shared WireGuard configuration/key directories and `0640` on files so the root control process with only Borealis group membership can perform atomic configuration writes without broad filesystem capabilities.
-- The WireGuard update candidate remains zero-replica to avoid host-port collision while the active owner-aware controller preserves ownership.
-- The node manager reads only local K3s etcd metrics and reports the exact `etcd_server_is_leader` gauge as a node label.
-- The cluster controller combines that report with the fixed Cluster Virtual IP lease, CloudNativePG current-primary Pod, scheduler application lease, and owner-aware WireGuard readiness.
-- It persists observed etcd, Cluster Virtual IP, PostgreSQL, scheduler, and WireGuard owners into node-runtime roles.
-- An update request pins a non-leader-first node ID sequence from these observations.  Later role movement cannot change the remaining sequence.
-- Transfer-away fencing requires the Cluster Virtual IP lease to leave the target and keeps the WireGuard controller scaled without requiring previous-release standby readiness.
-- The controller then accepts an actual eligible owner only after the WireGuard workload becomes Ready.
-- New HMR entry is disabled before runtime role movement; existing exit/recovery retains its role and fencing checks.
-- HMR exit pins PostgreSQL to the first restored standby but accepts any healthy non-target Cluster Virtual IP owner after target fencing.
-- Drain withdrawal waits only on node-scoped traffic Services scaled or removed by application drain: API/Aegis, scheduler, guacd, Traefik, WebUI, and site workers.
-- Resident operator and database endpoints remain available for control-plane and storage safety and cannot block rolling progress.
-- Isolated candidate Pod endpoints remain available for candidate inspection and Aegis-key delivery but do not count as active traffic during withdrawal.
-- Standalone generic Deployments remain zero-replica templates after cluster enablement.
-- Scoped and full deploys update Secrets, Services, and templates without launching unpinned duplicate Pods.
-- Per-node reconciliation always starts from the canonical generic template, then reapplies node affinity, immutable image, candidate fencing, and cluster-specific mounts while preserving each existing Deployment's immutable selector.
-- Generated per-node Deployments use one authoritative server-side field manager and reclaim conflicting generated fields left by emergency `kubectl set` or patch operations.
-- Existing node clones never remain the source of stale environment values, Secret references, probes, or operator-image allowlists.
-- After promoted active workload passes rollout health, promotion copies immutable container images and the target revision to the matching generic template before deleting the candidate.
-- The patch includes the fetched Kubernetes `resourceVersion`, so concurrent scaling or template mutation returns a conflict instead of overwriting newer state.
-- Promotion validates that the returned Deployment remains zero-replica with the exact revision and images.
-- A missing template, nonzero generic replica count, container mismatch, conflict, invalid response, or failed postcondition stops the operation without launching a generic workload.
-- Baseline reconciliation preserves controller-owned application, edge, scheduler, and PostgreSQL eligibility labels on active and pending cluster members.
-- Lost-HMR-target recovery does not commit durable `Degraded Quorum` state while the former target can still serve application traffic or own edge/WireGuard.
-- If the target rejoins during recovery, the controller runs fixed `EnterApplicationDrain`, reapplies role-ineligible labels, waits for traffic-endpoint withdrawal, and requires the edge lease plus Ready WireGuard ownership on another node before committing the target as `hmr_target_lost`.
-- The Cluster Virtual IP uses one kube-vip leader lease, `/32` ARP advertisement, local-metrics liveness, K3s API readiness on TCP `6443`, and a disruption budget.
-- One owner prevents competing ARP advertisements while the same address serves K3s API, application ingress, and WireGuard.
-- kube-vip `v1.1.0` health listener is intentionally disabled because it keeps the process alive after the manager loses leadership.  Normal process exit allows Kubernetes to restart the manager.
-- Bootstrap does not accept a running Pod as proof.  It waits for DaemonSet rollout, a non-empty lease holder, the local VIP address, and K3s `/readyz` through the Cluster Virtual IP.
-- First-node conversion uses explicit stop-start handoff for generic host-network Traefik and WireGuard Pods.
-- Later Traefik candidate promotion uses the same host-port handoff.  The WireGuard candidate remains stopped while the active owner-aware controller is replaced.
-- WireGuard promotion rewrites copied readiness to an owner-aware compatibility contract: control-reported standby is healthy only while the shared interface is absent, while active ownership still invokes the pinned image's full interface/listener/route health check.
-- This allows HMR to restore a pinned production image from before standby-aware image probes without weakening owner validation.
-- A failed first-node handoff restores the previous standalone host workload replica count.
-- The job-scheduler candidate starts with `BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE=false`.
-- Its health probe can validate process and PostgreSQL without allowing the candidate to acquire the database lease or issue work.
-- Promotion rewrites the flag to `true` before the active Deployment rollout.
-- The cluster-controller candidate serves local probes but cannot acquire the operation lease.
-- The API candidate disables background loops and stays outside public API traffic while remaining in the mTLS-only Aegis peer Service so the current memory key can reach the candidate before promotion.
-- Promotion restores controller eligibility and API loops in the active Pod template.
-- Candidate probes therefore cannot mutate cluster ownership or receive public application traffic before promotion.
-- First-node SQLite-to-etcd conversion temporarily restarts K3s.
-- Cluster-controller Job polling treats bounded Kubernetes API `429`, `5xx`, timeout, and connection failures as transient until the step deadline.
-- Only already-created `EnrollCluster` Job polling permits a two-minute `401`/`403` recovery window while K3s switches datastore.  Persistent authorization failure and authorization errors in every other operation still fail.
-- K3s Plan polling also treats bounded Kubernetes API `429`, `5xx`, timeout, and connection failures during the expected server restart as transient until the step deadline.
-- Kubernetes Job `status.failed` counts retryable Pods, so the controller fails a Plan only when the Job publishes terminal `Failed=True`.
-- A later successful retry can still complete the same Plan.
-- Retry preflight lists exact operation-labeled Plans, verifies ownership, and deletes resources left by previous attempts before creating fresh attempt names.
-- System Upgrade Controller normalizes Plan `status.latestVersion` from `vX.Y.Z+k3sN` to `vX.Y.Z-k3sN` and leaves the completed target cordoned.
-- The controller accepts only the exact requested version or that exact separator normalization, explicitly uncordons the target, and still requires Ready etcd-voter health plus the exact `+k3s` kubelet version from Node status.
-- Operation retry first checks the same Ready/voter/version contract and uncordons an already-upgraded target without submitting another restart Plan.
-- Conversion explicitly restarts the Cluster Virtual IP kube-vip DaemonSet after K3s returns.
-- The existing kube-vip process surrenders its lease during datastore restart, and unchanged server-side apply does not restart it.
-- The controller verifies a fresh rollout, lease holder, local VIP address, and Cluster Virtual IP `/readyz` before continuing.
-- Database cutover records the CloudNativePG Service URL before scaling the retained standalone StatefulSet to zero.
-- Subsequent deploys preserve that URL only when CloudNativePG reports a healthy primary endpoint and standalone replicas remain zero.
-- A failed partial conversion cannot silently revive the stale database.
-- Operator-owned site-worker Pod restoration waits separately for named-Pod recreation and readiness.
-- Cluster-enable and node-redeploy retries pass the recorded immutable baseline SHA through the controller Job and fixed node-manager contract.
-- The node manager gives only the Engine child process command-scoped Git safe-directory trust plus the manager-owned writable build home under `Engine/Deploy/node-manager-home`.
-- The hardened service keeps host `/root` unavailable.
-- Workload initialization resolves the same pinned commit without mutating global Git configuration.
-- Later operator checkout movement cannot change the retry revision.
-- Engine updates split target-image staging from candidate creation.
-- `StageRevisionImages` builds and imports every target image and writes root-owned `Engine/Deploy/cluster-staged-revision` only after imports finish.
-- Expand schema then runs from the staged target image.
-- `RedeployRevision` accepts the matching marker/image manifest before creating the candidate, preventing the target process from starting against pre-expand schema.
-- Node redeploy starts the target release's staged manager as a separate transient activator outside the old service sandbox.
-- The activator validates the pinned worktree and its own staged inode, waits until the node-action Job leaves Running or Pending state, atomically installs the target binary plus systemd unit, restarts the node manager outside the old service cgroup, verifies the running process uses the installed inode plus recreated Unix socket, and then records the target SHA in `/etc/borealis/node-manager-revision`.
-- During an Engine update, a read-only candidate health Job can make one more Pod attempt if the runtime exits 128 while starting the action container during node-manager replacement. Kubernetes remounts the socket for the new Pod. A reported health failure stops the Job immediately. The initial check and both soak observations still require successful health responses.
-- A single-file socket mount holds the inode selected for that Job. If an independently scheduled host refresh overlaps the first candidate-health Job, compare the Job's connection error with the node-manager service journal. A refusal to replace a non-socket at the same instant requires reconciliation of the service restart. Preserve socket ownership, the token, the node drain and both candidate-health checks.
-- The release picker requests ten GitHub releases per page because GitHub includes attachment metadata for every listed release. Each response retains its 2 MiB limit. Release-backed clusters stop at the current tag or 2,000 entries. Commit-backed development and standalone clusters inspect up to the most recent 100 entries. Submitting a release through the update endpoint independently resolves the selected tag and rechecks compatibility, ancestry and publication channel.
-- For a supervised qualification update with this demonstrated race, first settle any active operation, verify the available recovery point and wait for the node-action Jobs to finish. Stage the verified immutable manager at the activator's fixed binary path in the exact target worktree. Run the existing target `activate-update` outside the serving unit before submitting the WebUI update. Verify the running executable digest and inode, service health, target revision marker and the recreated root:64646 mode-0660 socket. Verify access through a fresh non-root node-action file mount with the existing authenticated read-only `Status` verb. A matching marker and running installed inode cause `schedule_borealis_node_manager_refresh` to skip the delayed restart. Check compatibility of the staged helper with the serving baseline before using this procedure. The ordinary rollout still performs candidate health, promotion and soak.
-- During RC25 lab qualification, Engine01 temporarily raised the inotify instance limit from 128 to 256 for ingress. Record that host setting separately when interpreting rollout evidence. The observation establishes no general Engine sizing minimum.
-- This allows the first rolling update to cross the old-manager/new-manager boundary without killing the action performing the update.
-- Repeated redeploy skips refresh only when the recorded SHA and running executable already match.
-- CLI operation polling tolerates bounded transient API loss after mutation acceptance.
-- It never resubmits the POST.  Persistent loss reports the operation ID as still running server-side and directs the operator to inspect Cluster Events.
-- Engine persists canonical private `BOREALIS_K3S_PEER_CIDRS` values into the runtime Secret.
-- Node-scoped release deploy hydrates the same allowlist and fails closed when it is missing, preventing rolling updates from silently replacing cluster firewall policy with empty peer access.
-- Fresh candidate preparation seeds both `compose.env` and `runtime.env` from the validated cluster runtime Secret before resolving FQDN, shared credentials and the CloudNativePG endpoint. The runtime-specific database resolver must retain the authoritative CNPG address in generated node-local configuration rather than fall back to the retired standalone service. Preparation renders node-local paths; `runtime.env` retains the authoritative cluster payload used by existing node deployment. Secret text is decoded as data, never shell-sourced. A private subshell saves previous compose/runtime environment bytes and metadata before preparation, restores both files on failure (or removes newly created files), and removes temporary data after success or successful rollback. A failed restoration retains its private backup and reports its path. Staging reloads network settings and existing image tags afterward. Tests exercise absent/stale local configuration, literal secret syntax, invalid input, preparation failure and temporary-file cleanup.
-- Shared Agent artifacts use one exact Longhorn RWX PVC.
-- Three-node controller reconciliation raises only that bound volume to at least three replicas, verifies fixed PVC/PV/Longhorn ownership, and requires one healthy running replica on each active Engine before planned disruptive operations or pending-node workload activation.
-- It never changes the global one-replica StorageClass policy and never reduces an operator-configured higher replica count.
-- A `3 -> 1` downscale leaves the existing replica count unchanged to avoid deleting survivor copies.  Later expansion rebuilds missing per-node copies.
-- Longhorn RWX storage requires host NFSv4 mount utilities in addition to iSCSI.
-- `Engine.sh` checks device-mapper maps before storage reconciliation.
-- On dedicated hosts with no multipath maps, Borealis disables installed multipath services and sockets that support enablement. An inactive static vendor socket can remain in place after systemd confirms that no unit pulls it in.
-- Longhorn-only maps are flushed by exact mapper name.
-- Any genuine multipath map fails closed and directs the operator to configure the [Longhorn device blacklist](https://longhorn.io/kb/troubleshooting-volume-with-multipath/).
-- Seed copies only missing or changed files, byte-compares every source file, and permits bounded time for large existing artifact caches.
-- K3s does not bundle CSI VolumeSnapshot API resources.
-- Cluster bootstrap checksum-pins external-snapshotter `v8.5.0` CRDs, deploys the digest-pinned common snapshot controller with leader election and probes, and then restarts CloudNativePG so daily Longhorn snapshot support is discovered before database migration.
-- Restored `borealis-longhorn-local` volumes carry hard node affinity selected by CSI.
-- Snapshot validation must select any Engine node with `borealis.io/engine-node=true` and allow Kubernetes to match the recovery Pod to the restored PV.
-- Do not pin recovery to the presumed source host.
-- A `VolumeBinding` node-affinity mismatch means the Pod pin conflicts with restored-PV topology, not that the snapshot data failed.
-- Cluster API replicas expose a separate TLS 1.3 mTLS-only Aegis-key receiver from `aegis_cluster_fanout.go`.
-- cert-manager assets and the headless Service live in `Data/Engine/K3s/cluster/aegis-mtls.yaml`.
+    - Cluster state and events: `GET /api/server/cluster`, `GET /api/server/cluster/events`
+    - Lightweight banner state: `GET /api/server/cluster/banner`
+    - Includes `hmr_node_name`
+    - Includes release channel and baseline
+    - Includes last stable identity
+    - Includes pending schema-finalization state
+    - Allows the global shell to display isolation or qualification risk without loading the Admin-only cluster snapshot
+    - Enable, invitation, admission, and scaling:
+    - `POST /api/server/cluster/enable`
+    - `POST /api/server/cluster/invitations`
+    - `POST /api/server/cluster/admissions/{id}/approve`
+    - `POST /api/server/cluster/admissions/{id}/cancel` — Admin session, canonical UUID, bounded JSON containing only exact `CANCEL ADMISSION` confirmation. UI sends this fixed enum; server rejects unknown fields and other values. Focused boundary tests live in `cluster_admission_test.go`.
+    - `POST /api/server/cluster/membership/scale`
+    - The enable body permits only `cluster_vip`.  The API derives node name and host management IPv4 from Downward API environment and architecture from the AMD64 Go runtime.
+    - Stable, qualification `*-rc.N`, or exact `dev-<12-character SHA prefix>` baseline must pair with the full lowercase commit SHA.
+    - The current release accepts pair preparation and `desired_size=3` while active size is one, or one replacement while state is exactly `2 active / 3 desired` `Degraded Quorum`.  Size-five and stale invitation/admission paths fail closed.
+    - Node and database operations:
+    - `POST /api/server/cluster/nodes/{id}/maintenance`
+    - `POST /api/server/cluster/nodes/{id}/remove`
+    - `POST /api/server/cluster/postgres/switchover`
+    - `POST /api/server/cluster/postgres/emergency-failover`
+    - Safe `3 -> 1` removal requires canonical `paired_node_id` plus `REMOVE NODE PAIR`.
+    - Emergency removal requires `TARGET IS POWERED OFF` plus `EMERGENCY REMOVE NODE`.
+    - Release, HMR, and operation endpoints:
+    - `GET /api/server/cluster/releases`
+    - `POST /api/server/cluster/hmr/start` — legacy bounded contract; returns `409 cluster_hmr_entry_disabled` after Admin/input validation.
+    - `POST /api/server/cluster/hmr/exit`
+    - `POST /api/server/cluster/updates`
+    - `POST /api/server/cluster/operations/{id}/retry`
+    - `POST /api/server/cluster/operations/{id}/cancel`
+    - Catalog entries include `channel=stable|qualification`.  Tag syntax and GitHub prerelease status must agree.
+    - Engine qualification update requires all scope and exact `DEPLOY QUALIFICATION`.
+    - Stable update requires exact `UPDATE CLUSTER`.
+    - The K3s form uses all scope, a stable 32-character-bounded version class, exact `UPDATE K3S`, and one-node outage acknowledgement.
+    - Bootstrap endpoints:
+    - `POST /api/bootstrap/cluster/join`
+    - `GET /api/bootstrap/cluster/join/{id}/events`
+    - Public handlers validate canonical UUIDs, dotted-numeric release tags up to 32 characters, DNS hostnames up to 253 characters, node names up to 63 characters, single-line reasons up to 256 characters, authenticated invitation bundles up to 16 KiB, and fixed acknowledgements.
 
-### Qualification
-- Stable K3s must pass `Data/Engine/K3s/cluster/run-probe-conformance.sh` on every Engine node.
-- The test requires ten consecutive clean trials because affected K3s can alternate between correct and broken scheduling.
-- Each trial pins the workload to the local node, forces a liveness failure, waits for the replacement container, proves replacement startup executes, and proves the startup-budget liveness delay resets so no early replacement liveness runs.
-- One failed trial deletes the previous result and blocks cluster mode.
-- A successful exact-version record lives at `/etc/rancher/k3s/borealis-probe-conformance.json`, includes ten-trial evidence, and sits inside the node manager's narrow writable configuration path.
-- The manager never receives write access to the K3s server-state directory.
-- Policy tests also require every Borealis, CloudNativePG, Longhorn CSI, kube-vip, and snapshot-controller liveness delay to exceed the corresponding startup failure budget.
-- Full deployment reapplies dependency guards, waits for guarded CloudNativePG instances, and changes the site-worker probe-contract hash so existing bare Pods recycle safely.
-- Per-node candidate reconciliation also overwrites copied active-probe settings with the target release's guarded delay before the candidate starts.
-- Pair admission runs this gate before deploying application workloads.
-- This contains [Kubernetes issue 141155](https://github.com/kubernetes/kubernetes/issues/141155) without a fork, release candidate, fabricated result, or unsafe override.
-- Remove the delay shim only after the supported stable K3s release contains the upstream fix and full qualification passes.
-- K3s membership-removal qualification must prove Kubernetes Node deletion removes embedded-etcd membership while the fenced host remains disabled.
-- Keep the qualification gate until current K3s behavior also excludes regressions tracked by [k3s issue 13623](https://github.com/k3s-io/k3s/issues/13623) and [k3s issue 13498](https://github.com/k3s-io/k3s/issues/13498).
-- Snapshot-restore qualification creates a unique one-instance CloudNativePG cluster from a completed Ready VolumeSnapshot, validates the original system ID plus point-in-time Borealis state, proves primary write capability through rolled-back temporary data, confirms production remains healthy, and deletes only the validation cluster/PVC after evidence is retained.
-- The current merge/release target requires disposable same-Layer-2 Ubuntu qualification covering `1 -> 3 -> 1`, replacement, partition, leader death, rolling Engine/K3s update failure, CloudNativePG failover, snapshot restore, and continuous API/UI/Agent traffic.
-- Odd membership changes beyond three nodes remain future roadmap work for a separate issue and pull request after the three-node work closes.
-```
+    ### Source Map
+    - API, store, and controller: `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster*.go`, `cluster_controller.go`
+    - Fixed root helper: `Data/Engine/Containers/api-backend/cmd/borealis-node-manager/`
+    - Route daemon: `Data/Engine/Containers/api-backend/cmd/wireguard-route-daemon/`
+    - CRDs, controller, RBAC, and availability: `Data/Engine/K3s/cluster/`
+    - WebUI: `Data/Engine/Containers/webui-frontend/data/web-interface/src/Admin/Cluster_Management.jsx`
+    - Enable dialog uses shared glass overlay, input, and pill-action tokens from `Data/Engine/Containers/webui-frontend/data/web-interface/src/DialogStyles.jsx`.  It contains one `cluster_vip` field and no typed confirmation.
+    - WebUI tab keys are `overview`, `nodes`, `database`, `operations`, and `maintenance` through `?tab=` URL state.  `operations` appears as Cluster Events, and Engine release controls live under Maintenance.
+    - Nodes and Cluster Events use Quartz AG Grid with 44px headers, 20-row default pagination, and `20`, `50`, and `100` selectors. Nodes retain 44px rows; Cluster Events rows grow to fit their Details timeline.
+    - Nodes derives Database text from `leaders.postgres_primary` with `roles.postgres_primary` fallback plus aggregate CloudNativePG readiness.
+    - Primary displays linked `Active`.
+    - Non-primary active members display `Replica Healthy` only when configured instances equal active membership, every configured instance is Ready, and `fully_ready` is not false.  Otherwise replicas display `Not Ready`.
+    - Inactive historical rows display `Not Active`.
+    - Aggregate readiness cannot identify one failed replica, so degraded state marks every passive replica `Not Ready`.
+    - Cluster Events incrementally consumes cursor-paginated `/api/server/cluster/events` records and joins them to operation rows for hostname resolution, lifecycle timelines, and copied diagnostics.
+    - Node row actions use shared `Grid_Row_Context_Menu_Button.jsx` and `Row_Context_Menu.jsx` components.
+    - Release compatibility: `Data/Engine/release-manifest.json`
+    - Initial cluster baseline: `Engine.sh` prefers an exact dotted-numeric tag.  A clean untagged checkout emits `dev-<FIRST_12_COMMIT_CHARACTERS>`; API, controller, CRD, and node manager require the identity to match the full SHA.  A dirty checkout emits no baseline.
+    - The development commit must be reachable from the configured origin for cross-node fetch and HMR restoration.
+    - Release catalog traversal does not assume GitHub publication order matches version order.  It skips drafts, malformed tags, GitHub-channel mismatches, and downgrade-class entries, then continues until the exact current tagged release appears.
+    - Development baselines stop after the newest page.
+    - Every target uses the GitHub compare API with the full baseline and target SHAs.  Only `ahead` or `identical` remains selectable.
+    - The manifest must explicitly allow the target channel.
+
+    ### State Ownership
+    - `BorealisCluster`, `BorealisNodeAdmission`, `BorealisNodeRuntime`, and `BorealisClusterOperation` hold desired/runtime Kubernetes state.  PostgreSQL remains the durable audit and operation-event source.
+    - The controller reconciles cluster size, Cluster Virtual IP, baseline, HMR state, recent admissions, recent operations, and one `BorealisNodeRuntime` per active Engine node.
+    - CR specs carry desired state.  Status carries observed phase, approval, operation, Kubernetes node, runtime owner, probe, release, and drain state.
+    - `BorealisCluster` accepts active size two only for `2 active / 3 desired` `Degraded Quorum` replacement recovery.
+    - PostgreSQL retains legacy `control_plane_vip` and `edge_vip` columns during transition.  New enable operations write the same `cluster_vip` into both, and the controller rejects unequal values.
+    - The ten-second repair loop recreates missing resources, patches drift, and avoids unchanged status writes.
+    - PostgreSQL tables `cluster_state`, `cluster_nodes`, `cluster_admissions`, `cluster_operations`, `cluster_operation_events`, `cluster_audit_events`, `cluster_invitations`, `realtime_outbox`, `cluster_application_leases`, and `cluster_schema_phases` hold audit data, events, invitations, outbox state, singleton leases, and immutable schema-phase completion.
+    - The controller observes CloudNativePG configured and Ready counts, current primary Pod, phase, full-readiness, and synchronous durability quorum.
+    - Database observation persists under `cluster_state.config_json.database_runtime`, appears as top-level `database` in the cluster snapshot, and drives recoverable `Degraded Database` status.
+    - Transactional mutation gates also read observed database runtime directly, so `Mixed Version` or another higher-priority lifecycle status cannot mask reduced database readiness.
+    - Historical failed operations remain immutable.  The snapshot annotates globally superseded cluster-enable and membership failures, and the retry path rejects them transactionally after a later same-kind success.
+    - Retry records the failed durable step under `payload_json.retry_resume_step`, increments the attempt, and re-enters normal preflight.
+    - A successful preflight jumps to the recorded checkpoint instead of replaying completed drain, update, or membership steps.
+    - A preflight failure retains the checkpoint for the next attempt.  A missing or no-longer-valid checkpoint fails closed.
+    - This prevents a failed rolling update with one node already drained from restarting at the first node and temporarily draining two application nodes.
+    - The first controller claim pins its current immutable node-action image under `payload_json.action_image`.
+    - Every later controller holder uses that same image for operation-attempt Jobs, including after target-controller promotion.
+    - The source action image already exists on every current Engine node, so later targets do not depend on target-image distribution before their own staging step.
+    - Older operations without a pin use the current controller image until the next claim records it.
+    - Planned primary movement does not trust Pod Ready alone.
+    - The controller queries the current primary's `pg_stat_replication`, matches the exact target Pod `application_name`, requires `state=streaming`, requires `sync_state=sync|quorum`, and requires target `flush_lsn` at or beyond the query-time `pg_current_wal_flush_lsn()`.
+    - CloudNativePG manages application-role membership in the built-in read-only `pg_read_all_stats` role so PostgreSQL does not mask these replication fields.  The role does not grant table-data access or database mutation.
+    - After CloudNativePG changes primary, the controller requires healthy phase, every configured instance Ready, every expected replica streaming through current flushed WAL, and at least one synchronous replica before application-role eligibility changes.
+    - HMR step replay repeats the complete post-switchover gate even when the target already became primary.
+    - Safe paired removal resolves one active survivor and completes the same synchronized primary-transfer gate before reducing CloudNativePG membership.
+    - Step replay therefore repeats safe-survivor proof instead of allowing CloudNativePG to retain a primary on a removal target.
+    - If the survivor has no healthy synchronized replica, the operation fails before changing `spec.instances`.
+    - Planned removal records `payload_json.removal_fences` intent before creating the fixed `PrepareMemberRemoval` Job. Each record binds operation UUID, durable node UUID/name, Kubernetes UID, K3s etcd member name, action attempt and immutable action image.
+    - The node-manager validates expected Node UID/member identity before writing its persistent marker. Marker and restart-policy drop-in are atomically replaced and synced before successful acknowledgement. A marker from another operation or target fails closed. The action client checks the returned identity, fixed fence paths, service state and timestamp before reporting Job success; old helpers returning unbound success cannot establish proof. Upgrade installed node managers before planned removal.
+    - Controller acknowledgement requires the exact successful Job contract and matching observed Node identity. Intent/acknowledgement writes verify live PostgreSQL controller lease, active operation, current attempt/step and active target; they preserve existing payload fields and append `member_fence_intent` / `member_fence_acknowledged` events.
+    - Retry skips already-completed target drain/fence work only with matching durable acknowledgement. Missing Node is accepted only after acknowledgement exists. A completed exact Job can recover acknowledgement lost before database commit when the original Node identity is still observable; intent alone and NotReady never authorize removal.
+    - Both removal targets are checked before relaxing shared-artifact retry readiness. Managed etcd removal keeps the recorded member identity across polling; mutation uses Node UID/resourceVersion, and Node deletion uses the same identity plus UID/resourceVersion preconditions. Hostname reuse and stale confirmation cannot redirect removal.
+    - Source: `cluster_removal_fence.go` and `cluster_removal_fence_test.go` beside the controller; fixed host contract: `cmd/borealis-node-manager/member_removal.go` and its tests. H01 child #496 / PR #498 carries current validation; live failure qualification remains #480/#482.
+    - Fixed internal node-manager parameters `operation_id`, `node_id`, and `node_uid` are canonical lowercase 36-character UUIDs; `node_name` is a lowercase Kubernetes node identifier capped at 63 characters; `etcd_member_name` is 1-128 lowercase letters, digits or hyphens with alphanumeric first character. Controller constructs arguments from persisted identity; client and manager validate types/formats, and manager validates local identity before host work. These fields have no WebUI text entry or public API input. Focused controller/manager tests cover missing, malformed and stale identity plus unbound legacy acknowledgements; PostgreSQL inventory includes persistence/lease rejection.
+    - Fence wait tolerates temporary Kubernetes API errors through the bounded step timeout, then resumes delete and verification from the durable operation plan.
+    - Member verification scales the removed node's resident Borealis Operator and WireGuard deployments to zero before the final voter-health soak, preventing unschedulable infrastructure Pods from surviving successful removal.
+    - Controller preflight admits only replacement admission, emergency PostgreSQL failover, and maintenance exit while durable membership is temporarily two-of-three.
+    - The store also permits externally fenced emergency removal from a failed-operation `Degraded Quorum` state only while three active members remain recorded.  Normal removal and a second removal from replacement state remain rejected.
+    - Emergency PostgreSQL failover intentionally omits the pre-change backup so a failed primary cannot block promotion.  Planned switchover retains the mandatory backup.
+    - The controller persists `cluster_nodes.application_state` when node drain and exit steps cross their safe boundary.
+    - Enter-drain failure records a conservative drained state because the node manager writes the drain label before scaling workloads, preventing the API and UI from presenting a failed update target as active.
+    - During steady state, an unexpected Kubernetes `drained` label also records durable `k3s_restart_label_drift` drain and `Degraded Quorum`.  The controller never promotes an observed `active` label into durable active state without explicit verified recovery.
+    - The Cluster Virtual IP DaemonSet requires both existing control-plane and edge eligibility labels so the same node owns K3s API, application ingress, and WireGuard address.
+    - Before maintenance or HMR changes those labels, fixed node-manager reconciliation initializes both from current Kubernetes application-state labels, applies the combined selector, and waits for rollout.
+    - Labels are written before selector migration, preventing a migration-created VIP outage.
+    - Joined-node K3s configuration persists both eligibility labels across restart.
+    - The maintenance store validates active membership and current application state, permits one drained application node at a time, and accepts exit only for a drained target.
+    - Independent store and WebUI application-capacity gates keep normal operations closed while a durable active-member drain exists.
+    - HMR exit, emergency PostgreSQL failover, maintenance exit, and externally fenced emergency removal remain available.
+    - The store blocks independent maintenance mutation while HMR state is active.
+    - The WebUI therefore reroutes drained-node "**Exit Maintenance Mode**" during isolation to `/hmr/exit` after an explicit warning and `EXIT HMR`; the controller restores full pinned-production placement.
+    - Completion preserves `2/3` quorum degradation and remaining database degradation.  Verified three-node recovery returns Healthy only when no recorded active node remains drained.
+    - The node manager accepts fixed verbs only, including persistent K3s membership fence, exact-version probe conformance, drained application preparation, and `RunSchemaPhase` limited to `expand|finalize` plus the recorded target SHA.
+    - `PreflightRelease` first checks exact release/source identity, configured origin, clean checkout and ancestry. If a shallow boundary prevents ancestry proof, it fetches missing history for that exact target through the same verified origin and retries. Original HEAD and clean worktree must remain unchanged. Unrelated targets, unavailable history or concurrent checkout changes still reject; preflight never resets, checks out or merges source.
+    - `installLocalNodeManagerService` retains the authentication token at `/etc/borealis/node-manager.token`, normalizes mode `0640` through `ensureNodeManagerToken`, and assigns owner/group `root:64646`. Explicit chmod is required because `os.WriteFile` creation mode is filtered by caller umask and does not repair existing modes. Action Jobs remain UID/GID `64646`; root-only `0600` breaks their read-only token mount. Linux filesystem regression covers fresh creation and retained tokens under umask `077`, exact group-read permissions, removal of world access, and no rotation on rerun. For an older affected lab installation, verify root ownership and group `64646`, restore mode `0640` on that file only, then retry the same failed admission through Cluster Management; do not run action Jobs as root or grant world access. Tracked in #509.
+    - Preparation scales named node workloads and waits for rollouts without changing `borealis.io/application-state`.
+    - Operation retry also accepts an already-active state because an earlier attempt may have completed activation before a later step failed.  Any other state still fails closed.
+    - Only final activation clears drain after controller health gates.
+    - Joined-server configuration initially persists drained, role-ineligible labels.
+    - Every successful enter/exit drain transition atomically rewrites those runtime labels in `20-borealis-cluster-join.yaml`, preventing a later K3s restart from undoing controller-approved activation or maintenance fencing.
+    - The manager never exposes arbitrary command or remote-shell execution and remains active across controlled K3s restarts so enrollment and one-node-at-a-time K3s upgrades can wait for control-plane recovery without losing the operation process.
+    - Systemd `ExecStop` invokes local-only `shutdown-handoff`.  The exact `systemctl is-system-running=stopping` gate makes an ordinary service restart or update a no-op.
+    - A real host shutdown with a Ready peer temporarily labels the local node `borealis.io/engine-node=false`, waits up to 25 seconds for the fixed Cluster Virtual IP lease to name an alternate holder, and then allows K3s to stop.
+    - Persistent K3s configuration restores the Engine-node label after reboot.
+    - The installer precreates the exact `/etc/systemd/system/k3s.service.d` path, and the service sandbox grants only that systemd subtree for the persistent member-removal fence.  `ProtectSystem=strict` remains enabled.
+    - This ordering prevents a surviving kube-vip containerd shim from renewing a dead ingress lease after Traefik exits.
+    - Rolling schema work runs the target revision's `site-worker` image in a non-root, tokenless, node-pinned Job.
+    - Expand follows target-image build/import and precedes the first candidate health gate.
+    - Finalize runs only after every active `cluster_nodes.release_sha` equals the target.
+    - `cluster_schema_phases` makes both fixed phases restart-safe and idempotent.  Finalize refuses a missing expand record.
+    - The Agent-path update probe sends a credential-free `POST /api/agent/heartbeat` and requires exact `401 Unauthorized`.
+    - The candidate probe targets the isolated Pod IP.  The active probe targets the shared API Service.
+    - The expected authentication rejection proves the Agent route is registered and reachable without mutating Agent/device state or storing test credentials.
+    - A missing route returning `404`, accepting unauthenticated traffic, timeout, or any other status fails node health.
+    - Blank-node join requires an HTTPS origin and rejects every redirect for both POST submission and invitation-header polling. TLS verification remains enabled with system roots or an explicit private CA.
+    - Admission polling reads authoritative state and the latest 500 events scoped to the exact admission, consumed invitation, cluster, node and bearer hash. Approval does not depend on event presence or global history length.
+    - Initial unconsumed/pending invitation expiry remains 15 minutes; signed accepted-join access and stored creation timestamp impose a 24-hour bound for approved/admitted/recovery targets. Admin renewal swaps only the original admission's invitation binding and revokes previous access.
+    - Approval and original-operation retry pin `join_config` from `cluster_state.control_plane_vip`, `config_json.k3s_version`, active member addresses and the selected admission cohort. Exactly three private IPv4 peers are required. Client flags can assert those settings but cannot override them.
+    - The node manager validates settings, runs fixed `Engine.sh --cluster-prepare-node` only after approval, then rechecks approval/configuration before installing K3s. Preparation may outlast initial invitation lifetime without consuming an unapproved invitation.
+    - The root-only preparation entrypoint runs `ensure_cluster_node_host_dependencies` before writing join configuration or firewall state. It reuses the normal deployment identity and dependency helpers, including UID/GID collision checks and Docker daemon verification. Required account/package changes finish before the installed node-manager service runs with `ProtectSystem=strict`; do not grant that service write access to `/etc/passwd` or package-manager paths. Existing prepared hosts retain their identity and skip unnecessary package installation. See [Engine launch mechanics](deploying-the-engine.md#launch-mechanics) for the shared deployment contract.
+    - Controller reconciliation requires current lease ownership. Expired pending records release capacity only without approval, operation or non-removed member evidence. Failed/cancelled membership operations mark approved admissions `Recovery Required`; retry retains the original cohort and operation. No schema or automatic member deletion is involved.
+    - Expansion-pair approval records the same authenticated approval event for both admission IDs so both waiting joiners proceed.
+    - Degraded-quorum replacement records the same compatible approval event for one admission.
+    - Join installation replaces the running node-manager executable through atomic rename before enabling the service, avoiding in-place executable overwrite failures.
+    - Membership-admit completion reconciles `cluster_nodes` by unique `node_name`.
+    - Re-admitting a safely removed hostname revives the retained node row, preserves durable node ID and creation time, refreshes mutable host/release/probe state, clears the removal drain reason, and advances the new admission record to `Admitted` in the same transaction.
+    - Do not delete retained node history or replace durable node identity with the admission UUID.
+    - The cluster controller exposes distinct `/startup`, `/ready`, and `/live` contracts.
+    - Startup proves local initialization completed, readiness depends on PostgreSQL operation-store access, and liveness proves only local HTTP process responsiveness.
+    - Long database bootstrap, node redeploy, or Kubernetes reconciliation never makes liveness depend on controller-loop progress or external dependencies.
+    - The cluster controller renews its 20-second PostgreSQL ownership lease every five seconds through an independent heartbeat while operation steps run.
+    - Each acquisition has a five-second deadline.
+    - Lease requests use dedicated PostgreSQL connections. Cancellation directly closes each request's active socket and any `lib/pq` cancellation socket, including blackholed authentication or query reads; ordinary application pools keep their existing transport.
+    - Lease expiry has its own watchdog goroutine. A blocked renewal cannot delay step cancellation or guard shutdown; late renewal responses cannot revive expired ownership. Successful renewal extends the deadline from request start, not response arrival.
+    - Before beginning operation work after acquisition, the controller discards idle operation-store connections to the former primary.
+    - Live HMR partition recovery remains tracked in [issue #466](https://github.com/bunny-lab-io/Borealis/issues/466).
+    - Explicit ownership loss cancels step context immediately.
+    - Transient database errors during primary-Service handoff are retried for at most 15 seconds.  Persistent failure cancels before lease expiry.
+    - Claim, advance, failure, and completion transactions lock and verify the same live lease row before changing durable operation state, so a former holder cannot record progress after fencing.
+    - Node-action Job names retain operation-attempt identity while human-readable step labels replace illegal separators and hash-truncate values beyond Kubernetes' 63-character limit.
+    - The full unsanitized step remains in PostgreSQL and `BorealisClusterOperation` state for audit.
+    - Node-action Job creation is idempotent across controller restart and create races.
+    - The controller treats `409 AlreadyExists` as a resume candidate only after re-reading the Job and matching namespace, operation label, full step annotation, normalized step label, target node, ServiceAccount boundary, immutable image, command, and arguments.
+    - Engine-update replay alone may retain an existing Job's different immutable Borealis action image when the source controller created the exact operation, attempt, and step before the target controller acquired the lease in the middle of rollout.
+    - Every other image or identity mismatch fails closed without waiting on or replacing the existing Job.
+    - Node-action Job polling treats bounded Kubernetes API `429`, `5xx`, timeout, connection refusal/reset, and wrapped `io.EOF` failures as transient until step context ends.
+    - Authorization and TLS trust failures remain terminal.
+    - This prevents temporary control-plane restart transport loss from failing an action that remains active or completes successfully.
+    - Engine manages explicit `docker.io`, `ghcr.io`, `quay.io`, and `registry.k8s.io` entries in K3s `registries.yaml`.
+    - `embedded-registry: true` alone does not activate Spegel exchange.  Each source registry must be enabled on every node.
+    - Joined nodes receive mirror configuration before K3s starts.
+    - Borealis images are atomically staged under `/var/lib/rancher/k3s/agent/images` and imported by K3s.
+    - K3s pins these archives and adds the containerd distribution-source labels required by Spegel.
+    - Engine waits for both local image presence and the matching source label.  Direct `ctr images import` is not accepted because imported content can remain invisible to peers.
+    - Successful cluster-revision staging retains the current archive plus one rollback predecessor per managed service and deletes older service archives.
+    - This bounds restart-time preload work without removing the current or immediate rollback image.  Separately named operation-action and recovery archives remain untouched.
+    - The WireGuard route DaemonSet uses initialization-only startup, route-aware readiness, and local-process liveness.
+    - Cluster Virtual IP owner routes Agent CIDRs directly through `borealis-wg`.  Standby nodes route the same CIDRs through the fixed Cluster Virtual IP, so VIP movement changes next-hop ownership without rewriting every host route.
+    - A missing interface or temporary VIP convergence keeps readiness false while reconciliation remains alive.
+    - Full deploys and scoped WireGuard rebuild/reconcile operations apply the same DaemonSet renderer and wait for every Engine node to become ready.
+    - The WireGuard control Deployment remains running on every active Engine node.
+    - The controller checks the fixed Cluster Virtual IP on the host every second.  A non-owner suppresses validated activation mutations and withdraws any stale interface; the owner bootstraps a missing listener, interface, address, route, and firewall from shared identity and requires the live interface for readiness.
+    - The lifecycle withdrawal marker prevents the ownership loop from undoing `preStop` before the Pod exits.
+    - API replicas store active tunnel identity, readiness callbacks, transport timestamps, operator association, endpoint, expiry, and allowed ports in PostgreSQL with optimistic generation checks.
+    - The Cluster Virtual IP owner replays active session rows plus durable IP/key leases every three seconds, so a newly elected owner rebuilds only live listener peers and any API replica can answer status or scheduler readiness.
+    - Short-lived signed tokens remain derived rather than stored.
+    - Cluster conversion copies the existing server keypair into `borealis-wireguard-server-keys`.  API and WireGuard Pods mount the same read-only Secret on every node.
+    - The control process accepts Kubernetes projected-file symlinks only when the resolved key remains a regular file inside the mounted Secret directory.
+    - Before publishing the inactive K3s service, paired installation applies the same version-checked host AppArmor policy as standalone deployment. The affected Ubuntu 26.04 `wg` profile grants read access to `server_private.key` at its exact standalone path and under the tunnel Secret’s numeric generation directory. The installer verifies the compiled and loaded enforcing policy, including when updating its previous projected-key rule. [WireGuard technical debt #544](https://github.com/bunny-lab-io/Borealis/issues/544)
+    - The API peer manager and Engine deployment both preserve `0770` on shared WireGuard configuration/key directories and `0640` on files so the root control process with only Borealis group membership can perform atomic configuration writes without broad filesystem capabilities.
+    - The WireGuard update candidate remains zero-replica to avoid host-port collision while the active owner-aware controller preserves ownership.
+    - The node manager reads only local K3s etcd metrics and reports the exact `etcd_server_is_leader` gauge as a node label.
+    - The cluster controller combines that report with the fixed Cluster Virtual IP lease, CloudNativePG current-primary Pod, scheduler application lease, and owner-aware WireGuard readiness.
+    - It persists observed etcd, Cluster Virtual IP, PostgreSQL, scheduler, and WireGuard owners into node-runtime roles.
+    - An update request pins a non-leader-first node ID sequence from these observations.  Later role movement cannot change the remaining sequence.
+    - Transfer-away fencing requires the Cluster Virtual IP lease to leave the target and keeps the WireGuard controller scaled without requiring previous-release standby readiness.
+    - The controller then accepts an actual eligible owner only after the WireGuard workload becomes Ready.
+    - New HMR entry is disabled before runtime role movement; existing exit/recovery retains its role and fencing checks.
+    - HMR exit pins PostgreSQL to the first restored standby but accepts any healthy non-target Cluster Virtual IP owner after target fencing.
+    - Drain withdrawal waits only on node-scoped traffic Services scaled or removed by application drain: API/Aegis, scheduler, guacd, Traefik, WebUI, and site workers.
+    - Resident operator and database endpoints remain available for control-plane and storage safety and cannot block rolling progress.
+    - Isolated candidate Pod endpoints remain available for candidate inspection and Aegis-key delivery but do not count as active traffic during withdrawal.
+    - Standalone generic Deployments remain zero-replica templates after cluster enablement.
+    - Scoped and full deploys update Secrets, Services, and templates without launching unpinned duplicate Pods.
+    - Per-node reconciliation always starts from the canonical generic template, then reapplies node affinity, immutable image, candidate fencing, and cluster-specific mounts while preserving each existing Deployment's immutable selector.
+    - Generated per-node Deployments use one authoritative server-side field manager and reclaim conflicting generated fields left by emergency `kubectl set` or patch operations.
+    - Existing node clones never remain the source of stale environment values, Secret references, probes, or operator-image allowlists.
+    - After promoted active workload passes rollout health, promotion copies immutable container images and the target revision to the matching generic template before deleting the candidate.
+    - The patch includes the fetched Kubernetes `resourceVersion`, so concurrent scaling or template mutation returns a conflict instead of overwriting newer state.
+    - Promotion validates that the returned Deployment remains zero-replica with the exact revision and images.
+    - A missing template, nonzero generic replica count, container mismatch, conflict, invalid response, or failed postcondition stops the operation without launching a generic workload.
+    - Baseline reconciliation preserves controller-owned application, edge, scheduler, and PostgreSQL eligibility labels on active and pending cluster members.
+    - Lost-HMR-target recovery does not commit durable `Degraded Quorum` state while the former target can still serve application traffic or own edge/WireGuard.
+    - If the target rejoins during recovery, the controller runs fixed `EnterApplicationDrain`, reapplies role-ineligible labels, waits for traffic-endpoint withdrawal, and requires the edge lease plus Ready WireGuard ownership on another node before committing the target as `hmr_target_lost`.
+    - The Cluster Virtual IP uses one kube-vip leader lease, `/32` ARP advertisement, local-metrics liveness, K3s API readiness on TCP `6443`, and a disruption budget.
+    - One owner prevents competing ARP advertisements while the same address serves K3s API, application ingress, and WireGuard.
+    - kube-vip `v1.1.0` health listener is intentionally disabled because it keeps the process alive after the manager loses leadership.  Normal process exit allows Kubernetes to restart the manager.
+    - Bootstrap does not accept a running Pod as proof.  It waits for DaemonSet rollout, a non-empty lease holder, the local VIP address, and K3s `/readyz` through the Cluster Virtual IP.
+    - First-node conversion uses explicit stop-start handoff for generic host-network Traefik and WireGuard Pods.
+    - Later Traefik candidate promotion uses the same host-port handoff.  The WireGuard candidate remains stopped while the active owner-aware controller is replaced.
+    - WireGuard promotion rewrites copied readiness to an owner-aware compatibility contract: control-reported standby is healthy only while the shared interface is absent, while active ownership still invokes the pinned image's full interface/listener/route health check.
+    - This allows HMR to restore a pinned production image from before standby-aware image probes without weakening owner validation.
+    - A failed first-node handoff restores the previous standalone host workload replica count.
+    - The job-scheduler candidate starts with `BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE=false`.
+    - Its health probe can validate process and PostgreSQL without allowing the candidate to acquire the database lease or issue work.
+    - Promotion rewrites the flag to `true` before the active Deployment rollout.
+    - The cluster-controller candidate serves local probes but cannot acquire the operation lease.
+    - The API candidate disables background loops and stays outside public API traffic while remaining in the mTLS-only Aegis peer Service so the current memory key can reach the candidate before promotion.
+    - Promotion restores controller eligibility and API loops in the active Pod template.
+    - Candidate probes therefore cannot mutate cluster ownership or receive public application traffic before promotion.
+    - First-node SQLite-to-etcd conversion temporarily restarts K3s.
+    - Cluster-controller Job polling treats bounded Kubernetes API `429`, `5xx`, timeout, and connection failures as transient until the step deadline.
+    - Only already-created `EnrollCluster` Job polling permits a two-minute `401`/`403` recovery window while K3s switches datastore.  Persistent authorization failure and authorization errors in every other operation still fail.
+    - K3s Plan polling also treats bounded Kubernetes API `429`, `5xx`, timeout, and connection failures during the expected server restart as transient until the step deadline.
+    - Kubernetes Job `status.failed` counts retryable Pods, so the controller fails a Plan only when the Job publishes terminal `Failed=True`.
+    - A later successful retry can still complete the same Plan.
+    - Retry preflight lists exact operation-labeled Plans, verifies ownership, and deletes resources left by previous attempts before creating fresh attempt names.
+    - System Upgrade Controller normalizes Plan `status.latestVersion` from `vX.Y.Z+k3sN` to `vX.Y.Z-k3sN` and leaves the completed target cordoned.
+    - The controller accepts only the exact requested version or that exact separator normalization, explicitly uncordons the target, and still requires Ready etcd-voter health plus the exact `+k3s` kubelet version from Node status.
+    - Operation retry first checks the same Ready/voter/version contract and uncordons an already-upgraded target without submitting another restart Plan.
+    - Conversion explicitly restarts the Cluster Virtual IP kube-vip DaemonSet after K3s returns.
+    - The existing kube-vip process surrenders its lease during datastore restart, and unchanged server-side apply does not restart it.
+    - The controller verifies a fresh rollout, lease holder, local VIP address, and Cluster Virtual IP `/readyz` before continuing.
+    - Database cutover records the CloudNativePG Service URL before scaling the retained standalone StatefulSet to zero.
+    - Subsequent deploys preserve that URL only when CloudNativePG reports a healthy primary endpoint and standalone replicas remain zero.
+    - A failed partial conversion cannot silently revive the stale database.
+    - Operator-owned site-worker Pod restoration waits separately for named-Pod recreation and readiness.
+    - Cluster-enable and node-redeploy retries pass the recorded immutable baseline SHA through the controller Job and fixed node-manager contract.
+    - The node manager gives only the Engine child process command-scoped Git safe-directory trust plus the manager-owned writable build home under `Engine/Deploy/node-manager-home`.
+    - The hardened service keeps host `/root` unavailable.
+    - Workload initialization resolves the same pinned commit without mutating global Git configuration.
+    - Later operator checkout movement cannot change the retry revision.
+    - Engine updates split target-image staging from candidate creation.
+    - `StageRevisionImages` builds and imports every target image and writes root-owned `Engine/Deploy/cluster-staged-revision` only after imports finish.
+    - Expand schema then runs from the staged target image.
+    - `RedeployRevision` accepts the matching marker/image manifest before creating the candidate, preventing the target process from starting against pre-expand schema.
+    - Node redeploy starts the target release's staged manager as a separate transient activator outside the old service sandbox.
+    - The activator validates the pinned worktree and its own staged inode, waits until the node-action Job leaves Running or Pending state, atomically installs the target binary plus systemd unit, restarts the node manager outside the old service cgroup, verifies the running process uses the installed inode plus recreated Unix socket, and then records the target SHA in `/etc/borealis/node-manager-revision`.
+    - During an Engine update, a read-only candidate health Job can make one more Pod attempt if the runtime exits 128 while starting the action container during node-manager replacement. Kubernetes remounts the socket for the new Pod. A reported health failure stops the Job immediately. The initial check and both soak observations still require successful health responses.
+    - A single-file socket mount holds the inode selected for that Job. If an independently scheduled host refresh overlaps the first candidate-health Job, compare the Job's connection error with the node-manager service journal. A refusal to replace a non-socket at the same instant requires reconciliation of the service restart. Preserve socket ownership, the token, the node drain and both candidate-health checks.
+    - The release picker requests ten GitHub releases per page because GitHub includes attachment metadata for every listed release. Each response retains its 2 MiB limit. Release-backed clusters stop at the current tag or 2,000 entries. Commit-backed development and standalone clusters inspect up to the most recent 100 entries. Submitting a release through the update endpoint independently resolves the selected tag and rechecks compatibility, ancestry and publication channel.
+    - For a supervised qualification update with this demonstrated race, first settle any active operation, verify the available recovery point and wait for the node-action Jobs to finish. Stage the verified immutable manager at the activator's fixed binary path in the exact target worktree. Run the existing target `activate-update` outside the serving unit before submitting the WebUI update. Verify the running executable digest and inode, service health, target revision marker and the recreated root:64646 mode-0660 socket. Verify access through a fresh non-root node-action file mount with the existing authenticated read-only `Status` verb. A matching marker and running installed inode cause `schedule_borealis_node_manager_refresh` to skip the delayed restart. Check compatibility of the staged helper with the serving baseline before using this procedure. The ordinary rollout still performs candidate health, promotion and soak.
+    - During RC25 lab qualification, Engine01 temporarily raised the inotify instance limit from 128 to 256 for ingress. Record that host setting separately when interpreting rollout evidence. The observation establishes no general Engine sizing minimum.
+    - This allows the first rolling update to cross the old-manager/new-manager boundary without killing the action performing the update.
+    - Repeated redeploy skips refresh only when the recorded SHA and running executable already match.
+    - CLI operation polling tolerates bounded transient API loss after mutation acceptance.
+    - It never resubmits the POST.  Persistent loss reports the operation ID as still running server-side and directs the operator to inspect Cluster Events.
+    - Engine persists canonical private `BOREALIS_K3S_PEER_CIDRS` values into the runtime Secret.
+    - Node-scoped release deploy hydrates the same allowlist and fails closed when it is missing, preventing rolling updates from silently replacing cluster firewall policy with empty peer access.
+    - Fresh candidate preparation seeds both `compose.env` and `runtime.env` from the validated cluster runtime Secret before resolving FQDN, shared credentials and the CloudNativePG endpoint. The runtime-specific database resolver must retain the authoritative CNPG address in generated node-local configuration rather than fall back to the retired standalone service. Preparation renders node-local paths; `runtime.env` retains the authoritative cluster payload used by existing node deployment. Secret text is decoded as data, never shell-sourced. A private subshell saves previous compose/runtime environment bytes and metadata before preparation, restores both files on failure (or removes newly created files), and removes temporary data after success or successful rollback. A failed restoration retains its private backup and reports its path. Staging reloads network settings and existing image tags afterward. Tests exercise absent/stale local configuration, literal secret syntax, invalid input, preparation failure and temporary-file cleanup.
+    - Shared Agent artifacts use one exact Longhorn RWX PVC.
+    - Three-node controller reconciliation raises only that bound volume to at least three replicas, verifies fixed PVC/PV/Longhorn ownership, and requires one healthy running replica on each active Engine before planned disruptive operations or pending-node workload activation.
+    - It never changes the global one-replica StorageClass policy and never reduces an operator-configured higher replica count.
+    - A `3 -> 1` downscale leaves the existing replica count unchanged to avoid deleting survivor copies.  Later expansion rebuilds missing per-node copies.
+    - Longhorn RWX storage requires host NFSv4 mount utilities in addition to iSCSI.
+    - `Engine.sh` checks device-mapper maps before storage reconciliation.
+    - On dedicated hosts with no multipath maps, Borealis disables installed multipath services and sockets that support enablement. An inactive static vendor socket can remain in place after systemd confirms that no unit pulls it in.
+    - Longhorn-only maps are flushed by exact mapper name.
+    - Any genuine multipath map fails closed and directs the operator to configure the [Longhorn device blacklist](https://longhorn.io/kb/troubleshooting-volume-with-multipath/).
+    - Seed copies only missing or changed files, byte-compares every source file, and permits bounded time for large existing artifact caches.
+    - K3s does not bundle CSI VolumeSnapshot API resources.
+    - Cluster bootstrap checksum-pins external-snapshotter `v8.5.0` CRDs, deploys the digest-pinned common snapshot controller with leader election and probes, and then restarts CloudNativePG so daily Longhorn snapshot support is discovered before database migration.
+    - Restored `borealis-longhorn-local` volumes carry hard node affinity selected by CSI.
+    - Snapshot validation must select any Engine node with `borealis.io/engine-node=true` and allow Kubernetes to match the recovery Pod to the restored PV.
+    - Do not pin recovery to the presumed source host.
+    - A `VolumeBinding` node-affinity mismatch means the Pod pin conflicts with restored-PV topology, not that the snapshot data failed.
+    - Cluster API replicas expose a separate TLS 1.3 mTLS-only Aegis-key receiver from `aegis_cluster_fanout.go`.
+    - cert-manager assets and the headless Service live in `Data/Engine/K3s/cluster/aegis-mtls.yaml`.
+
+    ### Qualification
+    - Stable K3s must pass `Data/Engine/K3s/cluster/run-probe-conformance.sh` on every Engine node.
+    - The test requires ten consecutive clean trials because affected K3s can alternate between correct and broken scheduling.
+    - Each trial pins the workload to the local node, forces a liveness failure, waits for the replacement container, proves replacement startup executes, and proves the startup-budget liveness delay resets so no early replacement liveness runs.
+    - One failed trial deletes the previous result and blocks cluster mode.
+    - A successful exact-version record lives at `/etc/rancher/k3s/borealis-probe-conformance.json`, includes ten-trial evidence, and sits inside the node manager's narrow writable configuration path.
+    - The manager never receives write access to the K3s server-state directory.
+    - Policy tests also require every Borealis, CloudNativePG, Longhorn CSI, kube-vip, and snapshot-controller liveness delay to exceed the corresponding startup failure budget.
+    - Full deployment reapplies dependency guards, waits for guarded CloudNativePG instances, and changes the site-worker probe-contract hash so existing bare Pods recycle safely.
+    - Per-node candidate reconciliation also overwrites copied active-probe settings with the target release's guarded delay before the candidate starts.
+    - Pair admission runs this gate before deploying application workloads.
+    - This contains [Kubernetes issue 141155](https://github.com/kubernetes/kubernetes/issues/141155) without a fork, release candidate, fabricated result, or unsafe override.
+    - Remove the delay shim only after the supported stable K3s release contains the upstream fix and full qualification passes.
+    - K3s membership-removal qualification must prove Kubernetes Node deletion removes embedded-etcd membership while the fenced host remains disabled.
+    - Keep the qualification gate until current K3s behavior also excludes regressions tracked by [k3s issue 13623](https://github.com/k3s-io/k3s/issues/13623) and [k3s issue 13498](https://github.com/k3s-io/k3s/issues/13498).
+    - Snapshot-restore qualification creates a unique one-instance CloudNativePG cluster from a completed Ready VolumeSnapshot, validates the original system ID plus point-in-time Borealis state, proves primary write capability through rolled-back temporary data, confirms production remains healthy, and deletes only the validation cluster/PVC after evidence is retained.
+    - The current merge/release target requires disposable same-Layer-2 Ubuntu qualification covering `1 -> 3 -> 1`, replacement, partition, leader death, rolling Engine/K3s update failure, CloudNativePG failover, snapshot restore, and continuous API/UI/Agent traffic.
+    - Odd membership changes beyond three nodes remain future roadmap work for a separate issue and pull request after the three-node work closes.

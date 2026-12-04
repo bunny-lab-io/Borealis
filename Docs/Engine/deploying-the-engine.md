@@ -1,6 +1,6 @@
 # Deploying the Engine
 
-Install your first Borealis Engine on a dedicated Linux host, then sign in through its WebUI. If you plan to add two more Engines, review [Enabling Clustering](enabling-clustering.md) before installing the first one.
+Install your first Borealis Engine on a dedicated Linux host, then sign in through its WebUI. If you plan to add two more Engines, review [Enabling Clustering](managing-engine-clusters.md#enable-the-cluster-and-add-two-engines) before installing the first one.
 
 ## Prepare the host
 
@@ -74,7 +74,7 @@ For unpublished development work, select the full 40-character Git commit that p
 read -r -p 'Validated full commit SHA: ' REV && sudo bash Engine.sh --network-mode public --dev-commit "$REV"
 ```
 
-For an Engine that will consume a retained local development candidate, use its installation base and [enable the development catalog](enabling-clustering.md#before-installing-a-development-baseline) before installing.
+For an Engine that will consume a retained local development candidate, use its installation base and [enable the development catalog](managing-engine-clusters.md#before-installing-a-development-baseline) before installing.
 
 ??? note "Manual checkout or an older launcher"
 
@@ -176,7 +176,7 @@ HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certif
 
     ### Related documentation
 
-    - [Enabling Clustering](enabling-clustering.md)
+    - [Enabling Clustering](managing-engine-clusters.md#enable-the-cluster-and-add-two-engines)
     - [Architecture Overview](../Reference/architecture-overview.md)
     - [Engine Runtime](../Reference/Core%20Runtimes/engine-runtime.md)
     - [Docker Stack Breakdown](../Reference/Core%20Runtimes/Stack_Breakdown.md)
@@ -187,7 +187,7 @@ HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certif
 
     ### Deploy a development version by commit SHA
 
-    Prefer the native `--prerelease TAG` and `--dev-commit FULL_SHA` commands above for fresh hosts. Stable installs retain their explicit `--release` contract. With an older launcher, a fresh Engine can still run a published Git commit without a release tag. For a standalone test, select the requested commit on the development branch and verify its required CI checks. If the operator intends to promote a retained development candidate, select the verified package’s exact `--base-sha` for installation and record its descendant source SHA for the later upgrade. Use the current package and CI evidence each time. [Development baseline requirements](enabling-clustering.md#before-installing-a-development-baseline)
+    Prefer the native `--prerelease TAG` and `--dev-commit FULL_SHA` commands above for fresh hosts. Stable installs retain their explicit `--release` contract. With an older launcher, a fresh Engine can still run a published Git commit without a release tag. For a standalone test, select the requested commit on the development branch and verify its required CI checks. If the operator intends to promote a retained development candidate, select the verified package’s exact `--base-sha` for installation and record its descendant source SHA for the later upgrade. Use the current package and CI evidence each time. [Development baseline requirements](managing-engine-clusters.md#before-installing-a-development-baseline)
 
     **On the control workstation**, confirm the selected full SHA belongs to the intended remote branch in an up-to-date trusted checkout. Compute the launcher checksum from that Git object with `(set -o pipefail; git show "${REV}:Engine.sh" | sha256sum)`. Give the operator the full SHA and the resulting SHA-256 together.
 
