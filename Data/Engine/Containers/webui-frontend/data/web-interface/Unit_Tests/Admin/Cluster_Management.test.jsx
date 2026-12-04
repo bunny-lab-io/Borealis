@@ -744,6 +744,9 @@ describe("Cluster Management", () => {
     vi.stubGlobal("fetch", fetchMock);
     renderClusterManagement("/cluster-management?tab=maintenance");
 
+    const content = screen.getByRole("region", { name: "Cluster management content" });
+    expect(content).toHaveStyle({ overflowY: "auto" });
+    expect(within(content).getAllByRole("heading")[0]).toHaveTextContent("Enable cluster mode");
     fireEvent.click(screen.getByRole("button", { name: "Enable Cluster" }));
     const enableDialog = screen.getByRole("dialog");
     expect(within(enableDialog).getByText("Enable cluster")).toBeInTheDocument();

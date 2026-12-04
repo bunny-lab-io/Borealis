@@ -13,7 +13,7 @@ Start with one healthy standalone Engine and add two clean Ubuntu hosts through 
 ## Enable the cluster and add two Engines
 
 1. [Install the first Engine](deploying-the-engine.md). Complete Aegis and administrator setup and verify authenticated access. Leave the other two hosts clean for SSH onboarding.
-2. Verify the recovery point, network allowlist, resource settings and exact-version K3s conformance required for conversion. On the first Engine, open **Admin → Cluster Management → Enable Cluster**, enter the reserved VIP and confirm. Wait for a healthy one-member cluster. [Conversion requirements and procedure](#convert-the-first-engine)
+2. Verify the recovery point, network allowlist, resource settings and exact-version K3s conformance required for conversion. On the first Engine, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter the reserved VIP and confirm. Wait for a healthy one-member cluster. [Conversion requirements and procedure](#convert-the-first-engine)
 3. Once the VIP is reachable, direct incoming traffic to it. Verify HTTPS through the Engine FQDN and Agent WireGuard forwarding. If you installed an untagged development baseline, promote the verified development candidate before submitting the pair. A published qualification RC supplies its own onboarding artifacts. [Validate ingress](#validate-the-outer-proxy)
 4. From the original Engine, inspect both hosts, verify their SSH fingerprints, review capacity and approve the pair. Follow **Cluster Events** through preparation, consecutive joins and application admission. Verify Healthy 3/3, database replication, storage placement and five continuous healthy minutes. [Paired onboarding](#inspect-and-approve-both-joining-hosts)
 
@@ -91,7 +91,7 @@ For the [example lab](#example-lab-addresses), enter `192.168.3.18/32,192.168.3.
 read -r -p 'Three Engine management IPv4 CIDRs (comma-separated): ' BOREALIS_K3S_PEER_CIDRS && read -r -p 'Installed network mode (public or local): ' NETWORK_MODE && test -n "$BOREALIS_K3S_PEER_CIDRS" && test -n "$NETWORK_MODE" && export BOREALIS_K3S_PEER_CIDRS && sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS bash /opt/Borealis/Engine.sh --network-mode "$NETWORK_MODE" deploy prod
 ```
 
-After the redeploy succeeds, open **Admin → Cluster Management → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. The API derives the Kubernetes node name and management IPv4 from Pod metadata and checks the AMD64 runtime.
+After the redeploy succeeds, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. The API derives the Kubernetes node name and management IPv4 from Pod metadata and checks the AMD64 runtime.
 
 ??? note "Convert using the CLI instead of the WebUI"
     Supply the current Engine API URL, a recently issued Admin token, and the reserved VIP. This performs the same conversion as the WebUI confirmation.
