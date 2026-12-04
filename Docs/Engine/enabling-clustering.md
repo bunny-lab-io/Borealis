@@ -8,6 +8,18 @@ Plan three AMD64 hosts with static private IPv4 addresses on the same Layer 2 ne
 
 For Public mode, keep TCP 443 reachable with TLS passthrough and UDP 30000 reachable for WireGuard. Make public TCP 80 reachable for cert-manager’s HTTP-01 renewals. When using an outer proxy, plan to switch all three destinations to the VIP after conversion. [Ingress cutover and checks](managing-engine-clusters.md#cut-over-the-outer-reverse-proxy)
 
+### Example lab addresses
+
+The deployment and clustering examples use the same lab network throughout. For another installation, substitute your own hostname and addresses consistently.
+
+| Role | Hostname or endpoint | IPv4 address |
+| --- | --- | --- |
+| First Engine | `borealis-node-01` | `192.168.3.18` |
+| Joining Engine | `borealis-node-02` | `192.168.3.19` |
+| Joining Engine | `borealis-node-03` | `192.168.3.20` |
+| Cluster VIP | Shared Engine address after conversion | `192.168.3.10` |
+| Optional outer proxy | Receives traffic for `borealis.bunny-lab.io` | `192.168.3.17` |
+
 ### Before installing a development baseline
 
 If you are using a development branch for paired onboarding, choose a verified, complete immutable candidate and use its exact `--base-sha` for the first Engine. The candidate must be a distinct descendant of that base. Verify it with its matched native helper and configure the local catalog and its root-owned opt-in before the first `deploy prod`. The release guide gives the catalog path, permissions and import procedure. [Deploy a retained development snapshot](publishing-engine-releases.md#deploy-a-retained-development-snapshot)

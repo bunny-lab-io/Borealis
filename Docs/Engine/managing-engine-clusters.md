@@ -238,11 +238,13 @@ sudo bash /opt/Borealis/Data/Engine/K3s/cluster/run-probe-conformance.sh
 
 Redeploy from the installed checkout to apply the peer allowlist and publish the probe result to the API. Use the first Engine’s management IPv4 address and the two joining hosts’ management addresses, each with `/32`, separated by commas. The VIP and outer proxy are separate endpoints. Use the same network mode as the original install. Invoking `bash Engine.sh` from your home directory can run the downloaded bootstrap launcher and trigger a release-sync error.
 
+For the [example lab](enabling-clustering.md#example-lab-addresses), enter `192.168.3.18/32,192.168.3.19/32,192.168.3.20/32` at the peer prompt and `public` at the network mode prompt.
+
 ```bash
 read -r -p 'Three Engine management IPv4 CIDRs (comma-separated): ' BOREALIS_K3S_PEER_CIDRS && read -r -p 'Installed network mode (public or local): ' NETWORK_MODE && test -n "$BOREALIS_K3S_PEER_CIDRS" && test -n "$NETWORK_MODE" && export BOREALIS_K3S_PEER_CIDRS && sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS bash /opt/Borealis/Engine.sh --network-mode "$NETWORK_MODE" deploy prod
 ```
 
-After the redeploy succeeds, open **Admin → Cluster Management → Enable Cluster**, enter your reserved **Cluster Virtual IP** and confirm. The API derives the Kubernetes node name and management IPv4 from Pod metadata and checks the AMD64 runtime.
+After the redeploy succeeds, open **Admin → Cluster Management → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. The API derives the Kubernetes node name and management IPv4 from Pod metadata and checks the AMD64 runtime.
 
 ??? note "Convert using the CLI instead of the WebUI"
     Supply the current Engine API URL, a recently issued Admin token, and the reserved VIP. This performs the same conversion as the WebUI confirmation.
@@ -296,11 +298,11 @@ The K3s API uses the same Cluster Virtual IP on TCP `6443`.  Application and Wir
 
 ### Validate the Outer Proxy
 
-From the outer proxy host, test the actual Engine FQDN against the Cluster Virtual IP:
+From the outer proxy host, test the Engine FQDN against the cluster VIP. This command uses the [example lab addresses](enabling-clustering.md#example-lab-addresses); substitute your own FQDN and VIP when testing another installation.
 
 ```sh
-curl --resolve engine.example.com:443:192.168.50.10 \
-  https://engine.example.com/health
+curl --resolve borealis.bunny-lab.io:443:192.168.3.10 \
+  https://borealis.bunny-lab.io/health
 ```
 
 Confirm the request returns HTTP `200`.  Then verify normal FQDN login, live updates, remote desktop, and a fresh Agent WireGuard handshake through the outer proxy.
@@ -319,14 +321,14 @@ For disaster recovery, preserve the coordinated Engine checkpoint, including the
 
 Create an invitation in "**Admin > Cluster Management**", then copy the K3s server token to a root-only file on each new host through a trusted management channel.
 
-On each joining host, run the node-manager join command. Borealis supplies the Cluster Virtual IP, pinned K3s version, and private peer allowlist after approval:
+On each joining host, use its own node name and management IP. The command below shows Node02 in the [example lab](enabling-clustering.md#example-lab-addresses). Borealis supplies the Cluster Virtual IP, pinned K3s version, and private peer allowlist after approval:
 
 ```sh
 sudo borealis-node-manager join \
-  --endpoint https://engine.example.com \
+  --endpoint https://borealis.bunny-lab.io \
   --invite-bundle '<TARGET_BOUND_INVITATION>' \
-  --node-name engine-02 \
-  --management-ip 192.168.50.22 \
+  --node-name borealis-node-02 \
+  --management-ip 192.168.3.19 \
   --k3s-token-file /root/borealis-k3s-server.token
 ```
 
@@ -365,10 +367,10 @@ Optional `--k3s-server`, `--k3s-version`, and `--peer-cidrs` flags assert expect
 
     # Keep Admin token in a regular mode0600 file, never in arguments or history.
     REPAIR_ARGS=(
-      --endpoint "https://engine.example.com"
+      --endpoint "https://borealis.bunny-lab.io"
       --admin-token-file "/home/operator/.borealis-admin-token"
       --operation "<original-admission-uuid>"
-      --node-name "engine-02"
+      --node-name "borealis-node-02"
       --node-uid "<current-kubernetes-node-uuid>"
       --baseline-sha "d94708b7220e79c223fa74fe17db2e3470b42d69"
       --repair-release "${REPAIR_RELEASE}"
