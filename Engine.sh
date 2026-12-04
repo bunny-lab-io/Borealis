@@ -1574,15 +1574,13 @@ log_detail() {
 }
 
 log_webui_url() {
-  local public_base_url
-  public_base_url="$(read_env_value BOREALIS_PUBLIC_BASE_URL)"
-  [[ -n "${public_base_url}" ]] || return 0
+  DASHBOARD_WEBUI_URL="$(read_env_value BOREALIS_PUBLIC_BASE_URL)"
+  [[ -n "${DASHBOARD_WEBUI_URL}" ]] || return 0
   if [[ "${DASHBOARD_ACTIVE}" -eq 1 ]]; then
-    DASHBOARD_WEBUI_URL="${public_base_url}"
-    dashboard_update_status "WebUI Accessible" "${public_base_url}" "${C_GREEN}"
+    dashboard_update_status "WebUI Accessible" "${DASHBOARD_WEBUI_URL}" "${C_GREEN}"
     return 0
   fi
-  printf '[%s] WebUI Accessible @ %b%s%b\n' "$(date +%FT%T)" "${C_BLUE}${C_BOLD}" "${public_base_url}" "${C_RESET}"
+  printf '[%s] WebUI Accessible @ %b%s%b\n' "$(date +%FT%T)" "${C_BLUE}${C_BOLD}" "${DASHBOARD_WEBUI_URL}" "${C_RESET}"
 }
 
 append_public_tls_diagnostics() {
@@ -10583,7 +10581,6 @@ deploy_engine() {
     write_deploy_manifest "${mode}" "retired" "${requested_target_services[@]}"
     log_section "Docker Housekeeping"
     prune_engine_docker_storage "${mode}"
-    log_section "Engine Deployment Complete"
     log_webui_url
     return 0
   fi
@@ -12552,6 +12549,12 @@ main() {
   # Deployment-time Git inspection may refresh index metadata while this script
   # runs as root. Restore operator ownership after successful command dispatch.
   reconcile_install_checkout_owner "${SCRIPT_DIR}"
+  case "${command}" in
+    deploy|prod|production|dev|developer)
+      dashboard_finish
+      printf 'Borealis Engine Successfully Deployed%s\n' "${DASHBOARD_WEBUI_URL:+: ${DASHBOARD_WEBUI_URL}}"
+      ;;
+  esac
 }
 
 if [[ "${BOREALIS_ENGINE_LIBRARY_MODE:-0}" != "1" ]]; then

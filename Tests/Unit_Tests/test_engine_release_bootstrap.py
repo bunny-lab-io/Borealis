@@ -41,6 +41,39 @@ class EngineReleaseBootstrapTests(unittest.TestCase):
             check=False,
         )
 
+    def test_final_deployment_message_survives_dashboard_cleanup(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_file = pathlib.Path(temp_dir) / "compose.env"
+            url = "https://my-engine.example.test"
+            env_file.write_text(f"BOREALIS_PUBLIC_BASE_URL={url}\n")
+            fixture = f"""
+COMPOSE_ENV="{env_file}"
+ensure_gum_bootstrap() {{ :; }}
+sync_and_reexec_if_needed() {{ :; }}
+reconcile_install_checkout_owner() {{ :; }}
+dashboard_render() {{ echo dashboard-redrawn; }}
+deploy_engine() {{
+    DASHBOARD_ACTIVE=1
+    DASHBOARD_CURSOR_HIDDEN=1
+    log_webui_url
+}}
+"""
+            message = f"Borealis Engine Successfully Deployed: {url}"
+            result = self.run_engine_library(fixture + "main --network-mode public deploy prod")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], message)
+            self.assertEqual(result.stdout.count(message), 1)
+            self.assertIn("\x1b[?25h\n" + message, result.stdout)
+
+            for failure in (
+                "deploy_engine() { return 17; }",
+                'reconcile_install_checkout_owner() { if [[ -n "$DASHBOARD_WEBUI_URL" ]]; then return 17; fi; }',
+            ):
+                with self.subTest(failure=failure):
+                    result = self.run_engine_library(fixture + failure + "\nmain --network-mode public deploy prod")
+                    self.assertEqual(result.returncode, 17, result.stderr)
+                    self.assertNotIn("Successfully Deployed", result.stdout)
+
     def test_stable_repo_ref_requires_exact_release_identity(self):
         result = self.run_engine_library(
             "RELEASE_CHANNEL=stable\nREQUESTED_RELEASE=\nREQUESTED_RELEASE_SHA=\nresolve_repo_ref"

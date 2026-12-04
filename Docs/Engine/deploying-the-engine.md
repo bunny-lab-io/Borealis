@@ -99,8 +99,8 @@ For an Engine that will consume a retained local development candidate, use its 
 ## Complete first-run setup
 
 1. At the installer prompts, enter the Engine FQDN and, for Public mode, your Let’s Encrypt registration email. Leave **Outer reverse proxy IP/CIDR** blank for direct connections. If you have an outer proxy, enter the source IP it uses to reach the Engine.
-2. Wait for the installer to report the WebUI ready. Public deployment verifies the certificate for your hostname. If that check fails, see `/opt/Borealis/Engine/Deploy/build.log` and check DNS, TCP 443 reachability and any outer TLS passthrough.
-3. Open `https://<your-engine-fqdn>`. Initialize Aegis, create the first administrator, enroll MFA and confirm you can sign in to the dashboard.
+2. When the installer finishes, the terminal displays `Borealis Engine Successfully Deployed: https://<your-engine-fqdn>`. Earlier installers, including `2026.12.1-rc.1`, show the URL in the **WebUI Accessible** dashboard row. Public deployment verifies the certificate for your hostname. If that check fails, see `/opt/Borealis/Engine/Deploy/build.log` and check DNS, TCP 443 reachability and any outer TLS passthrough.
+3. Open the displayed URL. Initialize Aegis, create the first administrator, enroll MFA and confirm you can sign in to the dashboard.
 
 !!! warning "Keep your Aegis Cipher safe"
     Store the cipher securely. Resetting a lost cipher requires re-entering the credentials it protected. Jobs that depend on those credentials are suspended until you restore them.
