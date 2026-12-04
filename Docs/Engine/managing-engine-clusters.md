@@ -228,7 +228,7 @@ Before preparation, each joining node must have room for the installation, provi
 
 ### Convert the First Engine
 
-Run probe conformance against the installed stable K3s release before requesting cluster conversion.
+Run probe conformance against the installed stable K3s release before requesting cluster conversion. The script announces the ten trials at startup and prints a pass message after all ten succeed.
 
 Run these commands on the first Engine from any working directory. The examples use the default installation directory, `/opt/Borealis`. If you installed Borealis elsewhere, substitute that absolute path.
 

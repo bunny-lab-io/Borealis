@@ -8,6 +8,8 @@ kubectl=(k3s kubectl)
 trial_count=10
 namespace=""
 
+printf 'Running K3s cluster probe conformance (%s trials)...\n' "${trial_count}"
+
 # Qualify Borealis mitigation for Kubernetes issue 141155. Kubelet may schedule
 # replacement liveness early, so configured liveness delay must reset on restart
 # and remain longer than startup's complete failure budget.

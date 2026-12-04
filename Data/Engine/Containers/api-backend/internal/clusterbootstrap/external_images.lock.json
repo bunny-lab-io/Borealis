@@ -251,7 +251,7 @@
           "reference": "registry.k8s.io/e2e-test-images/busybox@sha256:a9155b13325b2abef48e71de77bb8ac015412a566829f621d06bfae5c699b1b9"
         }
       ],
-      "manifest_sha256": "92d0ce4a60207685a09311fe2814fc7851ce2eca85fdd5bc1750c9ca6aa54715"
+      "manifest_sha256": "8de4516655543fb7a744a552a7822f028ab42df782c379ed67250e6cc9f52cee"
     },
     {
       "component": "snapshot-controller",
