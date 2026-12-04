@@ -273,12 +273,14 @@ In-place conversion from earlier preview clusters that use separate control-plan
 
 ## Cut Over the Outer Reverse Proxy
 
+If you already route Borealis traffic through a reverse proxy, update its backends during conversion. Deployments that receive traffic directly can skip the proxy configuration below.
+
 Cluster conversion moves K3s API, public application ingress, and WireGuard ownership from the standalone Engine node address to the fixed Cluster Virtual IP.  Any outer or nested proxy that remains pinned to a standalone node address can lose Borealis WebUI, API, WebSocket, remote-desktop, or Agent tunnel access when that node enters maintenance, updates, or fails.  A healthy cluster does not make a node-address upstream highly available.
 
 !!! warning "Plan Ingress Cutover Before Conversion"
 Pre-stage the Cluster Virtual IP upstream as a disabled backend when the proxy supports it.  Enable or switch the backend immediately after cluster enablement advertises the Cluster Virtual IP and before draining the first Engine node.  Missing this cutover causes an operator-facing outage even while the cluster remains healthy.
 
-After the Cluster Virtual IP becomes reachable, replace the standalone node address in every Borealis outer-proxy service. For a complete Traefik file, see the [external edge configuration example](deploying-the-engine.md#external-traefik-for-public-deployments).
+After the Cluster Virtual IP becomes reachable, replace the standalone node address in every Borealis outer-proxy service. For a complete example, see [Using Borealis behind an existing Traefik proxy](deploying-the-engine.md#using-borealis-behind-an-existing-traefik-proxy).
 
 * HTTP router: `<CLUSTER_VIP>:80`, preserving the Engine FQDN as the `Host` header
 * HTTPS TCP passthrough router: `<CLUSTER_VIP>:443`, preserving TLS SNI and any configured PROXY protocol version

@@ -16,7 +16,7 @@ You can follow the instructions on this page to install the Borealis Engine onto
     - Choose an Engine FQDN before deployment. Agents and browsers must use this FQDN, not a raw IP address.
     - Choose one Engine network mode before deployment and keep using that network mode on redeploys.
     - Public network mode needs public DNS and an email address for Let's Encrypt certificate registration (e.g. `infrastructure@bunny-lab.io`).
-    - Public TCP `443` must reach Borealis Traefik end-to-end with TLS and ALPN unchanged. An outer reverse proxy must use TCP/TLS pass-through for Borealis hostname; it must not terminate Borealis TLS. Standalone Public installations use Let's Encrypt TLS-ALPN-01. When enabling a Public cluster, also make TCP `80` reachable for cert-manager HTTP-01 renewal. Follow [cluster public ingress requirements](managing-engine-clusters.md#validate-the-outer-proxy).
+    - Public TCP `443` must reach Borealis Traefik end-to-end with TLS and ALPN unchanged. If you already use a reverse proxy, configure TCP/TLS passthrough for the Engine hostname so Borealis terminates TLS. Standalone Public installations use Let's Encrypt TLS-ALPN-01. When enabling a Public cluster, also make TCP `80` reachable for cert-manager HTTP-01 renewal. Follow [cluster public ingress requirements](managing-engine-clusters.md#validate-the-outer-proxy).
     - Local network mode should use private DNS when possible. Agent install commands also carry an Engine IP fallback so agents without private DNS can still connect while validating the Engine FQDN. Every deployment mode records the Engine host IP for authenticated Linux WireGuard session recovery when a public endpoint cannot hairpin back to the same host.
 
     **Firewall Preparation**:
@@ -210,7 +210,7 @@ When deploying Borealis, choose an exact stable release and Engine network mode 
     sudo bash Install-Engine.sh --release "${BOREALIS_RELEASE}" --network-mode public
     ```
 
-    If you use an outer reverse proxy, enter its source IP address or CIDR when the installer prompts for trusted proxies (`BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS`). For Traefik, see the [external edge configuration example](#external-traefik-for-public-deployments).
+    Borealis includes its own Traefik reverse proxy. If clients connect directly to Borealis, leave the installer’s **Outer reverse proxy IP/CIDR** prompt blank. If you already run Traefik in front of your services, see [Using Borealis behind an existing Traefik proxy](#using-borealis-behind-an-existing-traefik-proxy).
 
 === "Local"
 
@@ -242,13 +242,14 @@ The standalone installer recalculates sizing from the resources visible to Linux
 
 On the affected Ubuntu 26.04.1 AppArmor package, a standard installation verifies the enforcing host policies before starting Engine workloads. It installs scoped rules for the affected K3s runtime and WireGuard. On a standalone Engine, the listener can reread its existing key after restart. In a cluster, it reads the same named key from Kubernetes’ numeric Secret generations. Both rules grant read access only. If an existing local policy conflicts, deployment stops and identifies its path. Original policy evidence and exact diffs are kept under `/var/lib/borealis/apparmor`. Review the removal criteria before upgrading a host carrying these corrections. [PostgreSQL signaling](https://github.com/bunny-lab-io/Borealis/issues/543) · [WireGuard startup](https://github.com/bunny-lab-io/Borealis/issues/544)
 
-### External Traefik for Public deployments
+### Using Borealis behind an existing Traefik proxy
 
-Configure these routes on the **external Traefik** before starting a standalone Public deployment. The example uses the development lab’s FQDN (`borealis.bunny-lab.io`), standalone Engine (`192.168.3.18`) and trusted proxy (`192.168.3.17`). Substitute your own values. On the Engine, the trusted proxy setting for this example is `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS=192.168.3.17`.
+This optional setup is for Public deployments where your existing Traefik receives traffic for the Engine hostname. The example uses `borealis.bunny-lab.io`, an outer proxy at `192.168.3.17` and a standalone Engine at `192.168.3.18`. Substitute your own hostname and addresses.
 
-The external proxy’s static configuration must already define the entrypoints used below: `web` on TCP 80, `websecure` on TCP 443 and `borealis-wireguard` on UDP 30000. Place the following YAML in a file watched by its file provider.
+1. **On your existing Traefik**, forward traffic to the Engine. The example uses the static entrypoints `web` (TCP 80), `websecure` (TCP 443) and `borealis-wireguard` (UDP 30000). Match the names to your entrypoints and place the YAML below in a file watched by your Traefik file provider.
+2. **On Borealis**, enter the outer proxy’s source address as seen by the Engine at the installer’s **Outer reverse proxy IP/CIDR** prompt. The equivalent setting in this example is `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS=192.168.3.17`. This lets the built-in Traefik trust client addresses reported by that proxy. Clients still verify the Engine hostname against the certificate served by Borealis.
 
-??? note "Standalone dynamic configuration"
+??? note "Example dynamic configuration for your existing Traefik"
 
     ```yaml
     http:
