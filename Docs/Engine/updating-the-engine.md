@@ -7,26 +7,18 @@ Use this page when moving an existing standalone Borealis Engine host to exact s
 !!! info "Expected path"
     Run these commands from Engine host. Choose release version explicitly and keep same network mode used during install. Standalone bootstrap verifies selected identity but does not choose version for operator; Cluster Management separately limits cluster choices to compatible same-or-newer releases.
 
+Review the installer for your selected release before running the update command.
+
 === "Public"
 
     ```sh
-    BOREALIS_RELEASE="YYYY.MM.REVISION"
-    curl --fail --location --proto '=https' --tlsv1.2 \
-      --output Install-Engine.sh \
-      "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh"
-    less Install-Engine.sh
-    sudo bash Install-Engine.sh --release "${BOREALIS_RELEASE}" --network-mode public
+    BOREALIS_RELEASE="YYYY.MM.REVISION" && curl --fail --location --proto '=https' --tlsv1.2 --output Install-Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh" && sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode public
     ```
 
 === "Local"
 
     ```sh
-    BOREALIS_RELEASE="YYYY.MM.REVISION"
-    curl --fail --location --proto '=https' --tlsv1.2 \
-      --output Install-Engine.sh \
-      "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh"
-    less Install-Engine.sh
-    sudo bash Install-Engine.sh --release "${BOREALIS_RELEASE}" --network-mode local
+    BOREALIS_RELEASE="YYYY.MM.REVISION" && curl --fail --location --proto '=https' --tlsv1.2 --output Install-Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh" && sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode local
     ```
 
 Installer requires stable `YYYY.MM.REVISION` or `YYYY.MM.REVISION.HOTFIX` tag backed by published, non-prerelease, immutable GitHub release. It verifies release assets and exact tag commit before replacing checked-out source. No stable update command resolves `latest` or falls back to `main`.

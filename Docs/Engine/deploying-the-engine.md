@@ -37,7 +37,7 @@ timedatectl show --property=Timezone --value
 
 ## Deploy the Engine
 
-Run the following commands **on the host that will become the Engine**. Choose either a published release or a development checkout.
+Run the following commands **on the host that will become the Engine**. Choose either a published release or a development checkout. Before running an install command, review the scripts for your selected release or commit using your preferred viewer.
 
 ### Install a published release
 
@@ -47,20 +47,13 @@ On Ubuntu Minimal, install the bootstrap tools:
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y ca-certificates curl git less python3 coreutils
+sudo apt-get install -y ca-certificates curl git python3 coreutils
 ```
 
-Choose an exact immutable [Borealis release](https://github.com/bunny-lab-io/Borealis/releases). Replace `YYYY.MM.REVISION` with its tag and set `NETWORK_MODE` to `public` or `local`. Download the installer and inspect it before running it with sudo.
+Choose an exact immutable [Borealis release](https://github.com/bunny-lab-io/Borealis/releases). Replace `YYYY.MM.REVISION` with its tag and set `NETWORK_MODE` to `public` or `local`.
 
 ```sh
-cd ~
-BOREALIS_RELEASE="YYYY.MM.REVISION"
-NETWORK_MODE=public
-curl --fail --location --proto '=https' --tlsv1.2 \
-  --output Install-Engine.sh \
-  "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh" &&
-less Install-Engine.sh &&
-sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode "$NETWORK_MODE"
+cd ~ && BOREALIS_RELEASE="YYYY.MM.REVISION" && NETWORK_MODE=public && curl --fail --location --proto '=https' --tlsv1.2 --output Install-Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh" && sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode "$NETWORK_MODE"
 ```
 
 ### Install a published prerelease
@@ -68,12 +61,7 @@ sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode "$NETWO
 Use this path on a clean host for a qualification RC that includes the standalone installer. Install the Ubuntu bootstrap tools listed above. Copy the exact RC tag from GitHub Releases. The installer creates `/opt/Borealis` and runs the production serving stack. A published RC supplies its own onboarding artifacts.
 
 ```bash
-cd ~
-read -r -p 'Published RC tag: ' RC &&
-curl --fail --location --proto '=https' --tlsv1.2 --output Engine.sh \
-  "https://github.com/bunny-lab-io/Borealis/releases/download/${RC}/Engine.sh" &&
-less Engine.sh &&
-sudo bash Engine.sh --network-mode public --prerelease "$RC"
+cd ~ && read -r -p 'Published RC tag: ' RC && curl --fail --location --proto '=https' --tlsv1.2 --output Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${RC}/Engine.sh" && sudo bash Engine.sh --network-mode public --prerelease "$RC"
 ```
 
 Use `local` for a Local installation. Older RCs without installer assets support their original cluster update workflow.
@@ -83,8 +71,7 @@ Use `local` for a Local installation. Older RCs without installer assets support
 For unpublished development work, select the full 40-character Git commit that passed validation on your branch. Use a trusted copy of a launcher that supports `--dev-commit` (for example, `Engine.sh` from an installer-capable RC). On a fresh host, the launcher fetches the specified commit into `/opt/Borealis` and starts the production serving stack.
 
 ```bash
-read -r -p 'Validated full commit SHA: ' REV &&
-sudo bash Engine.sh --network-mode public --dev-commit "$REV"
+read -r -p 'Validated full commit SHA: ' REV && sudo bash Engine.sh --network-mode public --dev-commit "$REV"
 ```
 
 For an Engine that will consume a retained local development candidate, use its installation base and [enable the development catalog](enabling-clustering.md#before-installing-a-development-baseline) before installing.
@@ -94,34 +81,19 @@ For an Engine that will consume a retained local development candidate, use its 
     **1. Get the source.** Start on a fresh host with an empty or absent `/opt/Borealis`. Install Git and create the checkout directory for your operator account. Run Git as that account.
 
     ```sh
-    sudo apt-get update &&
-    sudo apt-get install -y ca-certificates git less &&
-    sudo mkdir -p /opt/Borealis &&
-    sudo chown "$(id -u):$(id -g)" /opt/Borealis &&
-    cd /opt/Borealis &&
-    git clone --no-checkout --branch issue/cluster-central-ssh-onboarding --single-branch \
-      https://github.com/bunny-lab-io/Borealis.git .
+    sudo apt-get update && sudo apt-get install -y ca-certificates git && sudo mkdir -p /opt/Borealis && sudo chown "$(id -u):$(id -g)" /opt/Borealis && cd /opt/Borealis && git clone --no-checkout --branch issue/cluster-central-ssh-onboarding --single-branch https://github.com/bunny-lab-io/Borealis.git .
     ```
 
-    **2. Check out the approved revision.** In Bash, paste the full, validated 40-character SHA when prompted. These commands check that the commit belongs to the fetched branch, check it out, and open the launcher for inspection.
+    **2. Check out the approved revision.** In Bash, paste the full, validated 40-character SHA when prompted. These commands check that the commit belongs to the fetched branch and that the checkout matches it.
 
     ```bash
-    cd /opt/Borealis &&
-    read -r -p 'Validated full commit SHA: ' BOREALIS_DEV_SHA &&
-    [[ "$BOREALIS_DEV_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-    git merge-base --is-ancestor "$BOREALIS_DEV_SHA" origin/issue/cluster-central-ssh-onboarding &&
-    git checkout --detach "$BOREALIS_DEV_SHA" &&
-    test "$(git rev-parse HEAD)" = "$BOREALIS_DEV_SHA" &&
-    less Engine.sh
+    cd /opt/Borealis && read -r -p 'Validated full commit SHA: ' BOREALIS_DEV_SHA && [[ "$BOREALIS_DEV_SHA" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$BOREALIS_DEV_SHA" origin/issue/cluster-central-ssh-onboarding && git checkout --detach "$BOREALIS_DEV_SHA" && test "$(git rev-parse HEAD)" = "$BOREALIS_DEV_SHA"
     ```
 
     **3. Start the Engine installer.** In the same shell, run the command below. Use `local` in place of `public` for a Local deployment. The unstable channel selects development source. `deploy prod` starts the production serving stack.
 
     ```bash
-    cd /opt/Borealis &&
-    test "$(git rev-parse HEAD)" = "${BOREALIS_DEV_SHA:?Select the approved revision first}" &&
-    sudo bash Engine.sh --network-mode public --release-channel unstable \
-      --ref "$BOREALIS_DEV_SHA" deploy prod
+    cd /opt/Borealis && test "$(git rev-parse HEAD)" = "${BOREALIS_DEV_SHA:?Select the approved revision first}" && sudo bash Engine.sh --network-mode public --release-channel unstable --ref "$BOREALIS_DEV_SHA" deploy prod
     ```
 
 ## Complete first-run setup
