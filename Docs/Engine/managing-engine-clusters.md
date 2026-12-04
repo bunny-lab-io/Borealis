@@ -250,7 +250,7 @@ After the redeploy succeeds, open **Admin → Cluster Management → Enable Clus
     Supply the current Engine API URL, a recently issued Admin token, and the reserved VIP. This performs the same conversion as the WebUI confirmation.
 
     ```bash
-    read -r -p 'Engine API URL: ' BOREALIS_CLUSTER_API_URL
+    read -r -p 'Engine API URL (lab example: https://borealis.bunny-lab.io): ' BOREALIS_CLUSTER_API_URL
     read -rs -p 'Admin token: ' BOREALIS_CLUSTER_ADMIN_TOKEN && printf '\n'
     read -r -p 'Cluster VIP: ' CLUSTER_VIP
     export BOREALIS_CLUSTER_API_URL BOREALIS_CLUSTER_ADMIN_TOKEN
