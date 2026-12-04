@@ -210,7 +210,7 @@ When deploying Borealis, choose an exact stable release and Engine network mode 
     sudo bash Install-Engine.sh --release "${BOREALIS_RELEASE}" --network-mode public
     ```
 
-    If Borealis sits behind an outer/nested reverse proxy, set `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS` to the outer proxy IP/CIDR so Traefik preserves client IP metadata.  Dont worry, if you don't configure environment variables, you will be prompted during engine deployment for this information.
+    If you use an outer reverse proxy, enter its source IP address or CIDR when the installer prompts for trusted proxies (`BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS`). For Traefik, see the [external edge configuration example](#external-traefik-for-public-deployments).
 
 === "Local"
 
@@ -241,6 +241,67 @@ Public deployment does not report WebUI accessible until Traefik serves hostname
 The standalone installer recalculates sizing from the resources visible to Linux on redeployment. It publishes the effective rank and memory reference in the runtime configuration so joining Engines can inherit the same tuning. A joining Engine retains the source reference even when it has more RAM.
 
 On the affected Ubuntu 26.04.1 AppArmor package, a standard installation verifies the enforcing host policies before starting Engine workloads. It installs scoped rules for the affected K3s runtime and WireGuard. On a standalone Engine, the listener can reread its existing key after restart. In a cluster, it reads the same named key from Kubernetes’ numeric Secret generations. Both rules grant read access only. If an existing local policy conflicts, deployment stops and identifies its path. Original policy evidence and exact diffs are kept under `/var/lib/borealis/apparmor`. Review the removal criteria before upgrading a host carrying these corrections. [PostgreSQL signaling](https://github.com/bunny-lab-io/Borealis/issues/543) · [WireGuard startup](https://github.com/bunny-lab-io/Borealis/issues/544)
+
+### External Traefik for Public deployments
+
+Configure these routes on the **external Traefik** before starting a standalone Public deployment. The example uses the development lab’s FQDN (`borealis.bunny-lab.io`), standalone Engine (`192.168.3.18`) and trusted proxy (`192.168.3.17`). Substitute your own values. On the Engine, the trusted proxy setting for this example is `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS=192.168.3.17`.
+
+The external proxy’s static configuration must already define the entrypoints used below: `web` on TCP 80, `websecure` on TCP 443 and `borealis-wireguard` on UDP 30000. Place the following YAML in a file watched by its file provider.
+
+??? note "Standalone dynamic configuration"
+
+    ```yaml
+    http:
+      routers:
+        borealis-web:
+          entryPoints:
+            - web
+          rule: "Host(`borealis.bunny-lab.io`)"
+          service: borealis-web
+          priority: 100
+
+      services:
+        borealis-web:
+          loadBalancer:
+            servers:
+              - url: "http://192.168.3.18:80"
+            passHostHeader: true
+
+    tcp:
+      routers:
+        borealis-websecure:
+          entryPoints:
+            - websecure
+          rule: "HostSNI(`borealis.bunny-lab.io`)"
+          service: borealis-websecure
+          tls:
+            passthrough: true
+
+      services:
+        borealis-websecure:
+          loadBalancer:
+            proxyProtocol:
+              version: 2
+            servers:
+              - address: "192.168.3.18:443"
+
+    udp:
+      routers:
+        borealis-wireguard:
+          entryPoints:
+            - borealis-wireguard
+          service: borealis-wireguard
+
+      services:
+        borealis-wireguard:
+          loadBalancer:
+            servers:
+              - address: "192.168.3.18:30000"
+    ```
+
+HTTPS passes through to Borealis with SNI and ALPN intact for standalone TLS-ALPN-01 issuance. PROXY protocol v2 carries client connection details. The HTTP route preserves the Host header; ordinary HTTP requests redirect to HTTPS. Clustered Public renewal also requires public TCP 80 so cert-manager’s HTTP-01 challenge can reach the solver.
+
+After cluster conversion advertises the VIP, replace the standalone IP in **all three** backend destinations with the VIP (`192.168.3.10` in the lab), keeping the respective ports. Verify the public route after cutover. [Cluster proxy cutover and validation](managing-engine-clusters.md#cut-over-the-outer-reverse-proxy)
 
 ### Local Redeploy Commands
 After first install, rerun checked-out release without changing version. Keep same network mode. Use [Updating the Engine](updating-the-engine.md) when moving to another stable release.

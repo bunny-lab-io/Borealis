@@ -278,7 +278,7 @@ Cluster conversion moves K3s API, public application ingress, and WireGuard owne
 !!! warning "Plan Ingress Cutover Before Conversion"
 Pre-stage the Cluster Virtual IP upstream as a disabled backend when the proxy supports it.  Enable or switch the backend immediately after cluster enablement advertises the Cluster Virtual IP and before draining the first Engine node.  Missing this cutover causes an operator-facing outage even while the cluster remains healthy.
 
-After the Cluster Virtual IP becomes reachable, replace the standalone node address in every Borealis outer-proxy service:
+After the Cluster Virtual IP becomes reachable, replace the standalone node address in every Borealis outer-proxy service. For a complete Traefik file, see the [external edge configuration example](deploying-the-engine.md#external-traefik-for-public-deployments).
 
 * HTTP router: `<CLUSTER_VIP>:80`, preserving the Engine FQDN as the `Host` header
 * HTTPS TCP passthrough router: `<CLUSTER_VIP>:443`, preserving TLS SNI and any configured PROXY protocol version
