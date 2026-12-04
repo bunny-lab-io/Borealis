@@ -112,7 +112,7 @@ sudo k3s kubectl -n borealis exec -i postgres-db-0 -- sh -lc \
   - `Small Business`
   - `MSP / Production`
   - `Enterprise`
-- Supported profile topology and cluster inheritance are defined in [Engine Deployment](../../Engine/deploying-the-engine.md#cluster-onboarding-profile-checks). Cluster preparation retains the source rank/reference memory and rejects explicit profile tuning that deployment would replace.
+- Supported profile topology and cluster inheritance are defined in [Cluster sizing](../../Engine/enabling-clustering.md#cluster-onboarding-profile-checks). Cluster preparation retains the source rank/reference memory and rejects explicit profile tuning that deployment would replace.
 - Site-worker scheduled work-item slots are profile-managed and exposed as read-only in Server Info.
 
 ### Profile selection thresholds
