@@ -203,6 +203,7 @@ func clusterSnapshotHandler(auth *authService) http.HandlerFunc {
 		}
 		payload["probe_conformance"] = clusterProbeConformancePayload()
 		payload["k3s_version"], _ = clusterConfiguredK3sVersion(payload)
+		payload["cluster_profile_eligible"] = enterpriseClusterSourceEligible()
 		payload["development_catalog_enabled"] = clusterCandidateDirectory() != ""
 		writeJSON(w, http.StatusOK, payload)
 	}
@@ -292,10 +293,28 @@ func clusterReleasesHandler(auth *authService) http.HandlerFunc {
 	}
 }
 
+// Guest memory is observed by Engine.sh in whole MiB. Round the decimal
+// 46.86 GB floor up to the same unit before comparing on every host.
+const enterpriseClusterMinMiB = 44690
+
+func enterpriseClusterHost(cpu, memoryMiB uint64) bool {
+	return cpu >= 16 && memoryMiB >= enterpriseClusterMinMiB
+}
+
+func enterpriseClusterSourceEligible() bool {
+	cpu, cpuErr := strconv.ParseUint(os.Getenv("BOREALIS_DEPLOYMENT_HOST_VCPU"), 10, 32)
+	memory, memErr := strconv.ParseUint(os.Getenv("BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB"), 10, 64)
+	return cpuErr == nil && memErr == nil && os.Getenv("BOREALIS_DEPLOYMENT_PROFILE") == "Enterprise Clustered" &&
+		os.Getenv("BOREALIS_DEPLOYMENT_PROFILE_RANK") == "2" && enterpriseClusterHost(cpu, memory)
+}
+
 func clusterEnableHandler(auth *authService) http.HandlerFunc {
 	return clusterMutationHandler(auth, "cluster_enable", func(body map[string]any) (clusterMutation, []publicValidationError) {
 		allowed := map[string]bool{"cluster_vip": true}
 		errs := rejectUnknownClusterFields(body, allowed)
+		if !enterpriseClusterSourceEligible() {
+			errs = append(errs, publicValidationError{Field: "deployment_profile", Message: "Cluster conversion requires Enterprise Clustered with at least 16 vCPUs and 46.86 GB guest-visible RAM per Engine."})
+		}
 		clusterVIP := cleanText(body["cluster_vip"])
 		nodeName, managementIP, architecture, identityErrs := clusterLocalNodeIdentity()
 		errs = append(errs, validateClusterIP("cluster_vip", clusterVIP)...)

@@ -110,23 +110,14 @@ sudo k3s kubectl -n borealis exec -i postgres-db-0 -- sh -lc \
 - The current auto-selected single-node profiles are:
   - `Homelab`
   - `Small Business`
-  - `MSP / Production`
-  - `Enterprise`
+  - `Enterprise Clustered`
 - Supported profile topology and cluster inheritance are defined in [Cluster sizing](../../Engine/managing-engine-clusters.md#cluster-onboarding-profile-checks). Cluster preparation retains the source rank/reference memory and rejects explicit profile tuning that deployment would replace.
 - Site-worker scheduled work-item slots are profile-managed and exposed as read-only in Server Info.
 
 ### Profile selection thresholds
 - Borealis scores CPU and RAM separately, then uses the lower of the two ranks as the effective profile so an unbalanced host does not get over-tuned.
-- CPU thresholds:
-  - `Homelab`: fewer than `8` vCPU
-  - `Small Business`: `8-15` vCPU
-  - `MSP / Production`: `16-23` vCPU
-  - `Enterprise`: `24+` vCPU
-- RAM thresholds:
-  - `Homelab`: fewer than `16 GiB`
-  - `Small Business`: `16-31 GiB`
-  - `MSP / Production`: `32-63 GiB`
-  - `Enterprise`: `64 GiB+`
+- Fresh hosts select Homelab below 8 vCPUs or 17.18 GB of visible RAM, and Enterprise Clustered at 16 or more vCPUs and 46.86 GB of visible RAM. All other hosts select Small Business.
+- Only Enterprise Clustered can enable a new cluster. Each joining host must independently meet the hardware floor and fit the actual workload. [Deployment profiles](../../Engine/deploying-the-engine.md#engine-deployment-profiles)
 
 ### Shared values across all auto-configured profiles
 - Engine DB connect timeout:
@@ -144,7 +135,7 @@ sudo k3s kubectl -n borealis exec -i postgres-db-0 -- sh -lc \
 
 ### `Homelab`
 - Intended host shape:
-  - fewer than `8` vCPU or fewer than `16 GiB` RAM
+  - fewer than `8` vCPU or less than 17.18 GB RAM
 - Engine DB pool:
   - `BOREALIS_DB_POOL_SIZE = 10`
   - `BOREALIS_DB_MAX_OVERFLOW = 10`
@@ -173,7 +164,7 @@ sudo k3s kubectl -n borealis exec -i postgres-db-0 -- sh -lc \
 
 ### `Small Business`
 - Intended host shape:
-  - at least `8` vCPU and at least `16 GiB` RAM, but below `16` vCPU or below `32 GiB` RAM
+  - at least 8 vCPUs and 17.18 GB RAM, below the Enterprise Clustered threshold
 - Engine DB pool:
   - `BOREALIS_DB_POOL_SIZE = 12`
   - `BOREALIS_DB_MAX_OVERFLOW = 16`
@@ -200,9 +191,9 @@ sudo k3s kubectl -n borealis exec -i postgres-db-0 -- sh -lc \
   - `min_wal_size = 1GB`
   - `effective_io_concurrency = 32`
 
-### `MSP / Production`
+### `Enterprise Clustered`
 - Intended host shape:
-  - at least `16` vCPU and at least `32 GiB` RAM, but below `24` vCPU or below `64 GiB` RAM
+  - at least 16 vCPUs and 46.86 GB guest-visible RAM per host
 - Engine DB pool:
   - `BOREALIS_DB_POOL_SIZE = 20`
   - `BOREALIS_DB_MAX_OVERFLOW = 20`
@@ -212,8 +203,8 @@ sudo k3s kubectl -n borealis exec -i postgres-db-0 -- sh -lc \
 - PostgreSQL connection ceiling:
   - `max_connections = 150`
 - PostgreSQL memory and cache:
-  - `shared_buffers = max(8 GiB, min(25% of RAM, 16 GiB))`
-  - `effective_cache_size = max(20 GiB, min(62.5% of RAM, 32 GiB))`
+  - `shared_buffers = 8192 MB (PostgreSQL units)`
+  - `effective_cache_size = 20480 MB (PostgreSQL units)`
   - `work_mem = 8 MB`
   - `maintenance_work_mem = 512 MB`
 - PostgreSQL worker and planner parallelism:
@@ -229,34 +220,7 @@ sudo k3s kubectl -n borealis exec -i postgres-db-0 -- sh -lc \
   - `min_wal_size = 1GB`
   - `effective_io_concurrency = 64`
 
-### `Enterprise`
-- Intended host shape:
-  - at least `24` vCPU and at least `64 GiB` RAM
-- Engine DB pool:
-  - `BOREALIS_DB_POOL_SIZE = 24`
-  - `BOREALIS_DB_MAX_OVERFLOW = 24`
-  - effective pooled Engine connection burst capacity: `48`
-- Site-worker scheduled work-item slots:
-  - `BOREALIS_SITE_WORKER_SCHEDULED_CONCURRENCY = 16`
-- PostgreSQL connection ceiling:
-  - `max_connections = 180`
-- PostgreSQL memory and cache:
-  - `shared_buffers = max(12 GiB, min(25% of RAM, 24 GiB))`
-  - `effective_cache_size = max(32 GiB, min(62.5% of RAM, 64 GiB))`
-  - `work_mem = 16 MB`
-  - `maintenance_work_mem = 1 GiB`
-- PostgreSQL worker and planner parallelism:
-  - `max_worker_processes = 16`
-  - `max_parallel_workers = 16`
-  - `max_parallel_workers_per_gather = 4`
-- PostgreSQL autovacuum:
-  - `autovacuum_max_workers = 6`
-  - `autovacuum_vacuum_cost_limit = 2500`
-  - `autovacuum_naptime = 15s`
-- PostgreSQL WAL / IO:
-  - `max_wal_size = 12GB`
-  - `min_wal_size = 2GB`
-  - `effective_io_concurrency = 64`
+Fresh Enterprise Clustered installations use a fixed database tuning reference of 32768 MiB, giving a PostgreSQL container limit of 12.88 GB. A larger VM retains this tuning and provides additional capacity for workload overlap. Existing clusters retain their saved rank and reference when redeployed.
 
 ### Maintenance rule
 - If you change the profile thresholds or any profile-tuned values in `Engine.sh` or container PostgreSQL configuration, update this section in `Docs/Reference/Data and Schema/db-reference.md` in the same change so the operator and Codex guidance stays accurate.

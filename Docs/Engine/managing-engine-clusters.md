@@ -21,7 +21,7 @@ Start with one healthy standalone Engine and add two clean Ubuntu hosts through 
 
 ### Before installing the first Engine
 
-Homelab and Small Business support one or three Engines. Plan three for MSP / Production and Enterprise. Joining hosts inherit the first Engine’s tuning and must pass capacity checks against their available resources.
+Only **Enterprise Clustered** can enable a new cluster. Provide at least **16 vCPUs and 46.86 GB of guest-visible RAM per Engine**. Homelab and Small Business are standalone profiles. Joining hosts inherit the first Engine’s tuning and must pass capacity checks against their available resources.
 
 For Public mode, keep TCP 443 reachable with TLS passthrough and UDP 30000 reachable for WireGuard. Clustered Public certificate renewal also requires public TCP 80. If you use an outer proxy, switch its three routes to the VIP after conversion.
 
@@ -332,7 +332,7 @@ After approval, members remain application-drained and role-ineligible while Bor
 
 ### Set Controller Resource Bounds
 
-On a standalone **Small Business** or **MSP / Production** Engine, deployment creates any missing files for the following components under `Engine/Deploy`. Review the values before conversion. To override a component, edit its file before enabling the cluster. Redeployment preserves existing files. Other profiles require explicit values for these components.
+On a standalone **Small Business** or **Enterprise Clustered** Engine, deployment creates any missing files for the following components under `Engine/Deploy`. Review the values before conversion. To override a component, edit its file before enabling the cluster. Redeployment preserves existing files. Other profiles require explicit values for these components.
 
 | Component | CPU request | Memory request | CPU limit | Memory limit |
 | --- | ---: | ---: | ---: | ---: |
@@ -383,7 +383,7 @@ Successful validation prints canonical resource JSON. Missing or invalid configu
 
 Longhorn’s storage connection service (`csi-attacher`), volume-creation service (`csi-provisioner`), volume-expansion service (`csi-resizer`) and storage-snapshot service (`csi-snapshotter`) each need explicit CPU and memory requests and limits before cluster qualification. The storage connector on each Engine also needs separate bounds for its driver (`longhorn-csi-plugin`), registrar (`node-driver-registrar`) and health probe (`longhorn-liveness-probe`). Longhorn already provides this configuration; its empty default does not give Borealis a bounded capacity estimate.
 
-Small Business and MSP / Production installations and redeployments fill missing components in this setting. Existing component entries and unrelated settings are preserved. When all entries already exist, deployment skips the write. Joining Engines use the source cluster’s CSI Deployments and node-plugin DaemonSet.
+Small Business and Enterprise Clustered installations and redeployments fill missing components in this setting. Existing component entries and unrelated settings are preserved. When all entries already exist, deployment skips the write. Joining Engines use the source cluster’s CSI Deployments and node-plugin DaemonSet.
 
 | Component | CPU / memory request | CPU / memory limit |
 |---|---|---|
@@ -433,7 +433,7 @@ Borealis checks the service Deployments, storage connector DaemonSet and their o
 
 ### Set Storage-process Bounds
 
-Review `Engine/Deploy/longhorn-instance-manager-resources.json` alongside the nine controller files before conversion. Small Business and MSP / Production deployments generate the values above. For an override or a profile without defaults, supply the memory request and CPU/memory limits:
+Review `Engine/Deploy/longhorn-instance-manager-resources.json` alongside the nine controller files before conversion. Small Business and Enterprise Clustered deployments generate the values above. For an override or a profile without defaults, supply the memory request and CPU/memory limits:
 
 ```json
 {
@@ -948,36 +948,9 @@ Before upgrading from a release without this ownership protocol, let active work
 
     Borealis writes profile tuning into `Engine/Deploy/compose.env` and applies database plus site-worker scheduled task-slot settings through K3s workload manifests. This sizing profile is separate from the network mode selected during install.
 
-    Homelab and Small Business can use one non-clustered Engine or three clustered Engines. MSP / Production and Enterprise are clustered deployment profiles: plan three Engines. Install the first Engine before adding its two peers through the cluster workflow. Profile selection alone does not create a cluster; existing single-Engine installations retain their tuning until an approved topology change.
-
-    The CPU and RAM bands below describe current automatic profile selection **per Engine**. They are not validated minimum or recommended hardware for SSH cluster onboarding. Homelab's open lower band does not establish a safe minimum. Endpoint figures are planning estimates: Homelab about 30-40 devices, Small Business about 100-200 devices, and MSP/Enterprise hundreds of devices per managed site. They are not enforced device limits or measured capacity. Operator counts describe the whole environment; do not multiply them by node count. Storage figures are per-Engine planning ranges; actual data, replicas, installation, scratch, free-space and inode requirements still need measurement.
-
-    === "Homelab"
-        | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
-        | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-        | Non-clustered (1 Engine) or clustered (3 Engines) | Personal labs, testing, feature development, very small sites | About 30-40 | 1-3 | < 8 | < 16 GiB | 5 | Standalone 80-150 GiB / clustered 240 GB minimum |
-
-    === "Small Business"
-        | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
-        | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-        | Non-clustered (1 Engine) or clustered (3 Engines) | Smaller production environments | About 100-200 | 2-4 | 8-15 | 16-31 GiB | 8 | Standalone 150-250 GiB / clustered 240 GB minimum |
-
-        During standalone setup or redeployment, this profile fills in missing cluster infrastructure resource files under `Engine/Deploy`. Existing files retain the operator’s values. With Longhorn enabled, deployment also fills missing entries in its shared [CSI resource setting](#set-storage-service-bounds). Existing component overrides are preserved and joining Engines use the effective cluster setting. Review the [controller and storage-process defaults](#set-controller-resource-bounds) before enabling clustering.
+    Fresh installs use three profiles. See [Engine deployment profiles](deploying-the-engine.md#engine-deployment-profiles) for selection and topology. Enterprise Clustered keeps the same application defaults and fixed database tuning reference on larger hosts. Joining hosts must independently meet the profile floor, workload budget and storage checks. The first Engine remains standalone until conversion.
 
     A fresh Longhorn installation on any Borealis profile waits 30 seconds for an outstanding V1 replica request and up to 60 seconds for the last active replica. Slow replicas can therefore hold up I/O longer when another healthy copy is available. Existing installations and explicit Longhorn settings keep their values. To tune an existing system, use Longhorn’s **Engine Replica Timeout** setting. A newly started engine picks up the value. [Longhorn setting reference](https://longhorn.io/docs/1.12.0/references/settings/#engine-replica-timeout)
-
-
-    === "MSP / Production (Clustered)"
-        | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
-        | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-        | Clustered (3 Engines) | SMB and managed-service production environments | Hundreds per managed site | 4-8 | 16-23 | 32-63 GiB | 12 | 240 GB minimum |
-
-        This profile starts with the same ten controller and storage-process resource files and seven CSI component settings as Small Business. Deployment fills missing values and preserves operator overrides. Application limits and PostgreSQL tuning follow the MSP / Production profile. [Cluster infrastructure defaults](#set-controller-resource-bounds)
-
-    === "Enterprise (Clustered)"
-        | Topology | Typical use | Endpoints | Active operators | vCPU per Engine | RAM per Engine | Scheduled slots per site worker | NVMe per Engine |
-        | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-        | Clustered (3 Engines) | Larger production environments | Hundreds per managed site | 10-20 | 24+ | 64 GiB+ | 16 | 500 GiB-1 TiB |
 
     !!! info "Scheduled task slots"
 
@@ -987,7 +960,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     Keep one resident worker per site. An idle worker keeps its site sessions available; it must not be removed merely to free an active-work slot. New primary worker launches reserve one Pod and Service per immutable site identity, including concurrent requests during a site rename. Existing workers keep their names. Temporary old/replacement overlap is reserved for recovery or rebuild while Agents transition. Passive workers still need memory, connections and other resources. Mixed old/new operator versions and live replacement behavior remain unqualified.
 
-    The active-work policy targets **4, 8, 12 and 16 concurrently busy site workers per Engine** for Homelab, Small Business, MSP / Production and Enterprise respectively. These counts double the original 2/4/6/8 proposal and are separate from scheduled task slots within each worker. Additional sites wait for an active-work slot; finishing actual work returns the slot without tearing down the resident worker. Repository admission now charges supported scheduled and direct work to its original Engine and worker incarnation. Missing placement, incompatible Agents or uncertain completion blocks new work or retains its charge. This implementation still needs integrated runtime qualification; these counts do not establish measured capacity.
+    The active-work policy targets **4, 8 and 12 concurrently busy site workers per Engine** for Homelab, Small Business and Enterprise Clustered respectively. These counts are separate from scheduled task slots within each worker. Additional sites wait for an active-work slot; finishing actual work returns the slot without tearing down the resident worker. Repository admission now charges supported scheduled and direct work to its original Engine and worker incarnation. Missing placement, incompatible Agents or uncertain completion blocks new work or retains its charge. This implementation still needs integrated runtime qualification; these counts do not establish measured capacity.
 
     !!! warning "Active-work rollout limits"
 
@@ -1005,11 +978,11 @@ Before upgrading from a release without this ownership protocol, let active work
 
     ### Cluster onboarding profile checks
 
-    The four sizing profiles remain Homelab, Small Business, MSP / Production and Enterprise. “Clustered” describes topology, not a fifth tuning rank. Joining hosts inherit the source profile and reference memory; larger hosts keep that tuning. Clustered and non-clustered variants use the same per-service tuning at a given rank/reference; cluster infrastructure and replicas require additional capacity.
+    The installer selects Homelab, Small Business or Enterprise Clustered. New cluster conversion requires Enterprise Clustered. Existing clustered deployments retain their saved tuning contract.
 
-    Scheduled task slots must match the inherited profile: **5, 8, 12 or 16**, respectively. Explicit database pool, overflow and PostgreSQL profile settings must also match the values deployment derives from that profile and its inherited reference memory. Use the renderer's canonical spellings, including PostgreSQL `15min` checkpoint timeout. Conflicting values block the inherited hardware check because deployment would replace them. Reconcile source configuration through an approved maintenance procedure, then inspect the targets again. Omitted optional settings continue to derive from the inherited profile. Existing service-limit checks and explicitly preserved timeout and Ansible concurrency overrides remain in force; this compatibility check does not bound the total number of workers.
+    Scheduled task slots must match the inherited profile: **5, 8 or 12** for fresh profiles (16 for retained legacy rank 3). Explicit database pool, overflow and PostgreSQL profile settings must also match the values deployment derives from that profile and its inherited reference memory. Use the renderer's canonical spellings, including PostgreSQL `15min` checkpoint timeout. Conflicting values block the inherited hardware check because deployment would replace them. Reconcile source configuration through an approved maintenance procedure, then inspect the targets again. Omitted optional settings continue to derive from the inherited profile. Existing service-limit checks and explicitly preserved timeout and Ansible concurrency overrides remain in force; this compatibility check does not bound the total number of workers.
 
-    The SSH preview's application-budget check covers **all four profiles with their inherited source reference memory, default scheduled slots and explicit default application CPU/memory caps**. Source configuration and observed workloads must agree. PostgreSQL keeps its calculated source-profile cap; larger joining hosts do not change it. Missing limits, unsupported overrides or changed workloads block this check. Review source deployment settings and reconcile unsupported tuning through approved maintenance before inspecting again.
+    The SSH preview's application-budget check covers **current and retained legacy tuning with inherited source reference memory, default scheduled slots and explicit default application CPU/memory caps**. Source configuration and observed workloads must agree. PostgreSQL keeps its calculated source-profile cap; larger joining hosts do not change it. Missing limits, unsupported overrides or changed workloads block this check. Review source deployment settings and reconcile unsupported tuning through approved maintenance before inspecting again.
 
     Validated onboarding hardware minimums, workload recommendations, complete allowed tuning and full release/profile capacity budgets remain pending for every profile. Meeting a selection band or passing the application check does not authorize preparation or admission. See [paired host inspection](#inspect-and-approve-both-joining-hosts) for current readiness gates.
 
@@ -1054,18 +1027,11 @@ Before upgrading from a release without this ownership protocol, let active work
 
         These application caps exclude infrastructure, workers and host reserves. They are not minimum RAM or CPU requirements for the host.
 
-    === "MSP / Production (Clustered)"
+    === "Enterprise Clustered"
         | Setting | Default |
         | --- | ---: |
         | Site-worker memory cap | `512m` |
         | Site-worker CPU cap | `1.50` |
-        | Site-worker PID setting | `128` |
-
-    === "Enterprise (Clustered)"
-        | Setting | Default |
-        | --- | ---: |
-        | Site-worker memory cap | `512m` |
-        | Site-worker CPU cap | `2.00` |
         | Site-worker PID setting | `128` |
 
     PostgreSQL memory caps derive from the selected PostgreSQL profile so `shared_buffers`, cache sizing, and container caps move together. WebUI gets separate production and dev-mode defaults so Vite dev mode has more headroom than static production serving.
@@ -1074,10 +1040,10 @@ Before upgrading from a release without this ownership protocol, let active work
 
     ### Cluster sizing inheritance
 
-    - Deployment profile tables label ranks2/3 as clustered and ranks0/1 as either topology. This is the operator-approved support direction, not automatic topology enforcement in `load_profile_tuning`. Preserve first-Engine installation and existing standalone tuning; only the original controller changes membership. Keep topology labels, per-Engine selection bands and per-worker slots synchronized when supported configurations change. The former separate Enterprise Clustered roadmap row is consolidated into rank3; no additional profile or capacity claim is introduced.
+    - Fresh installations select ranks 0, 1 or 2. Only rank 2 (Enterprise Clustered) can start a new conversion. Rank 3 is retained for existing cluster contracts. Inherited application and database settings remain revision-bound. A fresh Enterprise source publishes a 32768 MiB tuning reference and retains its actual host memory separately. The API enforces the profile and host floor before accepting conversion, including CLI requests. Pair inspection checks each target against the same physical minimum and the workload-derived requirement.
 
     - `load_deployment_profile_tuning` reads controller-hydrated or retained private environment fields `BOREALIS_CLUSTER_SIZING_RANK` and `BOREALIS_CLUSTER_SIZING_MEMORY_MIB`. Ambient process variables cannot override these fields. Rank is exactly0through3; reference memory is a canonical positive integer with at most9digits. Missing halves or invalid values fail before environment rendering.
-    - An enabled legacy cluster without explicit sizing fields derives them once from its hydrated `BOREALIS_DEPLOYMENT_PROFILE_RANK` and `BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB`; missing source fields fail closed. Fresh standalone deployment with no inherited contract keeps automatic sizing. A fresh joining workflow must deliver the verified source contract before calling preparation, even before K3s exists locally; no target-local profile selection is permitted.
+    - An enabled legacy cluster without explicit sizing fields derives them from its recorded deployment rank and tuning reference (the recorded host memory on legacy deployments); missing source fields fail closed. Fresh standalone deployment with no inherited contract keeps automatic sizing. A fresh joining workflow must deliver the verified source contract before calling preparation, even before K3s exists locally; no target-local profile selection is permitted.
     - `load_profile_tuning` keeps actual host observations separate from the reference memory used for PostgreSQL buffers/cache and profile defaults. Target CPU/memory ranks must support inherited rank, reference memory must support that rank, and inherited PostgreSQL memory cap must fit actual target RAM. A CPU-limited source can have more RAM than necessary; a smaller target may retain exact capped tuning when these checks pass.
     - Both sizing fields persist through generated runtime/compose environments and existing runtime Secret mirroring. Local host telemetry cannot replace the retained memory reference during subsequent redeploys. Existing explicit service-limit settings keep their documented precedence; full aggregate capacity/storage checks remain separate prerequisites. This runtime consumer does not publish a release, deliver SSH configuration, authorize preparation or qualify enrollment by itself.
     - The central SSH capacity gate uses fresh CPU/RAM from every original target and requires the source's explicit effective PostgreSQL cap, preserving service-limit precedence without inventing release defaults. It rechecks the entire source configuration around observation and consumption. It mirrors `load_profile_tuning`'s pre-override computed-profile guard and checks the explicit effective cap; both must fit. Aggregate workload/storage qualification and preparation authorization remain separate. See [paired host inspection](#inspect-and-approve-both-joining-hosts) for this gate’s lifecycle and supported quantities.
@@ -1709,8 +1675,8 @@ Before upgrading from a release without this ownership protocol, let active work
     | --- | ---: | ---: | --- |
     | Homelab | 325 | 2080 | 100mCPU request; inherited calculated memory cap |
     | Small Business | 325 | 3744 | 100mCPU request; inherited calculated memory cap |
-    | MSP / Production | 325 | 6816 | 100mCPU request; inherited calculated memory cap |
-    | Enterprise | 325 | 11680 | 100mCPU request; inherited calculated memory cap |
+    | Enterprise Clustered | 325 | 6816 | 100mCPU request; inherited calculated memory cap |
+    | Retained legacy rank 3 | 325 | 11680 | 100mCPU request; inherited calculated memory cap |
 
     `TestClusterSSHProfileApplicationBudgets` compares actual production Deployment/CNPG renders across all ranks, integer-MiB boundaries and PostgreSQL clamps. Native expansion/replacement tests retain before/after settings, workload and receipt drift checks. These declared subtotals do not establish enforced worker limits, reserves, allocatable resources, complete capacity or safe hardware minimums.
 
@@ -1720,8 +1686,8 @@ Before upgrading from a release without this ownership protocol, let active work
     | --- | ---: | ---: |
     | Homelab | 550 | 3392 |
     | Small Business | 550 | 5952 |
-    | MSP / Production | 550 | 10560 |
-    | Enterprise | 550 | 17216 |
+    | Enterprise Clustered | 550 | 10560 |
+    | Retained legacy rank 3 | 550 | 17216 |
 
     Real-renderer/reconciler fixtures compare candidate creation, active promotion, rollout strategy, resource preservation and candidate deletion order without starting workloads. This subtotal bounds the declared current-template overlap only. Older running envelopes, terminating Pods, concurrent or uncertain updates, runtime producer compatibility and complete placement remain separate readiness gates. An exact-fit fixture is not a hardware recommendation.
 

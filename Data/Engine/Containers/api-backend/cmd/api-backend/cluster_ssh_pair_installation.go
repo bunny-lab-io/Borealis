@@ -479,7 +479,13 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 	if !ok {
 		return fail("workload sizing")
 	}
+	if !enterpriseClusterSourceEligible() || v.Settings["BOREALIS_CLUSTER_SIZING_RANK"] != "2" {
+		return fail("paired installation requires an Enterprise Clustered source with 16 vCPUs and 46.86 GB guest-visible RAM")
+	}
 	for i, t := range a.Cohort.Targets {
+		if !enterpriseClusterHost(uint64(t.Report.CPUCount), t.Report.MemoryKiB/1024) {
+			return fail(fmt.Sprintf("target %d Enterprise Clustered minimum: 16 vCPUs and 46.86 GB guest-visible RAM (observed %d vCPUs, %d KiB)", i+1, t.Report.CPUCount, t.Report.MemoryKiB))
+		}
 		available := uint64(t.Report.CPUCount) * 1000
 		instance, err := clusterSSHInstanceCPUForHost(readNode, t.Report.Hostname, available, usage.LonghornInstanceManagerResources)
 		if err != nil {

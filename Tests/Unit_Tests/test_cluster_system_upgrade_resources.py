@@ -334,7 +334,7 @@ apply_initial_longhorn_manifest
 
         with tempfile.TemporaryDirectory() as tmp:
             directory = pathlib.Path(tmp)
-            for profile in (("4", "8192"), ("32", "98304"), ("32", "98304", "2", "35400"),
+            for profile in (("4", "8192"), ("32", "98304", "3", "98304"), ("32", "98304", "2", "35400"),
                             ("32", "98304", "1", "32071")):
                 deploy(directory, *profile)
                 self.assertEqual(list(directory.iterdir()), [])

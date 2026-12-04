@@ -19,10 +19,11 @@ Borealis selects tuning from the CPU and RAM visible to Linux. When CPU and RAM 
 
 | Profile | vCPUs | Guest-visible RAM | System disk per Engine |
 | --- | ---: | ---: | --- |
-| Homelab | Fewer than 8 | Below 16 GiB | 80–150 GiB for standalone planning |
-| Small Business | 8–15 | 16–31 GiB | 150–250 GiB for standalone planning |
-| MSP / Production | 16–23 | 32–63 GiB | 240 GB minimum |
-| Enterprise | 24 or more | 64 GiB or more | 500 GiB–1 TiB for workload planning |
+| Homelab | Below 8 | Below 17.18 GB | 86–161 GB for standalone planning |
+| Small Business | 8–15 | 17.18 GB to below 46.86 GB | 161–268 GB for standalone planning |
+| Enterprise Clustered | 16 or more | 46.86 GB or more | 240 GB minimum |
+
+Homelab and Small Business run one Engine. For a new three-Engine cluster, provision all three hosts for **Enterprise Clustered**. The first Engine starts standalone. Cluster conversion is a separate WebUI action. The installer measures the memory Ubuntu can see. For example, a Proxmox assignment of 49,152 MiB previously exposed about 49.4 GB in this lab. A VM configured with exactly 46.86 GB can fall below the guest-visible minimum.
 
 Allow additional disk space for your data and growth.
 

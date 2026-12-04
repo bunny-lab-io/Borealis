@@ -276,6 +276,10 @@ func TestClusterEnableRemainsProbeConformanceGated(t *testing.T) {
 }
 
 func TestClusterEnableDerivesAMD64NodeIdentityAndSynchronizesVIPStorage(t *testing.T) {
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE", "Enterprise Clustered")
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "2")
+	t.Setenv("BOREALIS_DEPLOYMENT_HOST_VCPU", "16")
+	t.Setenv("BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB", "44690")
 	t.Setenv("BOREALIS_K3S_PROBE_CONFORMANCE", "passed")
 	t.Setenv("BOREALIS_ENGINE_RELEASE_VERSION", "dev-aaaaaaaaaaaa")
 	t.Setenv("BOREALIS_ENGINE_SOURCE_SHA", strings.Repeat("a", 40))
@@ -287,6 +291,20 @@ func TestClusterEnableDerivesAMD64NodeIdentityAndSynchronizesVIPStorage(t *testi
 	mux := http.NewServeMux()
 	registerServerClusterRoutes(mux, auth)
 	recorder := httptest.NewRecorder()
+
+	for _, tc := range []struct{ key, value string }{
+		{"BOREALIS_DEPLOYMENT_PROFILE", "Small Business"}, {"BOREALIS_DEPLOYMENT_PROFILE_RANK", "1"},
+		{"BOREALIS_DEPLOYMENT_HOST_VCPU", "15"}, {"BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB", "44689"},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			t.Setenv(tc.key, tc.value)
+			rejected := httptest.NewRecorder()
+			mux.ServeHTTP(rejected, clusterTestRequest(t, http.MethodPost, "/api/server/cluster/enable", `{"cluster_vip":"10.20.30.10"}`, token))
+			if rejected.Code != http.StatusBadRequest || !strings.Contains(rejected.Body.String(), "deployment_profile") || store.mutation.Kind != "" {
+				t.Fatalf("conversion gate: %d %s", rejected.Code, rejected.Body.String())
+			}
+		})
+	}
 
 	mux.ServeHTTP(recorder, clusterTestRequest(t, http.MethodPost, "/api/server/cluster/enable", `{"cluster_vip":"10.20.30.10"}`, token))
 

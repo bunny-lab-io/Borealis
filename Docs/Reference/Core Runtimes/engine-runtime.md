@@ -164,7 +164,7 @@ Describe the Borealis Engine runtime, its services, configuration, and operation
     - Cluster-aware Engine updates run `Data.Engine.database.run_cluster_schema_phase` from target `site-worker` image. Expand applies additive initializers before first target candidate health gate. Finalize records or applies contract work only after every active node reaches target SHA. `engine.cluster_schema_phases` rejects finalize-before-expand and makes repeated Jobs no-op safely.
     - K3s PostgreSQL remains single-replica and non-HA in v1. Normal deploys must not delete the Longhorn PVC, rotate generated DB credentials, or rerun the Compose cutover import once `borealis.io/traffic-owner=k3s`.
     - Profile tuning owns Engine DB pool values, PostgreSQL startup settings, and `BOREALIS_SITE_WORKER_SCHEDULED_CONCURRENCY`.
-    - Site-worker scheduled-lane values are active work-item slots: Homelab `5`, Small Business `8`, MSP / Production `12`, and Enterprise `16`. Enterprise Clustered remains docs-only at `16` per node.
+    - Site-worker scheduled-lane values are active work-item slots: Homelab `5`, Small Business `8`, and Enterprise Clustered `12`. Existing clusters with a retained legacy rank 3 contract use `16`.
     - Shared Ansible work items can target multiple hosts inside one slot. Individual Ansible work items target one host per slot.
     - PostgreSQL settings are applied through the K3s `postgres-db` StatefulSet command. Operators should not run manual PostgreSQL tuning steps for normal profile-managed deployments.
 

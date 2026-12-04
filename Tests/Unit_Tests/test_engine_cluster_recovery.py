@@ -50,7 +50,7 @@ main --joining-host-prerequisites
             result = self.run_engine_library(r'''
 RUNTIME_ENV="$TEST_DIRECTORY/runtime.env"
 COMPOSE_ENV="$TEST_DIRECTORY/compose.env"
-for inputs in "16 35047" "24 65536 2 35047"; do
+for inputs in "16 44690" "24 65536 2 32768"; do
   load_profile_tuning $inputs
   printf 'PRESERVED=yes\n' > "$RUNTIME_ENV"
   write_profile_environments
@@ -60,9 +60,9 @@ done
 ''', extra_env={"TEST_DIRECTORY":directory})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([s for s in result.stdout.splitlines() if s.startswith("local=")],
-                         ["local=/", "local=2/35047"])
+                         ["local=/", "local=2/32768"])
         for key, value in (("PRESERVED", "yes"), ("BOREALIS_CLUSTER_SIZING_RANK", "2"),
-                           ("BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "35047")):
+                           ("BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "32768")):
             encoded = base64.b64encode(value.encode()).decode()
             self.assertEqual(result.stdout.count(f'  {key}: "{encoded}"\n'), 2)
 
@@ -77,10 +77,11 @@ done
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             return dict(line.split("=", 1) for line in result.stdout.splitlines())
 
-        for rank, cpu, memory in (("0", 16, 15989), ("1", 8, 24576), ("2", 16, 49152), ("3", 24, 98304)):
+        for rank, cpu, memory in (("0", 16, 15989), ("1", 8, 24576), ("1", 16, 44689), ("2", 16, 44690), ("2", 24, 98304)):
             with self.subTest(rank=rank):
                 source = tuning(cpu, memory)
-                target = tuning(32, 131072, rank, str(memory))
+                reference = "32768" if rank == "2" else str(memory)
+                target = tuning(32, 131072, rank, reference)
                 self.assertEqual(source["PROFILE_RANK"], rank)
                 for key in source:
                     if key.startswith("PROFILE_HOST_") or key in ("PROFILE_CPU_RANK", "PROFILE_MEMORY_RANK", "PROFILE_CLUSTER_SIZING_RANK", "PROFILE_CLUSTER_SIZING_MEMORY_MIB"):
@@ -89,7 +90,7 @@ done
                 self.assertEqual(target["PROFILE_HOST_VCPU"], "32")
                 self.assertEqual(target["PROFILE_HOST_MEMORY_MIB"], "131072")
                 self.assertEqual(target["PROFILE_CLUSTER_SIZING_RANK"], rank)
-                self.assertEqual(target["PROFILE_CLUSTER_SIZING_MEMORY_MIB"], str(memory))
+                self.assertEqual(target["PROFILE_CLUSTER_SIZING_MEMORY_MIB"], reference)
         # A CPU-limited source can have far more RAM than its profile needs.
         # A smaller target can retain exact capped tuning if capacity fits.
         target = tuning(8, 32768, "0", "131072")
@@ -142,7 +143,7 @@ printf '%s:%s:%s:%s\n' "$PROFILE_RANK" "$PROFILE_CLUSTER_SIZING_RANK" "$PROFILE_
                     self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 else:
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                    expected = "2:::32768" if mode == "standalone" else "0:0:15989:32768"
+                    expected = "1:::32768" if mode == "standalone" else "0:0:15989:32768"
                     self.assertEqual(result.stdout.strip(), expected)
 
     def test_join_preparation_provisions_identity_and_build_dependencies(self):

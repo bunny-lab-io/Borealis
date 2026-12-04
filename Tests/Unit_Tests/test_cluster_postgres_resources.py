@@ -52,8 +52,8 @@ render_k3s_postgres_statefulset_manifest postgres:fixture fixture 999 999 \
         cls.template = (CLUSTER / "postgres.yaml").read_text()
 
     def test_engine_profile_and_override_parity(self):
-        cases = [(2, 8192, 0, "", ""), (8, 16384, 1, "", ""), (16, 32768, 2, "", ""),
-                 (24, 65536, 3, "", ""), (2, 8192, 0, "1536m", "0.125"), (24, 65536, 3, "3Gi", "750m")]
+        cases = [(2, 8192, 0, "", ""), (8, 16384, 1, "", ""), (16, 32768, 1, "", ""), (16, 44690, 2, "", ""),
+                 (24, 65536, 2, "", ""), (2, 8192, 0, "1536m", "0.125"), (24, 65536, 2, "3Gi", "750m")]
         for case in cases:
             source = self.engine_source(*case)
             resources = source["spec"]["template"]["spec"]["containers"][0]["resources"]

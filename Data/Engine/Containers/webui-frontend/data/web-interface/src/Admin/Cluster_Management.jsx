@@ -1638,7 +1638,7 @@ export default function ClusterManagement() {
         ) : null}
 
         {tab === "maintenance" ? <Stack spacing={2}>
-          {!cluster?.enabled ? <Paper sx={CARD_SX}><Typography variant="h6">Enable cluster mode</Typography><Typography variant="body2" sx={{ mt: 1, color: "#94a3b8" }}>One-way PostgreSQL migration. Stable K3s probe conformance must pass first. Clean development commits can become pinned cluster baseline without GitHub release.</Typography><Button sx={{ mt: 2 }} variant="contained" color="warning" onClick={() => openAction("cluster_enable")}>Enable Cluster</Button></Paper> : null}
+          {!cluster?.enabled ? <Paper sx={CARD_SX}><Typography variant="h6">Enable cluster mode</Typography><Typography variant="body2" sx={{ mt: 1, color: "#94a3b8" }}>Enterprise Clustered requires at least 16 vCPUs and 46.86 GB of guest-visible RAM on every Engine. Conversion is a one-way PostgreSQL migration and requires passing K3s probe conformance.</Typography><Button sx={{ mt: 2 }} variant="contained" color="warning" disabled={!cluster?.cluster_profile_eligible} onClick={() => openAction("cluster_enable")}>Enable Cluster</Button></Paper> : null}
           <Paper sx={CARD_SX}>
             <Typography variant="h6">Cluster-Wide Node Isolation</Typography>
             <Alert severity="info" sx={{ mt: 1.5 }}>{HMR_WARNING}</Alert>

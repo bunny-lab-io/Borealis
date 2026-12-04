@@ -9082,7 +9082,7 @@ profile_rank_for_memory() {
 profile_name_for_rank() {
   case "$1" in
     3) printf '%s\n' "Enterprise" ;;
-    2) printf '%s\n' "MSP / Production" ;;
+    2) printf '%s\n' "Enterprise Clustered" ;;
     1) printf '%s\n' "Small Business" ;;
     *) printf '%s\n' "Homelab" ;;
   esac
@@ -9111,6 +9111,18 @@ load_profile_tuning() {
   local profile_rank
   cpu_rank="$(profile_rank_for_cpu "${vcpu}")"
   memory_rank="$(profile_rank_for_memory "${mem_mib}")"
+  # Preserve the four historical rank contracts only when replaying inherited
+  # tuning. Fresh installations select one of three public profiles.
+  if [[ -z "${inherited_rank}" ]]; then
+    (( cpu_rank <= 2 )) || cpu_rank=2
+    if (( mem_mib >= 44690 )); then
+      memory_rank=2
+    elif (( mem_mib >= 16384 )); then
+      memory_rank=1
+    else
+      memory_rank=0
+    fi
+  fi
   profile_rank="${cpu_rank}"
   if (( memory_rank < profile_rank )); then
     profile_rank="${memory_rank}"
@@ -9125,6 +9137,12 @@ load_profile_tuning() {
     PROFILE_CLUSTER_SIZING_MEMORY_MIB="${inherited_memory_mib}"
   fi
 
+  # Use the proven rank-2 application defaults at a fixed tuning reference.
+  # Extra guest RAM is available to replicas and update overlap.
+  if [[ -z "${inherited_rank}" && "${profile_rank}" == 2 ]]; then
+    tuning_memory_mib=32768
+  fi
+  PROFILE_TUNING_MEMORY_MIB="${tuning_memory_mib}"
   PROFILE_RANK="${profile_rank}"
   PROFILE_NAME="$(profile_name_for_rank "${profile_rank}")"
   PROFILE_CPU_RANK="${cpu_rank}"
@@ -9355,7 +9373,10 @@ load_deployment_profile_tuning() {
   inherited_memory_mib="$(read_env_value BOREALIS_CLUSTER_SIZING_MEMORY_MIB)"
   if [[ -z "${inherited_rank}" && -z "${inherited_memory_mib}" ]] && cluster_mode_enabled; then
     inherited_rank="$(read_env_value BOREALIS_DEPLOYMENT_PROFILE_RANK)"
-    inherited_memory_mib="$(read_env_value BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB)"
+    inherited_memory_mib="$(read_env_value BOREALIS_DEPLOYMENT_TUNING_MEMORY_MIB)"
+    if [[ -z "${inherited_memory_mib}" ]]; then
+      inherited_memory_mib="$(read_env_value BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB)"
+    fi
     [[ -n "${inherited_rank}" && -n "${inherited_memory_mib}" ]] \
       || die "Cluster preparation requires the source sizing configuration."
   fi
@@ -9370,7 +9391,7 @@ write_profile_environments() {
     "${PROFILE_CLUSTER_SIZING_RANK}" "${PROFILE_CLUSTER_SIZING_MEMORY_MIB}" >> "${COMPOSE_ENV}"
   printf 'BOREALIS_CLUSTER_SIZING_RANK=%s\nBOREALIS_CLUSTER_SIZING_MEMORY_MIB=%s\n' \
     "${PROFILE_CLUSTER_SIZING_RANK:-${PROFILE_RANK}}" \
-    "${PROFILE_CLUSTER_SIZING_MEMORY_MIB:-${PROFILE_HOST_MEMORY_MIB}}" >> "${RUNTIME_ENV}"
+    "${PROFILE_CLUSTER_SIZING_MEMORY_MIB:-${PROFILE_TUNING_MEMORY_MIB}}" >> "${RUNTIME_ENV}"
 }
 
 ensure_profile_infrastructure_resources() {
@@ -9516,6 +9537,7 @@ write_compose_env() {
   internal_api_base_url="http://${api_backend_upstream_host}:${api_backend_upstream_port}"
   if [[ "${BOREALIS_SUPPRESS_DEPLOYMENT_PROFILE_LOG:-0}" != "1" ]]; then
     log_status "Profile" "${PROFILE_NAME} (${PROFILE_HOST_VCPU} vCPU, ${PROFILE_HOST_MEMORY_GIB} GiB RAM, ${PROFILE_SITE_WORKER_CONCURRENCY} site-worker tasks)" "${C_BLUE}"
+    log_status "Clustering" "Enterprise Clustered requires 16 vCPUs and 46.86 GB guest-visible RAM per Engine. Paired inspection also checks workload and storage capacity." "${C_BLUE}"
   fi
 
   cat > "${RUNTIME_ENV}" <<EOF
@@ -9593,6 +9615,7 @@ BOREALIS_DEPLOYMENT_CPU_RANK=${PROFILE_CPU_RANK}
 BOREALIS_DEPLOYMENT_MEMORY_RANK=${PROFILE_MEMORY_RANK}
 BOREALIS_DEPLOYMENT_HOST_VCPU=${PROFILE_HOST_VCPU}
 BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB=${PROFILE_HOST_MEMORY_MIB}
+BOREALIS_DEPLOYMENT_TUNING_MEMORY_MIB=${PROFILE_TUNING_MEMORY_MIB}
 BOREALIS_DEPLOYMENT_HOST_MEMORY_GIB=${PROFILE_HOST_MEMORY_GIB}
 
 BOREALIS_API_BACKEND_MEMORY_LIMIT=${BOREALIS_API_BACKEND_MEMORY_LIMIT:-${PROFILE_API_BACKEND_MEMORY_LIMIT}}
