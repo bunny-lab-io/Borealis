@@ -1,6 +1,6 @@
 # Deploying the Engine
 
-Install your first Borealis Engine on a dedicated Linux host, then sign in through its WebUI. If you plan to add two more Engines, review [Managing Engine Clusters](managing-engine-clusters.md#enable-the-cluster-and-add-two-engines) before installing the first one.
+Install your first Borealis Engine on a dedicated Linux host, then sign in through its WebUI. If you plan to add two more Engines, review [Managing Engine Clusters](managing-engine-clusters.md#webui-cluster-deployment) before installing the first one.
 
 ## Prepare the host
 
@@ -176,7 +176,7 @@ HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certif
 
     ### Related documentation
 
-    - [Managing Engine Clusters](managing-engine-clusters.md#enable-the-cluster-and-add-two-engines)
+    - [Managing Engine Clusters](managing-engine-clusters.md#webui-cluster-deployment)
     - [Architecture Overview](../Reference/architecture-overview.md)
     - [Engine Runtime](../Reference/Core%20Runtimes/engine-runtime.md)
     - [Docker Stack Breakdown](../Reference/Core%20Runtimes/Stack_Breakdown.md)

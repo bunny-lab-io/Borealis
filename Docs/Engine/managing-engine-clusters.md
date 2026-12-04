@@ -10,20 +10,22 @@ tags:
 
 Start with one healthy standalone Engine and add two clean Ubuntu hosts through Cluster Management. This guide follows that installation through conversion, ingress cutover and paired admission. It also covers maintenance, updates and recovery for an existing cluster.
 
-## Enable the cluster and add two Engines
+<a id="enable-the-cluster-and-add-two-engines"></a>
+
+## WebUI Cluster Deployment
 
 1. [Install the first Engine](deploying-the-engine.md). Complete Aegis and administrator setup and verify authenticated access. Leave the other two hosts clean for SSH onboarding.
 2. Verify the recovery point, network allowlist, resource settings and exact-version K3s conformance required for conversion. On the first Engine, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter the reserved VIP and confirm. Wait for a healthy one-member cluster. [Conversion requirements and procedure](#convert-the-first-engine)
 3. Once the VIP is reachable, direct incoming traffic to it. Verify HTTPS through the Engine FQDN and Agent WireGuard forwarding. If you installed an untagged development baseline, promote the verified development candidate before submitting the pair. A published qualification RC supplies its own onboarding artifacts. [Validate ingress](#validate-the-outer-proxy)
-4. From the original Engine, inspect both hosts, verify their SSH fingerprints, review capacity and approve the pair. Follow **Cluster Events** through preparation, consecutive joins and application admission. Verify Healthy 3/3, database replication, storage placement and five continuous healthy minutes. [Paired onboarding](#inspect-and-approve-both-joining-hosts)
+4. On the original Engine, select **Inspect Engine Hosts**, verify both SSH fingerprints, review capacity and approve the pair. Follow **Cluster Events** through preparation, consecutive joins and application admission. Verify Healthy 3/3, database replication, storage placement and five continuous healthy minutes. [Paired onboarding](#inspect-and-approve-both-joining-hosts)
 
-## Before installing the first Engine
+### Before installing the first Engine
 
 Homelab and Small Business support one or three Engines. Plan three for MSP / Production and Enterprise. Joining hosts inherit the first Engine’s tuning and must pass capacity checks against their available resources.
 
 For Public mode, keep TCP 443 reachable with TLS passthrough and UDP 30000 reachable for WireGuard. Clustered Public certificate renewal also requires public TCP 80. If you use an outer proxy, switch its three routes to the VIP after conversion.
 
-### Example lab addresses
+#### Example lab addresses
 
 The deployment and clustering examples use the same lab network throughout. For another installation, substitute your own hostname and addresses consistently.
 
@@ -35,11 +37,11 @@ The deployment and clustering examples use the same lab network throughout. For 
 | Cluster VIP | Shared Engine address after conversion | `192.168.3.10` |
 | Optional outer proxy | Receives traffic for `borealis.bunny-lab.io` | `192.168.3.17` |
 
-### Before installing a development baseline
+#### Before installing a development baseline
 
 If you are using a development branch for paired onboarding, choose a verified, complete immutable candidate and use its exact `--base-sha` for the first Engine. The candidate must be a distinct descendant of that base. Verify it with its matched native helper and configure the local catalog and its root-owned opt-in before the first `deploy prod`. The release guide gives the catalog path, permissions and import procedure. [Deploy a retained development snapshot](publishing-engine-releases.md#deploy-a-retained-development-snapshot)
 
-## Requirements
+### Requirements
 
 * Ubuntu 24.04 Noble or 26.04 Resolute on AMD64 for paired onboarding
 * A system disk of at least **240 GB per clustered Engine**, including the first node and each joining or replacement node. Size larger for workloads that need additional replica, rebuild or installation space.
@@ -63,75 +65,68 @@ The current release supports one or three active Ubuntu nodes on the same Layer 
 !!! danger "Cluster Qualification Gate"
     Cluster conversion remains disabled until the exact installed stable K3s version passes Borealis guarded-probe conformance and disposable three-node qualification.  Use a stable K3s release and the conformance result from the installed node. Copied or fabricated results, K3s release candidates and Kubernetes forks do not satisfy this gate.  Production conversion also requires separate operator approval.
 
-### Verify guest storage after a VM resize or rollback
+#### Verify guest storage after a VM resize or rollback
 
 Check disk, partition and mounted filesystem sizes inside each guest with `lsblk`, `findmnt /` and `df -h /`. A virtual disk resize can leave the partition and filesystem at their previous sizes. After restoring a snapshot, check all three sizes again and repeat only the growth steps the guest needs.
 
 For a directly mounted ext4 root on the final partition, preview the change with `sudo growpart -N /dev/sda 2` if the guest identifies its root as `/dev/sda2`. Verify that the start sector stays the same and only the partition end moves into unused space. Apply with `sudo growpart /dev/sda 2`, then grow the mounted filesystem with `sudo resize2fs /dev/sda2`. Use the actual guest device names and the procedure appropriate to its filesystem and volume layout. Verify the result with `df -h /`. On an active Engine, also verify PostgreSQL readiness and Longhorn volume health.
 
-## Enable the First Cluster Node
+### Enable the First Cluster Node
 
 Verify your recovery point and review the [controller](#set-controller-resource-bounds), [storage service](#set-storage-service-bounds) and [storage-process](#set-storage-process-bounds) resource bounds before conversion.
 
-### Convert the First Engine
+#### Prepare the first host for conversion
 
-Run probe conformance against the installed stable K3s release before requesting cluster conversion. The script announces the ten trials at startup and prints a pass message after all ten succeed.
+Both deployment methods require a passing probe result for the installed K3s version and a redeploy with the three management addresses. Complete these steps in a terminal on the first Engine before requesting conversion.
 
-Run these commands on the first Engine from any working directory. Use your installed checkout path if it differs from `/opt/Borealis`. If the check already passed for the currently installed K3s version, continue with the redeploy below.
+??? note "Required host commands for probe conformance and the peer allowlist"
+    Run probe conformance against the installed stable K3s release before requesting cluster conversion. The script announces the ten trials at startup and prints a pass message after all ten succeed.
 
-```sh
-sudo bash /opt/Borealis/Data/Engine/K3s/cluster/run-probe-conformance.sh
-```
+    Run these commands on the first Engine from any working directory. Use your installed checkout path if it differs from `/opt/Borealis`. If the check already passed for the currently installed K3s version, continue with the redeploy below.
 
-Redeploy from the installed checkout to apply the peer allowlist and publish the probe result to the API. Use the first Engine’s management IPv4 address and the two joining hosts’ management addresses, each with `/32`, separated by commas. The VIP and outer proxy are separate endpoints. Use the same network mode as the original install. Invoking `bash Engine.sh` from your home directory can run the downloaded bootstrap launcher and trigger a release-sync error.
-
-For the [example lab](#example-lab-addresses), enter `192.168.3.18/32,192.168.3.19/32,192.168.3.20/32` at the peer prompt and `public` at the network mode prompt.
-
-```bash
-read -r -p 'Three Engine management IPv4 CIDRs (comma-separated): ' BOREALIS_K3S_PEER_CIDRS && read -r -p 'Installed network mode (public or local): ' NETWORK_MODE && test -n "$BOREALIS_K3S_PEER_CIDRS" && test -n "$NETWORK_MODE" && export BOREALIS_K3S_PEER_CIDRS && sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS bash /opt/Borealis/Engine.sh --network-mode "$NETWORK_MODE" deploy prod
-```
-
-After the redeploy succeeds, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. The API derives the Kubernetes node name and management IPv4 from Pod metadata and checks the AMD64 runtime.
-
-??? note "Convert using the CLI instead of the WebUI"
-    Supply the current Engine API URL, a recently issued Admin token, and the reserved VIP. This performs the same conversion as the WebUI confirmation.
-
-    ```bash
-    read -r -p 'Engine API URL (lab example: https://borealis.bunny-lab.io): ' BOREALIS_CLUSTER_API_URL
-    read -rs -p 'Admin token: ' BOREALIS_CLUSTER_ADMIN_TOKEN && printf '\n'
-    read -r -p 'Cluster VIP: ' CLUSTER_VIP
-    export BOREALIS_CLUSTER_API_URL BOREALIS_CLUSTER_ADMIN_TOKEN
-    sudo --preserve-env=BOREALIS_CLUSTER_API_URL,BOREALIS_CLUSTER_ADMIN_TOKEN,BOREALIS_CLUSTER_CA_FILE bash /opt/Borealis/Engine.sh --cluster-enable --cluster-vip "$CLUSTER_VIP"
+    ```sh
+    sudo bash /opt/Borealis/Data/Engine/K3s/cluster/run-probe-conformance.sh
     ```
 
-A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline. A published immutable RC installed with the qualification installer retains its exact RC tag, commit and qualification channel. Its published node assets support paired onboarding without a local development catalog.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.
+    Redeploy from the installed checkout to apply the peer allowlist and publish the probe result to the API. Use the first Engine’s management IPv4 address and the two joining hosts’ management addresses, each with `/32`, separated by commas. The VIP and outer proxy are separate endpoints. Use the same network mode as the original install. Invoking `bash Engine.sh` from your home directory can run the downloaded bootstrap launcher and trigger a release-sync error.
 
-For paired SSH installation, each AMD64 target must run Ubuntu 24.04 Noble or 26.04 Resolute. The controller selects the frozen package inventory for each inspected host. An older release carrying only Noble packages can prepare Noble hosts. A Resolute host requires a release or development snapshot carrying its matching inventory and archive.
+    For the [example lab](#example-lab-addresses), enter `192.168.3.18/32,192.168.3.19/32,192.168.3.20/32` at the peer prompt and `public` at the network mode prompt.
 
-A fresh, untagged development Engine with its local catalog enabled verifies a compatible, published release ancestor when you enable the cluster. It records that ancestor’s calendar version for rolling compatibility. After conversion, select a complete development snapshot built from a descendant of the installed commit and acknowledge the one-member maintenance outage. Once promotion and health checks finish, the serving snapshot supplies the onboarding artifacts.
+    ```bash
+    read -r -p 'Three Engine management IPv4 CIDRs (comma-separated): ' BOREALIS_K3S_PEER_CIDRS && read -r -p 'Installed network mode (public or local): ' NETWORK_MODE && test -n "$BOREALIS_K3S_PEER_CIDRS" && test -n "$NETWORK_MODE" && export BOREALIS_K3S_PEER_CIDRS && sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS bash /opt/Borealis/Engine.sh --network-mode "$NETWORK_MODE" deploy prod
+    ```
 
-Before admitting additional nodes from a development baseline, push the development commit to the configured origin so every host can fetch the same object.  Probe conformance remains required for both stable and development baseline types.
+#### Convert the First Engine
+
+After the redeploy succeeds, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. Open **Cluster Events** to follow the conversion. Wait for the operation to succeed and **Overview** to show **Healthy 1/1** before switching any proxy routes.
+
+??? note "Release and development baseline behavior"
+    A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline. A published immutable RC installed with the qualification installer retains its exact RC tag, commit and qualification channel. Its published node assets support paired onboarding without a local development catalog.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.
+
+    For paired SSH installation, each AMD64 target must run Ubuntu 24.04 Noble or 26.04 Resolute. The controller selects the frozen package inventory for each inspected host. An older release carrying only Noble packages can prepare Noble hosts. A Resolute host requires a release or development snapshot carrying its matching inventory and archive.
+
+    A fresh, untagged development Engine with its local catalog enabled verifies a compatible, published release ancestor when you enable the cluster. It records that ancestor’s calendar version for rolling compatibility. After conversion, select a complete development snapshot built from a descendant of the installed commit and acknowledge the one-member maintenance outage. Once promotion and health checks finish, the serving snapshot supplies the onboarding artifacts.
+
+    Before admitting additional nodes from a development baseline, push the development commit to the configured origin so every host can fetch the same object.  Probe conformance remains required for both stable and development baseline types.
 
 Enablement creates the cluster CRDs, controller RBAC, node manager, fixed Cluster Virtual IP resources, per-node workloads, application availability policies, and CloudNativePG migration workflow.  Existing standalone PostgreSQL remains authoritative until logical import validates and traffic cuts over. CloudNativePG inherits the deployed database CPU/memory requests and limits, including profile-derived limits and explicit overrides. Missing, unsupported or changing resource bounds stop enablement; repair the source deployment before retrying.
 
 During database cutover, Borealis stops scheduler and operator assignments, gracefully drains site workers, and then pauses remaining database clients before the dump.  The old PVC and encrypted dump remain retained after the old StatefulSet scales down.
 
-If the API restarts while the CLI watches enablement, the CLI reconnects for one minute without submitting a second request.  If the connection remains unavailable, copy the displayed operation ID and inspect "**Admin > Cluster Management > Cluster Events**" before attempting another action.  The accepted operation continues running server-side.
-
 !!! warning "One-Way Database Cutover"
-Cluster enablement does not automatically move database traffic back into the standalone StatefulSet.  Restoring from the retained old PVC or encrypted dump is explicit recovery work.
+    Cluster enablement does not automatically move database traffic back into the standalone StatefulSet.  Restoring from the retained old PVC or encrypted dump is explicit recovery work.
 
 !!! warning "Split-VIP Preview Clusters"
-In-place conversion from earlier preview clusters that use separate control-plane and edge VIPs is not supported.  Complete release qualification from fresh standalone Engine nodes.  Do not redeploy the unified-VIP release over a split-VIP cluster without a separate migration plan and proxy/K3s certificate cutover.
+    In-place conversion from earlier preview clusters that use separate control-plane and edge VIPs is not supported.  Complete release qualification from fresh standalone Engine nodes.  Do not redeploy the unified-VIP release over a split-VIP cluster without a separate migration plan and proxy/K3s certificate cutover.
 
-## Cut Over the Outer Reverse Proxy
+### Cut Over the Outer Reverse Proxy
 
 If you already route Borealis traffic through a reverse proxy, update its backends during conversion. Deployments that receive traffic directly can skip the proxy configuration below.
 
 Cluster conversion moves K3s API, public application ingress, and WireGuard ownership from the standalone Engine node address to the fixed Cluster Virtual IP.  Any outer or nested proxy that remains pinned to a standalone node address can lose Borealis WebUI, API, WebSocket, remote-desktop, or Agent tunnel access when that node enters maintenance, updates, or fails.  A healthy cluster does not make a node-address upstream highly available.
 
 !!! warning "Plan Ingress Cutover Before Conversion"
-Pre-stage the Cluster Virtual IP upstream as a disabled backend when the proxy supports it.  Enable or switch the backend immediately after cluster enablement advertises the Cluster Virtual IP and before draining the first Engine node.  Missing this cutover causes an operator-facing outage even while the cluster remains healthy.
+    Pre-stage the Cluster Virtual IP upstream as a disabled backend when the proxy supports it.  Enable or switch the backend immediately after cluster enablement advertises the Cluster Virtual IP and before draining the first Engine node.  Missing this cutover causes an operator-facing outage even while the cluster remains healthy.
 
 After the Cluster Virtual IP becomes reachable, replace the standalone node address in every Borealis outer-proxy service. For a complete example, see [Using Borealis behind an existing Traefik proxy](deploying-the-engine.md#using-borealis-behind-an-existing-traefik-proxy).
 
@@ -143,56 +138,55 @@ Keep WebSocket upgrades enabled.  When the outer proxy sends forwarded headers o
 
 The K3s API uses the same Cluster Virtual IP on TCP `6443`.  Application and WireGuard proxy routes remain on ports `80`, `443`, and `30000`.
 
-### Validate the Outer Proxy
+#### Validate the Outer Proxy
 
-From the outer proxy host, test the Engine FQDN against the cluster VIP. This command uses the [example lab addresses](#example-lab-addresses); substitute your own FQDN and VIP when testing another installation.
+??? note "Check the VIP directly from the proxy host"
+    From the outer proxy host, test the Engine FQDN against the cluster VIP. This command uses the [example lab addresses](#example-lab-addresses); substitute your own FQDN and VIP when testing another installation.
 
-```sh
-curl --resolve borealis.bunny-lab.io:443:192.168.3.10 \
-  https://borealis.bunny-lab.io/health
-```
+    ```sh
+    curl --resolve borealis.bunny-lab.io:443:192.168.3.10 \
+      https://borealis.bunny-lab.io/health
+    ```
 
-Confirm the request returns HTTP `200`.  Then verify normal FQDN login, live updates, remote desktop, and a fresh Agent WireGuard handshake through the outer proxy.
+    Expect HTTP `200`.
+
+Sign in at the usual Engine FQDN and verify live updates, remote desktop and a fresh Agent WireGuard handshake through the outer proxy.
 
 Clustered Public mode requires internet reachability on TCP `80` for every configured public certificate name. Forward HTTP to the VIP or redirect it to HTTPS on the same hostname with the original path. Keep TCP `443` in TLS pass-through mode. Ordinary HTTP requests redirect to HTTPS. During renewal, only the exact active HTTP-01 token routes to cert-manager’s temporary ClusterIP solver. An authenticated application request always uses HTTPS.
 
-Conversion adopts the existing trusted public certificate. Cert-manager owns issuance and renewal, and Traefik watches the serving Secret on each eligible Engine. An interrupted order leaves the previous serving certificate available until expiry. To check the public route and compare the certificate at the VIP with the current issued leaf, run on the original Engine:
+Conversion adopts the existing trusted public certificate. Cert-manager owns issuance and renewal, and Traefik watches the serving Secret on each eligible Engine. An interrupted order leaves the previous serving certificate available until expiry.
 
-```sh
-sudo python3 /opt/Borealis/Data/Engine/K3s/cluster/public-edge-tls.py verify /opt/Borealis/Engine/Deploy/runtime.env
-```
+??? note "Verify the public certificate from the first Engine"
+    This check verifies the public redirect and compares the certificate served for the FQDN with the current issued certificate.
+
+    ```sh
+    sudo python3 /opt/Borealis/Data/Engine/K3s/cluster/public-edge-tls.py verify /opt/Borealis/Engine/Deploy/runtime.env
+    ```
 
 For disaster recovery, preserve the coordinated Engine checkpoint, including the K3s datastore and server token. It contains the ClusterIssuer, its ACME account Secret in `cert-manager`, and the Certificate, Ingress and serving Secret in `borealis-public-edge`. With native embedded-etcd backup, protect the snapshot and the matching server token in encrypted, access-controlled backup storage. Restore them together using the supported K3s procedure, then run the certificate check above and verify fresh authenticated HTTPS on each member. The Engine configuration export alone omits these Kubernetes resources. [K3s backup and restore](https://docs.k3s.io/datastore/backup-restore)
 
-## Add two Engines through the WebUI
+### Add two Engines through the WebUI
 
-### Provision a Minimal joining host
+#### Provision a Minimal joining host
 
-Include the Ubuntu `git` package in each joining host’s OS image or unattended installation. The native installer uses Git to verify the complete source archive before installing cluster packages. For an existing Minimal host, run the following on that host using `Engine.sh` from the verified source revision. It installs the OS prerequisite and exits before Engine deployment or cluster membership.
+Include the Ubuntu `git` package in each joining host’s OS image or unattended installation. The native installer uses Git to verify the complete source archive before installing cluster packages.
 
-```bash
-sudo bash Engine.sh --joining-host-prerequisites
-```
+??? note "Prepare a Minimal host that still needs Git"
+    For an existing Minimal host, run the following on that host using `Engine.sh` from the verified source revision. It installs the OS prerequisite and exits before Engine deployment or cluster membership.
 
-This command also reloads the host’s systemd unit definitions after package setup. If an OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the command before inspecting both hosts again.
+    ```bash
+    sudo bash Engine.sh --joining-host-prerequisites
+    ```
+
+    This command also reloads the host’s systemd unit definitions after package setup. If an OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the command before inspecting both hosts again.
 
 During preparation, the installer checks for existing multipath maps before changing multipath services. An inactive Ubuntu vendor `multipathd.socket` can remain static if systemd reports no units that pull it in. A host using multipath storage requires operator review.
 
-### Check a Joining Host from the Existing Engine
+#### Inspect and approve both joining hosts
 
-Install the first Engine normally. Additional Engine hosts are intended to be prepared and joined remotely over SSH from that Engine; operators should not install Borealis or run joining scripts locally on each target.
+On the original Engine, open **Admin Settings → Cluster Management → Inspect Engine Hosts**. This opens one inspection for the pair. If an inspection is already active, select **View Host Inspection** to reopen it.
 
-In Cluster Management, select **Connect Joining Host**, enter its private IPv4 address and SSH port, then select **Discover host key**. Verify the displayed SHA256 fingerprint against your host inventory before approving it. Discovery does not send login credentials.
-
-After approval, provide the target's Linux administration username and password or SSH private key, then select **Check SSH access**. The Engine verifies the same host key before authentication and reports host identity, OS, CPU/RAM, filesystem capacity and existing installation indicators. Changing the address or port discards the previous approval. Closing the dialog cancels its connection check; submitted credentials are cleared from the form and are not saved for this check.
-
-Paired onboarding supports Ubuntu 24.04 Noble and 26.04 Resolute on AMD64. Remote bootstrap sessions also require the host systemd manager and unified cgroup hierarchy; the normal Ubuntu installation provides both. A detected or unknown Borealis/K3s installation requires further inspection before preparation. Filesystem figures describe the filesystem containing `/opt`, falling back to the root filesystem when `/opt` is unavailable; they do not verify Longhorn storage or its replica capacity.
-
-### Inspect and approve both joining hosts
-
-Start on the original Engine. Complete **Enable cluster** separately if the Engine still uses a standalone database. That confirmation authorizes database conversion. Opening SSH onboarding leaves the database in its current state.
-
-1. Enter each joining host's private address and SSH port. Compare the displayed fingerprint with the fingerprint obtained directly from that host. Approve it before supplying administrative SSH and sudo credentials.
+1. Enter each joining host’s private address and SSH port. Use **Next host** to advance from the first host to the second. Compare the displayed fingerprint with the fingerprint obtained directly from that host. Approve it before supplying administrative SSH and sudo credentials.
 2. Select **Inspect hosts**. Both hosts must have distinct identities, a supported Ubuntu AMD64 installation, administrative access, the inherited CPU and memory profile, a system disk of at least **240 GB**, adequate free space and reachability to the original cluster endpoint. Conflicting installations and foreign membership block installation.
 3. If a host fails the capacity check, open **Cluster Events** for its required and available CPU (millicores) and memory (KiB). Review the per-filesystem figures. Required free space includes installation and image demand, provisioned replicas, rebuild headroom and the storage policy’s minimum free reserve. The source-tree scratch allowance uses the published archive size and the enforced maximum unpacked size. Package and image charges use the pinned inventories. The check runs again against current space before allocation.
 4. Select **Review preparation**, verify both hosts, release and original shared-identity source, type `PREPARE ENGINE NODES` and select **Record preparation confirmation**. One confirmation approves the displayed pair.
@@ -203,6 +197,17 @@ Borealis encrypts the submitted SSH credentials and sets their expiry to eight h
 
 **End inspection** releases the pair before installation. **Stop installation** revokes further execution. If a host may already have changed, the operation retains both reservations and its journal evidence. Inspect the reported checkpoint and actual membership before recovery. Preserve the original Engine, target journals and shared identity during an interruption.
 
+<a id="check-a-joining-host-from-the-existing-engine"></a>
+
+??? note "Optional single-host SSH check"
+    Install the first Engine normally. Additional Engine hosts are intended to be prepared and joined remotely over SSH from that Engine; operators should not install Borealis or run joining scripts locally on each target.
+
+    For an optional single-host connectivity check in Cluster Management, select **Connect Joining Host**, enter its private IPv4 address and SSH port, then select **Discover host key**. Verify the displayed SHA256 fingerprint against your host inventory before approving it. Discovery does not send login credentials.
+
+    After approval, provide the target's Linux administration username and password or SSH private key, then select **Check SSH access**. The Engine verifies the same host key before authentication and reports host identity, OS, CPU/RAM, filesystem capacity and existing installation indicators. Changing the address or port discards the previous approval. Closing the dialog cancels its connection check; submitted credentials are cleared from the form and are not saved for this check.
+
+    Paired onboarding supports Ubuntu 24.04 Noble and 26.04 Resolute on AMD64. Remote bootstrap sessions also require the host systemd manager and unified cgroup hierarchy; the normal Ubuntu installation provides both. A detected or unknown Borealis/K3s installation requires further inspection before preparation. Filesystem figures describe the filesystem containing `/opt`, falling back to the root filesystem when `/opt` is unavailable; they do not verify Longhorn storage or its replica capacity.
+
 ??? note "Starting qualification on a newly provisioned development lab"
     Wait for the operator to confirm the guests are ready. Verify their new SSH identities and actual capacity. Select a published, exact-CI-validated revision and use the [development installation procedure](deploying-the-engine.md) to install the complete Engine and matching native helper on the initial node. For branch qualification use the exact source commit, the unstable source channel and the production-mode serving stack (`deploy prod`). Verify the standalone database, new Aegis identity, authenticated WebUI and expected workloads before confirming **Enable Cluster**.
 
@@ -210,7 +215,7 @@ Borealis encrypts the submitted SSH credentials and sets their expiry to eight h
 
 The replacement workflow retains its surviving-source selection and readiness checks. The paired workflow still needs live qualification on the integration candidate. [Clustering tracker](https://github.com/bunny-lab-io/Borealis/issues/530)
 
-### Expand from One Node to Three
+#### Expand from One Node to Three
 
 Normal `1 -> 3` expansion requires a complete pair of joining nodes.  Temporary even K3s membership during pair admission does not disable healthy existing nodes.
 
@@ -229,7 +234,99 @@ After approval, members remain application-drained and role-ineligible while Bor
 * Records restored three-node membership
 
 !!! info "Current Membership Limit"
-Three active nodes is the current release maximum.  Cluster Management disables invitation, admission approval, and pair-expansion controls after three nodes become active.  The public API and transactional store enforce the same limit, including stale invitation and pending-admission races.
+    Three active nodes is the current release maximum.  Cluster Management disables invitation, admission approval, and pair-expansion controls after three nodes become active.  The public API and transactional store enforce the same limit, including stale invitation and pending-admission races.
+
+??? note "CLI-Based Cluster Deployment"
+    Complete the same [host prerequisites](#prepare-the-first-host-for-conversion) and verify the [conversion resource settings](#conversion-resource-settings) and recovery point.
+
+    #### Convert the first Engine from the terminal
+
+    Run this command on the first Engine only for a new conversion. Supply its API URL, a recently issued Admin token and the reserved VIP. For the example lab, enter `https://borealis.bunny-lab.io` and `192.168.3.10`. If the Engine already reports **Healthy 1/1**, continue to ingress verification.
+
+    ```bash
+    read -r -p 'Engine API URL (lab example: https://borealis.bunny-lab.io): ' BOREALIS_CLUSTER_API_URL
+    read -rs -p 'Admin token: ' BOREALIS_CLUSTER_ADMIN_TOKEN && printf '\n'
+    read -r -p 'Cluster VIP: ' CLUSTER_VIP
+    export BOREALIS_CLUSTER_API_URL BOREALIS_CLUSTER_ADMIN_TOKEN
+    sudo --preserve-env=BOREALIS_CLUSTER_API_URL,BOREALIS_CLUSTER_ADMIN_TOKEN,BOREALIS_CLUSTER_CA_FILE bash /opt/Borealis/Engine.sh --cluster-enable --cluster-vip "$CLUSTER_VIP"
+    ```
+
+    If the API restarts while the CLI watches enablement, the CLI reconnects for one minute without submitting a second request.  If the connection remains unavailable, copy the displayed operation ID and inspect "**Admin > Cluster Management > Cluster Events**" before attempting another action.  The accepted operation continues running server-side.
+
+    Wait for a healthy one-member cluster. Complete the [ingress cutover and verification](#cut-over-the-outer-reverse-proxy) before adding members.
+
+    #### Join with an invitation
+
+    Use this procedure for invitation-based admission when the matching `borealis-node-manager` is available on each target. Create a target-bound invitation for each host in **Admin Settings → Cluster Management**. Transfer the K3s server token to a root-only file on each joining host through a trusted management channel.
+
+    On each joining host, use its own node name and management IP. The command below shows Node02 in the [example lab](#example-lab-addresses). Borealis supplies the Cluster Virtual IP, pinned K3s version, and private peer allowlist after approval:
+
+    ```sh
+    sudo borealis-node-manager join \
+      --endpoint https://borealis.bunny-lab.io \
+      --invite-bundle '<TARGET_BOUND_INVITATION>' \
+      --node-name borealis-node-02 \
+      --management-ip 192.168.3.19 \
+      --k3s-token-file /root/borealis-k3s-server.token
+    ```
+
+    The endpoint must use HTTPS and must not redirect. Use `--ca-file /path/to/engine-ca.pem` when the Engine certificate uses a private CA. The node manager submits its identity and waits for approval before preparing the host. Preparation creates the Borealis runtime account, installs missing Python and Docker build dependencies, verifies Docker access, and prepares the firewall, iSCSI, NFSv4, and K3s prerequisites. It checks approval again before joining K3s.
+
+    Preparation can take several minutes on a fresh host. If account creation, package installation, or Docker checks fail, repair the reported host prerequisite and resume the same join command. Preparation does not create a standalone Engine or database.
+
+    Invitation join creates a `Pending Quorum` admission and waits for Admin approval.  AMD64 architecture, Ubuntu version, hostname, node name, management IPv4, invitation lifetime, and invitation authentication are validated before membership work begins.
+
+    #### Resume or Cancel an Interrupted Join
+
+    Rerun the same command on the same host after a lost response or process restart. Borealis resumes the original admission and checks the hostname, management address, architecture, and OS version. Keep those values unchanged during recovery.
+
+    Invitations allow initial acceptance and approval for 15 minutes. An approved target can resume for up to 24 hours from invitation creation. After that, select **Renew Invitation** beside the retained admission, then rerun the command with the new bundle. Renewal revokes the previous bundle and preserves the original host and operation. Creating another invitation for that same retained node name performs the same renewal.
+
+    Select **Cancel Admission** only for an unapproved pending target. Expired pending admissions release unused capacity automatically. If Borealis finds approval, member, or operation evidence, it retains the slot as **Recovery Required**. Missing or NotReady Kubernetes nodes do not prove that a host never joined.
+
+    For a failed admission or an admission operation cancelled by an older release, open **Cluster Events**, select **Retry** on the original operation, and rerun join on the original hosts. Renew expired bundles as needed. Approved admission operations cannot be cancelled because a target may already have joined. Restore the original cohort, then use supported removal and fencing before replacing a joined host. A removed host retaining its local member-removal fence must be rebuilt before joining again.
+
+    Optional `--k3s-server`, `--k3s-version`, and `--peer-cidrs` flags assert expected values. They must match the settings supplied by Borealis; they cannot override cluster configuration.
+
+    ??? note "Recover configuration preparation on a legacy admission"
+        Use this recovery only when a maintainer confirms the original admission is stranded on the supported pre-hydration revision. Normal admissions use the fixed preparation automatically. The original operation must be failed at application admission, both joining nodes must remain approved and drained, and K3s plus PostgreSQL must be healthy on all three hosts.
+
+        Schedule an exclusive recovery window. Keep the original operation stopped while repairing both targets. The helper briefly stops each target's node-manager service, seeds its two private environment files from verified cluster configuration, then restores that service. K3s keeps running. Application source, images, database state and drain labels remain unchanged.
+
+        Obtain an approved immutable repair release and full SHA using [Publishing Engine Releases](publishing-engine-releases.md). Run from a separate source checkout on each joining host. Keep the deployed checkout pinned:
+
+        ```bash
+        REPAIR_RELEASE="YYYY.MM.REVISION-rc.N"
+        REPAIR_SHA="<approved-full-repair-commit-sha>"
+        RECOVERY_SOURCE="/var/lib/borealis/recovery-source/${REPAIR_SHA}"
+        sudo git clone --filter=blob:none --no-checkout --branch "${REPAIR_RELEASE}" \
+          https://github.com/bunny-lab-io/Borealis.git "${RECOVERY_SOURCE}"
+        sudo git -C "${RECOVERY_SOURCE}" checkout --detach "${REPAIR_SHA}"
+
+        # Keep Admin token in a regular mode0600 file, never in arguments or history.
+        REPAIR_ARGS=(
+          --endpoint "https://borealis.bunny-lab.io"
+          --admin-token-file "/home/operator/.borealis-admin-token"
+          --operation "<original-admission-uuid>"
+          --node-name "borealis-node-02"
+          --node-uid "<current-kubernetes-node-uuid>"
+          --baseline-sha "d94708b7220e79c223fa74fe17db2e3470b42d69"
+          --repair-release "${REPAIR_RELEASE}"
+          --repair-sha "${REPAIR_SHA}"
+        )
+        # First command verifies identity and prerequisites without preparing runtime.
+        sudo python3 "${RECOVERY_SOURCE}/Data/Engine/K3s/cluster/repair-legacy-admission.py" \
+          "${REPAIR_ARGS[@]}"
+        # Apply only after the check reports state=verified.
+        sudo python3 "${RECOVERY_SOURCE}/Data/Engine/K3s/cluster/repair-legacy-admission.py" \
+          "${REPAIR_ARGS[@]}" --apply --confirmation "REPAIR ADMISSION"
+        ```
+
+        Expect `state=committed` and a private journal path. Repeat for the other original target with its own node name and UID. Only after both repairs commit, retry the original admission through Cluster Events. Existing conformance, candidate, promotion and health soaks remain required.
+
+        Failure restores previous environment bytes and metadata. Keep the journal and private backups; they can contain credentials and must not be copied into issue comments. Rerunning an interrupted repair restores its backup first and reports `rolled_back`; inspect that result, then run check/apply again. If restoration or node-manager startup fails, keep the target drained and report the journal path to the maintainer. Do not delete the journal, force a new operation, clear drain or restart K3s.
+
+    After admission, verify Healthy 3/3, database replication, storage placement, application access and five uninterrupted healthy minutes.
 
 ## Conversion resource settings
 
@@ -364,74 +461,7 @@ Before preparation, each joining node must have room for the installation, provi
 
 ## Add or Replace Nodes
 
-For an invitation-based admission, create an invitation in "**Admin > Cluster Management**", then copy the K3s server token to a root-only file on each new host through a trusted management channel.
-
-On each joining host, use its own node name and management IP. The command below shows Node02 in the [example lab](#example-lab-addresses). Borealis supplies the Cluster Virtual IP, pinned K3s version, and private peer allowlist after approval:
-
-```sh
-sudo borealis-node-manager join \
-  --endpoint https://borealis.bunny-lab.io \
-  --invite-bundle '<TARGET_BOUND_INVITATION>' \
-  --node-name borealis-node-02 \
-  --management-ip 192.168.3.19 \
-  --k3s-token-file /root/borealis-k3s-server.token
-```
-
-The endpoint must use HTTPS and must not redirect. Use `--ca-file /path/to/engine-ca.pem` when the Engine certificate uses a private CA. The node manager submits its identity and waits for approval before preparing the host. Preparation creates the Borealis runtime account, installs missing Python and Docker build dependencies, verifies Docker access, and prepares the firewall, iSCSI, NFSv4, and K3s prerequisites. It checks approval again before joining K3s.
-
-Preparation can take several minutes on a fresh host. If account creation, package installation, or Docker checks fail, repair the reported host prerequisite and resume the same join command. Preparation does not create a standalone Engine or database.
-
-Invitation join creates a `Pending Quorum` admission and waits for Admin approval.  AMD64 architecture, Ubuntu version, hostname, node name, management IPv4, invitation lifetime, and invitation authentication are validated before membership work begins.
-
-### Resume or Cancel an Interrupted Join
-
-Rerun the same command on the same host after a lost response or process restart. Borealis resumes the original admission and checks the hostname, management address, architecture, and OS version. Keep those values unchanged during recovery.
-
-Invitations allow initial acceptance and approval for 15 minutes. An approved target can resume for up to 24 hours from invitation creation. After that, select **Renew Invitation** beside the retained admission, then rerun the command with the new bundle. Renewal revokes the previous bundle and preserves the original host and operation. Creating another invitation for that same retained node name performs the same renewal.
-
-Select **Cancel Admission** only for an unapproved pending target. Expired pending admissions release unused capacity automatically. If Borealis finds approval, member, or operation evidence, it retains the slot as **Recovery Required**. Missing or NotReady Kubernetes nodes do not prove that a host never joined.
-
-For a failed admission or an admission operation cancelled by an older release, open **Cluster Events**, select **Retry** on the original operation, and rerun join on the original hosts. Renew expired bundles as needed. Approved admission operations cannot be cancelled because a target may already have joined. Restore the original cohort, then use supported removal and fencing before replacing a joined host. A removed host retaining its local member-removal fence must be rebuilt before joining again.
-
-Optional `--k3s-server`, `--k3s-version`, and `--peer-cidrs` flags assert expected values. They must match the settings supplied by Borealis; they cannot override cluster configuration.
-
-??? note "Recover configuration preparation on a legacy admission"
-    Use this recovery only when a maintainer confirms the original admission is stranded on the supported pre-hydration revision. Normal admissions use the fixed preparation automatically. The original operation must be failed at application admission, both joining nodes must remain approved and drained, and K3s plus PostgreSQL must be healthy on all three hosts.
-
-    Schedule an exclusive recovery window. Keep the original operation stopped while repairing both targets. The helper briefly stops each target's node-manager service, seeds its two private environment files from verified cluster configuration, then restores that service. K3s keeps running. Application source, images, database state and drain labels remain unchanged.
-
-    Obtain an approved immutable repair release and full SHA using [Publishing Engine Releases](publishing-engine-releases.md). Run from a separate source checkout on each joining host. Keep the deployed checkout pinned:
-
-    ```bash
-    REPAIR_RELEASE="YYYY.MM.REVISION-rc.N"
-    REPAIR_SHA="<approved-full-repair-commit-sha>"
-    RECOVERY_SOURCE="/var/lib/borealis/recovery-source/${REPAIR_SHA}"
-    sudo git clone --filter=blob:none --no-checkout --branch "${REPAIR_RELEASE}" \
-      https://github.com/bunny-lab-io/Borealis.git "${RECOVERY_SOURCE}"
-    sudo git -C "${RECOVERY_SOURCE}" checkout --detach "${REPAIR_SHA}"
-
-    # Keep Admin token in a regular mode0600 file, never in arguments or history.
-    REPAIR_ARGS=(
-      --endpoint "https://borealis.bunny-lab.io"
-      --admin-token-file "/home/operator/.borealis-admin-token"
-      --operation "<original-admission-uuid>"
-      --node-name "borealis-node-02"
-      --node-uid "<current-kubernetes-node-uuid>"
-      --baseline-sha "d94708b7220e79c223fa74fe17db2e3470b42d69"
-      --repair-release "${REPAIR_RELEASE}"
-      --repair-sha "${REPAIR_SHA}"
-    )
-    # First command verifies identity and prerequisites without preparing runtime.
-    sudo python3 "${RECOVERY_SOURCE}/Data/Engine/K3s/cluster/repair-legacy-admission.py" \
-      "${REPAIR_ARGS[@]}"
-    # Apply only after the check reports state=verified.
-    sudo python3 "${RECOVERY_SOURCE}/Data/Engine/K3s/cluster/repair-legacy-admission.py" \
-      "${REPAIR_ARGS[@]}" --apply --confirmation "REPAIR ADMISSION"
-    ```
-
-    Expect `state=committed` and a private journal path. Repeat for the other original target with its own node name and UID. Only after both repairs commit, retry the original admission through Cluster Events. Existing conformance, candidate, promotion and health soaks remain required.
-
-    Failure restores previous environment bytes and metadata. Keep the journal and private backups; they can contain credentials and must not be copied into issue comments. Rerunning an interrupted repair restores its backup first and reports `rolled_back`; inspect that result, then run check/apply again. If restoration or node-manager startup fails, keep the target drained and report the journal path to the maintainer. Do not delete the journal, force a new operation, clear drain or restart K3s.
+For initial deployment, follow [WebUI Cluster Deployment](#webui-cluster-deployment). The following procedures apply to an existing cluster.
 
 ### Replace an Externally Fenced Failed Node
 
