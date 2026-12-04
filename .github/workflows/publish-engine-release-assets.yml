@@ -7,6 +7,10 @@ on:
         description: Stable or qualification draft release tag (YYYY.MM.REVISION[.HOTFIX][-rc.N])
         required: true
         type: string
+      prepare_sha:
+        description: Prepare RC attachments for manual upload from this exact workflow commit (no GitHub tag or draft required)
+        required: false
+        type: string
       host_package_seed:
         description: Optional immutable release containing the target's frozen Ubuntu packages
         required: false
@@ -30,6 +34,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}
+          PREPARE_SHA: ${{ inputs.prepare_sha }}
         run: |
           [[ "$RELEASE_TAG" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?(-rc\.[1-9][0-9]*)?$ ]] || {
             echo "Release must use stable or qualification dotted tag form." >&2
@@ -37,6 +42,11 @@ jobs:
           }
           prerelease=false
           if [[ "$RELEASE_TAG" == *-rc.* ]]; then prerelease=true; fi
+          if [[ -n "$PREPARE_SHA" ]]; then
+            [[ "$prerelease" == true && "$PREPARE_SHA" == "$GITHUB_SHA" ]] || exit 64
+            printf 'prerelease=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Immutable-release settings require repository Administration access,
           # which GitHub's workflow token does not receive. Maintainer verifies
           # setting before dispatch; bootstrap verifies release after publication.
@@ -65,8 +75,18 @@ jobs:
       - name: Checkout immutable release tag
         uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.release }}
+          ref: ${{ inputs.prepare_sha || inputs.release }}
           fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bind manual attachments to a local qualification tag
+        if: inputs.prepare_sha != ''
+        env:
+          RELEASE_TAG: ${{ inputs.release }}
+          PREPARE_SHA: ${{ inputs.prepare_sha }}
+        run: |
+          [[ "$(git rev-parse HEAD)" == "$PREPARE_SHA" ]]
+          git tag "$RELEASE_TAG" "$PREPARE_SHA"
 
       - name: Set up Python
         uses: actions/setup-python@v7
@@ -111,7 +131,6 @@ jobs:
             --output-dir "$RUNNER_TEMP/borealis-node-external"
 
       - name: Build release assets
-        if: steps.release.outputs.prerelease == 'false'
         env:
           RELEASE_TAG: ${{ inputs.release }}
         run: |
@@ -180,8 +199,24 @@ jobs:
             --repository "$GITHUB_REPOSITORY" \
             --output-dir "$RUNNER_TEMP/borealis-node-host-packages" "${args[@]}"
 
+      - name: Retain manual release attachments
+        if: inputs.prepare_sha != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.release }}-attachments
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/borealis-engine-release/*
+            ${{ runner.temp }}/borealis-node-bootstrap/*
+            ${{ runner.temp }}/borealis-node-images/*
+            ${{ runner.temp }}/borealis-node-k3s/*
+            ${{ runner.temp }}/borealis-node-external/*
+            ${{ runner.temp }}/borealis-node-host-packages/*
+
       - name: Upload standalone installer assets to draft release
-        if: steps.release.outputs.prerelease == 'false'
+        if: inputs.prepare_sha == ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}
@@ -194,7 +229,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY"
 
       - name: Upload central SSH bootstrap assets to draft release
-        if: hashFiles('Tests/tools/build_node_bootstrap_assets.py') != ''
+        if: inputs.prepare_sha == '' && hashFiles('Tests/tools/build_node_bootstrap_assets.py') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}
@@ -205,7 +240,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY"
 
       - name: Upload immutable production image assets to draft release
-        if: hashFiles('Tests/tools/build_node_image_assets.py') != ''
+        if: inputs.prepare_sha == '' && hashFiles('Tests/tools/build_node_image_assets.py') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}
@@ -216,7 +251,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY"
 
       - name: Upload pinned K3s inputs to draft release
-        if: hashFiles('Tests/tools/build_node_k3s_assets.py') != ''
+        if: inputs.prepare_sha == '' && hashFiles('Tests/tools/build_node_k3s_assets.py') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}
@@ -229,7 +264,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY"
 
       - name: Upload pinned external images to draft release
-        if: hashFiles('Tests/tools/build_node_external_assets.py') != ''
+        if: inputs.prepare_sha == '' && hashFiles('Tests/tools/build_node_external_assets.py') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}
@@ -240,7 +275,7 @@ jobs:
             --repo "$GITHUB_REPOSITORY"
 
       - name: Upload frozen native host dependencies to draft release
-        if: hashFiles('Tests/tools/build_node_host_package_assets.py') != ''
+        if: inputs.prepare_sha == '' && hashFiles('Tests/tools/build_node_host_package_assets.py') != ''
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.release }}

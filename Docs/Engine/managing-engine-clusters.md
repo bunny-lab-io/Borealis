@@ -253,7 +253,7 @@ Use `public` or `local` for `<NETWORK_MODE>` according to the Engine deployment 
 
 Production redeploy after conformance publishes the exact-version pass state to the API workload.  In Cluster Management, "**Enable Cluster**" asks only for "**Cluster Virtual IP**".  The API derives the current Kubernetes node name and host management IPv4 from Pod metadata and enforces the AMD64 runtime, so the operator does not enter those values.  The CLI performs the same authenticated operation through `--cluster-vip`.
 
-A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.
+A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline. A published immutable RC installed with the qualification installer retains its exact RC tag, commit and qualification channel. Its published node assets support paired onboarding without a local development catalog.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.
 
 For paired SSH installation, each AMD64 target must run Ubuntu 24.04 Noble or 26.04 Resolute. The controller selects the frozen package inventory for each inspected host. An older release carrying only Noble packages can prepare Noble hosts. A Resolute host requires a release or development snapshot carrying its matching inventory and archive.
 

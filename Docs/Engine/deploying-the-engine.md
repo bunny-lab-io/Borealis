@@ -63,42 +63,66 @@ less Install-Engine.sh &&
 sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode "$NETWORK_MODE"
 ```
 
+### Install a published prerelease
+
+Use this path on a clean host for a qualification RC that includes the standalone installer. Install the Ubuntu bootstrap tools listed above. Copy the exact RC tag from GitHub Releases. The installer creates `/opt/Borealis` and runs the production serving stack. A published RC supplies its own onboarding artifacts.
+
+```bash
+cd ~
+read -r -p 'Published RC tag: ' RC &&
+curl --fail --location --proto '=https' --tlsv1.2 --output Engine.sh \
+  "https://github.com/bunny-lab-io/Borealis/releases/download/${RC}/Engine.sh" &&
+less Engine.sh &&
+sudo bash Engine.sh --network-mode public --prerelease "$RC"
+```
+
+Use `local` for a Local installation. Older RCs without installer assets support their original cluster update workflow.
+
 ### Install from a development branch
 
-For a development lab, use a full commit SHA that passed the required checks on the intended branch. The example uses `issue/cluster-central-ssh-onboarding` and Public networking. If you plan to qualify paired onboarding, use the verified candidate’s **base SHA** for this first installation and [prepare the development catalog](enabling-clustering.md#before-installing-a-development-baseline) before running the deployment command.
-
-**1. Get the source.** Start on a fresh host with an empty or absent `/opt/Borealis`. Install Git and create the checkout directory for your operator account. Run Git as that account.
-
-```sh
-sudo apt-get update &&
-sudo apt-get install -y ca-certificates git less &&
-sudo mkdir -p /opt/Borealis &&
-sudo chown "$(id -u):$(id -g)" /opt/Borealis &&
-cd /opt/Borealis &&
-git clone --no-checkout --branch issue/cluster-central-ssh-onboarding --single-branch \
-  https://github.com/bunny-lab-io/Borealis.git .
-```
-
-**2. Check out the approved revision.** In Bash, paste the full, validated 40-character SHA when prompted. These commands check that the commit belongs to the fetched branch, check it out, and open the launcher for inspection.
+For unpublished development work, select the full 40-character Git commit that passed validation on your branch. Use a trusted copy of a launcher that supports `--dev-commit` (for example, `Engine.sh` from an installer-capable RC). On a fresh host, the launcher fetches the specified commit into `/opt/Borealis` and starts the production serving stack.
 
 ```bash
-cd /opt/Borealis &&
-read -r -p 'Validated full commit SHA: ' BOREALIS_DEV_SHA &&
-[[ "$BOREALIS_DEV_SHA" =~ ^[0-9a-f]{40}$ ]] &&
-git merge-base --is-ancestor "$BOREALIS_DEV_SHA" origin/issue/cluster-central-ssh-onboarding &&
-git checkout --detach "$BOREALIS_DEV_SHA" &&
-test "$(git rev-parse HEAD)" = "$BOREALIS_DEV_SHA" &&
-less Engine.sh
+read -r -p 'Validated full commit SHA: ' REV &&
+sudo bash Engine.sh --network-mode public --dev-commit "$REV"
 ```
 
-**3. Start the Engine installer.** In the same shell, run the command below. Use `local` in place of `public` for a Local deployment. The unstable channel selects development source. `deploy prod` starts the production serving stack.
+For an Engine that will consume a retained local development candidate, use its installation base and [enable the development catalog](enabling-clustering.md#before-installing-a-development-baseline) before installing.
 
-```bash
-cd /opt/Borealis &&
-test "$(git rev-parse HEAD)" = "${BOREALIS_DEV_SHA:?Select the approved revision first}" &&
-sudo bash Engine.sh --network-mode public --release-channel unstable \
-  --ref "$BOREALIS_DEV_SHA" deploy prod
-```
+??? note "Manual checkout or an older launcher"
+
+    **1. Get the source.** Start on a fresh host with an empty or absent `/opt/Borealis`. Install Git and create the checkout directory for your operator account. Run Git as that account.
+
+    ```sh
+    sudo apt-get update &&
+    sudo apt-get install -y ca-certificates git less &&
+    sudo mkdir -p /opt/Borealis &&
+    sudo chown "$(id -u):$(id -g)" /opt/Borealis &&
+    cd /opt/Borealis &&
+    git clone --no-checkout --branch issue/cluster-central-ssh-onboarding --single-branch \
+      https://github.com/bunny-lab-io/Borealis.git .
+    ```
+
+    **2. Check out the approved revision.** In Bash, paste the full, validated 40-character SHA when prompted. These commands check that the commit belongs to the fetched branch, check it out, and open the launcher for inspection.
+
+    ```bash
+    cd /opt/Borealis &&
+    read -r -p 'Validated full commit SHA: ' BOREALIS_DEV_SHA &&
+    [[ "$BOREALIS_DEV_SHA" =~ ^[0-9a-f]{40}$ ]] &&
+    git merge-base --is-ancestor "$BOREALIS_DEV_SHA" origin/issue/cluster-central-ssh-onboarding &&
+    git checkout --detach "$BOREALIS_DEV_SHA" &&
+    test "$(git rev-parse HEAD)" = "$BOREALIS_DEV_SHA" &&
+    less Engine.sh
+    ```
+
+    **3. Start the Engine installer.** In the same shell, run the command below. Use `local` in place of `public` for a Local deployment. The unstable channel selects development source. `deploy prod` starts the production serving stack.
+
+    ```bash
+    cd /opt/Borealis &&
+    test "$(git rev-parse HEAD)" = "${BOREALIS_DEV_SHA:?Select the approved revision first}" &&
+    sudo bash Engine.sh --network-mode public --release-channel unstable \
+      --ref "$BOREALIS_DEV_SHA" deploy prod
+    ```
 
 ## Complete first-run setup
 
@@ -191,7 +215,7 @@ HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certif
 
     ### Deploy a development version by commit SHA
 
-    A fresh Engine can run a published Git commit without a release tag. For a standalone test, select the requested commit on the development branch and verify its required CI checks. If the operator intends to promote a retained development candidate, select the verified package’s exact `--base-sha` for installation and record its descendant source SHA for the later upgrade. Use the current package and CI evidence each time. [Development baseline requirements](enabling-clustering.md#before-installing-a-development-baseline)
+    Prefer the native `--prerelease TAG` and `--dev-commit FULL_SHA` commands above for fresh hosts. Stable installs retain their explicit `--release` contract. With an older launcher, a fresh Engine can still run a published Git commit without a release tag. For a standalone test, select the requested commit on the development branch and verify its required CI checks. If the operator intends to promote a retained development candidate, select the verified package’s exact `--base-sha` for installation and record its descendant source SHA for the later upgrade. Use the current package and CI evidence each time. [Development baseline requirements](enabling-clustering.md#before-installing-a-development-baseline)
 
     **On the control workstation**, confirm the selected full SHA belongs to the intended remote branch in an up-to-date trusted checkout. Compute the launcher checksum from that Git object with `(set -o pipefail; git show "${REV}:Engine.sh" | sha256sum)`. Give the operator the full SHA and the resulting SHA-256 together.
 

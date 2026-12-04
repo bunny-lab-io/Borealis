@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verified stable-release bootstrap for fresh Borealis Engine installs and updates.
+# Verified release bootstrap for fresh Borealis Engine installs and updates.
 
 set -o errexit
 set -o nounset
@@ -11,6 +11,7 @@ GITHUB_API_BASE_URL="${BOREALIS_GITHUB_API_BASE_URL:-https://api.github.com}"
 GITHUB_REPOSITORY="${BOREALIS_GITHUB_REPOSITORY:-${DEFAULT_REPOSITORY}}"
 REPO_URL="${BOREALIS_ENGINE_REPO_URL:-${DEFAULT_REPO_URL}}"
 RELEASE=""
+RELEASE_OPTION=""
 NETWORK_MODE=""
 INSTALL_DIR="${BOREALIS_INSTALL_DIR:-/opt/Borealis}"
 TEMP_DIR=""
@@ -30,26 +31,34 @@ trap cleanup EXIT
 usage() {
   cat <<'EOF'
 Usage:
-  Install-Engine.sh --release YYYY.MM.REVISION[.HOTFIX] --network-mode <public|local> [--install-dir PATH]
+  Install-Engine.sh (--release YYYY.MM.REVISION[.HOTFIX] | --prerelease YYYY.MM.REVISION[.HOTFIX]-rc.N) --network-mode <public|local> [--install-dir PATH]
 EOF
 }
 
 while (($#)); do
   case "$1" in
-    --release|--network-mode|--install-dir)
+    --release|--prerelease|--network-mode|--install-dir)
       [[ $# -ge 2 ]] || die "Missing value for $1."
       case "$1" in
-        --release) RELEASE="$2" ;;
+        --release|--prerelease)
+          [[ -z "${RELEASE_OPTION}" ]] || die "Choose exactly one release."
+          RELEASE_OPTION="$1"
+          RELEASE="$2"
+          ;;
         --network-mode) NETWORK_MODE="$2" ;;
         --install-dir) INSTALL_DIR="$2" ;;
       esac
       shift 2
       ;;
-    --release=*|--network-mode=*|--install-dir=*)
+    --release=*|--prerelease=*|--network-mode=*|--install-dir=*)
       key="${1%%=*}"
       value="${1#*=}"
       case "${key}" in
-        --release) RELEASE="${value}" ;;
+        --release|--prerelease)
+          [[ -z "${RELEASE_OPTION}" ]] || die "Choose exactly one release."
+          RELEASE_OPTION="${key}"
+          RELEASE="${value}"
+          ;;
         --network-mode) NETWORK_MODE="${value}" ;;
         --install-dir) INSTALL_DIR="${value}" ;;
       esac
@@ -65,14 +74,28 @@ while (($#)); do
   esac
 done
 
-[[ "${RELEASE}" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?$ ]] \
-  || die "--release must use stable YYYY.MM.REVISION[.HOTFIX] form."
+release_pattern='^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?'
+channel_args=()
+if [[ "${RELEASE_OPTION}" == "--prerelease" ]]; then
+  [[ "${RELEASE}" =~ ${release_pattern}-rc\.[1-9][0-9]*$ ]] || die "--prerelease requires an exact -rc.N tag."
+  channel_args=(--release-channel qualification)
+else
+  [[ "${RELEASE}" =~ ${release_pattern}$ ]] || die "--release requires an exact stable tag."
+fi
 case "${NETWORK_MODE}" in
   public|local) ;;
   *) die "--network-mode must be public or local." ;;
 esac
 [[ -n "${INSTALL_DIR}" && "${INSTALL_DIR}" != "/" ]] \
   || die "--install-dir cannot be empty or '/'."
+if [[ "${RELEASE_OPTION}" == "--prerelease" ]]; then
+  [[ ! -L "$INSTALL_DIR" ]] || die "Expected a fresh installation directory."
+  if [[ -e "$INSTALL_DIR" ]]; then
+    [[ -d "$INSTALL_DIR" ]] || die "Expected an installation directory."
+    existing="$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -printf x -quit)" || die "Cannot inspect installation directory."
+    [[ -z "$existing" ]] || die "Use an empty directory for a fresh RC installation."
+  fi
+fi
 [[ "${GITHUB_REPOSITORY}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] \
   || die "BOREALIS_GITHUB_REPOSITORY must use owner/name form."
 [[ "${GITHUB_API_BASE_URL}" == https://* ]] \
@@ -123,21 +146,21 @@ release_url="${GITHUB_API_BASE_URL%/}/repos/${GITHUB_REPOSITORY}/releases/tags/$
 curl "${api_curl_args[@]}" "${release_url}" -o "${release_json}" \
   || die "Cannot read published GitHub release '${RELEASE}'."
 
-release_metadata="$(python3 - "${release_json}" "${GITHUB_API_BASE_URL%/}" "${GITHUB_REPOSITORY}" "${RELEASE}" <<'PY'
+release_metadata="$(python3 - "${release_json}" "${GITHUB_API_BASE_URL%/}" "${GITHUB_REPOSITORY}" "${RELEASE}" "${RELEASE_OPTION}" <<'PY'
 import json
 import pathlib
 import re
 import sys
 
-path, api_base, expected_repository, expected_release = sys.argv[1:]
+path, api_base, expected_repository, expected_release, release_option = sys.argv[1:]
 try:
     release = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
 except Exception as exc:
     raise SystemExit(f"invalid GitHub release response: {exc}")
 if release.get("tag_name") != expected_release:
     raise SystemExit("GitHub release tag does not match requested release")
-if release.get("draft") is not False or release.get("prerelease") is not False:
-    raise SystemExit("requested release must be published and non-prerelease")
+if release.get("draft") is not False or release.get("prerelease") is not (release_option == "--prerelease"):
+    raise SystemExit("requested release must be published in the selected channel")
 if release.get("immutable") is not True:
     raise SystemExit("requested GitHub release is not immutable")
 
@@ -155,6 +178,8 @@ for asset in release.get("assets") or []:
     name = str(asset.get("name") or "")
     if name not in required:
         continue
+    if required[name] is not None:
+        raise SystemExit(f"ambiguous release asset {name}")
     digest = str(asset.get("digest") or "")
     url = str(asset.get("url") or "")
     if asset.get("state") != "uploaded":
@@ -300,7 +325,7 @@ unset BOREALIS_GITHUB_TOKEN
 bash "${engine_path}" \
   --install-dir "${INSTALL_DIR}" \
   --repo-url "${REPO_URL}" \
-  --release "${RELEASE}" \
+  "${channel_args[@]}" --release "${RELEASE}" \
   --release-sha "${source_sha}" \
   --network-mode "${NETWORK_MODE}" \
   deploy prod

@@ -161,6 +161,8 @@ REQUESTED_RELEASE_SHA="${BOREALIS_ENGINE_SOURCE_SHA:-}"
 ENGINE_NETWORK_MODE="${BOREALIS_ENGINE_NETWORK_MODE:-}"
 ENGINE_DEPLOYMENT_PROFILE="${BOREALIS_ENGINE_DEPLOYMENT_PROFILE:-}"
 SYNC_REQUESTED=0
+FRESH_SOURCE_OPTION=""
+FRESH_SOURCE_VERSION=""
 DISTRO_ID="unknown"
 LAUNCH_ARGS=()
 CLUSTER_NON_HA_ACKNOWLEDGED=0
@@ -1904,22 +1906,63 @@ normalize_release_channel() {
   raw="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]')"
   case "${raw}" in
     ""|unstable) printf '%s\n' "unstable" ;;
-    stable) printf '%s\n' "stable" ;;
-    *) die "Unsupported release channel '${1}'. Use stable or unstable." ;;
+    stable|qualification) printf '%s\n' "${raw}" ;;
+    *) die "Unsupported release channel '${1}'. Use stable, qualification or unstable." ;;
   esac
 }
+
+# The directly downloaded launcher can run without a checkout. Authenticate the
+# release's verifier before executing it; that verifier checks the entire bundle.
+install_qualification_release() (
+  local tag="$1" repo="${BOREALIS_GITHUB_REPOSITORY:-bunny-lab-io/Borealis}"
+  local release_api="${BOREALIS_GITHUB_API_BASE_URL:-https://api.github.com}" tmp digest
+  local -a fetch=(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2)
+  [[ "$tag" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?-rc\.[1-9][0-9]*$ ]] || die "Expected an exact -rc.N tag."
+  [[ "$release_api" == https://* && "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "Invalid GitHub repository or API URL."
+  tmp="$(mktemp -d)"
+  trap 'rm -rf -- "${tmp}"' EXIT
+  if [[ -n "${BOREALIS_GITHUB_TOKEN:-}" ]]; then
+    printf 'Authorization: Bearer %s\n' "$BOREALIS_GITHUB_TOKEN" > "$tmp/auth"
+    fetch+=(-H "@$tmp/auth")
+  fi
+  local base="${release_api%/}/repos/$repo/releases"
+  "${fetch[@]}" -H 'Accept: application/vnd.github+json' "$base/tags/$tag" -o "$tmp/release.json"
+  python3 - "$tmp/release.json" "$tag" "$base" > "$tmp/asset" <<'PYRC'
+import json, re, sys
+with open(sys.argv[1]) as f:
+    release = json.load(f)
+if (release.get("tag_name") != sys.argv[2] or release.get("draft") is not False
+        or release.get("immutable") is not True or release.get("prerelease") is not True):
+    sys.exit("Expected a published immutable qualification release.")
+assets = [a for a in release.get("assets", []) if a.get("name") == "Install-Engine.sh"]
+if len(assets) != 1:
+    sys.exit("This RC has no unique standalone installer asset.")
+asset = assets[0]
+if (asset.get("state") != "uploaded" or not re.fullmatch("sha256:[0-9a-f]{64}", asset.get("digest", ""))
+        or not re.fullmatch(re.escape(sys.argv[3]) + "/assets/[0-9]+", asset.get("url", ""))):
+    sys.exit("Invalid installer asset metadata.")
+print(asset["url"])
+print(asset["digest"][7:])
+PYRC
+  local url
+  { read -r url; read -r digest; } < "$tmp/asset"
+  "${fetch[@]}" -H 'Accept: application/octet-stream' "$url" -o "$tmp/Install-Engine.sh"
+  printf '%s  %s\n' "$digest" "$tmp/Install-Engine.sh" | sha256sum --check --status || die "Installer asset digest mismatch."
+  BOREALIS_ENGINE_REPO_URL="$REPO_URL" bash "$tmp/Install-Engine.sh" --prerelease "$tag" --network-mode "$ENGINE_NETWORK_MODE" --install-dir "$INSTALL_DIR"
+)
 
 resolve_repo_ref() {
   RELEASE_CHANNEL="$(normalize_release_channel "${RELEASE_CHANNEL}")"
   if [[ -n "${REQUESTED_RELEASE}" || -n "${REQUESTED_RELEASE_SHA}" ]]; then
     [[ -n "${REQUESTED_RELEASE}" && -n "${REQUESTED_RELEASE_SHA}" ]] \
       || die "Stable release sync requires both --release and --release-sha."
-    [[ "${REQUESTED_RELEASE}" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?$ ]] \
-      || die "Release must use stable YYYY.MM.REVISION[.HOTFIX] form."
-    [[ "${REQUESTED_RELEASE_SHA}" =~ ^[0-9a-f]{40}$ ]] \
-      || die "Release source SHA must be 40 lowercase hexadecimal characters."
-    [[ "${RELEASE_CHANNEL}" == "stable" ]] \
-      || die "--release and --release-sha cannot be combined with unstable channel."
+    local tag_pattern='^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?'
+    case "${RELEASE_CHANNEL}" in
+      stable) [[ "${REQUESTED_RELEASE}" =~ ${tag_pattern}$ ]] || die "Expected an exact stable tag." ;;
+      qualification) [[ "${REQUESTED_RELEASE}" =~ ${tag_pattern}-rc\.[1-9][0-9]*$ ]] || die "Expected an exact qualification tag." ;;
+      *) die "A verified release cannot use the unstable channel." ;;
+    esac
+    [[ "${REQUESTED_RELEASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || die "Expected the verified full release commit SHA."
     if [[ "${REPO_REF_EXPLICIT}" -eq 1 && "${REPO_REF}" != "${REQUESTED_RELEASE}" ]]; then
       die "Repository ref '${REPO_REF}' conflicts with release '${REQUESTED_RELEASE}'."
     fi
@@ -1929,8 +1972,8 @@ resolve_repo_ref() {
     return 0
   fi
 
-  if [[ "${RELEASE_CHANNEL}" == "stable" ]]; then
-    die "Stable repository sync requires exact --release and --release-sha values from Install-Engine.sh."
+  if [[ "${RELEASE_CHANNEL}" != "unstable" ]]; then
+    die "Release sync requires exact --release and --release-sha values from Install-Engine.sh."
   fi
   if [[ "${REPO_REF_EXPLICIT}" -eq 1 ]]; then
     [[ -n "${REPO_REF}" ]] || die "Repository ref cannot be empty."
@@ -2013,7 +2056,15 @@ sync_repo() {
     [[ "${resolved_release_sha}" == "${REQUESTED_RELEASE_SHA}" ]] \
       || die "Release tag '${REQUESTED_RELEASE}' resolves to '${resolved_release_sha:-unknown}', expected '${REQUESTED_RELEASE_SHA}'."
   else
-    run_privileged git -C "${INSTALL_DIR}" fetch --depth 1 --force origin "${REPO_REF}"
+    local -a fetch_flags=()
+    if [[ "${FRESH_SOURCE_OPTION}" == "--dev-commit" ]]; then
+      fetch_flags+=(--no-tags)
+    fi
+    run_privileged git -C "${INSTALL_DIR}" fetch --depth 1 --force "${fetch_flags[@]}" origin "${REPO_REF}"
+    if [[ "${REPO_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+      [[ "$(run_privileged git -C "${INSTALL_DIR}" rev-parse 'FETCH_HEAD^{commit}')" == "${REPO_REF}" ]] \
+        || die "Fetched source differs from the requested commit."
+    fi
   fi
   run_privileged git -C "${INSTALL_DIR}" checkout --force -B "${checkout_branch}" FETCH_HEAD
   run_privileged git -C "${INSTALL_DIR}" reset --hard FETCH_HEAD
@@ -2037,6 +2088,18 @@ parse_launch_options() {
   LAUNCH_ARGS=()
   while (($#)); do
     case "$1" in
+      --prerelease|--dev-commit|--prerelease=*|--dev-commit=*)
+        [[ -z "$FRESH_SOURCE_OPTION" ]] || die "Choose only one fresh install source."
+        FRESH_SOURCE_OPTION="${1%%=*}"
+        if [[ "$1" == *=* ]]; then
+          FRESH_SOURCE_VERSION="${1#*=}"
+        else
+          [[ $# -ge 2 ]] || die "Missing value for $1."
+          FRESH_SOURCE_VERSION="$2"
+          shift
+        fi
+        shift
+        ;;
       --install-dir|--repo-url|--ref|--branch|--repo-branch|--repo_branch|--release-channel|--release_channel|--release|--release-sha|--network-mode|--network_mode|--deployment-profile|--deployment_profile|--cluster-vip|--revision|--schema-phase)
         [[ $# -ge 2 ]] || die "Missing value for ${1}."
         case "$1" in
@@ -12371,6 +12434,8 @@ usage() {
   cat <<'EOF'
 Usage:
   Engine.sh --network-mode <public|local> deploy [prod|dev]
+  Engine.sh --network-mode <public|local> --prerelease YYYY.MM.REVISION[.HOTFIX]-rc.N
+  Engine.sh --network-mode <public|local> --dev-commit FULL_GIT_SHA
   Engine.sh --network-mode <public|local> --service <api-backend|job-scheduler|webui-frontend|traefik-edge|postgres-db|remote-desktop-guacd|wireguard-tunnel> <restart|rebuild|reload|reconcile|shadow-import|shadow-db-validate> [prod|dev]
   Engine.sh --network-mode <public|local> [--install-dir PATH] [--repo-url URL] --release VERSION --release-sha COMMIT_SHA deploy [prod|dev]
   Engine.sh --network-mode <public|local> [--install-dir PATH] [--repo-url URL] --release-channel unstable [--repo-branch REF] deploy [prod|dev]
@@ -12387,6 +12452,33 @@ EOF
 main() {
   parse_launch_options "$@"
   local pending_command="${LAUNCH_ARGS[0]:-deploy}"
+  case "$FRESH_SOURCE_OPTION" in
+    --prerelease|--dev-commit)
+      [[ "${#LAUNCH_ARGS[@]}" == 0 && -z "${REQUESTED_RELEASE}${REQUESTED_RELEASE_SHA}${REPO_REF}" && "$RELEASE_CHANNEL" == stable ]] \
+        || die "Choose one exact RC tag or development commit."
+      require_explicit_engine_network_mode
+      # The normal source sync cleans its destination. These shortcuts are for
+      # fresh installs only; an existing Engine uses its managed update workflow.
+      local existing=""
+      [[ ! -L "$INSTALL_DIR" ]] || die "Expected a fresh installation directory."
+      if [[ -e "$INSTALL_DIR" ]]; then
+        [[ -d "$INSTALL_DIR" ]] || die "Expected an installation directory."
+        existing="$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -printf x -quit)" || die "Cannot inspect installation directory."
+        [[ -z "$existing" ]] || die "Installation directory must be empty for a fresh install."
+      fi
+      if [[ "$FRESH_SOURCE_OPTION" == --prerelease ]]; then
+        install_qualification_release "$FRESH_SOURCE_VERSION"
+        return
+      fi
+      REPO_REF="$FRESH_SOURCE_VERSION"
+      [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ ]] || die "--dev-commit requires the full 40-character Git commit SHA."
+      REPO_REF_EXPLICIT=1
+      RELEASE_CHANNEL=unstable
+      SYNC_REQUESTED=1
+      LAUNCH_ARGS=(deploy prod)
+      pending_command=deploy
+      ;;
+  esac
   # The guarded native admission supplies an exact fingerprint for the
   # already-published manifest. This path needs no installer UI or source sync.
   if [[ "${pending_command}" == --cluster-node-redeploy && "${#LAUNCH_ARGS[@]}" -eq 2 ]]; then
