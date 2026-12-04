@@ -230,28 +230,30 @@ Before preparation, each joining node must have room for the installation, provi
 
 Run probe conformance against the installed stable K3s release before requesting cluster conversion. The script announces the ten trials at startup and prints a pass message after all ten succeed.
 
-Run these commands on the first Engine from any working directory. The examples use the default installation directory, `/opt/Borealis`. If you installed Borealis elsewhere, substitute that absolute path.
+Run these commands on the first Engine from any working directory. Use your installed checkout path if it differs from `/opt/Borealis`. If the check already passed for the currently installed K3s version, continue with the redeploy below.
 
 ```sh
-export BOREALIS_K3S_PEER_CIDRS=192.168.50.21/32,192.168.50.22/32,192.168.50.23/32
-
 sudo bash /opt/Borealis/Data/Engine/K3s/cluster/run-probe-conformance.sh
-
-sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS \
-  bash /opt/Borealis/Engine.sh --network-mode <NETWORK_MODE> deploy prod
-
-# Supply the current Engine API URL and a recently issued Admin token.
-export BOREALIS_CLUSTER_API_URL=https://engine.example.com
-export BOREALIS_CLUSTER_ADMIN_TOKEN=<RECENT_ADMIN_ACCESS_TOKEN>
-
-sudo --preserve-env=BOREALIS_CLUSTER_API_URL,BOREALIS_CLUSTER_ADMIN_TOKEN,BOREALIS_CLUSTER_CA_FILE \
-  bash /opt/Borealis/Engine.sh --cluster-enable \
-  --cluster-vip 192.168.50.10
 ```
 
-Use `public` or `local` for `<NETWORK_MODE>` according to the Engine deployment being converted.
+Redeploy from the installed checkout to apply the peer allowlist and publish the probe result to the API. Use the first Engine’s management IPv4 address and the two joining hosts’ management addresses, each with `/32`, separated by commas. The VIP and outer proxy are separate endpoints. Use the same network mode as the original install. Invoking `bash Engine.sh` from your home directory can run the downloaded bootstrap launcher and trigger a release-sync error.
 
-Production redeploy after conformance publishes the exact-version pass state to the API workload.  In Cluster Management, "**Enable Cluster**" asks only for "**Cluster Virtual IP**".  The API derives the current Kubernetes node name and host management IPv4 from Pod metadata and enforces the AMD64 runtime, so the operator does not enter those values.  The CLI performs the same authenticated operation through `--cluster-vip`.
+```bash
+read -r -p 'Three Engine management IPv4 CIDRs (comma-separated): ' BOREALIS_K3S_PEER_CIDRS && read -r -p 'Installed network mode (public or local): ' NETWORK_MODE && test -n "$BOREALIS_K3S_PEER_CIDRS" && test -n "$NETWORK_MODE" && export BOREALIS_K3S_PEER_CIDRS && sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS bash /opt/Borealis/Engine.sh --network-mode "$NETWORK_MODE" deploy prod
+```
+
+After the redeploy succeeds, open **Admin → Cluster Management → Enable Cluster**, enter your reserved **Cluster Virtual IP** and confirm. The API derives the Kubernetes node name and management IPv4 from Pod metadata and checks the AMD64 runtime.
+
+??? note "Convert using the CLI instead of the WebUI"
+    Supply the current Engine API URL, a recently issued Admin token, and the reserved VIP. This performs the same conversion as the WebUI confirmation.
+
+    ```bash
+    read -r -p 'Engine API URL: ' BOREALIS_CLUSTER_API_URL
+    read -rs -p 'Admin token: ' BOREALIS_CLUSTER_ADMIN_TOKEN && printf '\n'
+    read -r -p 'Cluster VIP: ' CLUSTER_VIP
+    export BOREALIS_CLUSTER_API_URL BOREALIS_CLUSTER_ADMIN_TOKEN
+    sudo --preserve-env=BOREALIS_CLUSTER_API_URL,BOREALIS_CLUSTER_ADMIN_TOKEN,BOREALIS_CLUSTER_CA_FILE bash /opt/Borealis/Engine.sh --cluster-enable --cluster-vip "$CLUSTER_VIP"
+    ```
 
 A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline. A published immutable RC installed with the qualification installer retains its exact RC tag, commit and qualification channel. Its published node assets support paired onboarding without a local development catalog.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.
 
