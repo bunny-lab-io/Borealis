@@ -269,6 +269,59 @@ class SystemUpgradeResourceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             RENDERER.initial_replica_timeout(dict(setting, value="[]"))
 
+    def test_first_standalone_manager_waits_for_effective_resource_policy(self):
+        for mode in ("bounded", "unbounded", "bounds changed", "bad digest"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                work = pathlib.Path(tmp)
+                scripts = ROOT / "Data/Engine/K3s/cluster"
+                for name in ("render-longhorn-instance-manager.py", "render-system-upgrade.py"):
+                    (work / name).symlink_to(scripts / name)
+                manifest = work / "fixture.yaml"
+                manifest.write_text("standalone Longhorn fixture")
+                sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
+                url = "https://example.invalid/pinned"
+                digest = "0" * 64 if mode == "bad digest" else sha
+                (work / "dependencies.lock").write_text(f"longhorn|v1.12.0|{url}|{digest}\n")
+                script = r'''source "$1/Engine.sh"
+K3S_CLUSTER_ASSET_DIR=$2
+DEPLOY_DIR=$2
+K3S_LONGHORN_MANIFEST_URL=$3
+mode=$4
+load_deployment_profile_tuning() { load_profile_tuning 16 35047; }
+sleep() { :; }
+curl() { cp "$DEPLOY_DIR/fixture.yaml" "${!#}"; }
+k3s_kubectl() {
+    echo "$*" >> "$DEPLOY_DIR/calls"
+    case "$*" in
+        *--server-side*) cat >/dev/null ;;
+        *--dry-run=server*)
+            if [[ "$mode" == "bounds changed" ]]; then
+                sed -i 's/256Mi/384Mi/' "$DEPLOY_DIR/longhorn-instance-manager-resources.json"
+            fi
+            python3 -c 'import json,sys
+p=json.load(sys.stdin)
+if sys.argv[1]!="unbounded":
+    p["spec"]["containers"][0]["resources"]={"requests":{"cpu":"1m","memory":"256Mi"},"limits":{"cpu":"4","memory":"1Gi"}}
+print(json.dumps(p))' "$mode" ;;
+    esac
+}
+apply_initial_longhorn_manifest
+'''
+                proc = subprocess.run(["bash", "-c", script, "bash", str(ROOT), tmp, url, mode],
+                                      env={**os.environ, "BOREALIS_ENGINE_LIBRARY_MODE": "1"},
+                                      capture_output=True, text=True)
+                calls_file = work / "calls"
+                calls = calls_file.read_text().splitlines() if calls_file.exists() else []
+                if mode == "bad digest":
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(calls, [])
+                    continue
+                self.assertIn("app!=longhorn-manager", calls[0])
+                self.assertIn("--server-side", calls[1])
+                self.assertIn("--dry-run=server", calls[2])
+                self.assertEqual(proc.returncode == 0, mode == "bounded", proc.stderr)
+                self.assertEqual(any("app=longhorn-manager" in c for c in calls), mode == "bounded")
+
     def test_profile_seeds_missing_source_bounds_and_preserves_overrides(self):
         def deploy(directory, *profile):
             subprocess.run(

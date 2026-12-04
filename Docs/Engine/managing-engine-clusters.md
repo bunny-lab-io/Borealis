@@ -450,10 +450,17 @@ python3 Data/Engine/K3s/cluster/render-longhorn-instance-manager.py config \
   Engine/Deploy/longhorn-instance-manager-resources.json
 ```
 
+On a fresh installation using the pinned Longhorn manifest and configured instance-manager bounds, the installer verifies the policy before starting the Longhorn manager. The first instance-manager Pod receives the configured bounds and Longhorn’s native CPU request.
+
 Conversion freezes all ten resource files before host changes. Setup installs storage-process protection before applying Longhorn, then checks a server dry-run response for the approved bounds. This check stores no Pod and pulls no image. Missing files, changed values, denied checks or missing admission protection stop setup. Existing Longhorn namespace and ServiceAccount must be present from standalone installation.
 
 !!! warning "Existing installations still need approval"
     Setup changes admission for future Longhorn storage processes. Existing Pods keep their original resources; no automatic restart or repair is performed. If setup stops after installing protection, the policy remains installed. Keep it in place while diagnosing the failed check; removing it would allow unbounded Pods again. Separately approved maintenance and observed source bounds remain required before qualification.
+
+??? note "An existing instance manager has only a CPU request"
+    An instance-manager Pod created before the policy can be Ready and serve healthy volumes while the pair inspection reports **Source release and storage policy: Blocked**. Compare the Pod’s actual resources with the configured bounds on the original Engine. Retrying inspection alone does not change them.
+
+    During approved maintenance, Kubernetes supports resizing this Pod in place. Verify the Pod and owner identity, current and peak memory against the proposed limit, CPU demand, available capacity and container resize policy first. Use a server dry run against the Pod’s `resize` subresource. Preserve Longhorn’s calculated CPU request and apply only the approved memory request and CPU/memory limits. Confirm the kubelet applied the limits, the storage process stayed Ready, and PostgreSQL and its volumes are healthy before starting a fresh inspection. If the Pod requires replacement, quiesce its consumers and verify volume detachment before interrupting the storage process. [Kubernetes in-place Pod resize](https://kubernetes.io/docs/tasks/configure-pod-container/resize-container-resources/)
 
 Qualification now checks installed protection and one healthy, owned storage-process Pod on each active source node. Missing protection, unsupported Pods or resource values that disagree with protection stop qualification. Calculated sizing now reserves one approved storage-process memory cap for each joining node. Preparation CPU accounting binds that node’s measured effective CPU to the reviewed kubelet defaults and its own Longhorn policy; host CPU count alone cannot supply those inputs.
 

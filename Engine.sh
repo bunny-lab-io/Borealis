@@ -3528,6 +3528,51 @@ seed_longhorn_replica_timeout() {
   die "Cannot initialize the Longhorn engine replica timeout. See ${BUILD_LOG}."
 }
 
+apply_initial_longhorn_manifest() (
+  # Scope the staged install to the pinned upstream manifest whose manager
+  # DaemonSet uses app=longhorn-manager. Preserve custom standalone manifests.
+  local sha bounds_file renderer work attempt
+  sha="$(awk -F '|' -v url="${K3S_LONGHORN_MANIFEST_URL}" -v version="${K3S_LONGHORN_VERSION}" \
+    '$1 == "longhorn" && $2 == version && $3 == url {print $4}' "${K3S_CLUSTER_ASSET_DIR}/dependencies.lock")"
+  if [[ -z "${sha}" || "${K3S_LONGHORN_NAMESPACE}" != longhorn-system ]]; then
+    k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}"
+    return
+  fi
+  load_deployment_profile_tuning
+  ensure_profile_infrastructure_resources
+  bounds_file="${DEPLOY_DIR}/longhorn-instance-manager-resources.json"
+  if [[ -n "${PROFILE_CLUSTER_SIZING_RANK}" || ! -e "${bounds_file}" ]]; then
+    k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}"
+    return
+  fi
+  renderer="${K3S_CLUSTER_ASSET_DIR}/render-longhorn-instance-manager.py"
+  work="$(mktemp -d)"
+  trap 'rm -f -- "${work}/manifest" "${work}/bounds"; rmdir -- "${work}"' EXIT
+  python3 "${renderer}" config "${bounds_file}" > "${work}/bounds" || die "Invalid Longhorn instance-manager resource bounds."
+  curl --fail --silent --show-error --location --proto '=https' "${K3S_LONGHORN_MANIFEST_URL}" -o "${work}/manifest" \
+    || die "Could not download the pinned Longhorn manifest."
+  printf '%s  %s\n' "${sha}" "${work}/manifest" | sha256sum --check --status \
+    || die "Longhorn manifest checksum differs from the dependency lock."
+
+  # Create the upstream namespace, service account and RBAC before testing
+  # admission as Longhorn. Only the manager can create the first instance Pod.
+  k3s_kubectl apply -l 'app!=longhorn-manager' -f "${work}/manifest" || die "Could not install Longhorn prerequisites."
+  python3 "${renderer}" policy "${work}/bounds" | k3s_kubectl apply --server-side --field-manager=borealis-cluster-bootstrap -f - \
+    || die "Could not install the Longhorn instance-manager admission policy."
+  for attempt in {1..15}; do
+    if python3 "${renderer}" probe "${work}/bounds" \
+      | k3s_kubectl --request-timeout=5s --as=system:serviceaccount:longhorn-system:longhorn-service-account create --dry-run=server -f - -o json \
+      | python3 "${renderer}" verify-probe "${work}/bounds"; then
+      python3 "${renderer}" config "${bounds_file}" | cmp -s - "${work}/bounds" \
+        || die "Longhorn instance-manager resource bounds changed during installation."
+      k3s_kubectl apply -l 'app=longhorn-manager' -f "${work}/manifest"
+      return
+    fi
+    [[ "${attempt}" -lt 15 ]] || die "Longhorn instance-manager admission did not apply the configured bounds."
+    sleep 2
+  done
+)
+
 ensure_longhorn_storage_baseline() {
   validate_k3s_longhorn_settings
   local config_hash
@@ -3570,9 +3615,11 @@ ensure_longhorn_storage_baseline() {
     # Retain fresh-install intent across an interrupted upstream rollout.
     printf '%s\n' initial-longhorn-settings > "${K3S_LONGHORN_CONFIG_HASH_FILE}"
   fi
-  if ! k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}" >> "${BUILD_LOG}" 2>&1; then
-    log_status "k3s-longhorn-storage" "Apply Failed" "${C_RED}"
-    die "Failed to apply Longhorn manifest ${K3S_LONGHORN_MANIFEST_URL}. See ${BUILD_LOG}."
+  if [[ "$(stored_k3s_config_hash "${K3S_LONGHORN_CONFIG_HASH_FILE}")" == initial-longhorn-settings ]]; then
+    apply_initial_longhorn_manifest >> "${BUILD_LOG}" 2>&1
+  else
+    k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}" >> "${BUILD_LOG}" 2>&1 \
+      || die "Failed to apply Longhorn manifest ${K3S_LONGHORN_MANIFEST_URL}. See ${BUILD_LOG}."
   fi
 
   if ! k3s_kubectl get namespace "${K3S_LONGHORN_NAMESPACE}" >/dev/null 2>&1; then
