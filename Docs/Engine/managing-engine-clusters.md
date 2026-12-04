@@ -230,22 +230,22 @@ Before preparation, each joining node must have room for the installation, provi
 
 Run probe conformance against the installed stable K3s release before requesting cluster conversion.
 
-On the first Engine node, run:
+Run these commands on the first Engine from any working directory. The examples use the default installation directory, `/opt/Borealis`. If you installed Borealis elsewhere, substitute that absolute path.
 
 ```sh
 export BOREALIS_K3S_PEER_CIDRS=192.168.50.21/32,192.168.50.22/32,192.168.50.23/32
 
-sudo bash Data/Engine/K3s/cluster/run-probe-conformance.sh
+sudo bash /opt/Borealis/Data/Engine/K3s/cluster/run-probe-conformance.sh
 
 sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS \
-  bash Engine.sh --network-mode <NETWORK_MODE> deploy prod
+  bash /opt/Borealis/Engine.sh --network-mode <NETWORK_MODE> deploy prod
 
 # Supply the current Engine API URL and a recently issued Admin token.
 export BOREALIS_CLUSTER_API_URL=https://engine.example.com
 export BOREALIS_CLUSTER_ADMIN_TOKEN=<RECENT_ADMIN_ACCESS_TOKEN>
 
 sudo --preserve-env=BOREALIS_CLUSTER_API_URL,BOREALIS_CLUSTER_ADMIN_TOKEN,BOREALIS_CLUSTER_CA_FILE \
-  bash Engine.sh --cluster-enable \
+  bash /opt/Borealis/Engine.sh --cluster-enable \
   --cluster-vip 192.168.50.10
 ```
 
