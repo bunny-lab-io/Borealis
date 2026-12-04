@@ -21,6 +21,7 @@ import ClusterManagement, {
 
 const state = vi.hoisted(() => ({
   enabled: true,
+  profileEligible: true,
   hmrState: "active",
   activeSize: 3,
   desiredSize: 3,
@@ -49,6 +50,7 @@ vi.mock("react-router-dom", async (importOriginal) => {
       snapshotReceivedAt: state.snapshotReceivedAt ?? Date.now(),
       cluster: {
         enabled: state.enabled,
+        cluster_profile_eligible: state.profileEligible,
         status: state.clusterStatus,
         active_size: state.activeSize,
         active_operation_id: state.activeOperationID,
@@ -127,6 +129,7 @@ describe("Cluster Management", () => {
   afterEach(() => {
     cleanup();
     state.enabled = true;
+    state.profileEligible = true;
     state.hmrState = "active";
     state.activeSize = 3;
     state.desiredSize = 3;
@@ -730,6 +733,14 @@ describe("Cluster Management", () => {
     expect(fetchMock.mock.calls.some(([path]) => String(path).endsWith("/hmr/start"))).toBe(false);
   });
 
+  it("explains the hardware floor on a standalone-only profile", () => {
+    state.enabled = false;
+    state.profileEligible = false;
+    renderClusterManagement("/cluster-management?tab=maintenance");
+    expect(screen.getByRole("button", { name: "Enable Cluster" })).toBeDisabled();
+    expect(screen.getByText(/46.86 GB of guest-visible RAM/)).toBeInTheDocument();
+  });
+
   it("enables clustering with one private Cluster Virtual IP", async () => {
     state.enabled = false;
     state.hmrState = "inactive";
@@ -739,7 +750,7 @@ describe("Cluster Management", () => {
       }
       if (String(path).endsWith("/releases")) return { ok: true, json: async () => ({ releases: [] }) };
       if (String(path).includes("/events")) return { ok: true, json: async () => ({ events: [] }) };
-      return { ok: true, json: async () => ({ enabled: false, active_size: 1, hmr: { state: "inactive" }, nodes: [], operations: [] }) };
+      return { ok: true, json: async () => ({ enabled: false, cluster_profile_eligible: true, active_size: 1, hmr: { state: "inactive" }, nodes: [], operations: [] }) };
     });
     vi.stubGlobal("fetch", fetchMock);
     renderClusterManagement("/cluster-management?tab=maintenance");
