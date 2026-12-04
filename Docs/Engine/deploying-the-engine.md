@@ -189,6 +189,46 @@ HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certif
     - [Security Whitepaper](../Reference/security-whitepaper.md)
     - [Engine Log Access](../Using%20the%20Platform/engine-log-management.md)
 
+    ### Deploy a development version by commit SHA
+
+    A fresh Engine can run a published Git commit without a release tag. For a standalone test, select the requested commit on the development branch and verify its required CI checks. If the operator intends to promote a retained development candidate, select the verified package’s exact `--base-sha` for installation and record its descendant source SHA for the later upgrade. Use the current package and CI evidence each time. [Development baseline requirements](enabling-clustering.md#before-installing-a-development-baseline)
+
+    **On the control workstation**, confirm the selected full SHA belongs to the intended remote branch in an up-to-date trusted checkout. Compute the launcher checksum from that Git object with `(set -o pipefail; git show "${REV}:Engine.sh" | sha256sum)`. Give the operator the full SHA and the resulting SHA-256 together.
+
+    **Only for a fresh lab Engine that will consume managed development candidates**, configure its catalog before the first deployment:
+
+    ```bash
+    (
+      set -e -o pipefail
+      sudo install -d -o root -g root -m 0755 /etc/borealis
+      sudo install -d -o root -g 64646 -m 0750 /var/lib/borealis-artifacts/candidates
+      printf '%s\n' 'BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES=/var/lib/borealis-artifacts/candidates' |
+        sudo install -o root -g root -m 0644 /dev/stdin /etc/borealis/development-catalog.env
+    )
+    ```
+
+    This opts the Engine in with an empty catalog. Import the verified candidate with the matched native verifier before selecting it for promotion. [Candidate import and managed deployment](publishing-engine-releases.md#deploy-a-retained-development-snapshot)
+
+    **On the clean Engine host**, the following is the direct-download alternative to the manual Git checkout above. Supply the verified values at the prompts. Use the operator’s chosen network mode (`public` below). The launcher creates `/opt/Borealis` and fetches the exact commit. `--release-channel unstable` permits development source, while `deploy prod` selects the normal production serving stack.
+
+    ```bash
+    (
+      set -e -o pipefail
+      read -r -p 'Validated full commit SHA: ' REV
+      read -r -p 'Expected Engine.sh SHA-256: ' DIGEST
+      [[ "$REV" =~ ^[0-9a-f]{40}$ && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+      sudo apt-get update
+      sudo apt-get install -y ca-certificates curl git python3
+      workdir=$(mktemp -d)
+      launcher="$workdir/Engine.sh"
+      trap 'rm -f -- "$launcher"; rmdir -- "$workdir"' EXIT
+      curl --fail --location --proto '=https' --tlsv1.2 --output "$launcher" \
+        "https://raw.githubusercontent.com/bunny-lab-io/Borealis/${REV}/Engine.sh"
+      printf '%s  %s\n' "$DIGEST" "$launcher" | sha256sum --check -
+      sudo bash "$launcher" --network-mode public --release-channel unstable --ref "$REV" deploy prod
+    )
+    ```
+
     ### Bootstrap and runtime separation
 
     - On an existing standalone install, run `cd /opt/Borealis` before `sudo bash Engine.sh --network-mode public deploy prod` to redeploy the checked-out version. Use the original network mode. A redeploy propagates a changed host timezone. For development-only Vite serving, see [WebUI HMR Development](webui-hmr-development.md).
