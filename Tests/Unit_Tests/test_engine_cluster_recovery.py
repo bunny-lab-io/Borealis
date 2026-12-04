@@ -725,7 +725,9 @@ engine_release_version''',
         final_reconcile = main_function.rindex(
             '  reconcile_install_checkout_owner "${SCRIPT_DIR}"'
         )
-        self.assertGreater(final_reconcile, main_function.rindex("  esac"))
+        dispatch_start = main_function.index('  case "${command}" in\n    deploy)')
+        dispatch_end = main_function.index("\n  esac\n", dispatch_start)
+        self.assertGreater(final_reconcile, dispatch_end)
 
     def test_cnpg_runtime_url_is_preserved_only_for_cluster_service(self):
         with tempfile.TemporaryDirectory() as temp_dir:
