@@ -169,16 +169,15 @@ For disaster recovery, preserve the coordinated Engine checkpoint, including the
 
 #### Provision a Minimal joining host
 
-Include the Ubuntu `git` package in each joining host’s OS image or unattended installation. The native installer uses Git to verify the complete source archive before installing cluster packages.
+Before starting **Inspect Engine Hosts**, prepare **each joining host**. On a fresh Ubuntu Minimal installation, use `Engine.sh` from the same release as the original Engine. Its prerequisite mode installs Git for source verification, reloads systemd’s unit definitions and exits before Engine installation. WebUI inspection only checks the resulting state.
 
-??? note "Prepare a Minimal host that still needs Git"
-    For an existing Minimal host, run the following on that host using `Engine.sh` from the verified source revision. It installs the OS prerequisite and exits before Engine deployment or cluster membership.
+Open the matching [Borealis release](https://github.com/bunny-lab-io/Borealis/releases), review the script before running it, and copy the SHA-256 digest for the **`Engine.sh`** asset. Run this command in Bash on each joining host. Enter the exact release tag and paste the digest with or without its `sha256:` prefix.
 
-    ```bash
-    sudo bash Engine.sh --joining-host-prerequisites
-    ```
+```bash
+cd ~ && read -r -p 'Release tag installed on the original Engine: ' TAG && read -r -p 'Engine.sh SHA-256: ' DIGEST && DIGEST="${DIGEST#sha256:}" && [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && curl --fail --location --proto '=https' --tlsv1.2 --output Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${TAG}/Engine.sh" && printf '%s  Engine.sh\n' "$DIGEST" | sha256sum --check - && sudo bash ./Engine.sh --joining-host-prerequisites
+```
 
-    This command also reloads the host’s systemd unit definitions after package setup. If an OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the command before inspecting both hosts again.
+Expect `Engine.sh: OK` before the prerequisite script starts. If you provision your own Ubuntu image, you can include Git during OS installation. If a later OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the verified prerequisite script on the affected host. If an inspection was already blocked, select **End inspection** and start a fresh inspection after both hosts are ready.
 
 During preparation, the installer checks for existing multipath maps before changing multipath services. An inactive Ubuntu vendor `multipathd.socket` can remain static if systemd reports no units that pull it in. A host using multipath storage requires operator review.
 
