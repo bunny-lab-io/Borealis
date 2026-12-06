@@ -167,6 +167,12 @@ For disaster recovery, preserve the coordinated Engine checkpoint, including the
 
 ### Add two Engines through the WebUI
 
+#### Configure GitHub access on the original Engine
+
+Before starting **Inspect Engine Hosts**, open **Access Management → Credentials → GitHub API Token** on the original Engine. Enter your GitHub personal access token, select **Save Token**, and confirm that the Credentials page shows a verified GitHub connection. The original Engine uses this credential to fetch release files for both joining hosts.
+
+Without a usable token, Borealis uses GitHub’s anonymous quota for public releases. Both hosts can pass inspection and preparation can still stop when the Engine downloads image archives. If an earlier attempt stopped before target installation and released temporary access, verify the token and start a fresh paired inspection.
+
 #### Provision a Minimal joining host
 
 Before starting **Inspect Engine Hosts**, prepare **each joining host**. On a fresh Ubuntu Minimal installation, use `Engine.sh` from the same release as the original Engine. Its prerequisite mode installs Git for source verification, reloads systemd’s unit definitions and exits before Engine installation. WebUI inspection only checks the resulting state.
@@ -745,7 +751,7 @@ The selected tag resolves once to an immutable commit SHA.  The API verifies tha
 
 Downgrades and unrelated histories fail closed.
 
-Engines use the GitHub token configured in Borealis when looking up a release and downloading its assets during SSH onboarding. Without a configured, usable token, public releases use GitHub’s anonymous quota. If release requests exhaust that quota, restore authenticated access or wait for the quota to reset before repeating host qualification. A failed release lookup can stop capacity verification before disk measurements are available.
+If a release lookup fails during host qualification, capacity checks can stop before disk measurements are available. Check [GitHub access on the original Engine](#configure-github-access-on-the-original-engine) before retrying.
 
 Queueing refreshes release verification even when the selector already shows a compatible version. If GitHub is unavailable or publication changed, restore access or select a newly published immutable release before retrying the request.
 
