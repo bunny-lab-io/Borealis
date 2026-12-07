@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -241,6 +242,14 @@ func (c *clusterSSHMembershipHTTP) RoundTrip(request *http.Request) (*http.Respo
 	c.active.Add(1)
 	response, err := c.transport.RoundTrip(request)
 	if err != nil || response == nil || response.Body == nil {
+		// An explicitly retryable CNPG status GET that timed out before headers
+		// has neither a mutation nor a response body outstanding. All other
+		// failures (including uncertain cleanup) still invalidate this scope.
+		if response == nil && errors.Is(err, context.DeadlineExceeded) && request.Method == http.MethodGet &&
+			request.Context().Value(admissionCNPGStatusReadKey{}) == request.URL.Path {
+			c.active.Add(-1)
+			return nil, context.DeadlineExceeded
+		}
 		c.failed.Store(true)
 		if response != nil && response.Body != nil {
 			_ = response.Body.Close()

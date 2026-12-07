@@ -663,6 +663,100 @@ func TestAdmissionCNPGStagedDurability(t *testing.T) {
 	}
 }
 
+func TestAdmissionCNPGReadInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		wantReads, wantPatches int
+		success                bool
+	}{
+		{"read timeout then recovery", 3, 2, true},
+		{"gateway timeout then recovery", 3, 2, true},
+		{"response cleanup failed", 1, 1, false},
+		{"persistent timeout", 3, 1, false},
+		{"authority lost", 1, 1, false},
+		{"parent canceled", 1, 1, false},
+		{"forbidden", 1, 1, false},
+		{"changed cluster", 2, 1, false},
+		{"policy write timeout", 1, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			reads, patches := 0, 0
+			uid := newClusterUUID()
+			var policy any
+			scope := &clusterSSHMembershipHTTP{transport: clusterSSHPreparationConfigurationHTTP{bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != clusterSSHStoragePostgresPath {
+					t.Fatal("unexpected path", req.URL.Path)
+				}
+				code := http.StatusOK
+				switch req.Method {
+				case http.MethodGet:
+					reads++
+					switch {
+					case tc.name == "forbidden":
+						code = http.StatusForbidden
+					case tc.name == "parent canceled":
+						cancel()
+						return nil, context.DeadlineExceeded
+					case tc.name == "read timeout then recovery" && reads == 1:
+						// Let the HTTP client deadline cancel an in-flight status GET.
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					case tc.name == "response cleanup failed":
+						body := &cohortMembershipBody{
+							ReadCloser: io.NopCloser(strings.NewReader("{}")),
+							close:      func() error { return errors.New("fixture close failed") },
+						}
+						return &http.Response{StatusCode: http.StatusGatewayTimeout, Body: body}, nil
+					case tc.name == "gateway timeout then recovery" && reads == 1:
+						code = http.StatusGatewayTimeout
+					case tc.name == "persistent timeout" || reads == 1 && tc.name != "policy write timeout":
+						return nil, context.DeadlineExceeded
+					case tc.name == "changed cluster":
+						uid = newClusterUUID()
+					}
+				case http.MethodPatch:
+					patches++
+					if patches == 2 {
+						if tc.name == "policy write timeout" {
+							return nil, context.DeadlineExceeded
+						}
+						policy = requiredCNPGSynchronousPolicy()
+					}
+				default:
+					t.Fatal("unexpected method", req.Method)
+				}
+				raw, _ := json.Marshal(admissionCNPGFixture(uid, policy))
+				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+			})}}
+			bound := &clusterSSHPreparedAdmissionRuntime{check: func(context.Context) error {
+				if !scope.clean() || tc.name == "authority lost" && reads > 0 {
+					return errClusterConflict
+				}
+				return nil
+			}}
+			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
+			var diagnostic string
+			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(s string) { diagnostic = s })
+			runner := &kubernetesClusterStepRunner{
+				namespace: "borealis", jobPollInterval: time.Millisecond,
+				kube: &kubernetesAPIClient{baseURL: "https://kubernetes.fixture", httpClient: &http.Client{Transport: scope, Timeout: 100 * time.Millisecond}},
+				admissionReplicationRead: func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+					return admissionReplicationFixture(policy != nil), nil
+				},
+			}
+			err := runner.expandSingleCNPGForAdmission(ctx)
+			if tc.name == "persistent timeout" && !strings.Contains(diagnostic, "reason=cluster_status_read_timeout reobservations=2") {
+				t.Fatalf("missing bounded read failure evidence: %s", diagnostic)
+			}
+			if (err == nil) != tc.success || reads != tc.wantReads || patches != tc.wantPatches || tc.success && !scope.clean() {
+				t.Fatalf("reads=%d patches=%d clean=%v error=%v", reads, patches, scope.clean(), err)
+			}
+		})
+	}
+}
+
 func TestSafeRemovalMovesPostgresPrimaryToSurvivorBeforeScaleDown(t *testing.T) {
 	nodes := []clusterControllerNode{
 		{ID: "11111111-1111-4111-8111-111111111111", Name: "borealis-engine-01", ApplicationState: "active"},

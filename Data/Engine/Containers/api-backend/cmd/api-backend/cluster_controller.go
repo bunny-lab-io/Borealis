@@ -2692,15 +2692,19 @@ func requiredCNPGSynchronousPolicy() map[string]any {
 	return map[string]any{"method": "any", "number": int64(1), "dataDurability": "required"}
 }
 
+type admissionCNPGStatusReadKey struct{}
+
 // Scaling a sole primary and requiring a synchronous standby in the same patch
 // blocks commits, including controller lease renewals, while the replica copies.
 func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.Context) (resultErr error) {
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
 	check := "admission_cnpg_scale_instances"
+	reason := "scale_request_failed"
+	reobservations := 0
 	started := time.Now()
 	defer func() {
 		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok && resultErr != nil {
-			emit(fmt.Sprintf("check=%s elapsed_ms=%d", check, time.Since(started).Milliseconds()))
+			emit(fmt.Sprintf("check=%s reason=%s reobservations=%d elapsed_ms=%d", check, reason, reobservations, time.Since(started).Milliseconds()))
 		}
 	}()
 	var cluster map[string]any
@@ -2710,6 +2714,7 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 	}
 	uid := cleanText(nestedMap(cluster, "metadata")["uid"])
 	if !clusterUUIDRE.MatchString(uid) {
+		reason = "invalid_cluster_uid"
 		return errClusterConflict
 	}
 	policy := requiredCNPGSynchronousPolicy()
@@ -2720,24 +2725,65 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
+	bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
+	readCtx := ctx
+	if bound != nil {
+		readCtx = context.WithValue(ctx, admissionCNPGStatusReadKey{}, path)
+	}
 	for {
 		check = "admission_cnpg_streaming_standbys"
 		if policyRequested {
 			check = "admission_cnpg_required_quorum"
 		}
 		cluster = nil
-		if err := r.kube.getJSON(ctx, path, &cluster); err != nil {
-			return err
+		if err := r.kube.getJSON(readCtx, path, &cluster); err != nil {
+			reason = "cluster_status_read_failed"
+			var statusErr *kubernetesAPIError
+			if errors.As(err, &statusErr) {
+				reason = fmt.Sprintf("cluster_status_http_%d", statusErr.StatusCode)
+			} else if errors.Is(err, context.DeadlineExceeded) {
+				reason = "cluster_status_read_timeout"
+			}
+			if ctx.Err() != nil {
+				reason = "admission_context_ended"
+				return ctx.Err()
+			}
+			if bound == nil || reobservations >= 2 ||
+				!(errors.Is(err, context.DeadlineExceeded) || kubernetesAPIErrorHasStatus(err, http.StatusGatewayTimeout)) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				reason = "admission_context_ended"
+				return ctx.Err()
+			case <-time.After(interval):
+			}
+			if bound.check == nil || bound.check(ctx) != nil {
+				reason = "original_authority_or_response_custody_unavailable"
+				return errClusterConflict
+			}
+			reobservations++
+			log.Printf("SSH admission operation=%s attempt=%d check=%s reason=%s reobservation=%d", bound.operation.ID, bound.operation.Attempt, check, reason, reobservations)
+			continue
 		}
 		metadata, spec, status := nestedMap(cluster, "metadata"), nestedMap(cluster, "spec"), nestedMap(cluster, "status")
 		present := nestedMap(spec, "postgresql")["synchronous"]
 		required := sourceJSONEqual(present, policy)
-		if metadata["uid"] != uid || coerceInt64(spec["instances"]) != 3 || present != nil && !required || policyRequested && !required {
+		switch {
+		case metadata["uid"] != uid:
+			reason = "cluster_uid_changed"
+			return errClusterConflict
+		case coerceInt64(spec["instances"]) != 3:
+			reason = "desired_instance_count_changed"
+			return errClusterConflict
+		case (present != nil || policyRequested) && !required:
+			reason = "synchronous_policy_changed"
 			return errClusterConflict
 		}
 		if coerceInt64(status["instances"]) == 3 && coerceInt64(status["readyInstances"]) == 3 {
 			rows, err := r.readAdmissionReplication(ctx)
 			if err != nil {
+				reason = "primary_replication_read_failed"
 				return err
 			}
 			if admissionStandbysReady(status, rows, required) {
@@ -2746,9 +2792,11 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 				}
 				version := cleanText(metadata["resourceVersion"])
 				if version == "" || ctx.Err() != nil {
+					reason = "resource_version_or_context_unavailable"
 					return errClusterConflict
 				}
 				check = "admission_cnpg_set_required_quorum"
+				reason = "policy_patch_failed"
 				patch := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": version},
 					"spec": map[string]any{"postgresql": map[string]any{"synchronous": policy}}}
 				err = r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", nil, 30*time.Second)
@@ -2762,6 +2810,7 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 		}
 		select {
 		case <-ctx.Done():
+			reason = "admission_context_ended"
 			return ctx.Err()
 		case <-ticker.C:
 		}
