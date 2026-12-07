@@ -130,9 +130,13 @@ func newClusterSSHPrejoinWorkerWithClient(store *postgresOperatorStore, aegis *g
 					newClusterSSHPreparationAuthorityRead(store, aegis, claim.Lease, baseline, claim.Sealed), acquire, storage,
 					func(ctx context.Context, inputs *clusterbootstrap.PreparationInputs, artifacts *clusterbootstrap.PreparationArtifacts,
 						postgres string, expected clusterbootstrap.PreparationExpected, checks clusterSSHPreparationChecks) error {
-						nativeEntered.Store(true)
 						return withClusterSSHPrejoinNativeScope(ctx, store, aegis, source, claim, baseline, inputs, artifacts, postgres, expected,
 							checks.Authority, checks.K3sJoin, true, func(ctx context.Context, target clusterSSHPrejoinNativeTarget) error {
+								run := target.run
+								target.run = func(ctx context.Context, phase clusterSSHInstallPhase, receipt *clusterbootstrap.PrejoinPreparationReceipt) error {
+									nativeEntered.Store(true)
+									return run(ctx, phase, receipt)
+								}
 								return consume(ctx, expected, target)
 							})
 					}, current)
@@ -322,6 +326,7 @@ func withClusterSSHPrejoinWorkerInputs(parent context.Context, claim clusterSSHN
 		nativeExpected := expected
 		nativeExpected.PeerAddresses = slices.Clone(expected.PeerAddresses)
 		if consume(ctx, inputs, artifacts, postgres, nativeExpected, checks) != nil || check(ctx) != nil || ctx.Err() != nil {
+			reportClusterSSHPrejoinCheck(ctx, "native target handoff")
 			cancel()
 			return fail
 		}

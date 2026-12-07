@@ -12075,6 +12075,13 @@ PY
     cluster_wait_for_operation "${operation_id}"
     return 0
   fi
+  local baseline_release
+  baseline_release="$(cluster_image_release "${BOREALIS_CLUSTER_BASELINE_SHA}" "${BOREALIS_CLUSTER_PUBLISHED_RELEASE:-}")"
+  if [[ -n "${baseline_release}" ]]; then
+    stage_published_cluster_images "${baseline_release}" "${BOREALIS_CLUSTER_BASELINE_SHA}"
+    load_existing_image_tags
+    api_image="${IMAGE_TAGS[api-backend]}"
+  fi
   BOREALIS_CLUSTER_API_IMAGE="${api_image}" BOREALIS_CLUSTER_ACTIVE_SIZE=1 "${K3S_CLUSTER_ASSET_DIR}/cluster-node-workflow.sh" enable "${CLUSTER_VIP}"
   ensure_cluster_controller_baseline
 }
@@ -12200,13 +12207,56 @@ for key,value in sorted((payload.get("data") or {}).items()):
   restore_previous=0
 )
 
+# Older node managers pass only the approved revision. A release checkout has
+# the exact Git tag. The asset reader independently verifies it against GitHub.
+cluster_image_release() {
+  local revision="$1" release="$2"
+  if [[ -z "${release}" ]]; then
+    local tags tag
+    tags="$(git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" tag --points-at "${revision}")" || return 1
+    while IFS= read -r tag; do
+      [[ "${tag}" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?(-rc\.[1-9][0-9]*)?$ ]] || continue
+      [[ -z "${release}" ]] || die "Multiple published release tags match this revision. An explicit managed release is required."
+      release="${tag}"
+    done <<< "${tags}"
+  fi
+  case "${release}" in
+    ""|dev-*) return 0 ;;
+    *) printf '%s\n' "${release}" ;;
+  esac
+}
+
+stage_published_cluster_images() (
+  local release="$1" revision="$2" staged
+  staged="$(mktemp "${DEPLOY_DIR}/.published-images.XXXXXXXX")"
+  trap 'rm -f -- "${staged}"' EXIT
+  python3 -B "${K3S_CLUSTER_ASSET_DIR}/stage-release-images.py" --release "${release}" --revision "${revision}" \
+    --manager "${BOREALIS_NODE_MANAGER_BINARY}" --images "${K3S_IMAGE_IMPORT_DIR}" --manifest "${staged}"
+  local CLUSTER_TARGET_REVISION="${revision}"
+  wait_for_snapshot_images "" "${staged}" "${release}"
+  chmod --reference="${IMAGE_MANIFEST}" "${staged}"
+  chown --reference="${IMAGE_MANIFEST}" "${staged}"
+  python3 - "${staged}" "${IMAGE_MANIFEST}" <<'PYPUBLISH'
+import os, sys
+staged, manifest = sys.argv[1:]
+with open(staged, "rb") as stream:
+    os.fsync(stream.fileno())
+os.replace(staged, manifest)
+directory = os.open(os.path.dirname(manifest), os.O_DIRECTORY)
+try:
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PYPUBLISH
+)
+
 # K3s imports the verified archives from its normal watched directory.
 # Resolve all roles in one observation and retain the ordinary Spegel check.
 wait_for_snapshot_images() {
   local expected=""
-  expected="$(python3 - "${IMAGE_MANIFEST}" "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" "${CLUSTER_TARGET_REVISION}" "${1:-}" <<'PYMANIFEST'
+  expected="$(python3 - "${2:-${IMAGE_MANIFEST}}" "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" "${CLUSTER_TARGET_REVISION}" "${1:-}" "${3:-}" <<'PYMANIFEST'
 import hashlib, json, sys
-path, candidate, revision, prepared_digest = sys.argv[1:]
+path, candidate, revision, prepared_digest, published = sys.argv[1:]
 with open(path, "rb") as stream:
     raw = stream.read(512 * 1024 + 1)
 if len(raw) > 512 * 1024:
@@ -12215,6 +12265,9 @@ manifest = json.loads(raw)
 if prepared_digest:
     if candidate or manifest["source_sha"] != revision or hashlib.sha256(raw).hexdigest() != prepared_digest:
         raise SystemExit("Prepared image manifest changed")
+elif published:
+    if candidate or (manifest["release"], manifest["source_sha"]) != (published, revision):
+        raise SystemExit("Selected published image generation changed")
 elif (manifest["channel"], manifest["release"], manifest["source_sha"]) != ("development", candidate, revision):
     raise SystemExit("Selected development image generation changed")
 if len(manifest["services"]) != 9:
@@ -12265,16 +12318,22 @@ stage_cluster_node_revision_images() {
   if [[ -n "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" ]]; then
     wait_for_snapshot_images
   else
-    build_images prod
-    export_image_manifest_env
-    write_image_manifest prod
-  fi
-  local service=""
-  if [[ -z "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" ]]; then
-    for service in "${BUILD_ROLES[@]}"; do
-      [[ -n "${IMAGE_TAGS[${service}]:-}" ]] || continue
-      import_k3s_local_image_into_k3s "${service}" "${IMAGE_TAGS[${service}]}" "cluster-node-redeploy"
-    done
+    local release
+    release="$(cluster_image_release "${CLUSTER_TARGET_REVISION}" "${BOREALIS_CLUSTER_PUBLISHED_RELEASE:-}")"
+    if [[ -n "${release}" ]]; then
+      prepare_service_build_artifacts api-backend
+      stage_published_cluster_images "${release}" "${CLUSTER_TARGET_REVISION}"
+      load_existing_image_tags
+    else
+      build_images prod
+      export_image_manifest_env
+      write_image_manifest prod
+      local service
+      for service in "${BUILD_ROLES[@]}"; do
+        [[ -n "${IMAGE_TAGS[${service}]:-}" ]] || continue
+        import_k3s_local_image_into_k3s "${service}" "${IMAGE_TAGS[${service}]}" "cluster-node-redeploy"
+      done
+    fi
     prune_stale_k3s_borealis_image_archives
   fi
   local marker_temp=""

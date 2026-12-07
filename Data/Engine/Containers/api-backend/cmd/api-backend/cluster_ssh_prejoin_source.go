@@ -197,6 +197,7 @@ func withClusterSSHPrejoinSourceMaterialFor(parent context.Context, consumer *en
 	defer cancel()
 	before, err := read(ctx)
 	if err != nil || !before.valid(source) || ctx.Err() != nil {
+		reportClusterSSHPrejoinCheck(ctx, "source process and Pod custody")
 		return clusterbootstrap.ErrSessionAuthority
 	}
 	keys, err := consumer.LoadFrom(root)

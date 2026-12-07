@@ -637,7 +637,7 @@ func (m *manager) execute(ctx context.Context, request actionRequest) (map[strin
 	case "RedeployRevision":
 		return m.redeployRevision(ctx, requiredSHA(request.Params), snapshot, "")
 	case "StageRevisionImages":
-		return m.stageRevisionImages(ctx, requiredSHA(request.Params), snapshot)
+		return m.stageRevisionImages(ctx, requiredSHA(request.Params), snapshot, requiredRelease(request.Params))
 	case "RedeployStagedRevision":
 		return m.redeployStagedRevision(ctx, requiredSHA(request.Params))
 	case "InspectHealth":
@@ -865,7 +865,11 @@ func (m *manager) enrollCluster(ctx context.Context, params map[string]any, base
 		return nil, err
 	}
 	enginePath := filepath.Join(m.repoRoot, "Engine.sh")
-	output, err := run(ctx, m.repoRoot, "/usr/bin/env", "BOREALIS_CLUSTER_ENROLL_OPERATION=1", "BOREALIS_CLUSTER_BASELINE_SHA="+baselineSHA, "/usr/bin/bash", enginePath, "--cluster-enable", "--cluster-vip", clusterVIP)
+	release := requiredRelease(params)
+	if release != "" && !validPinnedRelease(release, baselineSHA) {
+		return nil, errors.New("invalid conversion release binding")
+	}
+	output, err := run(ctx, m.repoRoot, "/usr/bin/env", "BOREALIS_CLUSTER_PUBLISHED_RELEASE="+release, "BOREALIS_CLUSTER_ENROLL_OPERATION=1", "BOREALIS_CLUSTER_BASELINE_SHA="+baselineSHA, "/usr/bin/bash", enginePath, "--cluster-enable", "--cluster-vip", clusterVIP)
 	if err != nil {
 		return nil, err
 	}
@@ -1498,7 +1502,7 @@ func (m *manager) redeployRevision(ctx context.Context, targetSHA, snapshot, pre
 	return map[string]any{"revision": targetSHA, "redeployed": true, "output": truncate(output, 8192)}, nil
 }
 
-func (m *manager) stageRevisionImages(ctx context.Context, targetSHA, snapshot string) (map[string]any, error) {
+func (m *manager) stageRevisionImages(ctx context.Context, targetSHA, snapshot, release string) (map[string]any, error) {
 	if !shaPattern.MatchString(targetSHA) {
 		return nil, errors.New("target_sha is required and must be a lowercase commit SHA")
 	}
@@ -1513,6 +1517,12 @@ func (m *manager) stageRevisionImages(ctx context.Context, targetSHA, snapshot s
 	engineEnv, err := m.engineChildEnvironment(m.repoRoot)
 	if err != nil {
 		return nil, err
+	}
+	if release != "" {
+		if !validPinnedRelease(release, targetSHA) {
+			return nil, errors.New("invalid image staging release binding")
+		}
+		engineEnv = append(engineEnv, "BOREALIS_CLUSTER_PUBLISHED_RELEASE="+release)
 	}
 	if snapshot != "" {
 		if _, err := m.developmentMemberManifest(ctx, snapshot, targetSHA, true); err != nil {

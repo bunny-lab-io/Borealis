@@ -3950,7 +3950,7 @@ func clusterNodeActionArgs(operation clusterControllerOperation, verb string) []
 	if verb == "StageRevisionImages" || verb == "RedeployRevision" || verb == "RedeployStagedRevision" || verb == "PromoteCandidate" {
 		args = append(args, "--target-sha", operation.TargetSHA)
 	}
-	if clusterSnapshotReleaseRE.MatchString(operation.TargetRelease) && textInSet(verb, "StageRevisionImages", "RedeployRevision", "RunSchemaPhase", "PromoteCandidate") {
+	if (verb == "StageRevisionImages" && operation.TargetRelease != "") || (clusterSnapshotReleaseRE.MatchString(operation.TargetRelease) && textInSet(verb, "RedeployRevision", "RunSchemaPhase", "PromoteCandidate")) {
 		args = append(args, "--release-tag", operation.TargetRelease)
 	}
 	if verb == "RunSchemaPhase" {
@@ -3964,6 +3964,7 @@ func clusterNodeActionArgs(operation clusterControllerOperation, verb string) []
 	}
 	if verb == "EnrollCluster" {
 		args = append(args,
+			"--release-tag", cleanText(operation.Payload["baseline_release"]),
 			"--cluster-vip", cleanText(operation.Payload["cluster_vip"]),
 			"--target-sha", cleanText(operation.Payload["baseline_sha"]),
 		)

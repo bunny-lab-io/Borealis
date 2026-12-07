@@ -948,6 +948,8 @@ Before upgrading from a release without this ownership protocol, let active work
 
 ??? example "Detailed Codex Breakdown"
 
+    During published release conversion and managed release staging, the source Engine stages the same nine application archives as its joining hosts. It verifies the immutable GitHub tag, inventory, archive digests and native OCI proofs before selecting digest references in K3s. An unavailable or mismatched published image blocks staging. A read-only source identity rejection before the first native target action can settle through the existing cleanup journal. Once any native action begins, uncertain effects retain the existing reconciliation fence.
+
     ### Tuning and capacity reference
     Standalone deployments detect host CPU and RAM, score them separately, and select the lower sizing profile. Cluster preparation retains the source Engine's profile and memory tuning so stronger joining hosts do not silently choose another profile. Each host still reports its own CPU and RAM. Preparation fails when a target falls below the inherited profile or cannot fit either its calculated PostgreSQL memory cap or its effective override. A smaller override does not bypass the calculated cap. Storage and aggregate workload capacity need separate qualification.
 
