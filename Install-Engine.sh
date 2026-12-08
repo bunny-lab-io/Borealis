@@ -12,7 +12,7 @@ GITHUB_REPOSITORY="${BOREALIS_GITHUB_REPOSITORY:-${DEFAULT_REPOSITORY}}"
 REPO_URL="${BOREALIS_ENGINE_REPO_URL:-${DEFAULT_REPO_URL}}"
 RELEASE=""
 RELEASE_OPTION=""
-NETWORK_MODE=""
+NETWORK_MODE="${BOREALIS_ENGINE_NETWORK_MODE:-}"
 INSTALL_DIR="${BOREALIS_INSTALL_DIR:-/opt/Borealis}"
 TEMP_DIR=""
 
@@ -31,7 +31,7 @@ trap cleanup EXIT
 usage() {
   cat <<'EOF'
 Usage:
-  Install-Engine.sh (--release YYYY.MM.REVISION[.HOTFIX] | --prerelease YYYY.MM.REVISION[.HOTFIX]-rc.N) --network-mode <public|local> [--install-dir PATH]
+  Install-Engine.sh (--release YYYY.MM.REVISION[.HOTFIX] | --prerelease YYYY.MM.REVISION[.HOTFIX]-rc.N) [--network-mode <public|local>] [--install-dir PATH]
 EOF
 }
 
@@ -81,6 +81,9 @@ if [[ "${RELEASE_OPTION}" == "--prerelease" ]]; then
   channel_args=(--release-channel qualification)
 else
   [[ "${RELEASE}" =~ ${release_pattern}$ ]] || die "--release requires an exact stable tag."
+fi
+if [[ -z "${NETWORK_MODE}" && -t 0 ]]; then
+  read -r -p "Engine network mode (public or local for internal use): " NETWORK_MODE || die "Setup input ended."
 fi
 case "${NETWORK_MODE}" in
   public|local) ;;

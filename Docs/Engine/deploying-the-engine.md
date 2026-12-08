@@ -97,15 +97,30 @@ For an Engine that will consume a retained local development candidate, use its 
     cd /opt/Borealis && test "$(git rev-parse HEAD)" = "${BOREALIS_DEV_SHA:?Select the approved revision first}" && sudo bash Engine.sh --network-mode public --release-channel unstable --ref "$BOREALIS_DEV_SHA" deploy prod
     ```
 
+## Review the installation settings
+
+On a fresh host, the installer collects the following settings before it installs dependencies, builds images or starts services. A published release verifies its bootstrap files first. If you supplied a setting on the command line, the installer uses that value.
+
+1. Select **public** or **local** if you did not supply the network mode. Enter the Engine FQDN, for example `borealis.bunny-lab.io`.
+2. In Public mode, enter your Let’s Encrypt registration email to request a publicly trusted certificate. If an outer proxy forwards traffic to Borealis, enter its source IP or trusted CIDR, for example `192.168.3.17`. Leave the proxy field blank for a direct connection.
+3. On a fresh **Enterprise Clustered** production installation, enter the private management IPv4 addresses for the first Engine and both future Engines. Leave this field blank to keep the Engine standalone. Choose the smallest range you trust. Every IP in a listed network can reach the K3s peer ports.
+
+    | Planned peers | Example input |
+    | --- | --- |
+    | Three individual Engines (recommended) | `192.168.3.18,192.168.3.19,192.168.3.20` |
+    | The same three hosts with explicit masks | `192.168.3.18/32,192.168.3.19/32,192.168.3.20/32` |
+    | One dedicated, trusted management network | `192.168.3.0/24` |
+    | A small network plus one host | `192.168.3.16/30,192.168.3.20/32` |
+
+4. Review the settings. Enter **y** to start deployment. If a value is wrong, enter **n** and run the installer again. The first Engine stays standalone until you enable clustering in the WebUI.
+
 ## Complete first-run setup
 
-1. On a fresh Enterprise Clustered installation, if the installer asks for cluster peers, enter the three Engines’ private management IPv4 addresses separated by commas. Leave the field blank for standalone use.
-2. At the installer prompts, enter the Engine FQDN and, for Public mode, your Let’s Encrypt registration email. Leave **Outer reverse proxy IP/CIDR** blank for direct connections. If you have an outer proxy, enter the source IP it uses to reach the Engine.
-3. During a full standalone production deployment, the installer runs ten K3s startup and liveness probe trials unless the installed version already has a passing result. When the installer finishes, the terminal displays `Borealis Engine Successfully Deployed: https://<your-engine-fqdn>`. Earlier installers, including `2026.12.1-rc.1`, show the URL in the **WebUI Accessible** dashboard row. Public deployment verifies the certificate for your hostname. If that check fails, see `/opt/Borealis/Engine/Deploy/build.log` and check DNS, TCP 443 reachability and any outer TLS passthrough.
-4. Open the displayed URL. Initialize Aegis, create the first administrator, enroll MFA and confirm you can sign in to the dashboard.
+1. During a full standalone production deployment, the installer runs ten K3s startup and liveness probe trials unless the installed version already has a passing result. When the installer finishes, the terminal displays `Borealis Engine Successfully Deployed: https://<your-engine-fqdn>`. Earlier installers, including `2026.12.1-rc.1`, show the URL in the **WebUI Accessible** dashboard row. Public deployment verifies the certificate for your hostname. If that check fails, see `/opt/Borealis/Engine/Deploy/build.log` and check DNS, TCP 443 reachability and any outer TLS passthrough.
+2. Open the displayed URL. Initialize Aegis, create the first administrator, enroll MFA and confirm you can sign in to the dashboard.
 
 !!! note "Installers through 2026.12.1-rc.5"
-    These releases require a manual probe check and peer configuration before cluster conversion. See [Prepare the first host for conversion](managing-engine-clusters.md#prepare-the-first-host-for-conversion).
+    These releases ask for settings at different points during deployment. Supply the network mode on the command line. They require a manual probe check and peer configuration before cluster conversion. See [Prepare the first host for conversion](managing-engine-clusters.md#prepare-the-first-host-for-conversion).
 
 !!! warning "Keep your Aegis Cipher safe"
     Store the cipher securely. Resetting a lost cipher requires re-entering the credentials it protected. Jobs that depend on those credentials are suspended until you restore them.
@@ -280,7 +295,7 @@ HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certif
     ### Public edge and trust
 
     - Borealis embedded Traefik manages the HTTPS identity and dynamic route state under `Engine/Services/traefik-edge/state/` and `Engine/Services/traefik-edge/config/`.
-    - `Engine.sh --network-mode public|local` or `BOREALIS_ENGINE_NETWORK_MODE=public|local` selects the network mode. Engine deploy fails before sync/runtime work when no network mode is explicitly provided.
+    - `Engine.sh --network-mode public|local` or `BOREALIS_ENGINE_NETWORK_MODE=public|local` selects the network mode. A fresh interactive installation asks for the mode when omitted. Unattended installations require an explicit mode and `BOREALIS_PUBLIC_HOSTNAME`. Set `BOREALIS_ACME_EMAIL`, `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS` and `BOREALIS_K3S_PEER_CIDRS` as applicable. Unattended installs validate the settings and proceed without confirmation.
     - `--deployment-profile externally-accessible|internal-only` and `BOREALIS_ENGINE_DEPLOYMENT_PROFILE` remain compatibility aliases. New docs and operator commands should use `--network-mode public|local`.
     - Public mode maps to legacy `externally-accessible`, uses ACME/Let's Encrypt, and prompts for optional outer reverse-proxy trusted IPs only when interactive.
     - Local mode maps to legacy `internal-only`, disables ACME, skips outer reverse-proxy prompts, and generates a Borealis local CA plus DNS-only Engine leaf certificate under `Engine/Services/traefik-edge/state/local-ca/` and `Engine/Services/traefik-edge/state/local-certs/`.

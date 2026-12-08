@@ -1917,6 +1917,7 @@ install_qualification_release() (
   local -a fetch=(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2)
   [[ "$tag" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?-rc\.[1-9][0-9]*$ ]] || die "Expected an exact -rc.N tag."
   [[ "$release_api" == https://* && "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "Invalid GitHub repository or API URL."
+  collect_initial_deployment_inputs prod
   tmp="$(mktemp -d)"
   trap 'rm -rf -- "${tmp}"' EXIT
   if [[ -n "${BOREALIS_GITHUB_TOKEN:-}" ]]; then
@@ -8759,9 +8760,9 @@ resolve_public_hostname() {
 resolve_acme_email() {
   local existing
   existing="$(read_env_value BOREALIS_ACME_EMAIL)"
-  if [[ -n "${BOREALIS_ACME_EMAIL:-}" ]]; then
+  if [[ -v BOREALIS_ACME_EMAIL ]]; then
     printf '%s\n' "${BOREALIS_ACME_EMAIL}"
-  elif [[ -n "${existing}" ]]; then
+  elif env_key_exists BOREALIS_ACME_EMAIL; then
     printf '%s\n' "${existing}"
   elif [[ -t 0 ]]; then
     local input=""
@@ -8962,7 +8963,7 @@ resolve_traefik_trusted_proxy_ips() {
   engine_profile="$(normalize_engine_deployment_profile "${engine_profile}")"
   local existing
   existing="$(read_env_value BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS)"
-  if [[ -n "${BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS:-}" ]]; then
+  if [[ -v BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS ]]; then
     printf '%s\n' "${BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS}"
   elif [[ "${engine_profile}" == "internal-only" ]]; then
     printf '%s\n' "${existing}"
@@ -10555,28 +10556,107 @@ prepare_runtime() {
   write_compose_env "${mode}" "${public_host}" "${acme_email}" "${traefik_trusted_proxy_ips}" "${engine_profile}" "${fqdn_aliases}"
 }
 
-prompt_initial_cluster_peers() {
-  [[ "$1" == prod && -t 0 && ! -e "${RUNTIME_ENV}" && ! -v BOREALIS_K3S_PEER_CIDRS ]] || return 0
-  load_deployment_profile_tuning
-  [[ "${PROFILE_RANK}" == 2 ]] || return 0
-  local peers
-  printf '%s\n' "Planning a three-Engine cluster? Enter the three private management IPv4 addresses to allow through the K3s firewall." >&2
-  read -r -p "Engine addresses, separated by commas [Enter for standalone]: " peers || return 0
-  [[ -n "${peers}" ]] || return 0
-  K3S_PEER_CIDRS="$(python3 - "${peers}" <<'PY'
-import ipaddress, sys
-try:
-    hosts = [ipaddress.IPv4Interface(item.strip()) for item in sys.argv[1].split(",")]
-    private = [ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
-    if len(set(hosts)) != 3 or len(hosts) != 3 or any(
-        host.network.prefixlen != 32 or not any(host.ip in net for net in private) for host in hosts
-    ):
-        raise ValueError
-    print(",".join(map(str, hosts)))
-except ValueError:
-    sys.exit(1)
+# Validate operator-entered networks before the installer applies firewall or
+# proxy settings. Require an explicit network boundary to avoid widening trust.
+normalize_setup_network_list() {
+  python3 - "$1" "$2" <<'PY'
+import ipaddress
+import re
+import sys
+
+kind, value = sys.argv[1:]
+private = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+result = []
+for item in value.split(",") if value else ():
+    item = item.strip(" ")
+    try:
+        if not re.fullmatch(r"[0-9a-fA-F:.]+(?:/[0-9]+)?", item):
+            raise ValueError
+        network = ipaddress.ip_network(item, strict=True)
+        if kind == "peers":
+            if network.version != 4 or not any(network.subnet_of(n) for n in private):
+                raise ValueError
+            entry = str(network)
+        else:
+            if network.prefixlen == 0:
+                raise ValueError
+            entry = str(network) if "/" in item else str(network.network_address)
+        if entry in result:
+            raise ValueError
+        result.append(entry)
+    except ValueError:
+        sys.exit(f"Invalid {kind} list. Use distinct IP addresses or networks with an explicit network address.")
+print(",".join(result))
 PY
-  )" || die "Enter three different private management IPv4 addresses, one per Engine."
+}
+
+prompt_initial_cluster_peers() {
+  if [[ "$1" == prod && -t 0 && ! -v BOREALIS_K3S_PEER_CIDRS ]]; then
+    load_profile_tuning "$(detect_host_vcpu)" "$(detect_host_memory_mib)"
+    if [[ "${PROFILE_RANK}" == 2 ]]; then
+      printf '%s\n' \
+        "Plan to enable clustering later? Include this Engine and both future Engines." \
+        "Use private management IPv4 addresses. Each address in a listed network gets peer port access." \
+        "Three hosts: 192.168.3.18,192.168.3.19,192.168.3.20" \
+        "One trusted network: 192.168.3.0/24" \
+        "Network and host: 192.168.3.16/30,192.168.3.20/32" >&2
+      read -r -p "Cluster peer addresses or CIDRs [Enter for standalone]: " K3S_PEER_CIDRS || die "Setup input ended."
+      K3S_PEER_CIDRS="$(normalize_setup_network_list peers "${K3S_PEER_CIDRS}")"
+    fi
+  fi
+  validate_k3s_baseline_settings
+  export BOREALIS_K3S_PEER_CIDRS="${K3S_PEER_CIDRS}"
+}
+
+collect_initial_deployment_inputs() {
+  local mode="$1" env_dir="${DEPLOY_DIR}" answer
+  if ! source_available || [[ "${SYNC_REQUESTED}" == 1 || -n "${FRESH_SOURCE_OPTION}" ]]; then
+    env_dir="${BOREALIS_ENGINE_RUNTIME_ROOT:-${BOREALIS_ENGINE_HOST_ROOT:-${INSTALL_DIR}}/Engine}/Deploy"
+  fi
+  [[ ! -e "${env_dir}/runtime.env" ]] || return 0
+  local COMPOSE_ENV="${env_dir}/compose.env"
+  if [[ ! -v BOREALIS_K3S_PEER_CIDRS ]] && env_key_exists BOREALIS_K3S_PEER_CIDRS; then
+    BOREALIS_K3S_PEER_CIDRS="$(read_env_value BOREALIS_K3S_PEER_CIDRS)"
+  fi
+  K3S_PEER_CIDRS="${BOREALIS_K3S_PEER_CIDRS:-}"
+  if [[ -z "${ENGINE_NETWORK_MODE}${ENGINE_DEPLOYMENT_PROFILE}" ]]; then
+    ENGINE_NETWORK_MODE="$(read_env_value BOREALIS_ENGINE_NETWORK_MODE)"
+  fi
+  if [[ -t 0 && -z "${ENGINE_NETWORK_MODE}${ENGINE_DEPLOYMENT_PROFILE}" ]]; then
+    read -r -p "Engine network mode (public or local for internal use): " ENGINE_NETWORK_MODE || die "Setup input ended."
+  fi
+  require_explicit_engine_network_mode
+  BOREALIS_PUBLIC_HOSTNAME="$(resolve_public_hostname)"
+  BOREALIS_PUBLIC_HOSTNAME_ALIASES="$(resolve_engine_hostname_aliases "${BOREALIS_PUBLIC_HOSTNAME}")"
+  validate_engine_hostname_aliases "${BOREALIS_PUBLIC_HOSTNAME_ALIASES}"
+  if [[ "${ENGINE_NETWORK_MODE}" == public ]]; then
+    BOREALIS_ACME_EMAIL="$(resolve_acme_email)"
+    local atom="[[:alnum:]_%+'-]+"
+    local label='[[:alnum:]]([[:alnum:]-]*[[:alnum:]])?'
+    local email_pattern="^${atom}(\.${atom})*@${label}(\.${label})+$"
+    [[ -z "${BOREALIS_ACME_EMAIL}" || "${BOREALIS_ACME_EMAIL}" =~ ${email_pattern} ]] || die "Enter a valid Let's Encrypt registration email."
+  else
+    BOREALIS_ACME_EMAIL=""
+  fi
+  BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS="$(resolve_traefik_trusted_proxy_ips "${ENGINE_DEPLOYMENT_PROFILE}")"
+  BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS="$(normalize_setup_network_list 'trusted proxy' "${BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS}")"
+  prompt_initial_cluster_peers "${mode}"
+  export BOREALIS_PUBLIC_HOSTNAME BOREALIS_PUBLIC_HOSTNAME_ALIASES BOREALIS_ACME_EMAIL BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS
+
+  # Verified release launchers and the checked-out script inherit these inputs.
+  # Revalidate on re-entry, but ask for confirmation only once.
+  if [[ "${BOREALIS_INSTALL_INPUTS_REVIEWED:-0}" != 1 ]]; then
+    printf '\nEngine setup\n  Network mode: %s\n  Engine FQDN: %s\n' "${ENGINE_NETWORK_MODE}" "${BOREALIS_PUBLIC_HOSTNAME}" >&2
+    if [[ "${ENGINE_NETWORK_MODE}" == public ]]; then
+      printf "  Let's Encrypt email: %s\n" "${BOREALIS_ACME_EMAIL:-none (use the default certificate)}" >&2
+    fi
+    printf '  Trusted outer proxy: %s\n  Cluster peer access: %s\n' "${BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS:-none}" "${K3S_PEER_CIDRS:-none}" >&2
+    if [[ -t 0 ]]; then
+      read -r -p "Start deployment with these settings? [y/N] " answer || die "Setup input ended."
+      [[ "${answer,,}" == y || "${answer,,}" == yes ]] || die "Deployment canceled."
+    fi
+    export BOREALIS_INSTALL_INPUTS_REVIEWED=1
+  fi
 }
 
 deploy_engine() {
@@ -10592,7 +10672,6 @@ deploy_engine() {
   network_mode="$(resolve_engine_network_mode)"
   log_deploy_header "${mode}" "${network_mode}"
   ensure_engine_dependencies
-  prompt_initial_cluster_peers "${mode}"
   ensure_k3s_cluster_baseline
   ensure_longhorn_storage_baseline
   ensure_no_host_postgres_conflict
@@ -12601,9 +12680,9 @@ PY
 usage() {
   cat <<'EOF'
 Usage:
-  Engine.sh --network-mode <public|local> deploy [prod|dev]
-  Engine.sh --network-mode <public|local> --prerelease YYYY.MM.REVISION[.HOTFIX]-rc.N
-  Engine.sh --network-mode <public|local> --dev-commit FULL_GIT_SHA
+  Engine.sh [--network-mode <public|local>] deploy [prod|dev]
+  Engine.sh [--network-mode <public|local>] --prerelease YYYY.MM.REVISION[.HOTFIX]-rc.N
+  Engine.sh [--network-mode <public|local>] --dev-commit FULL_GIT_SHA
   Engine.sh --network-mode <public|local> --service <api-backend|job-scheduler|webui-frontend|traefik-edge|postgres-db|remote-desktop-guacd|wireguard-tunnel> <restart|rebuild|reload|reconcile|shadow-import|shadow-db-validate> [prod|dev]
   Engine.sh --network-mode <public|local> [--install-dir PATH] [--repo-url URL] --release VERSION --release-sha COMMIT_SHA deploy [prod|dev]
   Engine.sh --network-mode <public|local> [--install-dir PATH] [--repo-url URL] --release-channel unstable [--repo-branch REF] deploy [prod|dev]
@@ -12624,7 +12703,6 @@ main() {
     --prerelease|--dev-commit)
       [[ "${#LAUNCH_ARGS[@]}" == 0 && -z "${REQUESTED_RELEASE}${REQUESTED_RELEASE_SHA}${REPO_REF}" && "$RELEASE_CHANNEL" == stable ]] \
         || die "Choose one exact RC tag or development commit."
-      require_explicit_engine_network_mode
       # The normal source sync cleans its destination. These shortcuts are for
       # fresh installs only; an existing Engine uses its managed update workflow.
       local existing=""
@@ -12654,6 +12732,10 @@ main() {
     cluster_node_redeploy "${LAUNCH_ARGS[1]}"
     return
   fi
+  case "${pending_command}" in
+    deploy) collect_initial_deployment_inputs "$(normalize_mode "${LAUNCH_ARGS[1]:-prod}")" ;;
+    prod|production|dev|developer) collect_initial_deployment_inputs "$(normalize_mode "${pending_command}")" ;;
+  esac
   case "${pending_command}" in
     --joining-host-prerequisites)
       [[ "${#LAUNCH_ARGS[@]}" -eq 1 ]] || die "Usage: Engine.sh --joining-host-prerequisites"

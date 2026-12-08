@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import pathlib
+import pty
 import subprocess
 import tempfile
 import unittest
@@ -41,12 +42,87 @@ class EngineReleaseBootstrapTests(unittest.TestCase):
             check=False,
         )
 
+    def test_first_install_reviews_settings_before_work_and_only_once(self):
+        # Exercise the same shell entry point as a fresh installation. Intercept
+        # only the source sync and deployment, which would change the host.
+        fixture = r"""
+source ./Engine.sh
+DEPLOY_DIR="$TEST_DIR"
+detect_host_vcpu() { echo 16; }
+detect_host_memory_mib() { echo 47000; }
+ensure_gum_bootstrap() { echo bootstrap; }
+sync_and_reexec_if_needed() {
+  bash -c 'source ./Engine.sh
+    DEPLOY_DIR="$TEST_DIR"
+    collect_initial_deployment_inputs prod
+    echo "reexec $ENGINE_NETWORK_MODE $BOREALIS_PUBLIC_HOSTNAME $BOREALIS_ACME_EMAIL $BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS $K3S_PEER_CIDRS"'
+}
+reconcile_install_checkout_owner() { :; }
+deploy_engine() { echo deployed; }
+main "$@" deploy prod
+"""
+        cases = [
+            ([], "public\nborealis.bunny-lab.io\nops@example.test\n192.168.3.17\n192.168.3.16/30,192.168.3.20\ny\n",
+             {}, "reexec public borealis.bunny-lab.io ops@example.test 192.168.3.17 192.168.3.16/30,192.168.3.20/32"),
+            (["--network-mode", "local"], "engine.example.test\n\ny\n", {}, "reexec local engine.example.test   "),
+            ([], "y\n", {"BOREALIS_ENGINE_NETWORK_MODE": "public", "BOREALIS_PUBLIC_HOSTNAME": "engine.example.test",
+                          "BOREALIS_ACME_EMAIL": "", "BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS": "", "BOREALIS_K3S_PEER_CIDRS": ""},
+             "reexec public engine.example.test   "),
+            (["--network-mode", "local"], "engine.example.test\n\nn\n", {}, None),
+            ([], "public\nengine.example.test\nbad-email\n", {}, None),
+            ([], "public\nengine.example.test\n\n192.168.3.17/24\n", {}, None),
+        ]
+        for flags, answers, values, expected in cases:
+            with self.subTest(flags=flags, answers=answers), tempfile.TemporaryDirectory() as temp:
+                master, slave = pty.openpty()
+                try:
+                    os.write(master, answers.encode())
+                    result = subprocess.run(
+                        ["bash", "-c", fixture, "bash", *flags], cwd=REPO_ROOT,
+                        env={**os.environ, "TEST_DIR": temp, "BOREALIS_ENGINE_LIBRARY_MODE": "1", **values},
+                        stdin=slave, capture_output=True, text=True, timeout=10)
+                finally:
+                    os.close(master)
+                    os.close(slave)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("bootstrap", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(expected, result.stdout)
+                    self.assertEqual(result.stderr.count("Start deployment with these settings?"), 1)
+                    self.assertIn("deployed", result.stdout)
+                    if flags or values:
+                        self.assertNotIn("Engine network mode (", result.stderr)
+                        self.assertNotIn("Let's Encrypt email [", result.stderr)
+                        self.assertNotIn("Outer reverse proxy IP/CIDR [", result.stderr)
+
+    def test_unattended_setup_checks_required_input_before_download(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = f"""
+DEPLOY_DIR="{temp}"
+unset BOREALIS_PUBLIC_HOSTNAME
+ensure_gum_bootstrap() {{ echo downloading; exit 42; }}
+"""
+            missing = self.run_engine_library(fixture + "main --network-mode local deploy prod </dev/null")
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Engine FQDN is required", missing.stderr)
+            self.assertNotIn("downloading", missing.stdout)
+            pathlib.Path(temp, "compose.env").write_text(
+                "BOREALIS_ENGINE_NETWORK_MODE=public\nBOREALIS_PUBLIC_HOSTNAME=engine.example.test\n"
+                "BOREALIS_K3S_PEER_CIDRS=192.168.3.16/30,192.168.3.20/32\n")
+            configured = self.run_engine_library(fixture + "main deploy prod </dev/null")
+            self.assertEqual(configured.returncode, 42, configured.stderr)
+            self.assertIn("Cluster peer access: 192.168.3.16/30,192.168.3.20/32", configured.stderr)
+            self.assertNotIn("Start deployment with these settings?", configured.stderr)
+
     def test_final_deployment_message_survives_dashboard_cleanup(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             env_file = pathlib.Path(temp_dir) / "compose.env"
             url = "https://my-engine.example.test"
             env_file.write_text(f"BOREALIS_PUBLIC_BASE_URL={url}\n")
             fixture = f"""
+BOREALIS_PUBLIC_HOSTNAME=my-engine.example.test
 COMPOSE_ENV="{env_file}"
 ensure_gum_bootstrap() {{ :; }}
 sync_and_reexec_if_needed() {{ :; }}
@@ -323,6 +399,7 @@ cp "$source" "$output"
                 "BOREALIS_TEST_TAG_JSON": str(tag_json),
                 "BOREALIS_TEST_ARTIFACTS": str(artifacts),
                 "BOREALIS_TEST_CAPTURE": str(capture),
+                "BOREALIS_PUBLIC_HOSTNAME": "engine.example.test",
             }
         )
         result = subprocess.run(
@@ -440,6 +517,7 @@ ensure_gum_bootstrap() {{ :; }}
 run_privileged() {{ "$@"; }}
 reconcile_install_checkout_owner() {{ :; }}
 restore_selinux_context_if_needed() {{ :; }}
+BOREALIS_PUBLIC_HOSTNAME=engine.example.test
 main --dev-commit {sha} --network-mode local --repo-url file://{source} --install-dir {root}/install
 """)
             self.assertEqual(result.returncode, 0, result.stderr)

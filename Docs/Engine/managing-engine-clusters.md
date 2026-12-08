@@ -77,7 +77,7 @@ Verify your recovery point and review the [controller](#set-controller-resource-
 
 #### Prepare the first host for conversion
 
-If the initial installer accepted the three Engine management addresses and completed probe conformance, continue to **Convert the First Engine** in the WebUI. The installer applied the peer firewall rules and supplied the check result to the API before displaying the WebUI address.
+If the [initial setup](deploying-the-engine.md#review-the-installation-settings) allowed the management addresses of all three Engines and the installer completed probe conformance, continue to **Convert the First Engine** in the WebUI. The installer applied the peer firewall rules and supplied the check result to the API before displaying the WebUI address.
 
 ??? note "Earlier installers (through 2026.12.1-rc.5) or peer addresses added after installation"
     Run probe conformance against the installed stable K3s release before requesting cluster conversion. The script announces the ten trials at startup and prints a pass message after all ten succeed.
@@ -98,7 +98,7 @@ If the initial installer accepted the three Engine management addresses and comp
 
 #### Convert the First Engine
 
-After the redeploy succeeds, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. Open **Cluster Events** to follow the conversion. Wait for the operation to succeed and **Overview** to show **Healthy 1/1** before switching any proxy routes.
+After first-host preparation succeeds, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. Open **Cluster Events** to follow the conversion. Wait for the operation to succeed and **Overview** to show **Healthy 1/1** before switching any proxy routes.
 
 ??? note "Release and development baseline behavior"
     A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline. A published immutable RC installed with the qualification installer retains its exact RC tag, commit and qualification channel. Its published node assets support paired onboarding without a local development catalog.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.

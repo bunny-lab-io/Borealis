@@ -36,6 +36,8 @@ class EngineClusterRecoveryTests(unittest.TestCase):
     def test_initial_cluster_peer_prompt(self):
         for answer, expected in (
             ("192.168.3.18,192.168.3.19,192.168.3.20", "192.168.3.18/32,192.168.3.19/32,192.168.3.20/32"),
+            ("192.168.3.0/24", "192.168.3.0/24"),
+            ("192.168.3.16/30, 192.168.3.20", "192.168.3.16/30,192.168.3.20/32"),
             ("", ""), ("192.168.3.18/24,192.168.3.19,192.168.3.20", None),
             ("192.168.3.18,192.168.3.18,192.168.3.20", None),
             ("192.168.3.18,192.168.3.19,8.8.8.8", None),
@@ -49,7 +51,7 @@ class EngineClusterRecoveryTests(unittest.TestCase):
 unset BOREALIS_K3S_PEER_CIDRS
 K3S_PEER_CIDRS=""
 RUNTIME_ENV="$1/runtime.env"
-load_deployment_profile_tuning() { PROFILE_RANK=2; }
+load_profile_tuning() { PROFILE_RANK=2; }
 prompt_initial_cluster_peers prod
 printf 'peers=%s\n' "$K3S_PEER_CIDRS"''', "bash", directory],
                         env={**os.environ, "BOREALIS_ENGINE_LIBRARY_MODE": "1"}, cwd=REPO_ROOT,
@@ -65,7 +67,7 @@ printf 'peers=%s\n' "$K3S_PEER_CIDRS"''', "bash", directory],
 
     def test_standalone_deploy_probe_before_api_and_url(self):
         engine = (REPO_ROOT / "Engine.sh").read_text().split("deploy_engine() {", 1)[1].split("\n}", 1)[0]
-        order = ["prompt_initial_cluster_peers", "ensure_k3s_cluster_baseline", "ensure_standalone_probe_conformance",
+        order = ["ensure_k3s_cluster_baseline", "ensure_standalone_probe_conformance",
                  'ensure_k3s_api_backend_bridge "${mode}"', "log_webui_url"]
         self.assertEqual(sorted(order, key=engine.index), order)
         with tempfile.TemporaryDirectory() as directory:
