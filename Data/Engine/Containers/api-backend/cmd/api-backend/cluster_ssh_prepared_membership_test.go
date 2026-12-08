@@ -106,7 +106,7 @@ func sshMembershipPod(t *testing.T, job map[string]any, request clusterbootstrap
 }
 
 func TestClusterSSHPreparedMembershipFreshJob(t *testing.T) {
-	for _, mode := range []string{"pair", "replacement", "fresh twice", "lost authority", "collision", "lost POST", "job replaced", "job missing metadata", "job command", "job args", "job image", "job failed", "job status alias", "job suspend alias", "job deletion alias", "job duplicate UID", "duplicate conditions", "two pods", "paginated pods", "pod list alias", "pod replaced", "wrong owner", "pod deleting", "pod deletion alias", "pod lastState alias", "pod security alias", "pod duplicate status", "wrong nonce", "wrong receipt pod", "wrong request", "sidecar", "token mounted", "privileged", "changed mounts", "pod retry", "pod failed", "cancel", "deadline"} {
+	for _, mode := range []string{"pair", "replacement", "fresh twice", "lost authority", "collision", "lost POST", "job replaced", "job missing metadata", "job command", "job args", "job image", "job failed", "job status alias", "job suspend alias", "job deletion alias", "job duplicate UID", "duplicate conditions", "two pods", "paginated pods", "pod list alias", "pod replaced", "wrong owner", "pod deleting", "pod deletion alias", "pod lastState alias", "pod security alias", "pod duplicate status", "wrong nonce", "wrong receipt pod", "wrong request", "sidecar", "token mounted", "privileged", "changed mounts", "pod retry", "pod failed", "native rejection", "terminal native rejection", "foreign native rejection", "unknown native exit", "cancel", "deadline"} {
 		t.Run(mode, func(t *testing.T) {
 			request := sshMembershipRequestFixture(t, mode == "replacement")
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -174,7 +174,7 @@ func TestClusterSSHPreparedMembershipFreshJob(t *testing.T) {
 						sourceActionMap(out, "metadata")["DeletionTimestamp"] = "2026-11-02T00:00:00Z"
 					case "job status alias":
 						sourceActionMap(out, "status")["Failed"] = 1
-					case "job failed":
+					case "job failed", "terminal native rejection":
 						sourceActionMap(out, "status")["failed"] = 1
 					case "duplicate conditions":
 						sourceActionMap(out, "status")["conditions"] = []any{map[string]any{"type": "Complete", "status": "True"}, map[string]any{"type": "Complete", "status": "True"}}
@@ -233,6 +233,17 @@ func TestClusterSSHPreparedMembershipFreshJob(t *testing.T) {
 					container["volumeMounts"] = []any{}
 				case "pod retry":
 					anySlice(status["containerStatuses"])[0].(map[string]any)["restartCount"] = 1
+				case "native rejection", "terminal native rejection", "foreign native rejection", "unknown native exit":
+					status["phase"] = "Failed"
+					terminated["exitCode"] = clusterbootstrap.MembershipFailure("membership_quorum_read").ExitCode()
+					terminated["reason"] = "Error"
+					terminated["message"] = "private diagnostic must not escape"
+					if mode == "foreign native rejection" {
+						anySlice(metadata["ownerReferences"])[0].(map[string]any)["uid"] = newClusterUUID()
+					}
+					if mode == "unknown native exit" {
+						terminated["exitCode"] = 255
+					}
 				case "pod failed":
 					terminated["exitCode"] = 1
 				case "cancel":
@@ -263,7 +274,13 @@ func TestClusterSSHPreparedMembershipFreshJob(t *testing.T) {
 			defer server.Close()
 			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis", controllerHolder: "controller", actionImage: "registry.example/api@sha256:" + strings.Repeat("a", 64), jobPollInterval: time.Millisecond}
 			check := func() bool { checks++; return mode != "lost authority" || checks < 2 }
+			var diagnostic string
+			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(s string) { diagnostic = s })
 			got, err := runner.readSSHPreparedMembership(ctx, request.Prepared[0].Expected.Target.OperationID, request, check)
+			native := mode == "native rejection" || mode == "terminal native rejection"
+			if strings.Contains(diagnostic, "check=membership_quorum_read host="+request.Network.Hostname) != native || strings.Contains(diagnostic, "private diagnostic") {
+				t.Fatalf("unexpected failure diagnostic: %q", diagnostic)
+			}
 			success := mode == "pair" || mode == "replacement" || mode == "fresh twice"
 			if (err == nil) != success {
 				t.Fatal("wrong result", err, "posts", posts, "podReads", podReads, "checks", checks)

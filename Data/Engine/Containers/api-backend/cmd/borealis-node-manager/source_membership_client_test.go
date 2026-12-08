@@ -84,7 +84,7 @@ func TestSourceMembershipClientQuorumProofCleanup(t *testing.T) {
 }
 
 func exerciseSourceMembershipClientProofCleanup(t *testing.T, proof uint8) {
-	for _, mode := range []string{"success", "old producer", "close error", "cancel during close", "blocked close success", "status failure cleanup"} {
+	for _, mode := range []string{"success", "old producer", "close error", "cancel during close", "blocked close success", "status failure cleanup", "native rejection", "untrusted diagnostic", "oversized diagnostic"} {
 		t.Run(mode, func(t *testing.T) {
 			r := clusterbootstrap.MembershipObservationRequest(membershipObserverRequestFixture(t, true, 1))
 			r.RequireListenerProof = true
@@ -119,6 +119,17 @@ func exerciseSourceMembershipClientProofCleanup(t *testing.T, proof uint8) {
 				status := http.StatusOK
 				if call == 1 && mode == "status failure cleanup" {
 					status = http.StatusForbidden
+				}
+				if call == 1 && (mode == "native rejection" || mode == "untrusted diagnostic" || mode == "oversized diagnostic") {
+					status = http.StatusUnprocessableEntity
+					message := "membership_listener"
+					if mode == "untrusted diagnostic" {
+						message = "private token must not escape"
+					}
+					raw, _ = json.Marshal(map[string]string{"error": "node_action_failed", "message": message, "verb": "InspectSourceMembership"})
+					if mode == "oversized diagnostic" {
+						raw = append(raw, strings.Repeat(" ", 512)...)
+					}
 				}
 				body := &membershipProofClientBody{io.NopCloser(strings.NewReader(string(raw))), func() error {
 					closes.Add(1)
@@ -170,8 +181,14 @@ func exerciseSourceMembershipClientProofCleanup(t *testing.T, proof uint8) {
 				if result.err != nil || err != nil || value.ListenerProofVersion != proof {
 					t.Fatal("joined capability rejected", result.err, err)
 				}
-			} else if result.err != clusterbootstrap.ErrPreparationConfig || result.receipt != nil {
+			} else if failure, ok := result.err.(clusterbootstrap.MembershipFailure); !ok || failure.ExitCode() == 1 || result.receipt != nil {
 				t.Fatal("unproven receipt or private diagnostic escaped", result.err)
+			}
+			if mode == "native rejection" && result.err != clusterbootstrap.MembershipFailure("membership_listener") {
+				t.Fatalf("lost native diagnostic: %v", result.err)
+			}
+			if (mode == "untrusted diagnostic" || mode == "oversized diagnostic") && result.err != clusterbootstrap.MembershipFailure("membership_manager_response") {
+				t.Fatalf("untrusted error exposed: %v", result.err)
 			}
 			if closes.Load() != 1 || transport.idle.Load() != 0 {
 				t.Fatal("owned body cleanup or shared client changed", closes.Load(), transport.idle.Load())

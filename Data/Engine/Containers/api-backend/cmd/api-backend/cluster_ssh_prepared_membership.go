@@ -283,9 +283,10 @@ func (r *kubernetesClusterStepRunner) readSSHPreparedMembership(ctx context.Cont
 			return fail("membership_job_status_and_identity")
 		}
 		status := nestedMap(job, "status")
-		if !sourceCount(status["failed"], 0) || !validSourceConditions(status) || sourceConditionTrue(status, "Failed") || sourceConditionTrue(status, "FailureTarget") {
+		if !validSourceConditions(status) {
 			return fail("successful_job_conditions")
 		}
+		jobFailed := !sourceCount(status["failed"], 0) || sourceConditionTrue(status, "Failed") || sourceConditionTrue(status, "FailureTarget")
 		var pods clusterSSHJobPods
 		if r.kube.preparedMembershipJobJSON(ctx, http.MethodGet, podsPath, nil, &pods) != nil {
 			return fail("membership_job_pods")
@@ -297,6 +298,9 @@ func (r *kubernetesClusterStepRunner) readSSHPreparedMembership(ctx context.Cont
 			}
 			observedPodUID = podUID
 			message, complete, err := clusterSSHSourcePodMessage(pods[0], manifest, nonce, uid)
+			if failure, ok := err.(clusterbootstrap.MembershipFailure); ok {
+				return fail(failure.Error() + " host=" + request.Network.Hostname)
+			}
 			if err != nil {
 				return fail("verified_membership_pod_status")
 			}
@@ -307,12 +311,15 @@ func (r *kubernetesClusterStepRunner) readSSHPreparedMembership(ctx context.Cont
 					return fail("verified_native_membership_receipt")
 				}
 			}
-			if complete && sourceConditionTrue(status, "Complete") && sourceCount(status["succeeded"], 1) && sourceCount(status["active"], 0) {
+			if !jobFailed && complete && sourceConditionTrue(status, "Complete") && sourceCount(status["succeeded"], 1) && sourceCount(status["active"], 0) {
 				if !value.Valid(request) || !check() || ctx.Err() != nil {
 					return fail("final_membership_receipt_and_authority")
 				}
 				return clusterSSHMembershipReceipt{value, nonce, uid, podUID}, nil
 			}
+		}
+		if jobFailed {
+			return fail("successful_job_conditions")
 		}
 		select {
 		case <-ctx.Done():

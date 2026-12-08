@@ -238,6 +238,8 @@ After approval, members remain application-drained and role-ineligible while Bor
 * Clears application drain
 * Records restored three-node membership
 
+If final quorum verification stops, open the original operation in **Cluster Events**. A membership check can report the host and the first check that failed. Keep the original operation in place while you investigate. Three Ready Kubernetes servers alone do not complete Engine admission.
+
 During paired admission, a temporary timeout reading database cluster status can briefly pause progress. The controller automatically checks its authority and reads fresh status again. If it blocks admission, leave the original operation in place and inspect its Cluster Events before starting recovery.
 
 !!! info "Current Membership Limit"
@@ -2382,6 +2384,9 @@ Before upgrading from a release without this ownership protocol, let active work
     - Engine waits for both local image presence and the matching source label.  Direct `ctr images import` is not accepted because imported content can remain invisible to peers.
     - Successful cluster-revision staging retains the current archive plus one rollback predecessor per managed service and deletes older service archives.
     - This bounds restart-time preload work without removing the current or immediate rollback image.  Separately named operation-action and recovery archives remain untouched.
+    - Managed promotion reconciles the shared WireGuard route DaemonSet for digest-backed published releases and development snapshots. Each Engine must first run the new WireGuard digest. Mixed revisions defer the shared image change.
+    - For a short workstation check, run `TestBootstrapMembershipQuorumNative` in the native manager package and the prepared membership Job tests in the API package. Run `TestClusterSSHPreparedAdmissionWorkflowPostgres` against the initialized disposable PostgreSQL test database to check final settlement. These tests exercise the admission boundary before another live pair installation.
+    - The membership Job reports a fixed failure code from the node manager or the client. The controller records it after checking Pod ownership, the container specification and its termination status. A failure code cannot authorize admission. Older clients with exit status 1 retain the generic failure diagnostic.
     - The WireGuard route DaemonSet uses initialization-only startup, route-aware readiness, and local-process liveness.
     - Cluster Virtual IP owner routes Agent CIDRs directly through `borealis-wg`.  Standby nodes route the same CIDRs through the fixed Cluster Virtual IP, so VIP movement changes next-hop ownership without rewriting every host route.
     - A missing interface or temporary VIP convergence keeps readiness false while reconciliation remains alive.

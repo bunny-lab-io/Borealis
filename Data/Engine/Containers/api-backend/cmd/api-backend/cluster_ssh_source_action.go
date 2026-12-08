@@ -454,7 +454,7 @@ func clusterSSHSourcePodMessage(pod, manifest map[string]any, nonce, jobUID stri
 		return fail()
 	}
 	phase, _ := status["phase"].(string)
-	if phase != "Pending" && phase != "Running" && phase != "Succeeded" {
+	if phase != "Pending" && phase != "Running" && phase != "Succeeded" && phase != "Failed" {
 		return fail()
 	}
 	statuses := anySlice(status["containerStatuses"])
@@ -469,6 +469,19 @@ func clusterSSHSourcePodMessage(pod, manifest map[string]any, nonce, jobUID stri
 		return fail()
 	}
 	terminated := nestedMap(nestedMap(c, "state"), "terminated")
+	if phase == "Failed" || phase == "Running" && terminated["reason"] == "Error" {
+		// Diagnostic only, after exact Pod spec, immutable owner and single container checks.
+		command := clusterStringSlice(anySlice(spec["containers"])[0].(map[string]any)["command"])
+		if len(command) == 2 && command[0] == "/usr/local/bin/borealis-node-manager" && command[1] == "source-membership-client" && terminated["reason"] == "Error" {
+			if code, ok := terminated["exitCode"].(json.Number); ok {
+				n, err := code.Int64()
+				if failure := clusterbootstrap.MembershipFailureForExit(int(n)); err == nil && failure != "" {
+					return "", false, failure
+				}
+			}
+		}
+		return fail()
+	}
 	if len(terminated) == 0 && phase != "Succeeded" {
 		return "", false, nil
 	}

@@ -36,11 +36,11 @@ func (bootstrapMembershipObservationRequest) GoString() string {
 // bracketed by the prepared-phase controller adapter using existing authority.
 func (m *manager) observeBootstrapMembership(parent context.Context, request bootstrapMembershipObservationRequest, authority func(context.Context) error) (bootstrapMembershipObservation, error) {
 	if m == nil || os.Geteuid() != 0 || os.Getegid() != 0 || m.nodeName != request.Network.Hostname || authority == nil {
-		return bootstrapMembershipObservation{}, errBootstrapSource
+		return bootstrapMembershipObservation{}, clusterbootstrap.MembershipFailure("membership_host_identity")
 	}
 	root, err := os.OpenRoot("/")
 	if err != nil {
-		return bootstrapMembershipObservation{}, errBootstrapSource
+		return bootstrapMembershipObservation{}, clusterbootstrap.MembershipFailure("membership_host_identity")
 	}
 	defer root.Close()
 	check := func(ctx context.Context) error {
@@ -67,8 +67,16 @@ func (m *manager) observeBootstrapMembership(parent context.Context, request boo
 func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request bootstrapMembershipObservationRequest,
 	check func(context.Context) error, sourceRead func(context.Context) (clusterbootstrap.SourceNetwork, error), clientFor func(*tls.Config) *http.Client,
 	listenerFor func(context.Context, clusterbootstrap.SourceKubelet, uint8) (*bootstrapMembershipListenerScope, error)) (observation bootstrapMembershipObservation, observationErr error) {
+	stage := clusterbootstrap.MembershipFailure("membership_request")
+	ctx := parent
 	fail := func() (bootstrapMembershipObservation, error) {
-		return bootstrapMembershipObservation{}, errBootstrapSource
+		switch ctx.Err() {
+		case context.DeadlineExceeded:
+			return bootstrapMembershipObservation{}, clusterbootstrap.MembershipFailure("membership_deadline")
+		case context.Canceled:
+			return bootstrapMembershipObservation{}, clusterbootstrap.MembershipFailure("membership_canceled")
+		}
+		return bootstrapMembershipObservation{}, stage
 	}
 	if root == nil || check == nil || sourceRead == nil || clientFor == nil || listenerFor == nil || !request.valid() || parent.Err() != nil {
 		return fail()
@@ -87,11 +95,20 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 	prove := func() bool {
+		stage = "membership_host_identity"
 		if check(ctx) != nil {
 			return false
 		}
 		network, err := sourceRead(ctx)
-		return err == nil && network == request.Network && check(ctx) == nil
+		if err != nil {
+			stage = "membership_network_read"
+			return false
+		}
+		if network != request.Network {
+			stage = "membership_network_changed"
+			return false
+		}
+		return check(ctx) == nil
 	}
 	quorum := request.RequiredListenerProofVersion == clusterbootstrap.MembershipQuorumProofVersion
 	dual := quorum || request.RequiredListenerProofVersion == clusterbootstrap.MembershipLocalEtcdProofVersion
@@ -105,11 +122,15 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 	if quorum {
 		wantProof = clusterbootstrap.MembershipQuorumProofVersion
 	}
+	stage = "membership_listener"
 	listener, listenerErr := listenerFor(ctx, request.Network.Kubelet, wantProof)
 	if listener != nil && listener.close != nil {
 		defer func() {
 			if listener.close() != nil || ctx.Err() != nil {
-				observation, observationErr = fail()
+				if observationErr == nil {
+					stage = "membership_cleanup"
+					observation, observationErr = fail()
+				}
 				return
 			}
 			// Publish capability only after native custody closes successfully.
@@ -122,13 +143,29 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 	if listenerErr != nil || listener == nil || listener.check == nil || listener.close == nil || listener.proofVersion != wantProof || listener.check(ctx) != nil {
 		return fail()
 	}
+	checkListener := func(ctx context.Context) error {
+		err := listener.check(ctx)
+		if err != nil {
+			stage = "membership_listener"
+		}
+		return err
+	}
 	// The new route claim requires actual Control projection while both native
 	// listeners are retained. Reuse the initial source read, not an extra round.
-	if dual && (!prove() || listener.check(ctx) != nil) {
+	if dual && (!prove() || checkListener(ctx) != nil) {
 		return fail()
 	}
 	var result bootstrapMembershipObservation
+	stage = "membership_file_custody"
 	err := withBootstrapK3sObservationFilesForProof(ctx, root, request.Network.Hostname, true, quorum, check, func(files []bootstrapHostFile, refresh func(context.Context) error, localName string) error {
+		checkFiles := func(ctx context.Context) error {
+			err := refresh(ctx)
+			if err != nil {
+				stage = "membership_file_custody"
+			}
+			return err
+		}
+		stage = "membership_client_certificate"
 		pair, err := tls.X509KeyPair(files[1].data, files[2].data)
 		if err != nil || len(pair.Certificate) == 0 {
 			return errBootstrapSource
@@ -149,30 +186,34 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 		}
 		defer client.CloseIdleConnections()
 		get := func(path string) ([]byte, error) {
-			if path != "/version" && path != "/db/info" && path != "/api/v1/nodes/"+request.Network.Hostname || ctx.Err() != nil || refresh(ctx) != nil || listener.check(ctx) != nil {
+			if path != "/version" && path != "/db/info" && path != "/api/v1/nodes/"+request.Network.Hostname || ctx.Err() != nil || checkFiles(ctx) != nil || checkListener(ctx) != nil {
 				return nil, errBootstrapSource
 			}
 			raw, err := sourceNetworkHTTPGet(ctx, client, "https://127.0.0.1:6443", path)
-			if err != nil || listener.check(ctx) != nil || refresh(ctx) != nil {
+			if err != nil || checkListener(ctx) != nil || checkFiles(ctx) != nil {
 				clear(raw)
 				return nil, errBootstrapSource
 			}
 			return raw, nil
 		}
 		version := func() error {
+			stage = "membership_version_read"
 			raw, err := get("/version")
 			defer clear(raw)
 			if err != nil {
 				return errBootstrapSource
 			}
+			stage = "membership_version_changed"
 			return clusterbootstrap.ValidateSourceVersion(raw, request.Network.K3sVersion)
 		}
 		readMembership := func() (clusterbootstrap.K3sMembership, error) {
+			stage = "membership_member_list_read"
 			raw, err := get("/db/info")
 			defer clear(raw)
 			if err != nil {
 				return clusterbootstrap.K3sMembership{}, errBootstrapSource
 			}
+			stage = "membership_member_list_changed"
 			local := clusterbootstrap.K3sJoinedNodeIdentity{Hostname: request.Network.Hostname, MachineID: request.Network.MachineID, BootID: request.Network.BootID, K3sVersion: request.Network.K3sVersion}
 			for _, node := range request.Nodes {
 				if node.Node.NodeUID == clusterbootstrap.MembershipObservationRequest(request).ObserverUID() {
@@ -203,11 +244,13 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 			return value, nil
 		}
 		localNode := func(membership clusterbootstrap.K3sMembership) (clusterbootstrap.K3sJoinedNode, error) {
+			stage = "membership_node_read"
 			raw, err := get("/api/v1/nodes/" + request.Network.Hostname)
 			defer clear(raw)
 			if err != nil {
 				return clusterbootstrap.K3sJoinedNode{}, errBootstrapSource
 			}
+			stage = "membership_node_changed"
 			return observeBootstrapMembershipLocalNode(raw, request, membership, localName)
 		}
 		if version() != nil {
@@ -218,8 +261,16 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 			return errBootstrapSource
 		}
 		var firstQuorum bootstrapMembershipQuorumRead
+		quorumRead := func(id uint64) (bootstrapMembershipQuorumRead, error) {
+			stage = "membership_quorum_read"
+			value, err := readBootstrapMembershipQuorum(ctx, files[4:], id, checkFiles, checkListener, clientFor)
+			if failure, ok := err.(clusterbootstrap.MembershipFailure); ok {
+				stage = failure
+			}
+			return value, err
+		}
 		if quorum {
-			firstQuorum, err = readBootstrapMembershipQuorum(ctx, files[4:], before.LocalID, refresh, listener.check, clientFor)
+			firstQuorum, err = quorumRead(before.LocalID)
 			if err != nil {
 				return errBootstrapSource
 			}
@@ -238,8 +289,12 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 		}
 		var proof *clusterbootstrap.MembershipQuorumRead
 		if quorum {
-			last, err := readBootstrapMembershipQuorum(ctx, files[4:], after.LocalID, refresh, listener.check, clientFor)
-			if err != nil || last.identity != firstQuorum.identity || last.revision < firstQuorum.revision || last.term < firstQuorum.term {
+			last, err := quorumRead(after.LocalID)
+			if err != nil {
+				return err
+			}
+			stage = "membership_quorum_changed"
+			if last.identity != firstQuorum.identity || last.revision < firstQuorum.revision || last.term < firstQuorum.term {
 				return errBootstrapSource
 			}
 			proof = &last.identity
@@ -247,13 +302,14 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 		// The listener and certificate checks bracket each loopback request.
 		// Compare the full source identity once after the last authenticated read
 		// while those same descriptors are still held.
-		if !prove() || quorum && listener.check(ctx) != nil {
+		if !prove() || quorum && checkListener(ctx) != nil {
 			return errBootstrapSource
 		}
+		stage = "membership_file_custody" // final file refresh after the callback
 		result = bootstrapMembershipObservation{Source: request.Source, LocalNode: second, Membership: after, RequestSHA256: requestSHA256, Observer: request.Observer, Quorum: proof}
 		return nil
 	})
-	if err != nil || ctx.Err() != nil || listener.check(ctx) != nil {
+	if err != nil || ctx.Err() != nil || checkListener(ctx) != nil {
 		return fail()
 	}
 	return result, nil

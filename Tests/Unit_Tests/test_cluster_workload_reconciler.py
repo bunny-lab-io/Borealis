@@ -58,33 +58,40 @@ def patched_generic_deployment(container_name: str, image: str, revision: str) -
 
 
 class ClusterWorkloadReconcilerTests(unittest.TestCase):
-    def test_route_daemonset_follows_a_fully_promoted_development_image(self):
+    def test_route_daemonset_follows_a_fully_promoted_digest(self):
         image = "docker.io/borealis-engine/wireguard-tunnel@sha256:" + "a" * 64
-        for case in ("converged", "mixed", "unchanged"):
+        for case in ("converged", "mixed", "unchanged", "single member"):
             with self.subTest(case=case):
                 route = {"metadata": {"resourceVersion": "23"}, "spec": {"template": {"spec": {"containers": [
                     {"name": "route-reconciler", "image": image if case == "unchanged" else "previous"}]}}}}
+                members = ("engine-01",) if case == "single member" else ("engine-01", "engine-02", "engine-03")
                 calls = []
                 def command(*args):
                     calls.append(args)
                     if "nodes" in args:
-                        return json.dumps({"items": [{"metadata": {"name": n}} for n in ("engine-01", "engine-02")]})
+                        return json.dumps({"items": [{"metadata": {"name": n}} for n in members]})
                     if "pods" in args:
                         return json.dumps({"items": [
                             {"metadata": {}, "spec": {"nodeName": n}, "status": {"containerStatuses": [
                                 {"name": "wireguard-tunnel", "ready": True,
                                  "imageID": "previous" if case == "mixed" and n == "engine-02" else image}]}}
-                            for n in ("engine-01", "engine-02")]})
+                            for n in members]})
                     return ""
                 with mock.patch.object(MODULE, "load_json", return_value=route), mock.patch.object(MODULE, "kubectl", side_effect=command):
                     MODULE.reconcile_route_image(image)
                 patches = [args for args in calls if "patch" in args]
-                self.assertEqual(len(patches), int(case == "converged"))
+                self.assertEqual(len(patches), int(case in ("converged", "single member")))
                 self.assertEqual(any("rollout" in args for args in calls), case != "mixed")
                 if patches:
                     self.assertEqual(json.loads(patches[0][-1]), {
                         "metadata": {"resourceVersion": "23"}, "spec": {"template": {"spec": {
                             "containers": [{"name": "route-reconciler", "image": image}]}}}})
+
+    def test_route_daemonset_preserves_tag_only_manifest(self):
+        with mock.patch.object(MODULE, "kubectl") as command, mock.patch.object(MODULE, "load_json") as load:
+            MODULE.reconcile_route_image("borealis-engine/wireguard-tunnel:sha-123456789abc")
+            command.assert_not_called()
+            load.assert_not_called()
 
     def test_running_image_verification_after_promotion(self):
         image = "docker.io/borealis-engine/api-backend@sha256:" + "a" * 64

@@ -106,7 +106,11 @@ func main() {
 	case "client":
 		client(os.Args[2:])
 	case "source-membership-client":
-		if sourceMembershipClient(os.Args[2:]) != nil {
+		if err := sourceMembershipClient(os.Args[2:]); err != nil {
+			if failure, ok := err.(clusterbootstrap.MembershipFailure); ok && failure.ExitCode() != 1 {
+				fmt.Fprintln(os.Stderr, failure)
+				os.Exit(failure.ExitCode())
+			}
 			fatalf("source membership observation unavailable")
 		}
 	case "source-network-client":
@@ -1621,10 +1625,7 @@ func (m *manager) promoteCandidate(ctx context.Context, targetSHA, snapshot stri
 	var output string
 	promote := func() error {
 		var err error
-		args := []string{reconciler, "--node", m.nodeName, "--revision", targetSHA, "--image-manifest", imageManifest, "--promote-candidate"}
-		if snapshot != "" {
-			args = append(args, "--reconcile-route-image")
-		}
+		args := []string{reconciler, "--node", m.nodeName, "--revision", targetSHA, "--image-manifest", imageManifest, "--promote-candidate", "--reconcile-route-image"}
 		if snapshot != "" || ctx.Value(preparedAdmissionCheckKey{}) != nil {
 			args = append(args, "--verify-running-images")
 		}

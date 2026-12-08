@@ -150,11 +150,14 @@ func TestBootstrapMembershipQuorumParser(t *testing.T) {
 }
 
 func TestBootstrapMembershipQuorumNative(t *testing.T) {
-	for _, mode := range []string{"valid source", "valid target", "valid admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
+	for _, mode := range []string{"valid source", "valid target", "valid admitted target", "valid second admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
 		t.Run(mode, func(t *testing.T) {
 			index := 0
 			if mode == "valid target" || strings.Contains(mode, "admitted") {
 				index = 1
+			}
+			if mode == "valid second admitted target" {
+				index = 2
 			}
 			request := membershipObserverRequestFixture(t, true, index)
 			request.RequireListenerProof = true
@@ -177,7 +180,7 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 			root.WriteFile("var/lib/rancher/k3s/server/db/etcd/name", []byte(request.Network.Hostname+"-12345678"), 0600)
 			gatewayCert, gatewayRoots := membershipQuorumTLSFixture(t, root)
 			caPath := "var/lib/rancher/k3s/server/tls/etcd/server-ca.crt"
-			if index == 1 || mode == "CA mode changed" || mode == "CA replaced" {
+			if index != 0 || mode == "CA mode changed" || mode == "CA replaced" {
 				if err := root.Chmod(caPath, 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -363,6 +366,16 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 				return request.Network, nil
 			}
 			got, err := observeBootstrapMembershipAt(ctx, root, request, func(ctx context.Context) error { return ctx.Err() }, source, factory, listener)
+			for fault, expected := range map[string]string{
+				"gateway error":          "membership_quorum_read",
+				"wrong member":           "membership_quorum_identity",
+				"cluster drift":          "membership_quorum_changed",
+				"closing source changed": "membership_network_changed",
+			} {
+				if mode == fault && (err == nil || err.Error() != expected) {
+					t.Fatalf("expected %s, got %v", expected, err)
+				}
+			}
 			if strings.HasPrefix(mode, "valid ") {
 				if err != nil || !got.Valid(clusterbootstrap.MembershipObservationRequest(request)) || got.Quorum == nil || got.Quorum.MemberID != localID || got.Quorum.ClusterID != 100 || gateways.Load() != 2 || reads.Load() != 6 {
 					t.Fatal("complete native quorum proof", err, gateways.Load(), reads.Load())

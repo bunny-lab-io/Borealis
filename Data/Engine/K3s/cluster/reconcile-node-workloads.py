@@ -705,6 +705,9 @@ def verify_running_images(node: str, bases: list[str], images: dict[str, str]) -
 def reconcile_route_image(image: str) -> None:
     # This DaemonSet is shared across members. A rolling update can reach
     # this point while other nodes still depend on the previous image.
+    # Legacy tag-only manifests cannot establish the running digest on each member.
+    if not re.fullmatch(r".+@sha256:[0-9a-f]{64}", image):
+        return
     resource = "daemonset/borealis-wireguard-routes"
     routes = load_json(resource)
     if not routes:

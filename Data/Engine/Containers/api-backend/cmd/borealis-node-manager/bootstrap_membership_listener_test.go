@@ -649,7 +649,7 @@ func exerciseBootstrapMembershipListenerFences(t *testing.T, proofVersion uint8)
 				if got.err != nil || got.value.ListenerProofVersion != proofVersion || !got.value.Valid(clusterbootstrap.MembershipObservationRequest(r)) || got.value.LocalNode != r.Nodes[0].Node || requests.Load() != 6 || mode == "valid" && checks != finalCheck {
 					t.Fatal("stable provenance rejected", got.err, requests.Load(), checks)
 				}
-			} else if got.err != errBootstrapSource || !reflect.DeepEqual(got.value, bootstrapMembershipObservation{}) {
+			} else if failure, ok := got.err.(clusterbootstrap.MembershipFailure); !ok || failure.ExitCode() == 1 || !reflect.DeepEqual(got.value, bootstrapMembershipObservation{}) {
 				t.Fatal("unproven listener escaped with observation or private diagnostic", got.err)
 			}
 			wantCloses := 1

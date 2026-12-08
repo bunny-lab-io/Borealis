@@ -104,8 +104,15 @@ func readBootstrapMembershipQuorum(parent context.Context, files []bootstrapHost
 	request.Header.Set("Content-Type", "application/json")
 	raw, err := sourceNetworkHTTPRequest(client, request, 4096)
 	defer clear(raw)
+	if ctx.Err() == context.DeadlineExceeded {
+		return bootstrapMembershipQuorumRead{}, clusterbootstrap.MembershipFailure("membership_quorum_deadline")
+	}
 	if err != nil || ctx.Err() != nil || listener(ctx) != nil || refresh(ctx) != nil {
 		return fail()
 	}
-	return parseBootstrapMembershipQuorum(raw, memberID)
+	value, err := parseBootstrapMembershipQuorum(raw, memberID)
+	if err != nil {
+		return bootstrapMembershipQuorumRead{}, clusterbootstrap.MembershipFailure("membership_quorum_identity")
+	}
+	return value, nil
 }
