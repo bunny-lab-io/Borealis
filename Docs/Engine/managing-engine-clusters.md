@@ -175,7 +175,20 @@ Without a usable token, Borealis uses GitHub’s anonymous quota for public rele
 
 #### Provision a Minimal joining host
 
-Before starting **Inspect Engine Hosts**, prepare **each joining host**. On a fresh Ubuntu Minimal installation, use `Engine.sh` from the same release as the original Engine. Its prerequisite mode installs Git for source verification, reloads systemd’s unit definitions and exits before Engine installation. WebUI inspection only checks the resulting state.
+Before starting **Inspect Engine Hosts**, prepare **both joining hosts**. The original Engine must be able to reach the SSH server on each host. Use an account that can log in through SSH and run commands with `sudo`.
+
+| When needed | Ubuntu packages | Purpose |
+|---|---|---|
+| Before SSH inspection on a systemd host | `openssh-server`, `sudo`, `coreutils`, `python3`, `iproute2`, `git` | Borealis runs time-limited checks through SSH, inspects the host with Python and the `ip` command, and checks that `/usr/bin/git` is available for source verification. |
+| To download and verify the prerequisite script below | `ca-certificates`, `curl`, `coreutils`, `bash` | These provide HTTPS certificate verification, the download command, `sha256sum`, and the shell that runs the script. |
+
+You can include these packages in a clean VM baseline. To install any missing packages on Ubuntu Minimal, run:
+
+```bash
+sudo apt update && sudo apt install -y openssh-server sudo python3 iproute2 git ca-certificates curl coreutils bash
+```
+
+Use the prerequisite script from the same release as the original Engine. On Ubuntu, it installs Git and CA certificates if Git is missing. It then reloads systemd’s unit definitions and exits. The WebUI inspection is read-only. After you approve the pair, Borealis installs missing runtime dependencies from the verified release packages, including Docker, iSCSI and NFS tools.
 
 Open the matching [Borealis release](https://github.com/bunny-lab-io/Borealis/releases), review the script before running it, and copy the SHA-256 digest for the **`Engine.sh`** asset. Run this command in Bash on each joining host. Enter the exact release tag and paste the digest with or without its `sha256:` prefix.
 
@@ -183,7 +196,7 @@ Open the matching [Borealis release](https://github.com/bunny-lab-io/Borealis/re
 cd ~ && read -r -p 'Release tag installed on the original Engine: ' TAG && read -r -p 'Engine.sh SHA-256: ' DIGEST && DIGEST="${DIGEST#sha256:}" && [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && curl --fail --location --proto '=https' --tlsv1.2 --output Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${TAG}/Engine.sh" && printf '%s  Engine.sh\n' "$DIGEST" | sha256sum --check - && sudo bash ./Engine.sh --joining-host-prerequisites
 ```
 
-Expect `Engine.sh: OK` before the prerequisite script starts. If you provision your own Ubuntu image, you can include Git during OS installation. If a later OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the verified prerequisite script on the affected host. If an inspection was already blocked, select **End inspection** and start a fresh inspection after both hosts are ready.
+Expect `Engine.sh: OK` before the prerequisite script starts. If a later OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the verified prerequisite script on the affected host. If an inspection was already blocked, select **End inspection** and start a fresh inspection after both hosts are ready.
 
 During preparation, the installer checks for existing multipath maps before changing multipath services. An inactive Ubuntu vendor `multipathd.socket` can remain static if systemd reports no units that pull it in. A host using multipath storage requires operator review.
 
