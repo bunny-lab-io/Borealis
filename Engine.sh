@@ -10555,6 +10555,30 @@ prepare_runtime() {
   write_compose_env "${mode}" "${public_host}" "${acme_email}" "${traefik_trusted_proxy_ips}" "${engine_profile}" "${fqdn_aliases}"
 }
 
+prompt_initial_cluster_peers() {
+  [[ "$1" == prod && -t 0 && ! -e "${RUNTIME_ENV}" && ! -v BOREALIS_K3S_PEER_CIDRS ]] || return 0
+  load_deployment_profile_tuning
+  [[ "${PROFILE_RANK}" == 2 ]] || return 0
+  local peers
+  printf '%s\n' "Planning a three-Engine cluster? Enter the three private management IPv4 addresses to allow through the K3s firewall." >&2
+  read -r -p "Engine addresses, separated by commas [Enter for standalone]: " peers || return 0
+  [[ -n "${peers}" ]] || return 0
+  K3S_PEER_CIDRS="$(python3 - "${peers}" <<'PY'
+import ipaddress, sys
+try:
+    hosts = [ipaddress.IPv4Interface(item.strip()) for item in sys.argv[1].split(",")]
+    private = [ipaddress.ip_network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+    if len(set(hosts)) != 3 or len(hosts) != 3 or any(
+        host.network.prefixlen != 32 or not any(host.ip in net for net in private) for host in hosts
+    ):
+        raise ValueError
+    print(",".join(map(str, hosts)))
+except ValueError:
+    sys.exit(1)
+PY
+  )" || die "Enter three different private management IPv4 addresses, one per Engine."
+}
+
 deploy_engine() {
   local mode
   mode="$(normalize_mode "${1:-prod}")"
@@ -10568,6 +10592,7 @@ deploy_engine() {
   network_mode="$(resolve_engine_network_mode)"
   log_deploy_header "${mode}" "${network_mode}"
   ensure_engine_dependencies
+  prompt_initial_cluster_peers "${mode}"
   ensure_k3s_cluster_baseline
   ensure_longhorn_storage_baseline
   ensure_no_host_postgres_conflict
@@ -10604,6 +10629,9 @@ deploy_engine() {
     ensure_k3s_postgres_statefulset "${mode}" "${desired_postgres_traffic_owner}"
   fi
   ensure_k3s_engine_database_schema "${mode}"
+  if [[ "${mode}" == prod ]] && ! cluster_mode_enabled; then
+    ensure_standalone_probe_conformance
+  fi
   ensure_k3s_api_backend_bridge "${mode}"
   ensure_cluster_controller_baseline
   ensure_cluster_dependency_probe_guards
@@ -11651,6 +11679,20 @@ redeploy_agent_binaries() {
   AGENT_REDEPLOY_ACTIVE=0
   dashboard_finish
   trap dashboard_finish EXIT
+}
+
+ensure_standalone_probe_conformance() {
+  [[ "$(k3s_probe_conformance_status)" != passed ]] || return 0
+  log_status "Ensuring Cluster Exists" "Running 10 K3s probe trials" "${C_BLUE}"
+  if run_privileged env "BOREALIS_K3S_PROBE_CONFORMANCE_FILE=${K3S_PROBE_CONFORMANCE_FILE}" \
+      bash "${K3S_CLUSTER_ASSET_DIR}/run-probe-conformance.sh" >> "${BUILD_LOG}" 2>&1 && \
+      [[ "$(k3s_probe_conformance_status)" == passed ]]; then
+    log_status "Ensuring Cluster Exists" "K3s probe conformance passed" "${C_GREEN}"
+  elif [[ -n "${K3S_PEER_CIDRS}" ]]; then
+    die "K3s probe conformance failed. Check ${BUILD_LOG} and rerun deployment before enabling clustering."
+  else
+    printf 'K3s probe conformance failed. Standalone setup will continue. Cluster conversion is blocked. See %s.\n' "${BUILD_LOG}" >&2
+  fi
 }
 
 k3s_probe_conformance_status() {

@@ -77,9 +77,9 @@ Verify your recovery point and review the [controller](#set-controller-resource-
 
 #### Prepare the first host for conversion
 
-Both deployment methods require a passing probe result for the installed K3s version and a redeploy with the three management addresses. Complete these steps in a terminal on the first Engine before requesting conversion.
+If the initial installer accepted the three Engine management addresses and completed probe conformance, continue to **Convert the First Engine** in the WebUI. The installer applied the peer firewall rules and supplied the check result to the API before displaying the WebUI address.
 
-??? note "Required host commands for probe conformance and the peer allowlist"
+??? note "Earlier installers (through 2026.12.1-rc.5) or peer addresses added after installation"
     Run probe conformance against the installed stable K3s release before requesting cluster conversion. The script announces the ten trials at startup and prints a pass message after all ten succeed.
 
     Run these commands on the first Engine from any working directory. Use your installed checkout path if it differs from `/opt/Borealis`. If the check already passed for the currently installed K3s version, continue with the redeploy below.

@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 import pathlib
+import pty
 import socket
 import subprocess
 import tempfile
@@ -31,6 +32,76 @@ class EngineClusterRecoveryTests(unittest.TestCase):
             text=True,
             check=False,
         )
+
+    def test_initial_cluster_peer_prompt(self):
+        for answer, expected in (
+            ("192.168.3.18,192.168.3.19,192.168.3.20", "192.168.3.18/32,192.168.3.19/32,192.168.3.20/32"),
+            ("", ""), ("192.168.3.18/24,192.168.3.19,192.168.3.20", None),
+            ("192.168.3.18,192.168.3.18,192.168.3.20", None),
+            ("192.168.3.18,192.168.3.19,8.8.8.8", None),
+        ):
+            with self.subTest(answer=answer), tempfile.TemporaryDirectory() as directory:
+                master, slave = pty.openpty()
+                try:
+                    os.write(master, (answer + "\n").encode())
+                    result = subprocess.run(
+                        ["bash", "-c", '''source ./Engine.sh
+unset BOREALIS_K3S_PEER_CIDRS
+K3S_PEER_CIDRS=""
+RUNTIME_ENV="$1/runtime.env"
+load_deployment_profile_tuning() { PROFILE_RANK=2; }
+prompt_initial_cluster_peers prod
+printf 'peers=%s\n' "$K3S_PEER_CIDRS"''', "bash", directory],
+                        env={**os.environ, "BOREALIS_ENGINE_LIBRARY_MODE": "1"}, cwd=REPO_ROOT,
+                        stdin=slave, capture_output=True, text=True, timeout=10)
+                finally:
+                    os.close(master)
+                    os.close(slave)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("peers=" + expected, result.stdout.splitlines())
+
+    def test_standalone_deploy_probe_before_api_and_url(self):
+        engine = (REPO_ROOT / "Engine.sh").read_text().split("deploy_engine() {", 1)[1].split("\n}", 1)[0]
+        order = ["prompt_initial_cluster_peers", "ensure_k3s_cluster_baseline", "ensure_standalone_probe_conformance",
+                 'ensure_k3s_api_backend_bridge "${mode}"', "log_webui_url"]
+        self.assertEqual(sorted(order, key=engine.index), order)
+        with tempfile.TemporaryDirectory() as directory:
+            setup = r'''
+K3S_PROBE_CONFORMANCE_FILE="$TEMP_DIR/probe.json"
+BUILD_LOG="$TEMP_DIR/build.log"
+K3S_PEER_CIDRS="$PEERS"
+k3s() { echo 'k3s version v1.36.3+k3s1'; }
+run_privileged() {
+  [[ "$*" == "env BOREALIS_K3S_PROBE_CONFORMANCE_FILE=$K3S_PROBE_CONFORMANCE_FILE bash $K3S_CLUSTER_ASSET_DIR/run-probe-conformance.sh" ]] || return 81
+  echo trial >> "$TEMP_DIR/calls"
+  if [[ "$OUTCOME" == missing ]]; then return 0; fi
+  [[ "$OUTCOME" == pass ]] || return 1
+  echo '{"id":"pod-restart-policy-liveness-delay-guard-v1","status":"passed","k3s_version":"v1.36.3+k3s1","trials":10}' > "$K3S_PROBE_CONFORMANCE_FILE"
+}
+ensure_standalone_probe_conformance
+'''
+            opts = {"TEMP_DIR": directory, "PEERS": "", "OUTCOME": "pass"}
+            def run():
+                return self.run_engine_library(setup, extra_env=opts)
+            self.assertEqual(run().returncode, 0)
+            calls = pathlib.Path(directory, "calls")
+            self.assertEqual(calls.read_text().splitlines(), ["trial"])
+            self.assertEqual(run().returncode, 0)
+            self.assertEqual(calls.read_text().splitlines(), ["trial"])
+            record = pathlib.Path(directory, "probe.json")
+            record.write_text(record.read_text().replace("v1.36.3", "v1.36.2"))
+            opts["OUTCOME"] = "fail"
+            result = run()
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("Cluster conversion is blocked", result.stderr)
+            opts["PEERS"] = "192.168.3.18/32,192.168.3.19/32,192.168.3.20/32"
+            self.assertNotEqual(run().returncode, 0)
+            opts["OUTCOME"] = "missing"
+            self.assertNotEqual(run().returncode, 0)
+            self.assertEqual(calls.read_text().splitlines(), ["trial"] * 4)
 
     def test_joining_host_prerequisites_exit_before_engine_setup(self):
         result = self.run_engine_library(

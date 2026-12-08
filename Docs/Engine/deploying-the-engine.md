@@ -99,9 +99,13 @@ For an Engine that will consume a retained local development candidate, use its 
 
 ## Complete first-run setup
 
-1. At the installer prompts, enter the Engine FQDN and, for Public mode, your Let’s Encrypt registration email. Leave **Outer reverse proxy IP/CIDR** blank for direct connections. If you have an outer proxy, enter the source IP it uses to reach the Engine.
-2. When the installer finishes, the terminal displays `Borealis Engine Successfully Deployed: https://<your-engine-fqdn>`. Earlier installers, including `2026.12.1-rc.1`, show the URL in the **WebUI Accessible** dashboard row. Public deployment verifies the certificate for your hostname. If that check fails, see `/opt/Borealis/Engine/Deploy/build.log` and check DNS, TCP 443 reachability and any outer TLS passthrough.
-3. Open the displayed URL. Initialize Aegis, create the first administrator, enroll MFA and confirm you can sign in to the dashboard.
+1. On a fresh Enterprise Clustered installation, if the installer asks for cluster peers, enter the three Engines’ private management IPv4 addresses separated by commas. Leave the field blank for standalone use.
+2. At the installer prompts, enter the Engine FQDN and, for Public mode, your Let’s Encrypt registration email. Leave **Outer reverse proxy IP/CIDR** blank for direct connections. If you have an outer proxy, enter the source IP it uses to reach the Engine.
+3. During a full standalone production deployment, the installer runs ten K3s startup and liveness probe trials unless the installed version already has a passing result. When the installer finishes, the terminal displays `Borealis Engine Successfully Deployed: https://<your-engine-fqdn>`. Earlier installers, including `2026.12.1-rc.1`, show the URL in the **WebUI Accessible** dashboard row. Public deployment verifies the certificate for your hostname. If that check fails, see `/opt/Borealis/Engine/Deploy/build.log` and check DNS, TCP 443 reachability and any outer TLS passthrough.
+4. Open the displayed URL. Initialize Aegis, create the first administrator, enroll MFA and confirm you can sign in to the dashboard.
+
+!!! note "Installers through 2026.12.1-rc.5"
+    These releases require a manual probe check and peer configuration before cluster conversion. See [Prepare the first host for conversion](managing-engine-clusters.md#prepare-the-first-host-for-conversion).
 
 !!! warning "Keep your Aegis Cipher safe"
     Store the cipher securely. Resetting a lost cipher requires re-entering the credentials it protected. Jobs that depend on those credentials are suspended until you restore them.
