@@ -68,12 +68,7 @@ func (p *sourceCSIPeer) close() {
 	}
 }
 func (p *sourceCSIPeer) alive(ctx context.Context) bool {
-	if ctx.Err() != nil || p.pidfd < 0 {
-		return false
-	}
-	fds := []unix.PollFd{{Fd: int32(p.pidfd), Events: unix.POLLIN}}
-	n, err := unix.Poll(fds, 0)
-	return err == nil && n == 0 && fds[0].Revents == 0
+	return pidfdAlive(ctx, p.pidfd, unix.Poll)
 }
 func connectSourceCSIPeer(ctx context.Context, socket *sourceCSIPath) (*sourceCSIPeer, error) {
 	p := &sourceCSIPeer{pidfd: -1}
@@ -137,9 +132,10 @@ type sourceCSIProcessState struct {
 	ListenerInode                    uint64
 }
 
-func sourceCSIProcess(ctx context.Context, proc string, cred unix.Ucred) (sourceCSIProcessState, error) {
+func sourceCSIProcess(ctx context.Context, proc string, cred unix.Ucred, listenerFD string) (sourceCSIProcessState, error) {
+	stage := clusterbootstrap.MembershipFailure("membership_csi_process")
 	fail := func() (sourceCSIProcessState, error) {
-		return sourceCSIProcessState{}, clusterbootstrap.ErrPreparationConfig
+		return sourceCSIProcessState{}, stage
 	}
 	if ctx.Err() != nil {
 		return fail()
@@ -210,6 +206,7 @@ func sourceCSIProcess(ctx context.Context, proc string, cred unix.Ucred) (source
 			result.ExecutableCtime = st.Ctim
 		}
 	}
+	stage = "membership_csi_listener"
 	dir, err := process.Open("fd")
 	if err != nil {
 		return fail()
@@ -247,7 +244,7 @@ func sourceCSIProcess(ctx context.Context, proc string, cred unix.Ucred) (source
 		if err != nil || inode == 0 {
 			return fail()
 		}
-		// Duplicate descriptors name the same listener; use the lowest numeric FD.
+		// Choose the lowest numeric descriptor for the initial observation.
 		if old, ok := owned[inode]; !ok || len(name) < len(old) || len(name) == len(old) && name < old {
 			owned[inode] = name
 		}
@@ -260,14 +257,27 @@ func sourceCSIProcess(ctx context.Context, proc string, cred unix.Ucred) (source
 	if err != nil || root != "/csi" {
 		return fail()
 	}
+	if listenerFD == "" {
+		listenerFD = owned[inode]
+	}
+	// Keep the original descriptor as the witness even when a lower alias
+	// appears. Loss or reuse of that descriptor invalidates the observation.
+	target, err := process.Readlink("fd/" + listenerFD)
+	if err != nil && !os.IsNotExist(err) {
+		return fail()
+	}
+	if err != nil || target != "socket:["+strconv.FormatUint(inode, 10)+"]" {
+		stage = "membership_csi_listener_changed"
+		return fail()
+	}
 	result.ListenerInode = inode
-	result.ListenerFD = owned[inode]
+	result.ListenerFD = listenerFD
 	return result, nil
 }
 func captureSourceCSIListener(ctx context.Context, proc string, socket *sourceCSIPath) (*sourceCSIListenerObservation, error) {
 	peer, err := connectSourceCSIPeer(ctx, socket)
 	if err != nil {
-		return nil, err
+		return nil, clusterbootstrap.MembershipFailure("membership_csi_connect")
 	}
 	var containerPath *sourceCSIPath
 	closeAll := func() {
@@ -276,42 +286,54 @@ func captureSourceCSIListener(ctx context.Context, proc string, socket *sourceCS
 		}
 		peer.close()
 	}
-	fail := func() (*sourceCSIListenerObservation, error) {
+	fail := func(reason error) (*sourceCSIListenerObservation, error) {
 		closeAll()
-		return nil, clusterbootstrap.ErrPreparationConfig
+		return nil, reason
 	}
-	before, err := sourceCSIProcess(ctx, proc, peer.cred)
+	before, err := sourceCSIProcess(ctx, proc, peer.cred, "")
 	if err != nil {
-		return fail()
+		return fail(err)
 	}
 	root := filepath.Join(proc, strconv.Itoa(int(peer.cred.Pid)), "root")
 	containerPath, err = captureSourceSocketPath(ctx, root, "/csi/csi.sock")
 	if err != nil {
-		return fail()
+		return fail(clusterbootstrap.MembershipFailure("membership_csi_path"))
 	}
 	// Bind mount IDs differ across namespaces. Device/inode must agree for both
 	// selected directory and socket; each namespace's full path stays frozen.
 	for offset := 1; offset <= 2; offset++ {
 		a, b := socket.nodes[len(socket.nodes)-offset], containerPath.nodes[len(containerPath.nodes)-offset]
 		if a.Device != b.Device || a.Inode != b.Inode || a.Mode != b.Mode || a.UID != b.UID || a.GID != b.GID {
-			return fail()
+			return fail(clusterbootstrap.MembershipFailure("membership_csi_binding"))
 		}
 	}
 	if containerPath.nodes[0].Device != before.Objects[0][0] || containerPath.nodes[0].Inode != before.Objects[0][1] {
-		return fail()
+		return fail(clusterbootstrap.MembershipFailure("membership_csi_binding"))
 	}
 	recheck := func(ctx context.Context) error {
-		if !peer.alive(ctx) || containerPath.recheckSocket(ctx, root, "/csi/csi.sock") != nil {
-			return clusterbootstrap.ErrPreparationConfig
+		if !peer.alive(ctx) {
+			return clusterbootstrap.MembershipFailure("membership_csi_recheck")
 		}
-		after, err := sourceCSIProcess(ctx, proc, peer.cred)
-		if err != nil || after != before || !peer.alive(ctx) {
-			return clusterbootstrap.ErrPreparationConfig
+		if containerPath.recheckSocket(ctx, root, "/csi/csi.sock") != nil {
+			return clusterbootstrap.MembershipFailure("membership_csi_path")
+		}
+		after, err := sourceCSIProcess(ctx, proc, peer.cred, before.ListenerFD)
+		if err != nil {
+			return err
+		}
+		if after.ListenerInode != before.ListenerInode {
+			return clusterbootstrap.MembershipFailure("membership_csi_listener_changed")
+		}
+		if after != before {
+			return clusterbootstrap.MembershipFailure("membership_csi_process_changed")
+		}
+		if !peer.alive(ctx) {
+			return clusterbootstrap.MembershipFailure("membership_csi_recheck")
 		}
 		return nil
 	}
-	if recheck(ctx) != nil {
-		return fail()
+	if err := recheck(ctx); err != nil {
+		return fail(err)
 	}
 	pod, container, _ := parseSourceCSICgroup([]byte(before.Cgroup))
 	raw, _ := json.Marshal(struct {
@@ -321,7 +343,7 @@ func captureSourceCSIListener(ctx context.Context, proc string, socket *sourceCS
 	digest := sha256.Sum256(raw)
 	value := clusterbootstrap.SourceCSIListener{PodUID: pod, ContainerID: container, UserID: peer.cred.Uid, IdentitySHA256: hex.EncodeToString(digest[:])}
 	if value.Validate() != nil {
-		return fail()
+		return fail(clusterbootstrap.MembershipFailure("membership_csi_binding"))
 	}
 	return &sourceCSIListenerObservation{value: value, recheck: recheck, close: closeAll}, nil
 }

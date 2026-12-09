@@ -137,6 +137,9 @@ func TestSourceKubeletObserverRechecksProcessAndService(t *testing.T) {
 		"executable replaced during hash": "initial executable_recheck",
 		"CSI listener failure":            "initial csi_listener_capture",
 		"CSI listener recheck failure":    "initial csi_listener_recheck",
+		"CSI repeat typed":                "repeat csi_listener_capture predicate=membership_csi_process_changed",
+		"CSI recheck typed":               "initial csi_listener_recheck predicate=membership_csi_process_changed",
+		"CSI unknown typed":               "initial csi_listener_capture",
 		"canceled":                        "repeat scope",
 	} {
 		t.Run(mode, func(t *testing.T) {
@@ -279,10 +282,19 @@ func TestSourceKubeletObserverRechecksProcessAndService(t *testing.T) {
 			log.SetOutput(&diagnostic)
 			defer log.SetOutput(previous)
 			got, err := observeSourceKubelet(ctx, proc, read, check, func(context.Context, string, *sourceCSIPath) (*sourceCSIListenerObservation, error) {
+				if mode == "CSI repeat typed" && calls == 2 {
+					return nil, clusterbootstrap.MembershipFailure("membership_csi_process_changed")
+				}
+				if mode == "CSI unknown typed" {
+					return nil, clusterbootstrap.MembershipFailure("membership_csi_private")
+				}
 				if mode == "CSI listener failure" {
 					return nil, errors.New("private listener diagnostic")
 				}
 				recheck := func(context.Context) error {
+					if mode == "CSI recheck typed" {
+						return clusterbootstrap.MembershipFailure("membership_csi_process_changed")
+					}
 					if mode == "CSI listener recheck failure" {
 						return errors.New("private listener diagnostic")
 					}
@@ -296,7 +308,11 @@ func TestSourceKubeletObserverRechecksProcessAndService(t *testing.T) {
 				}
 				return
 			}
-			if err != clusterbootstrap.ErrPreparationConfig || got != (clusterbootstrap.SourceKubelet{}) {
+			var wantErr error = clusterbootstrap.ErrPreparationConfig
+			if mode == "CSI repeat typed" || mode == "CSI recheck typed" {
+				wantErr = clusterbootstrap.MembershipFailure("membership_csi_process_changed")
+			}
+			if err != wantErr || got != (clusterbootstrap.SourceKubelet{}) {
 				t.Fatalf("unsafe observation: %+v %v", got, err)
 			}
 			wantRead, wantCheck, _ := strings.Cut(want, " ")

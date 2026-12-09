@@ -131,7 +131,7 @@ func membershipObserverRequestFixture(t *testing.T, pair bool, index int) bootst
 }
 
 func TestBootstrapMembershipObserverNativeTLS(t *testing.T) {
-	for _, mode := range []string{"source", "first target", "second target", "other source", "target active", "target eligible", "source drained", "wrong local UID", "membership drift", "second Node drift", "observer frozen", "original roster frozen", "network drift", "unknown condition", "cancel before", "cancel during"} {
+	for _, mode := range []string{"source", "first target", "second target", "other source", "target active", "target eligible", "source drained", "wrong local UID", "membership drift", "second Node drift", "observer frozen", "original roster frozen", "network drift", "CSI initial", "CSI repeat", "CSI canceled", "unknown condition", "cancel before", "cancel during"} {
 		t.Run(mode, func(t *testing.T) {
 			index := 1
 			if mode == "source" || mode == "source drained" {
@@ -218,6 +218,13 @@ func TestBootstrapMembershipObserverNativeTLS(t *testing.T) {
 			reads := 0
 			source := func(context.Context) (clusterbootstrap.SourceNetwork, error) {
 				reads++
+				if mode == "CSI canceled" {
+					cancel()
+					return clusterbootstrap.SourceNetwork{}, clusterbootstrap.MembershipFailure("membership_csi_binding")
+				}
+				if mode == "CSI initial" || mode == "CSI repeat" && reads == 2 {
+					return clusterbootstrap.SourceNetwork{}, clusterbootstrap.MembershipFailure("membership_csi_binding")
+				}
 				if mode == "observer frozen" && reads == 1 {
 					r.Observer.NodeUID = r.Source.SourceUID
 				}
@@ -234,6 +241,12 @@ func TestBootstrapMembershipObserverNativeTLS(t *testing.T) {
 			valid := mode == "source" || mode == "first target" || mode == "second target" || mode == "other source" || mode == "observer frozen" || mode == "original roster frozen"
 			if (err == nil) != valid || !valid && !reflect.DeepEqual(got, bootstrapMembershipObservation{}) {
 				t.Fatal("observer native evidence escaped changed phase or identity", err)
+			}
+			if mode == "CSI canceled" && err != clusterbootstrap.MembershipFailure("membership_canceled") {
+				t.Fatalf("lost cancellation: %v", err)
+			}
+			if (mode == "CSI initial" || mode == "CSI repeat") && err != clusterbootstrap.MembershipFailure("membership_csi_binding") {
+				t.Fatalf("lost CSI diagnostic: %v", err)
 			}
 			if valid {
 				mu.Lock()

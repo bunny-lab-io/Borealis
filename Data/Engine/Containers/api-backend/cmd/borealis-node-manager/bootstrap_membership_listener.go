@@ -99,7 +99,7 @@ func parseBootstrapMembershipTCP(tcp4, tcp6 []byte, port uint16) (bootstrapMembe
 // kernel inode to an actual FD of the retained process, then recheck both reads.
 // The caller retains that descriptor number; no socket is duplicated or kept
 // listening after K3s closes it.
-func readBootstrapMembershipTCP(ctx context.Context, process *os.Root, port uint16) (bootstrapMembershipTCPListener, string, error) {
+func readBootstrapMembershipTCP(ctx context.Context, process *os.Root, port uint16, retainedFD string) (bootstrapMembershipTCPListener, string, error) {
 	fail := func() (bootstrapMembershipTCPListener, string, error) {
 		return bootstrapMembershipTCPListener{}, "", errBootstrapSource
 	}
@@ -144,7 +144,9 @@ func readBootstrapMembershipTCP(ctx context.Context, process *os.Root, port uint
 		if err != nil {
 			return fail()
 		}
-		if target == "socket:["+strconv.FormatUint(listener.inode, 10)+"]" && n < lowest {
+		// Choose the lowest FD only on initial capture. A later alias cannot
+		// replace the descriptor retained for this observation.
+		if target == "socket:["+strconv.FormatUint(listener.inode, 10)+"]" && (retainedFD == "" || name == retainedFD) && n < lowest {
 			fd, lowest = name, n
 		}
 	}
@@ -240,12 +242,7 @@ func captureBootstrapMembershipListenersAt(ctx context.Context, proc string, wan
 		if closed || failed || ctx.Err() != nil {
 			return reject()
 		}
-		alive := func() bool {
-			fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
-			n, err := unix.Poll(fds, 0)
-			return err == nil && n == 0 && fds[0].Revents == 0
-		}
-		if !alive() {
+		if !pidfdAlive(ctx, pidfd, unix.Poll) {
 			return reject()
 		}
 		raw, err := serviceRead(ctx)
@@ -299,7 +296,7 @@ func captureBootstrapMembershipListenersAt(ctx context.Context, proc string, wan
 			if i >= int(proofVersion) {
 				break
 			}
-			listener, fd, err := readBootstrapMembershipTCP(ctx, process, port)
+			listener, fd, err := readBootstrapMembershipTCP(ctx, process, port, retainedFD[i])
 			if err != nil || listener.uid != 0 || retained[i].inode != 0 && (listener != retained[i] || fd != retainedFD[i]) {
 				return reject()
 			}
@@ -310,7 +307,7 @@ func captureBootstrapMembershipListenersAt(ctx context.Context, proc string, wan
 			}
 			retained[i], retainedFD[i] = listener, fd
 		}
-		if !alive() || ctx.Err() != nil {
+		if !pidfdAlive(ctx, pidfd, unix.Poll) {
 			return reject()
 		}
 		return nil

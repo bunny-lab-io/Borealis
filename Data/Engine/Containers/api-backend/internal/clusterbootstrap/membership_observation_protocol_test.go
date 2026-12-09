@@ -623,3 +623,22 @@ func TestMembershipObservationQuorumProofContract(t *testing.T) {
 		}
 	}
 }
+
+func TestMembershipFailureCSIWireCodes(t *testing.T) {
+	for code, failure := range map[int]MembershipFailure{
+		34: "membership_network_read",
+		56: "membership_canceled",
+		57: "membership_csi_connect",
+		58: "membership_csi_process",
+		59: "membership_csi_listener",
+		60: "membership_csi_path",
+		61: "membership_csi_binding",
+		62: "membership_csi_recheck",
+		63: "membership_csi_process_changed",
+		64: "membership_csi_listener_changed",
+	} {
+		if failure.ExitCode() != code || MembershipFailureForExit(code) != failure {
+			t.Fatalf("membership diagnostic %q must retain exit code %d", failure, code)
+		}
+	}
+}

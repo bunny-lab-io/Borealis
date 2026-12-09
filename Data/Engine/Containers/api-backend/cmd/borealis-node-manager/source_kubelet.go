@@ -196,6 +196,15 @@ func findSourceUnixBinding(raw []byte, owned map[uint64]string, suffix string) (
 	return foundBinding, foundInode, nil
 }
 
+// Forward only recognized CSI diagnostics; filesystem errors can contain private paths.
+func sourceCSIFailure(err error) clusterbootstrap.MembershipFailure {
+	failure, ok := err.(clusterbootstrap.MembershipFailure)
+	if ok && strings.HasPrefix(string(failure), "membership_csi_") && failure.ExitCode() != 1 {
+		return failure
+	}
+	return ""
+}
+
 func rejectSourceKubelet(read, check string) (clusterbootstrap.SourceKubelet, error) {
 	log.Printf("source kubelet observation rejected read=%s check=%s", read, check)
 	return clusterbootstrap.SourceKubelet{}, clusterbootstrap.ErrPreparationConfig
@@ -244,6 +253,13 @@ func observeSourceKubelet(ctx context.Context, proc string, serviceRead func(con
 func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubeletService, executableCheck func(context.Context, *os.File) error, listenerCapture sourceCSIListenerCapture, read string) (clusterbootstrap.SourceKubelet, error) {
 	fail := func(check string) (clusterbootstrap.SourceKubelet, error) {
 		return rejectSourceKubelet(read, check)
+	}
+	failCSI := func(check string, err error) (clusterbootstrap.SourceKubelet, error) {
+		if failure := sourceCSIFailure(err); failure != "" && ctx.Err() == nil {
+			log.Printf("source kubelet observation rejected read=%s check=%s predicate=%s", read, check, failure)
+			return clusterbootstrap.SourceKubelet{}, failure
+		}
+		return fail(check)
 	}
 	if ctx.Err() != nil {
 		return fail("scope")
@@ -384,7 +400,7 @@ func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubele
 	}
 	listener, err := listenerCapture(ctx, proc, csi)
 	if err != nil {
-		return fail("csi_listener_capture")
+		return failCSI("csi_listener_capture", err)
 	}
 	defer listener.close()
 	// Recheck the owning descriptor and kernel socket inode, not filesystem inode.
@@ -429,8 +445,8 @@ func sourceKubeletProcess(ctx context.Context, proc string, service sourceKubele
 	if csi.recheck(ctx, filepath.Join(pidPath, "root"), root) != nil {
 		return fail("csi_path_recheck")
 	}
-	if listener.recheck(ctx) != nil {
-		return fail("csi_listener_recheck")
+	if err := listener.recheck(ctx); err != nil {
+		return failCSI("csi_listener_recheck", err)
 	}
 	if recheckPodResources != nil && !recheckPodResources() {
 		return fail("pod_resources_peer_recheck")

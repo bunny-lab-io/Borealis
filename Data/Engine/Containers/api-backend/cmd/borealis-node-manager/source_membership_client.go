@@ -93,7 +93,12 @@ func readSourceMembershipReceipt(ctx context.Context, client *http.Client, token
 		if request.RequireListenerProof && (closeErr != nil || ctx.Err() != nil) {
 			clear(receipt)
 			receipt = nil
-			if receiptErr == nil {
+			switch ctx.Err() {
+			case context.Canceled:
+				receiptErr = clusterbootstrap.MembershipFailure("membership_canceled")
+			case context.DeadlineExceeded:
+				receiptErr = clusterbootstrap.MembershipFailure("membership_deadline")
+			default:
 				receiptErr = clusterbootstrap.MembershipFailure("membership_cleanup")
 			}
 		}

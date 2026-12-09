@@ -56,7 +56,10 @@ func (m *manager) observeBootstrapMembership(parent context.Context, request boo
 	source := func(ctx context.Context) (clusterbootstrap.SourceNetwork, error) {
 		result, err := m.inspectSourceNetwork(ctx)
 		value, ok := result["source_network"].(clusterbootstrap.SourceNetwork)
-		if err != nil || !ok {
+		if err != nil {
+			return clusterbootstrap.SourceNetwork{}, err
+		}
+		if !ok {
 			return clusterbootstrap.SourceNetwork{}, errBootstrapSource
 		}
 		return value, nil
@@ -102,6 +105,9 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 		network, err := sourceRead(ctx)
 		if err != nil {
 			stage = "membership_network_read"
+			if failure := sourceCSIFailure(err); failure != "" {
+				stage = failure
+			}
 			return false
 		}
 		if network != request.Network {
@@ -126,11 +132,12 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 	listener, listenerErr := listenerFor(ctx, request.Network.Kubelet, wantProof)
 	if listener != nil && listener.close != nil {
 		defer func() {
-			if listener.close() != nil || ctx.Err() != nil {
-				if observationErr == nil {
-					stage = "membership_cleanup"
-					observation, observationErr = fail()
-				}
+			// A rejected native listener also reports failure from close.
+			// Preserve that first rejection after joining cleanup.
+			closeErr := listener.close()
+			if ctx.Err() != nil || closeErr != nil && observationErr != clusterbootstrap.MembershipFailure("membership_listener") {
+				stage = "membership_cleanup"
+				observation, observationErr = fail()
 				return
 			}
 			// Publish capability only after native custody closes successfully.

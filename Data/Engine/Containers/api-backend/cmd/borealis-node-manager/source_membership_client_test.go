@@ -84,7 +84,7 @@ func TestSourceMembershipClientQuorumProofCleanup(t *testing.T) {
 }
 
 func exerciseSourceMembershipClientProofCleanup(t *testing.T, proof uint8) {
-	for _, mode := range []string{"success", "old producer", "close error", "cancel during close", "blocked close success", "status failure cleanup", "native rejection", "untrusted diagnostic", "oversized diagnostic"} {
+	for _, mode := range []string{"success", "old producer", "close error", "cancel during close", "blocked close success", "status failure cleanup", "CSI rejection", "CSI rejection close error", "native rejection", "untrusted diagnostic", "oversized diagnostic"} {
 		t.Run(mode, func(t *testing.T) {
 			r := clusterbootstrap.MembershipObservationRequest(membershipObserverRequestFixture(t, true, 1))
 			r.RequireListenerProof = true
@@ -120,9 +120,12 @@ func exerciseSourceMembershipClientProofCleanup(t *testing.T, proof uint8) {
 				if call == 1 && mode == "status failure cleanup" {
 					status = http.StatusForbidden
 				}
-				if call == 1 && (mode == "native rejection" || mode == "untrusted diagnostic" || mode == "oversized diagnostic") {
+				if call == 1 && (strings.HasPrefix(mode, "CSI rejection") || mode == "native rejection" || mode == "untrusted diagnostic" || mode == "oversized diagnostic") {
 					status = http.StatusUnprocessableEntity
 					message := "membership_listener"
+					if strings.HasPrefix(mode, "CSI rejection") {
+						message = "membership_csi_listener_changed"
+					}
 					if mode == "untrusted diagnostic" {
 						message = "private token must not escape"
 					}
@@ -137,7 +140,7 @@ func exerciseSourceMembershipClientProofCleanup(t *testing.T, proof uint8) {
 						close(entered)
 						<-release
 					}
-					if call == 1 && mode == "close error" {
+					if call == 1 && (mode == "close error" || mode == "CSI rejection close error") {
 						return errors.New("private close diagnostic")
 					}
 					return nil
@@ -183,6 +186,12 @@ func exerciseSourceMembershipClientProofCleanup(t *testing.T, proof uint8) {
 				}
 			} else if failure, ok := result.err.(clusterbootstrap.MembershipFailure); !ok || failure.ExitCode() == 1 || result.receipt != nil {
 				t.Fatal("unproven receipt or private diagnostic escaped", result.err)
+			}
+			if mode == "CSI rejection" && result.err != clusterbootstrap.MembershipFailure("membership_csi_listener_changed") {
+				t.Fatalf("lost CSI diagnostic: %v", result.err)
+			}
+			if mode == "CSI rejection close error" && result.err != clusterbootstrap.MembershipFailure("membership_cleanup") {
+				t.Fatalf("lost response cleanup failure: %v", result.err)
 			}
 			if mode == "native rejection" && result.err != clusterbootstrap.MembershipFailure("membership_listener") {
 				t.Fatalf("lost native diagnostic: %v", result.err)

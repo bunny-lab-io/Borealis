@@ -36,6 +36,9 @@ func currentSourceNetwork(ctx context.Context, read func(context.Context) (map[s
 		log.Print("source network observation repeating after temporary authenticated supervisor response")
 		view, err = read(ctx)
 	}
+	if failure := sourceCSIFailure(err); failure != "" && ctx.Err() == nil {
+		return nil, failure
+	}
 	if err != nil || ctx.Err() != nil {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
@@ -243,6 +246,13 @@ func observeSourceNetwork(ctx context.Context, name string, identity func() (str
 		}
 		return empty, rejected
 	}
+	kubeletFailure := func(phase string, err error) (clusterbootstrap.SourceNetwork, error) {
+		empty, rejected := fail(phase)
+		if failure := sourceCSIFailure(err); failure != "" && ctx.Err() == nil {
+			return empty, failure
+		}
+		return empty, rejected
+	}
 	// Validate name before constructing the only Node request path.
 	if !sourceNetworkHostname.MatchString(name) || identity == nil || get == nil || linkRead == nil || kubeletRead == nil || ctx.Err() != nil {
 		return fail("request")
@@ -283,7 +293,10 @@ func observeSourceNetwork(ctx context.Context, name string, identity func() (str
 		return fail("management_link")
 	}
 	kubelet, err := kubeletRead(ctx)
-	if err != nil || kubelet.Validate() != nil || kubelet.NetworkNamespace != link.NetworkNamespace {
+	if err != nil {
+		return kubeletFailure("kubelet", err)
+	}
+	if kubelet.Validate() != nil || kubelet.NetworkNamespace != link.NetworkNamespace {
 		return fail("kubelet")
 	}
 	base := clusterbootstrap.SourceNetwork{Kubelet: kubelet, NodeUID: node.Metadata.UID, Hostname: name, MachineID: machine, BootID: boot, K3sVersion: node.Status.NodeInfo.KubeletVersion, ManagementLink: link}
@@ -315,7 +328,7 @@ func observeSourceNetwork(ctx context.Context, name string, identity func() (str
 	case ctx.Err() != nil:
 		return fail("scope_closed")
 	case kubeletErr != nil:
-		return fail("kubelet_recheck_failed")
+		return kubeletFailure("kubelet_recheck_failed", kubeletErr)
 	case currentKubelet != kubelet:
 		return fail("kubelet_identity_changed")
 	case nodeErr != errBootstrapStartupAPIUnavailable && (nodeErr != nil || clusterbootstrap.ValidateSourceNode(currentNode, network, address) != nil):

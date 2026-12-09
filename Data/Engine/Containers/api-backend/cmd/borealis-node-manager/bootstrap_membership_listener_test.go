@@ -191,7 +191,7 @@ func newMembershipProcFixture(t *testing.T, pid int) membershipProcFixture {
 }
 
 func TestBootstrapMembershipListenerProcessCustody(t *testing.T) {
-	for _, mode := range []string{"valid", "duplicate descriptor", "unowned", "descriptor replaced", "descriptor number changed", "descriptor missing", "descriptor malformed", "table missing", "ambiguous", "nonroot socket", "service failed", "service restart", "service stopped", "service PID changed", "process restarted", "process zombie", "process UID changed", "executable changed", "host root changed", "mount namespace changed", "network namespace changed", "manager namespace changed", "listener replaced", "listener address changed", "canceled"} {
+	for _, mode := range []string{"valid", "duplicate descriptor", "lower descriptor alias", "lower alias original closed", "lower alias original reused", "unowned", "descriptor replaced", "descriptor number changed", "descriptor missing", "descriptor malformed", "table missing", "ambiguous", "nonroot socket", "service failed", "service restart", "service stopped", "service PID changed", "process restarted", "process zombie", "process UID changed", "executable changed", "host root changed", "mount namespace changed", "network namespace changed", "manager namespace changed", "listener replaced", "listener address changed", "canceled"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newMembershipProcFixture(t, os.Getpid())
 			ctx, cancel := context.WithCancel(context.Background())
@@ -205,6 +205,15 @@ func TestBootstrapMembershipListenerProcessCustody(t *testing.T) {
 			switch mode {
 			case "duplicate descriptor":
 				f.link(t, f.pid+"/fd/9", "socket:[123]")
+			case "lower descriptor alias", "lower alias original closed", "lower alias original reused":
+				f.link(t, f.pid+"/fd/3", "socket:[123]")
+				if mode == "lower alias original closed" {
+					if err := os.Remove(filepath.Join(f.proc, f.pid, "fd/5")); err != nil {
+						t.Fatal(err)
+					}
+				} else if mode == "lower alias original reused" {
+					f.link(t, f.pid+"/fd/5", "socket:[456]")
+				}
 			case "unowned", "descriptor replaced":
 				f.link(t, f.pid+"/fd/5", "socket:[456]")
 			case "descriptor number changed":
@@ -256,7 +265,7 @@ func TestBootstrapMembershipListenerProcessCustody(t *testing.T) {
 				cancel()
 			}
 			err = scope.check(ctx)
-			valid := mode == "valid" || mode == "duplicate descriptor"
+			valid := mode == "valid" || mode == "duplicate descriptor" || mode == "lower descriptor alias"
 			if valid {
 				if err != nil || scope.close() != nil || scope.close() != nil {
 					t.Fatal("stable custody or cleanup rejected", err)
@@ -404,7 +413,7 @@ func TestBootstrapMembershipListenerRealKernelTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	got, fd, err := readBootstrapMembershipTCP(context.Background(), root, port)
+	got, fd, err := readBootstrapMembershipTCP(context.Background(), root, port, "")
 	if err != nil || got.inode == 0 || fd == "" || got.address != "0100007F" {
 		t.Fatal("real owned listener rejected", got, fd, err)
 	}
@@ -423,7 +432,7 @@ func TestBootstrapMembershipListenerRealKernelTable(t *testing.T) {
 		t.Fatal("fixture close")
 	}
 	// The table still contains the socket, now held only by the child.
-	if got, fd, err := readBootstrapMembershipTCP(context.Background(), root, port); err != errBootstrapSource || got != (bootstrapMembershipTCPListener{}) || fd != "" {
+	if got, fd, err := readBootstrapMembershipTCP(context.Background(), root, port, fd); err != errBootstrapSource || got != (bootstrapMembershipTCPListener{}) || fd != "" {
 		t.Fatal("foreign-process listener accepted", got, fd, err)
 	}
 }
@@ -651,6 +660,20 @@ func exerciseBootstrapMembershipListenerFences(t *testing.T, proofVersion uint8)
 				}
 			} else if failure, ok := got.err.(clusterbootstrap.MembershipFailure); !ok || failure.ExitCode() == 1 || !reflect.DeepEqual(got.value, bootstrapMembershipObservation{}) {
 				t.Fatal("unproven listener escaped with observation or private diagnostic", got.err)
+			}
+			switch mode {
+			case "native postread drift":
+				if got.err != clusterbootstrap.MembershipFailure("membership_listener") {
+					t.Fatalf("native listener rejection obscured by cleanup: %v", got.err)
+				}
+			case "close failed":
+				if got.err != clusterbootstrap.MembershipFailure("membership_cleanup") {
+					t.Fatalf("listener close failure misclassified: %v", got.err)
+				}
+			case "cancel during close":
+				if got.err != clusterbootstrap.MembershipFailure("membership_canceled") {
+					t.Fatalf("cancellation during cleanup misclassified: %v", got.err)
+				}
 			}
 			wantCloses := 1
 			if mode == "nil scope" || mode == "nil close" || mode == "nil factory" || strings.HasPrefix(mode, "native ") {

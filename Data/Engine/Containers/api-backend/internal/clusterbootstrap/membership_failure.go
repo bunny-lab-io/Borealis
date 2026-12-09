@@ -33,6 +33,14 @@ var membershipFailures = [...]MembershipFailure{
 	"membership_receipt_write",
 	"membership_quorum_deadline",
 	"membership_canceled",
+	"membership_csi_connect",
+	"membership_csi_process",
+	"membership_csi_listener",
+	"membership_csi_path",
+	"membership_csi_binding",
+	"membership_csi_recheck",
+	"membership_csi_process_changed",
+	"membership_csi_listener_changed",
 }
 
 func (f MembershipFailure) Error() string { return string(f) }

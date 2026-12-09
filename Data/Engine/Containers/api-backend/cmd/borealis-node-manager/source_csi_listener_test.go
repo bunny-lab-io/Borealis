@@ -85,7 +85,20 @@ func TestSourceCSIPeerRealSocket(t *testing.T) {
 // Real kernel peer credentials/pidfd, synthetic container procfs metadata. No
 // namespace entry or mount is needed to exercise the held-path composition.
 func TestSourceCSIListenerProcessBinding(t *testing.T) {
-	for _, mode := range []string{"valid", "container drift", "process restart", "listener closed", "namespace drift", "executable drift", "socket replaced", "UID drift", "canceled"} {
+	for mode, want := range map[string]error{
+		"valid":                      nil,
+		"lower descriptor alias":     nil,
+		"original descriptor closed": clusterbootstrap.MembershipFailure("membership_csi_listener_changed"),
+		"original descriptor reused": clusterbootstrap.MembershipFailure("membership_csi_listener_changed"),
+		"listener closed":            clusterbootstrap.MembershipFailure("membership_csi_listener"),
+		"container drift":            clusterbootstrap.MembershipFailure("membership_csi_process_changed"),
+		"process restart":            clusterbootstrap.MembershipFailure("membership_csi_process_changed"),
+		"namespace drift":            clusterbootstrap.MembershipFailure("membership_csi_process_changed"),
+		"executable drift":           clusterbootstrap.MembershipFailure("membership_csi_process_changed"),
+		"socket replaced":            clusterbootstrap.MembershipFailure("membership_csi_path"),
+		"UID drift":                  clusterbootstrap.MembershipFailure("membership_csi_process"),
+		"canceled":                   clusterbootstrap.MembershipFailure("membership_csi_recheck"),
+	} {
 		t.Run(mode, func(t *testing.T) {
 			host := t.TempDir()
 			if err := os.Mkdir(filepath.Join(host, "csi"), 0700); err != nil {
@@ -151,6 +164,14 @@ func TestSourceCSIListenerProcessBinding(t *testing.T) {
 				t.Fatal("wrong process projection")
 			}
 			switch mode {
+			case "lower descriptor alias":
+				link("fd/3", "socket:[123]")
+			case "original descriptor closed", "original descriptor reused":
+				link("fd/3", "socket:[123]")
+				must(os.Remove(filepath.Join(dir, "fd/5")))
+				if mode == "original descriptor reused" {
+					link("fd/5", "socket:[456]")
+				}
 			case "container drift":
 				write("cgroup", strings.Replace(group, sourceCSIListenerFixture().ContainerID, strings.Repeat("f", 64), 1))
 			case "process restart":
@@ -171,8 +192,8 @@ func TestSourceCSIListenerProcessBinding(t *testing.T) {
 			case "canceled":
 				cancel()
 			}
-			if err := observed.recheck(ctx); (err == nil) != (mode == "valid") {
-				t.Fatalf("drift check: %v", err)
+			if err := observed.recheck(ctx); err != want {
+				t.Fatalf("drift check: got %v, want %v", err, want)
 			}
 		})
 	}
