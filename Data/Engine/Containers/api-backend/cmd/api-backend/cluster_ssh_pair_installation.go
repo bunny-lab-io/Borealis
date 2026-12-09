@@ -494,6 +494,26 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 		if _, err := pairTargetCapacity(i, cpu, memory, instance.RequestMilli, available, t.Report.MemoryKiB); err != nil {
 			return clusterSSHPreparationSnapshot{}, err
 		}
+		if recovery && t.Binding.TargetID == a.Lease.TargetID && instance.Present {
+			_, registered, err := projectClusterSSHJoiningNodes(ctx, a, r.kube.getClusterSSHPreparationJSON)
+			if err != nil {
+				return fail("registered target identity")
+			}
+			if uid := registered[a.Lease.TargetID]; uid != "" {
+				obj, err := readNode(clusterSSHInstanceNodePrefix + t.Report.Hostname)
+				if err != nil {
+					return fail("registered target Longhorn node")
+				}
+				report, err := pairReport(a.payload)
+				if err != nil || i >= len(report.Storage) {
+					return fail("approved target filesystem")
+				}
+				v.RecoveryDisk, err = clusterSSHRegisteredDisk(obj, t.Report.Hostname, uid, t.Binding.TargetID, instance.NodeUID, usage.Policy.DefaultPath, report.Storage[i])
+				if err != nil {
+					return fail("registered target Longhorn disk or reservations")
+				}
+			}
+		}
 		v.QualificationCPU = append(v.QualificationCPU, instance)
 	}
 	if joining {

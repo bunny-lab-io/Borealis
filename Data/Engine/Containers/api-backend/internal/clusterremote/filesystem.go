@@ -25,10 +25,11 @@ const filesystemIntegerLimit = uint64(1<<53 - 1)
 // Paths must be explicitly selected by the caller. Observation does not choose
 // installation or Longhorn paths, create directories, or reserve capacity.
 type FilesystemRequest struct {
-	OSVersion string
-	MachineID string
-	BootID    string
-	Paths     []string
+	RecoveryDiskPath string
+	OSVersion        string
+	MachineID        string
+	BootID           string
+	Paths            []string
 	// RequirePersistent selects the stricter root-backed configuration proof.
 	// Current mount statistics alone cannot satisfy this request.
 	RequirePersistent    bool
@@ -57,6 +58,9 @@ func validFilesystemPath(value string) bool {
 }
 
 func (r FilesystemRequest) Validate() error {
+	if r.RecoveryDiskPath != "" && (!r.RequirePersistent || r.RequirePackageCopies || !slices.Contains(r.Paths, r.RecoveryDiskPath) || r.RecoveryDiskPath == "/") {
+		return ErrFilesystem
+	}
 	if !machineIDPattern.MatchString(r.MachineID) || r.MachineID == strings.Repeat("0", 32) || !validPublicUUID(r.BootID) ||
 		len(r.Paths) < 1 || len(r.Paths) > MaxFilesystemPaths || !slices.IsSorted(r.Paths) ||
 		r.RequirePackageCopies && (!r.RequirePersistent || !slices.Contains(r.Paths, "/var")) {
@@ -106,11 +110,12 @@ func (c *PackageCopyDemand) Valid() bool {
 }
 
 type FilesystemEvidence struct {
-	MountNamespace uint64               `json:"mount_namespace"`
-	Receipt        string               `json:"receipt"`
-	Paths          []FilesystemPath     `json:"paths"`
-	Filesystems    []FilesystemCapacity `json:"filesystems"`
-	PackageCopies  *PackageCopyDemand   `json:"package_copies,omitempty"`
+	RecoveryDiskUUID string               `json:"recovery_disk_uuid,omitempty"`
+	MountNamespace   uint64               `json:"mount_namespace"`
+	Receipt          string               `json:"receipt"`
+	Paths            []FilesystemPath     `json:"paths"`
+	Filesystems      []FilesystemCapacity `json:"filesystems"`
+	PackageCopies    *PackageCopyDemand   `json:"package_copies,omitempty"`
 }
 
 func (v FilesystemEvidence) Clone() FilesystemEvidence {
@@ -183,6 +188,7 @@ type filesystemObservation struct {
 
 // No imported/serialized object can construct native acquisition provenance.
 type TargetFilesystem struct {
+	recoveryDiskPath  string
 	osVersion         string
 	wire              filesystemObservation
 	target            Target
@@ -195,6 +201,13 @@ func (v TargetFilesystem) Evidence(notBefore time.Time, target Target, key HostK
 	if request.RequirePersistent {
 		version = 4
 	}
+	if request.RecoveryDiskPath != "" {
+		if !validPublicUUID(v.wire.Evidence.RecoveryDiskUUID) {
+			return FilesystemEvidence{}, ErrFilesystem
+		}
+	} else if v.wire.Evidence.RecoveryDiskUUID != "" {
+		return FilesystemEvidence{}, ErrFilesystem
+	}
 	copies := v.wire.Evidence.PackageCopies
 	if request.RequirePackageCopies {
 		version = 6
@@ -206,7 +219,7 @@ func (v TargetFilesystem) Evidence(notBefore time.Time, target Target, key HostK
 	}
 	if notBefore.IsZero() || v.started.Before(notBefore) || v.finished.Before(v.started) || v.finished.After(time.Now()) ||
 		v.finished.Sub(v.started) > 25*time.Second || request.Validate() != nil || target.Validate() != nil || key.Validate() != nil ||
-		v.osVersion != request.OSVersion || v.target != target || v.key.Algorithm != key.Algorithm || v.key.Fingerprint != key.Fingerprint || !bytes.Equal(v.key.PublicKey, key.PublicKey) ||
+		v.recoveryDiskPath != request.RecoveryDiskPath || v.osVersion != request.OSVersion || v.target != target || v.key.Algorithm != key.Algorithm || v.key.Fingerprint != key.Fingerprint || !bytes.Equal(v.key.PublicKey, key.PublicKey) ||
 		v.wire.Version != version || v.wire.MachineID != request.MachineID || v.wire.BootID != request.BootID || v.wire.Evidence.validate(request.Paths) != nil {
 		return FilesystemEvidence{}, ErrFilesystem
 	}
@@ -233,6 +246,9 @@ func filesystemCommand(request FilesystemRequest) (string, error) {
 		if err != nil {
 			return "", ErrFilesystem
 		}
+	}
+	if request.RecoveryDiskPath != "" {
+		script = "PFS_RECOVERY_DISK = " + strconv.Quote(request.RecoveryDiskPath) + "\n" + script
 	}
 	return buildPrivilegedInspectionCommand("/usr/sbin:/usr/bin:/sbin:/bin", "exec /usr/bin/python3 -I -B -c "+shellConstant(script)+" "+shellConstant(base64.StdEncoding.EncodeToString(raw))+" 2>/dev/null"), nil
 }
@@ -289,7 +305,7 @@ func (client *Client) InspectFilesystem(parent context.Context, sudoPassword []b
 		return TargetFilesystem{}, ErrFilesystem
 	}
 	canonical, err := json.Marshal(wire)
-	v := TargetFilesystem{wire: wire, osVersion: request.OSVersion, target: expected, key: approved, started: started, finished: time.Now()}
+	v := TargetFilesystem{recoveryDiskPath: request.RecoveryDiskPath, wire: wire, osVersion: request.OSVersion, target: expected, key: approved, started: started, finished: time.Now()}
 	if err != nil || !bytes.Equal(canonical, bytes.TrimSpace(raw)) || ctx.Err() != nil {
 		return TargetFilesystem{}, ErrFilesystem
 	}

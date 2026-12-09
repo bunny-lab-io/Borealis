@@ -95,11 +95,21 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 		if err != nil || storage.Requirements.observation != "" {
 			return fail
 		}
-		if old, exists := retained[expected.Target.TargetID]; exists {
+		if old, exists := retained[expected.Target.TargetID]; exists && !checks.joinedTarget {
 			if old != string(raw) || ctx.Err() != nil || checks.Authority(ctx) != nil {
 				return fail
 			}
 			return nil
+		}
+		var disk *clusterSSHRecoveryDisk
+		if checks.joinedTarget {
+			if !recovering || !checks.configuredTarget || checks.recoveryDisk == nil {
+				return fail
+			}
+			disk, err = checks.recoveryDisk(ctx)
+			if err != nil || checks.Authority(ctx) != nil {
+				return fail
+			}
 		}
 		called := false
 		err = within(ctx, func(ctx context.Context, readers clusterSSHNetworkTargetReaders) error {
@@ -119,6 +129,9 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 			for i, claim := range claims {
 				selection[i] = clusterSSHTargetFilesystemSelection{TargetID: claim.Lease.TargetID, Paths: slices.Clone(paths), RequirePersistent: true,
 					RequirePackageCopies: i == index && !checks.configuredTarget && expected.TargetPackages != nil && len(expected.TargetPackages.Missing) > 0}
+				if i == index && disk != nil {
+					selection[i].RecoveryDiskPath = storage.Requirements.Policy.DefaultPath
+				}
 				if recovering && i != index {
 					selection[i].Paths = []string{storage.Requirements.Policy.DefaultPath}
 				}
@@ -139,7 +152,7 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 				var budgets []clusterSSHStorageBudget
 				var err error
 				if checks.configuredTarget {
-					budgets, err = calculateClusterSSHStorageCapacity(storage.Requirements, targets[index].Storage, capacity.Target)
+					budgets, err = calculateClusterSSHStorageForDisk(storage.Requirements, targets[index].Storage, capacity.Target, disk)
 				} else {
 					budgets, err = calculateClusterSSHPreparationStorageCapacity(storage.Requirements, targets[index].Storage, capacity.Target, expected.TargetPackages)
 				}

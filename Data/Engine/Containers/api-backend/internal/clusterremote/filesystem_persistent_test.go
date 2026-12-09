@@ -10,7 +10,7 @@ import (
 )
 
 func TestFilesystemPersistentNative(t *testing.T) {
-	for _, mode := range []string{"root", "package paths", "package copy absent", "package copy linked", "package copy hardlink", "package copy writable", "package copy replaced", "package copy appeared", "package ancestor inserted", "package ancestor deleted", "package ancestor replaced", "package ancestor symlink", "sbin redirect", "sbin final drift", "package descendant mount", "uuid syntax", "xfs", "unrelated mount", "escaped path", "missing fstab", "unsafe fstab", "symlink fstab", "duplicate root", "unstable source", "future ancestor", "future descendant", "noexec", "nofail", "automount option", "mount override", "automount", "mount dropin", "prefix dropin", "future unit", "unsafe unit", "generator override", "missing mask", "runtime mask", "bad device link", "wrong device", "regular device", "quota", "bind root", "current child mount", "stale mount", "loaded automount", "manager reload", "nonrunning manager", "degraded manager", "boolean generation", "negative generation", "wrong PID", "wrong bus", "pending root job", "loaded override", "loaded dropin", "loaded noexec", "fstab drift", "final file removal", "device drift", "manager drift", "mount drift", "lower availability"} {
+	for _, mode := range []string{"recovery disk", "recovery disk writable", "recovery disk symlink", "recovery disk missing", "root", "package paths", "package copy absent", "package copy linked", "package copy hardlink", "package copy writable", "package copy replaced", "package copy appeared", "package ancestor inserted", "package ancestor deleted", "package ancestor replaced", "package ancestor symlink", "sbin redirect", "sbin final drift", "package descendant mount", "uuid syntax", "xfs", "unrelated mount", "escaped path", "missing fstab", "unsafe fstab", "symlink fstab", "duplicate root", "unstable source", "future ancestor", "future descendant", "noexec", "nofail", "automount option", "mount override", "automount", "mount dropin", "prefix dropin", "future unit", "unsafe unit", "generator override", "missing mask", "runtime mask", "bad device link", "wrong device", "regular device", "quota", "bind root", "current child mount", "stale mount", "loaded automount", "manager reload", "nonrunning manager", "degraded manager", "boolean generation", "negative generation", "wrong PID", "wrong bus", "pending root job", "loaded override", "loaded dropin", "loaded noexec", "fstab drift", "final file removal", "device drift", "manager drift", "mount drift", "lower availability"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -20,7 +20,7 @@ func TestFilesystemPersistentNative(t *testing.T) {
 			}
 			script := library + persistentFilesystemFixture
 			out, err := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", script, t.TempDir(), mode).CombinedOutput()
-			good := mode == "root" || mode == "package paths" || mode == "uuid syntax" || mode == "xfs" || mode == "unrelated mount" || mode == "escaped path" || mode == "lower availability" || mode == "degraded manager"
+			good := mode == "recovery disk" || mode == "root" || mode == "package paths" || mode == "uuid syntax" || mode == "xfs" || mode == "unrelated mount" || mode == "escaped path" || mode == "lower availability" || mode == "degraded manager"
 			if (err == nil) != good || ctx.Err() != nil {
 				t.Fatalf("persistent native outcome: %v; %s", err, out)
 			}
@@ -34,6 +34,9 @@ func TestFilesystemPersistentNative(t *testing.T) {
 				}
 				if json.Unmarshal(out, &value) != nil || value.Version != version || value.Evidence.validate(paths) != nil {
 					t.Fatal("invalid native persistent evidence")
+				}
+				if mode == "recovery disk" && value.Evidence.RecoveryDiskUUID != "12345678-1234-1234-1234-123456789abc" {
+					t.Fatal("missing recovered disk identity")
 				}
 				if mode == "package paths" && (!value.Evidence.PackageCopies.Valid() || value.Evidence.PackageCopies.Bytes != 12 || value.Evidence.PackageCopies.Entries != 2) {
 					t.Fatal("wrong fresh package copy demand", value.Evidence.PackageCopies)
@@ -83,6 +86,17 @@ if "/var" in paths:
     if mode == "package copy hardlink": os.link(templates, r/"second")
     if mode == "package copy writable": templates.chmod(0o666)
 uuid = "12345678-1234-1234-1234-123456789abc"
+if mode.startswith("recovery disk"):
+    PFS_RECOVERY_DISK = "/var/lib/longhorn"
+    disk = r/PFS_RECOVERY_DISK.lstrip("/")
+    disk.mkdir(parents=True)
+    cfg = disk/"longhorn-disk.cfg"
+    if mode != "recovery disk missing": cfg.write_text(json.dumps({"diskUUID":uuid}))
+    if mode == "recovery disk writable": cfg.chmod(0o666)
+    if mode == "recovery disk symlink":
+        cfg.rename(disk/"other")
+        cfg.symlink_to("other")
+    fs_mnt_id = lambda fd: 29
 kind = "xfs" if mode == "xfs" else "ext4"
 for area in BOOT_PATHS:
     (r/area).mkdir(parents=True, exist_ok=True)

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log"
 	"net/http"
 	"net/url"
 	"reflect"
@@ -95,7 +96,14 @@ func (r *kubernetesClusterStepRunner) readSSHSourceK3sJoin(parent context.Contex
 	}
 	defer closePending()
 	var job map[string]any
-	if check(ctx) != nil || r.kube.doClusterSSHSourceJSON(ctx, http.MethodPost, "/apis/batch/v1/namespaces/borealis/jobs", manifest, &job) != nil {
+	if check(ctx) != nil {
+		return nil, fail
+	}
+	if err := r.kube.createClusterSSHJoinSourceJob(ctx, manifest, &job); err != nil {
+		log.Printf("K3s join material: no verified Job creation response for %s; closing delivery", name)
+		return nil, fail
+	}
+	if check(ctx) != nil {
 		return nil, fail
 	}
 	uid, _ := nestedMap(job, "metadata")["uid"].(string)
@@ -158,4 +166,10 @@ func (r *kubernetesClusterStepRunner) readSSHSourceK3sJoin(parent context.Contex
 		case <-ticker.C:
 		}
 	}
+}
+
+// Wait for this single acknowledged create inside the original observation
+// deadline. Never retry an uncertain POST or adopt a Job by name.
+func (c *kubernetesAPIClient) createClusterSSHJoinSourceJob(ctx context.Context, manifest, out any) error {
+	return c.clusterSSHPrivateJSONWithin(ctx, http.MethodPost, "/apis/batch/v1/namespaces/borealis/jobs", manifest, out, nil, 15*time.Second)
 }

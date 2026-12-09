@@ -10,6 +10,8 @@ import (
 )
 
 type clusterSSHPreparationChecks struct {
+	joinedTarget     bool
+	recoveryDisk     func(context.Context) (*clusterSSHRecoveryDisk, error)
 	configuredTarget bool // current native proof completed through K3s configuration
 	Inputs           func(context.Context) error
 	Authority        func(context.Context) error

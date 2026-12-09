@@ -73,6 +73,11 @@ func clusterSSHStorageDemandPaths(policy clusterSSHStoragePolicy, demands []clus
 // filesystem share one budget; identical IDs on different hosts stay separate.
 func calculateClusterSSHStorageCapacity(requirements clusterSSHStorageRequirements, evidence clusterremote.FilesystemEvidence,
 	demands []clusterSSHFilesystemDemand) ([]clusterSSHStorageBudget, error) {
+	return calculateClusterSSHStorageForDisk(requirements, evidence, demands, nil)
+}
+
+func calculateClusterSSHStorageForDisk(requirements clusterSSHStorageRequirements, evidence clusterremote.FilesystemEvidence,
+	demands []clusterSSHFilesystemDemand, disk *clusterSSHRecoveryDisk) ([]clusterSSHStorageBudget, error) {
 	fail := func() ([]clusterSSHStorageBudget, error) { return nil, clusterbootstrap.ErrPreparationConfig }
 	paths, ok := clusterSSHStorageDemandPaths(requirements.Policy, demands)
 	if !ok || !requirements.Policy.valid(requirements.Volumes) || len(evidence.Paths) != len(paths) || len(evidence.Filesystems) == 0 || len(evidence.Filesystems) > len(paths) {
@@ -102,7 +107,12 @@ func calculateClusterSSHStorageCapacity(requirements clusterSSHStorageRequiremen
 			return fail()
 		}
 		pathIndex[p.Path], used[index] = index, true
-		if p.Path == requirements.Policy.DefaultPath && (p.Ancestor == p.Path || p.Ancestor == "" || (p.Ancestor != "/" && !strings.HasPrefix(p.Path, p.Ancestor+"/"))) {
+		if p.Path == requirements.Policy.DefaultPath && disk != nil {
+			if p.Ancestor != p.Path || p.Path != disk.Path || p.Filesystem != disk.Filesystem || evidence.RecoveryDiskUUID != disk.UUID || !clusterUUIDRE.MatchString(disk.UUID) || disk.Maximum != evidence.Filesystems[index].TotalBytes || disk.Reserved >= disk.Maximum {
+				return fail()
+			}
+			budgets[index].AvailableBytes = min(budgets[index].AvailableBytes, disk.Available)
+		} else if p.Path == requirements.Policy.DefaultPath && (p.Ancestor == p.Path || p.Ancestor == "" || (p.Ancestor != "/" && !strings.HasPrefix(p.Path, p.Ancestor+"/"))) {
 			return fail()
 		}
 	}
@@ -146,6 +156,9 @@ func calculateClusterSSHStorageCapacity(requirements clusterSSHStorageRequiremen
 	fs := evidence.Filesystems[index]
 	p := requirements.Policy
 	reserved := (fs.TotalBytes*p.ReservedPercent + 99) / 100
+	if disk != nil {
+		reserved = max(reserved, disk.Reserved)
+	}
 	b.MinimumFreeBytes = (fs.TotalBytes*p.MinimalAvailablePercent + 99) / 100
 	b.LogicalLimitBytes = min((fs.TotalBytes-reserved)*p.OverProvisioningPercent/100, clusterSSHCapacityLimit)
 	logical, ok := clusterSSHCapacitySum(b.ReplicaBytes, b.RebuildBytes)

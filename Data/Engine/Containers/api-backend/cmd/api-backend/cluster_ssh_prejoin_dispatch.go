@@ -746,11 +746,11 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail
 		}
 	}
-	capacity, recovery := parent.Value(clusterSSHRecoveryCapacityKey{}).(func(context.Context, bool) error)
+	capacity, recovery := parent.Value(clusterSSHRecoveryCapacityKey{}).(func(context.Context, bool, bool) error)
 	qualify := phase == prepareBeforeJoin && recovery
 	// Earlier cursors may still require package or artifact allocation, even
 	// while reconciling a partially completed host. Check before any such work.
-	if qualify && retained < 7 && capacity(checkCtx, false) != nil {
+	if qualify && retained < 7 && capacity(checkCtx, false, false) != nil {
 		return fail
 	}
 	if retained >= 0 && proveStep(retained) != nil {
@@ -758,7 +758,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 	}
 	// The native proof has now independently established the actual configured
 	// or running prefix. A cursor alone can never select the narrower path set.
-	if qualify && retained >= 7 && capacity(checkCtx, true) != nil {
+	if qualify && retained >= 7 && capacity(checkCtx, true, retained >= 8) != nil {
 		return fail
 	}
 	for index := retained + 1; index < end; index++ {

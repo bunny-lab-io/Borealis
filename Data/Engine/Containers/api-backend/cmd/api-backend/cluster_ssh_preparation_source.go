@@ -48,6 +48,7 @@ type clusterSSHSourceNetworkRead func(context.Context, clusterSSHSourceMember) (
 // its controller transport supplies fresh InspectSourceNetwork receipts.
 // Current claims and bootstrap receiver still cannot enter a mutating phase.
 type clusterSSHPreparationSnapshot struct {
+	RecoveryDisk       *clusterSSHRecoveryDisk                  `json:"recovery_disk,omitempty"`
 	QualificationCPU   []clusterSSHPreparationTargetInstanceCPU `json:"qualification_cpu,omitempty"`
 	DesiredWorkerSites []int64                                  `json:"desired_worker_sites"`
 	Expected           clusterbootstrap.PreparationExpected     `json:"expected"`
@@ -310,6 +311,15 @@ func withClusterSSHPreparationSourceFor(parent context.Context, scratchParent st
 		}
 		defer cleanup("inputs", inputs.Close, clusterbootstrap.ErrPreparationConfig)
 		checks.Storage = newClusterSSHPrejoinWorkerStorageRead(ctx, initial.Storage, checks.Authority)
+		if joining {
+			checks.recoveryDisk = func(ctx context.Context) (*clusterSSHRecoveryDisk, error) {
+				current, err := snapshotRead(ctx)
+				if err != nil || initial.RecoveryDisk != nil && (current.RecoveryDisk == nil || current.RecoveryDisk.UUID != initial.RecoveryDisk.UUID || current.RecoveryDisk.NodeUID != initial.RecoveryDisk.NodeUID || current.RecoveryDisk.LonghornNodeUID != initial.RecoveryDisk.LonghornNodeUID) {
+					return nil, clusterbootstrap.ErrPreparationConfig
+				}
+				return current.RecoveryDisk, nil
+			}
+		}
 		mark("host_package_inventory")
 		if expected.TargetPackages == nil {
 			return clusterbootstrap.ErrPreparationConfig
@@ -575,6 +585,10 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSON(ctx context.Context, method,
 }
 
 func (c *kubernetesAPIClient) clusterSSHPrivateJSONStatus(ctx context.Context, method, path string, body, out any, status *int) error {
+	return c.clusterSSHPrivateJSONWithin(ctx, method, path, body, out, status, 5*time.Second)
+}
+
+func (c *kubernetesAPIClient) clusterSSHPrivateJSONWithin(ctx context.Context, method, path string, body, out any, status *int, timeout time.Duration) error {
 	if c == nil || c.httpClient == nil {
 		return clusterbootstrap.ErrPreparationConfig
 	}
@@ -582,7 +596,7 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSONStatus(ctx context.Context, m
 	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil || base.RawQuery != "" || base.Fragment != "" || (base.Path != "" && base.Path != "/") {
 		return clusterbootstrap.ErrPreparationConfig
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	client := *c.httpClient
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

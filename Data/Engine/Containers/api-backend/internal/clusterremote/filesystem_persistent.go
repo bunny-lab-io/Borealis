@@ -302,6 +302,19 @@ def pfs_snapshot(paths):
         if any(n != number and any(pfs_overlap(m[2], p) for p in paths) for n,m in mounts.items()):
             raise ValueError()
         profile = package_install_profile(root) if PFS_OBSERVE_COPIES else None
+        disk_path = globals().get("PFS_RECOVERY_DISK")
+        if disk_path:
+            fd = directory(root, disk_path.lstrip("/"))
+            try:
+                if fs_mnt_id(fd) != number:
+                    raise ValueError()
+                identity, raw = read_file(fd, "longhorn-disk.cfg")
+                disk_uuid = json.loads(raw)["diskUUID"]
+                if not re.fullmatch(PFS_UUID, disk_uuid):
+                    raise ValueError()
+                disk_identity = (identity, disk_uuid)
+            finally:
+                os.close(fd)
         manager = pfs_bus(paths, declaration, device)
         # File/device proof brackets manager reads; a final marker/unit removal
         # must invalidate this acquisition rather than wait for another call.
@@ -313,8 +326,12 @@ def pfs_snapshot(paths):
             left["available_inodes"] = right["available_inodes"] = min(left["available_inodes"], right["available_inodes"])
         if observation != final:
             raise ValueError()
+        if disk_path:
+            files["longhorn_disk"] = disk_identity
         proof = json.dumps((files, device_proof, manager), sort_keys=True, separators=(",", ":")).encode("ascii")
         evidence["receipt"] = hashlib.sha256(evidence["receipt"].encode("ascii")+b"\x00"+proof).hexdigest()
+        if disk_path:
+            evidence["recovery_disk_uuid"] = disk_uuid
         observation["version"] = 4
         if PFS_OBSERVE_COPIES:
             copies = [state for state in files["package_copies"].values() if state is not None]

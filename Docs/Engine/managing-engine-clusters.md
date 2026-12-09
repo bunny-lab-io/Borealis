@@ -215,6 +215,8 @@ Borealis encrypts the submitted SSH credentials and sets their expiry to eight h
 
 **End inspection** releases the pair before installation. **Stop installation** revokes further execution. If a host may already have changed, the operation retains both reservations and its journal evidence. Inspect the reported checkpoint and actual membership before recovery. Preserve the original Engine, target journals and shared identity during an interruption.
 
+If preparation stops after a joining host starts K3s, leave all Engines running. Check **Cluster Events** for the result of automatic reconciliation. A request can retain its reservation and show **Running** after reconciliation is blocked. Record the request ID and the failed check before planning coordinated recovery.
+
 If **Cluster Events** reports that prepared admission is blocked, keep all three Engines running and keep the original request open. Record the operation ID, host, and failed check. A Ready Kubernetes node can still be waiting for Borealis admission. The generic **Retry** action cannot resume a completed SSH preparation with a blocked admission.
 
 <a id="check-a-joining-host-from-the-existing-engine"></a>
@@ -1093,6 +1095,10 @@ Before upgrading from a release without this ownership protocol, let active work
     - WireGuard: UDP 30000, engine virtual IP `10.255.0.1/32`, peer network `10.255.0.0/16`, shell port 47002
 
     WireGuard overlay overrides must stay private IPv4. The Engine virtual IP must be a `/32`, and the peer network must be `/16` through `/30` with the Engine address inside it.
+
+    During paired preparation, the original controller allows up to 15 seconds for the Kubernetes API to acknowledge creation of a join-material Job within the existing 70-second observation. Each creation is submitted once. A missing acknowledgement closes delivery.
+
+    On the automatic recovery pass, a target whose native start has been proved can already have a Longhorn default disk. The controller checks the registered target and the named Longhorn disk. The worker checks the disk UUID on the pinned host, the originally qualified filesystem, actual disk reservation, and free space reported by both Linux and Longhorn. This path supports a single schedulable disk with no scheduled replicas or backing images. Clean-host qualification still requires an unused storage path.
 
     ### Historical stopped-pair development recovery
 
