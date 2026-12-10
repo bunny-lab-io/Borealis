@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -125,17 +128,60 @@ func reconcile(config routeConfig) error {
 func verify(config routeConfig) error {
 	interfaceAvailable := wireGuardInterfaceAvailable(config.Interface)
 	for _, cidr := range config.CIDRs {
-		output, err := exec.Command("ip", "route", "show", cidr).CombinedOutput()
-		route := strings.TrimSpace(string(output))
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil {
+			return err
+		}
+		family := "-4"
+		if prefix.Addr().Is6() {
+			family = "-6"
+		}
+		output, err := exec.Command("ip", "-j", family, "route", "show", "exact", cidr).Output()
 		expected := "via " + config.EdgeVIP
 		if interfaceAvailable {
 			expected = "dev " + config.Interface
 		}
-		if err != nil || route == "" || !strings.Contains(route, expected) {
+		if err != nil || !matchesRoute(output, prefix.Masked(), config, interfaceAvailable) {
 			return fmt.Errorf("route %s through %s is unavailable", cidr, expected)
 		}
 	}
 	return nil
+}
+
+func matchesRoute(output []byte, prefix netip.Prefix, config routeConfig, direct bool) bool {
+	// Accept the ordinary metadata of a single unicast route. Other forwarding
+	// forms (such as nexthop groups, encapsulation or source-specific routes)
+	// cannot establish the direct interface or single gateway we installed.
+	var routes []struct {
+		Dst, Dev, Gateway, Type        string
+		Flags                          []string
+		Protocol, Scope, Prefsrc, Pref string
+		Metric                         int
+		Metrics                        json.RawMessage
+	}
+	decoder := json.NewDecoder(bytes.NewReader(output))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(output) || decoder.Decode(&routes) != nil || len(routes) != 1 {
+		return false
+	}
+	route := routes[0]
+	if route.Dst != prefix.String() &&
+		!(prefix.IsSingleIP() && route.Dst == prefix.Addr().String()) &&
+		!(prefix.Bits() == 0 && route.Dst == "default") {
+		return false
+	}
+	if route.Dev == "" || (route.Type != "" && route.Type != "unicast") {
+		return false
+	}
+	for _, flag := range route.Flags {
+		if flag != "onlink" && flag != "offload" {
+			return false
+		}
+	}
+	if direct {
+		return route.Dev == config.Interface && route.Gateway == ""
+	}
+	return route.Dev != config.Interface && route.Gateway == config.EdgeVIP
 }
 
 func wireGuardInterfaceAvailable(name string) bool {

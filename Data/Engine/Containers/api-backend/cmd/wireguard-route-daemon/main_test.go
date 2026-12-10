@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestRouteConfigRejectsInvalidInputs(t *testing.T) {
 	t.Setenv("BOREALIS_WIREGUARD_INTERFACE", "wg0;id")
@@ -34,5 +39,70 @@ func TestRouteConfigDeduplicatesCIDRs(t *testing.T) {
 	}
 	if config.EdgeVIP != "192.168.50.10" {
 		t.Fatalf("unexpected edge VIP %q", config.EdgeVIP)
+	}
+}
+
+func TestVerifyRoute(t *testing.T) {
+	// Exercise the same ip invocations as readiness without changing host routes.
+	bin := t.TempDir()
+	const ip = `#!/bin/sh
+case "$*" in
+  "link show dev wg0") exit "$LINK_STATUS" ;;
+  "-j $FAMILY route show exact $CIDR") printf '%s\n' "$ROUTES"; exit "$ROUTE_STATUS" ;;
+  *) exit 9 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "ip"), []byte(ip), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	for _, tc := range []struct {
+		name, cidr, routes string
+		owner, healthy     bool
+	}{
+		{"owner", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","dev":"wg0","protocol":"static","scope":"link","flags":[]}]`, true, true},
+		{"standby", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","gateway":"192.168.50.10","dev":"ens18","metric":100,"prefsrc":"192.168.50.20","flags":["onlink"]}]`, false, true},
+		{"owner IPv4 host", "10.0.0.1/32", `[{"dst":"10.0.0.1","dev":"wg0"}]`, true, true},
+		{"owner IPv6 host", "fd00::1/128", `[{"dst":"fd00::1","dev":"wg0","metric":1024,"pref":"medium","flags":[]}]`, true, true},
+		{"owner IPv6 default", "::/0", `[{"dst":"default","dev":"wg0"}]`, true, true},
+		{"gateway prefix collision", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","gateway":"192.168.50.100","dev":"ens18"}]`, false, false},
+		{"device prefix collision", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","dev":"wg01"}]`, true, false},
+		{"network differs", "10.0.0.0/24", `[{"dst":"10.0.0.0/25","dev":"wg0"}]`, true, false},
+		{"bare address for subnet", "10.0.0.0/24", `[{"dst":"10.0.0.0","dev":"wg0"}]`, true, false},
+		{"gateway on owner interface", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","gateway":"192.168.50.10","dev":"wg0"}]`, true, false},
+		{"standby via absent tunnel", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","gateway":"192.168.50.10","dev":"wg0"}]`, false, false},
+		{"two routes", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","dev":"wg0"},{"dst":"10.0.0.0/24","dev":"ens18"}]`, true, false},
+		{"nexthop group", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","dev":"wg0","nhid":3}]`, true, false},
+		{"multipath", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","nexthops":[{"dev":"wg0"},{"dev":"ens18"}]}]`, true, false},
+		{"blackhole", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","type":"blackhole","dev":"wg0"}]`, true, false},
+		{"down link", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","dev":"wg0","flags":["linkdown"]}]`, true, false},
+		{"no route", "10.0.0.0/24", `[]`, true, false},
+		{"trailing output", "10.0.0.0/24", `[{"dst":"10.0.0.0/24","dev":"wg0"}][]`, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			family := "-4"
+			if strings.Contains(tc.cidr, ":") {
+				family = "-6"
+			}
+			linkStatus := "1"
+			if tc.owner {
+				linkStatus = "0"
+			}
+			t.Setenv("LINK_STATUS", linkStatus)
+			t.Setenv("ROUTE_STATUS", "0")
+			t.Setenv("FAMILY", family)
+			t.Setenv("CIDR", tc.cidr)
+			t.Setenv("ROUTES", tc.routes)
+			config := routeConfig{Interface: "wg0", EdgeVIP: "192.168.50.10", CIDRs: []string{tc.cidr}}
+			if err := verify(config); (err == nil) != tc.healthy {
+				t.Fatalf("expected healthy=%t, got %v", tc.healthy, err)
+			}
+			if tc.healthy {
+				t.Setenv("ROUTE_STATUS", "2")
+				if err := verify(config); err == nil {
+					t.Fatal("accepted route output from failed lookup")
+				}
+			}
+		})
 	}
 }
