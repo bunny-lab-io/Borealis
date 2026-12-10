@@ -82,6 +82,7 @@ vi.mock("react-router-dom", async (importOriginal) => {
               readiness: "passed",
               liveness: "passed",
               api: "passed",
+              agent_path: "passed",
               database: "passed",
               scheduler: "passed",
               webui: "passed",
@@ -688,10 +689,11 @@ describe("Cluster Management", () => {
     expect(activeDatabaseLink).toHaveStyle({ color: "#58a6ff", fontWeight: "500", textDecoration: "none" });
     expect(screen.getAllByText("Replica Healthy")).toHaveLength(2);
     expect(screen.queryByText(/PostgreSQL \(/)).not.toBeInTheDocument();
-    expect(screen.getByText("9/9 Passed")).toBeInTheDocument();
-    fireEvent.mouseOver(screen.getByText("9/9 Passed"));
+    expect(screen.getByText("10/10 Passed")).toBeInTheDocument();
+    fireEvent.mouseOver(screen.getByText("10/10 Passed"));
     const tooltip = await screen.findByRole("tooltip");
     expect(within(tooltip).getByText("Scheduler", { selector: "strong" }).parentElement).toHaveTextContent(/^Scheduler: Passed$/);
+    expect(within(tooltip).getByText("Agent heartbeat API rejects unauthenticated requests (401)", { selector: "strong" }).parentElement).toHaveTextContent(/: Passed$/);
     expect(within(tooltip).getByText("Wireguard", { selector: "strong" }).parentElement).toHaveTextContent(/^Wireguard: Passed$/);
     expect(screen.queryByText(/k3s version/i)).not.toBeInTheDocument();
 

@@ -610,7 +610,10 @@ function clusterNodeProbeSummary(node, stale) {
   const passed = entries.filter(([, status]) => String(status || "").toLowerCase() === "passed").length;
   return {
     label: stale ? "Stale snapshot" : `${passed}/${entries.length} Passed`,
-    entries: entries.map(([name, status]) => [titleCase(name), typeof status === "string" && status ? titleCase(status) : "Unknown"]),
+    entries: entries.map(([name, status]) => [
+      name === "agent_path" ? "Agent heartbeat API rejects unauthenticated requests (401)" : titleCase(name),
+      typeof status === "string" && status ? titleCase(status) : "Unknown",
+    ]),
   };
 }
 
