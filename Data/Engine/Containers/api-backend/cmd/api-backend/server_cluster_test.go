@@ -330,6 +330,15 @@ func TestClusterEnableDerivesAMD64NodeIdentityAndSynchronizesVIPStorage(t *testi
 	if payload["node_name"] != "engine-1" || payload["management_ip"] != "10.20.30.12" || payload["architecture"] != "amd64" {
 		t.Fatalf("local node identity was not derived: %#v", payload)
 	}
+	if payload[requireConversionRecoveryArtifact] != true {
+		t.Fatal("new conversion omitted its original storage verification requirement")
+	}
+	recorder = httptest.NewRecorder()
+	mux.ServeHTTP(recorder, clusterTestRequest(t, http.MethodPost, "/api/server/cluster/enable",
+		`{"cluster_vip":"10.20.30.10","require_recovery_artifact":false}`, token))
+	if recorder.Code != http.StatusBadRequest {
+		t.Fatalf("accepted client override of original storage verification: %d", recorder.Code)
+	}
 	if payload["baseline_release"] != "dev-aaaaaaaaaaaa" || payload["baseline_sha"] != strings.Repeat("a", 40) {
 		t.Fatalf("development baseline was not pinned: %#v", payload)
 	}

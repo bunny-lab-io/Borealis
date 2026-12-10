@@ -301,7 +301,8 @@ func (c *clusterController) recordMemberBootResult(ctx context.Context, op clust
 		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state='succeeded',current_step='complete',finished_at=$2,updated_at=$2,error_text=NULL WHERE id=$1`, op.ID, now); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=NULL,config_json=jsonb_set(COALESCE(NULLIF(config_json,''),'{}')::jsonb,'{current_admission_operation_id}',to_jsonb($2::text))::text,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, op.ID); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=NULL,config_json=(jsonb_set(COALESCE(NULLIF(config_json,''),'{}')::jsonb-'current_recovery_artifact_admission_id','{current_admission_operation_id}',to_jsonb($2::text))
+			|| CASE WHEN config_json::jsonb ? 'recovery_artifact_origin' THEN jsonb_build_object('current_recovery_artifact_admission_id',$2::text) ELSE '{}'::jsonb END)::text,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, op.ID); err != nil {
 			return err
 		}
 		err = insertClusterEvent(ctx, tx, op.ID, "", current.ClusterID, "operation_succeeded", "succeeded", "Admitted membership and K3s boot activation verified on every joining member.", map[string]any{"attempt": op.Attempt, "step": clusterActivateMemberBoot}, now)

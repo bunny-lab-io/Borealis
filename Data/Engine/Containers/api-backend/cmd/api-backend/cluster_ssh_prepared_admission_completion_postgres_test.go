@@ -143,6 +143,51 @@ func preparedAdmissionCompletionProof(t *testing.T, ctx context.Context, f sshPr
 }
 
 func TestClusterSSHPreparedAdmissionCompletionPostgresLifecycle(t *testing.T) {
+	t.Run("conversion retries original seed before recording admission provenance", func(t *testing.T) {
+		f := newSSHParentFixture(t)
+		objects, ref := recoveryArtifactOriginFixture(t)
+		op := f.op
+		op.Kind, op.CurrentStep = "cluster_enable", "verify_cluster"
+		var nodeName, address string
+		if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT node_name,management_ip FROM engine.cluster_nodes WHERE membership_state='Active' LIMIT 1`).Scan(&nodeName, &address); err != nil {
+			t.Fatal(err)
+		}
+		op.Payload = map[string]any{requireConversionRecoveryArtifact: true, "node_name": nodeName, "management_ip": address, "architecture": "amd64", "baseline_release": "dev-aaaaaaaaaaaa", "baseline_sha": strings.Repeat("a", 40)}
+		f.exec(t, `UPDATE engine.cluster_state SET enabled=0,status='Enabling',active_operation_id=$1 WHERE id=1`, op.ID)
+		f.exec(t, `UPDATE engine.cluster_operations SET kind='cluster_enable',state='running',current_step='verify_cluster',payload_json=$2 WHERE id=$1`, op.ID, marshalClusterJSON(op.Payload))
+		available := false
+		client := &http.Client{Transport: bootstrapRoundTripper(func(q *http.Request) (*http.Response, error) {
+			code, obj := http.StatusOK, objects[q.URL.Path]
+			if !available || obj == nil {
+				code = http.StatusServiceUnavailable
+			}
+			raw, _ := json.Marshal(obj)
+			return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(raw)), ContentLength: int64(len(raw)), Request: q}, nil
+		})}
+		f.c.runner = &kubernetesClusterStepRunner{namespace: "borealis", kube: &kubernetesAPIClient{baseURL: "https://fixture.invalid", httpClient: client}}
+		for i := 0; i < 2; i++ {
+			if err := f.c.completeOperation(f.ctx, op, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var held bool
+		if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT c.enabled=0 AND c.active_operation_id=o.id AND o.state='running' AND o.current_step='verify_cluster' AND o.error_text LIKE '%original BorealisCluster%' AND NOT (c.config_json::jsonb ? 'recovery_artifact_origin') AND (SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=o.id AND event_type='recovery_artifact_verification_pending')=1 FROM engine.cluster_state c JOIN engine.cluster_operations o ON o.id=$1 WHERE c.id=1`, op.ID).Scan(&held); err != nil || !held {
+			t.Fatalf("conversion final read was not retained for retry: %v", err)
+		}
+		available = true
+		if err := f.c.completeOperation(f.ctx, op, nil); err != nil {
+			t.Fatal(err)
+		}
+		var encoded string
+		if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT c.config_json::jsonb->>'recovery_artifact_origin' FROM engine.cluster_state c JOIN engine.cluster_operations o ON o.id=$1 WHERE c.id=1 AND c.enabled=1 AND o.state='succeeded' AND o.error_text IS NULL`, op.ID).Scan(&encoded); err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := parseClusterRecoveryArtifactReference([]byte(encoded))
+		if err != nil || parsed != ref {
+			t.Fatalf("stored original differs: %v", err)
+		}
+	})
+
 	for _, mode := range []string{"pair", "replacement retained ID"} {
 		t.Run(mode, func(t *testing.T) {
 			f, source, original, targets := preparedAdmissionCompletionFixture(t, mode != "pair")

@@ -45,6 +45,10 @@ if [[ "${operation}" == "redeploy" ]]; then
   exit 0
 fi
 
+if [[ "${BOREALIS_CLUSTER_REQUIRE_RECOVERY_ARTIFACT:-0}" == 1 ]]; then
+  python3 "${script_dir}/seed-recovery-artifact.py" prepare "${repo_root}/Engine/Services/api-backend"
+fi
+
 # Reuse the deployed Engine renderer's calculated caps and existing requests.
 # Validate before cluster configuration, service restarts or Kubernetes writes.
 render_postgres_manifest() {
@@ -252,6 +256,11 @@ fi
 [[ -n "${api_image}" ]] || { printf 'BOREALIS_CLUSTER_API_IMAGE required to seed shared Agent artifacts.\n' >&2; exit 64; }
 k3s kubectl -n "${namespace}" wait --for=jsonpath='{.status.phase}'=Bound persistentvolumeclaim/borealis-agent-artifacts --timeout=5m >/dev/null 2>&1 \
   || k3s kubectl -n "${namespace}" wait --for=jsonpath='{.status.phase}'=Bound pvc/borealis-agent-artifacts --timeout=5m
+# The existing seed Pod copies and compares this write-once manifest with the PVC.
+recovery_artifact='{}'
+if [[ "${BOREALIS_CLUSTER_REQUIRE_RECOVERY_ARTIFACT:-0}" == 1 ]]; then
+  recovery_artifact="$(python3 "${script_dir}/seed-recovery-artifact.py" reference "${repo_root}/Engine/Services/api-backend")"
+fi
 k3s kubectl -n "${namespace}" delete pod/borealis-agent-artifact-seed --ignore-not-found=true --wait=true
 k3s kubectl -n "${namespace}" apply -f - <<EOF
 apiVersion: v1
@@ -285,6 +294,21 @@ spec:
             for source do
               relative=\${source#/source/}
               target=/target/\${relative}
+              if [ "\${relative}" = recovery-artifact.json ]; then
+                # Publish once without preserving host ownership on the RWX export.
+                if [ ! -e "\${target}" ] && [ ! -L "\${target}" ]; then
+                  staged=\$(mktemp /target/.recovery-artifact.XXXXXX)
+                  trap '\''rm -f "\${staged}"'\'' EXIT
+                  cp "\${source}" "\${staged}"
+                  chmod 0444 "\${staged}"
+                  ln "\${staged}" "\${target}"
+                  rm -f "\${staged}"
+                  trap - EXIT
+                fi
+                [ -f "\${target}" ] && [ ! -L "\${target}" ] && [ "\$(stat -c %a "\${target}")" = 444 ] \
+                  && cmp "\${source}" "\${target}" || { echo "Original recovery marker content or read permissions differ." >&2; exit 1; }
+                continue
+              fi
               if [ ! -f "\${target}" ] || ! cmp -s "\${source}" "\${target}"; then
                 cp -a "\${source}" "\${target}"
               fi
@@ -318,6 +342,8 @@ kind: BorealisCluster
 metadata:
   name: borealis
   labels: {app.kubernetes.io/part-of: borealis}
+  annotations:
+    borealis.io/recovery-artifact: '${recovery_artifact}'
 spec:
   activeSize: ${active_size}
   desiredSize: ${active_size}

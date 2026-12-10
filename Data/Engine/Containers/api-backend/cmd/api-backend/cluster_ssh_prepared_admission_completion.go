@@ -49,6 +49,9 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 		}
 	}
 	details := map[string]any{"kind": operation.Kind, "attempt": operation.Attempt, "step": operation.CurrentStep}
+	if complete && bootRequired {
+		recordAdmittedRecoveryArtifact(original.queue.ConfigJSON, details)
+	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errClusterConflict
@@ -138,7 +141,7 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 		}
 		if err == nil {
 			result, stateErr := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_size=3,desired_size=3,status='Healthy',
- config_json=CASE WHEN config_json::jsonb ? 'current_admission_operation_id' THEN (config_json::jsonb-'current_admission_operation_id')::text ELSE config_json END,
+ config_json=CASE WHEN (config_json::jsonb ?| array['current_admission_operation_id','current_recovery_artifact_admission_id']) THEN (config_json::jsonb-'current_admission_operation_id'-'current_recovery_artifact_admission_id')::text ELSE config_json END,
  active_operation_id=CASE WHEN $3 THEN active_operation_id ELSE NULL END,updated_at=$2 WHERE id=1 AND active_operation_id=$1 AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active')=3`, operation.ID, now, bootRequired)
 			if stateErr != nil {
 				return errClusterConflict

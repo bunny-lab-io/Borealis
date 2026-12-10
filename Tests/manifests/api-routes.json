@@ -2,7 +2,7 @@
   {
     "pattern": "/",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 204,
+    "line": 205,
     "class": "fallback",
     "authentication": "shared-public-gate",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -479,7 +479,7 @@
   {
     "pattern": "/api/system/go-backend/status",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 154,
+    "line": 155,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1932,6 +1932,15 @@
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-inspection-or-confirmation-bound-release-read",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_preparation_release_test.go",
+    "test_exemption": null
+  },
+  {
+    "pattern": "POST /internal/cluster/recovery/artifact-read",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_automatic_recovery_artifact_rpc.go",
+    "line": 105,
+    "class": "internal-cluster",
+    "authentication": "operator-derived-aead-and-member-restore-lease",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_automatic_recovery_artifact_rpc_test.go",
     "test_exemption": null
   },
   {

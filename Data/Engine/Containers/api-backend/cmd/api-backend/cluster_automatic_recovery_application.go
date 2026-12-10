@@ -88,13 +88,17 @@ func (c *clusterAutomaticRecoveryCoordinator) applicationHealthObserverWithProbe
 // additionally required: a healthy Service peer cannot mask an unready target.
 // No ambient proxy, cookies, redirects, credentials or arbitrary URL capability.
 func newRecoveryApplicationProbe() clusterAutomaticRecoveryApplicationProbe {
-	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DisableCompression: true,
-		DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, ResponseHeaderTimeout: 3 * time.Second}
-	client := &http.Client{Transport: transport, Timeout: 3 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := newRecoveryPodHTTPClient(3 * time.Second)
 	return func(ctx context.Context, address string, port int, path string) error {
 		return recoveryApplicationHTTP(ctx, client, address, port, path)
 	}
+}
+
+func newRecoveryPodHTTPClient(timeout time.Duration) *http.Client {
+	transport := &http.Transport{Proxy: nil, DisableKeepAlives: true, DisableCompression: true,
+		DialContext: (&net.Dialer{Timeout: timeout}).DialContext, ResponseHeaderTimeout: timeout}
+	return &http.Client{Transport: transport, Timeout: timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
 func recoveryApplicationHTTP(ctx context.Context, client *http.Client, address string, port int, path string) (probeErr error) {
@@ -149,15 +153,19 @@ func recoveryApplicationSelector(selector, labels map[string]any) bool {
 
 func recoveryApplicationWorkload(objects map[string]map[string]any, b clusterAutomaticRecoveryWorkloadBinding, name, node string) bool {
 	deployment, rs, pod := objects["deployments/"+b.Deployment], objects["replicasets/"+b.ReplicaSet], objects["pods/"+b.Pod]
-	for _, object := range []map[string]any{deployment, rs, pod} {
-		if !recoveryApplicationLabels(clusterSSHStorageMap(clusterSSHStorageMap(object, "metadata"), "labels"), name, node) {
-			return false
-		}
-	}
 	owner, ok := clusterSSHLonghornUIOwner(pod, "ReplicaSet")
 	parent, parentOK := clusterSSHLonghornUIOwner(rs, "Deployment")
 	if !ok || !parentOK || owner.Name != b.ReplicaSet || owner.UID != b.ReplicaSetUID || parent.Name != b.Deployment || parent.UID != b.DeploymentUID {
 		return false
+	}
+	return recoveryApplicationCurrentRollout(deployment, rs, pod, b, name, node, b.Image)
+}
+
+func recoveryApplicationCurrentRollout(deployment, rs, pod map[string]any, b clusterAutomaticRecoveryWorkloadBinding, name, node, runtimeImage string) bool {
+	for _, object := range []map[string]any{deployment, rs, pod} {
+		if !recoveryApplicationLabels(clusterSSHStorageMap(clusterSSHStorageMap(object, "metadata"), "labels"), name, node) {
+			return false
+		}
 	}
 	for _, object := range []map[string]any{deployment, rs} {
 		spec, status := clusterSSHStorageMap(object, "spec"), clusterSSHStorageMap(object, "status")
@@ -193,7 +201,7 @@ func recoveryApplicationWorkload(objects map[string]map[string]any, b clusterAut
 	runtime, ok := states[0].(map[string]any)
 	state := clusterSSHStorageMap(runtime, "state")
 	_, startedErr := time.Parse(time.RFC3339Nano, clusterSSHStorageText(clusterSSHStorageMap(state, "running"), "startedAt"))
-	return ok && runtime["name"] == name && runtime["image"] == b.Image && runtime["imageID"] == b.ImageID && runtime["containerID"] == b.ContainerID &&
+	return ok && runtime["name"] == name && runtime["image"] == runtimeImage && runtime["imageID"] == b.ImageID && runtime["containerID"] == b.ContainerID &&
 		runtime["ready"] == true && runtime["started"] == true && len(state) == 1 && startedErr == nil
 }
 

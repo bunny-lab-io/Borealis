@@ -47,16 +47,7 @@ func (c *clusterAutomaticRecoveryCoordinator) nativeHealthObserver(binding clust
 		if !ok || runner == nil || runner.kube == nil || runner.kube.httpClient == nil || runner.controllerHolder != binding.Controller {
 			return fail()
 		}
-		// This observation owns its response accounting, never the shared
-		// transport. Failed Close or expiry of the actual request context during
-		// joined closure cannot supply health proof, even with a live outer scope.
-		transport := runner.kube.httpClient.Transport
-		if transport == nil {
-			transport = http.DefaultTransport
-		}
-		cleanup := &clusterSSHMembershipHTTP{transport: clusterSSHPreparationConfigurationHTTP{transport}}
-		client, kube := *runner.kube.httpClient, *runner.kube
-		client.Transport, kube.httpClient = cleanup, &client
+		kube, cleanup := scopedRecoveryKubeReader(runner.kube)
 		ctx, cancel := context.WithTimeout(parent, clusterControllerLeaseAcquireTimeout)
 		defer cancel()
 		before, started, err := readClusterAutomaticRecoverySnapshot(ctx, c.controller.store.db, binding.Controller)
@@ -67,7 +58,7 @@ func (c *clusterAutomaticRecoveryCoordinator) nativeHealthObserver(binding clust
 		if err != nil || admitted != binding {
 			return fail()
 		}
-		health, err := read(ctx, &kube)
+		health, err := read(ctx, kube)
 		if err != nil || !cleanup.clean() || ctx.Err() != nil {
 			return fail()
 		}
@@ -78,6 +69,19 @@ func (c *clusterAutomaticRecoveryCoordinator) nativeHealthObserver(binding clust
 		}
 		return health, nil
 	}
+}
+
+// Track the lifetime of this observation's responses without closing a shared
+// transport. A failed or late Close invalidates the native evidence.
+func scopedRecoveryKubeReader(source *kubernetesAPIClient) (*kubernetesAPIClient, *clusterSSHMembershipHTTP) {
+	transport := source.httpClient.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	cleanup := &clusterSSHMembershipHTTP{transport: clusterSSHPreparationConfigurationHTTP{transport}}
+	client, kube := *source.httpClient, *source
+	client.Transport, kube.httpClient = cleanup, &client
+	return &kube, cleanup
 }
 
 // The generic GET decoder accepts a first JSON value and follows redirects.

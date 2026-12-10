@@ -1645,7 +1645,7 @@ func (c *clusterController) failOperation(ctx context.Context, operation cluster
 	}
 	isHMR := operation.Kind == "hmr_start" || operation.Kind == "hmr_exit"
 	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET status='Degraded Quorum',hmr_state=CASE WHEN $3 THEN 'restore_failed' ELSE hmr_state END,
- config_json=CASE WHEN $4 AND config_json::jsonb ? 'current_admission_operation_id' THEN (config_json::jsonb-'current_admission_operation_id')::text ELSE config_json END,
+ config_json=CASE WHEN $4 AND (config_json::jsonb ?| array['current_admission_operation_id','current_recovery_artifact_admission_id']) THEN (config_json::jsonb-'current_admission_operation_id'-'current_recovery_artifact_admission_id')::text ELSE config_json END,
  active_operation_id=NULL,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, operation.ID, isHMR, changesClusterMembership(operation.Kind)); err != nil {
 		return errors.Join(cause, err)
 	}
@@ -1659,6 +1659,14 @@ func (c *clusterController) failOperation(ctx context.Context, operation cluster
 }
 
 func (c *clusterController) completeOperation(ctx context.Context, operation clusterControllerOperation, nodes []clusterControllerNode) error {
+	var artifactOrigin *clusterRecoveryArtifactReference
+	var artifactWait string
+	if required, present := operation.Payload[requireConversionRecoveryArtifact]; operation.Kind == "cluster_enable" && present {
+		if required != true || operation.CurrentStep != "verify_cluster" {
+			return errClusterConflict
+		}
+		artifactOrigin, artifactWait = c.conversionRecoveryArtifact(ctx)
+	}
 	var removal clusterRemovalCompletion
 	if operation.Kind == "node_remove" {
 		var err error
@@ -1688,6 +1696,18 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 	}
 	switch operation.Kind {
 	case "cluster_enable":
+		if artifactOrigin != nil || artifactWait != "" {
+			var current bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM engine.cluster_operations o
+ JOIN engine.cluster_state c ON c.id=1 AND c.active_operation_id=o.id AND c.enabled=0
+ WHERE o.id=$1 AND o.attempt=$2 AND o.kind='cluster_enable' AND o.state='running' AND o.current_step='verify_cluster'
+ AND o.payload_json::jsonb=$3::jsonb)`, operation.ID, operation.Attempt, marshalClusterJSON(operation.Payload)).Scan(&current); err != nil || !current {
+				return errClusterConflict
+			}
+		}
+		if artifactWait != "" {
+			return c.recordConversionArtifactWait(ctx, tx, operation, artifactWait, now)
+		}
 		nodeName := cleanText(operation.Payload["node_name"])
 		managementIP := cleanText(operation.Payload["management_ip"])
 		architecture := cleanText(operation.Payload["architecture"])
@@ -1702,6 +1722,9 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 			baselineRelease := cleanText(operation.Payload["baseline_release"])
 			baselineSHA := cleanText(operation.Payload["baseline_sha"])
 			nextConfig := parseClusterJSON(configJSON)
+			if artifactOrigin != nil {
+				nextConfig[recoveryArtifactOriginKey] = artifactOrigin
+			}
 			nextConfig["k3s_version"] = cleanText(operation.Payload["k3s_version"])
 			nextConfig["release_channel"] = clusterReleaseChannel(baselineRelease)
 			if tag := cleanText(operation.Payload["development_ancestor_release"]); clusterDevelopmentReleaseRE.MatchString(baselineRelease) && clusterReleaseBase(tag) != "" {
@@ -1829,11 +1852,12 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state='succeeded',current_step='complete',finished_at=$1,updated_at=$1 WHERE id=$2`, now, operation.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state='succeeded',current_step='complete',finished_at=$1,updated_at=$1,
+ error_text=CASE WHEN kind='cluster_enable' THEN NULL ELSE error_text END WHERE id=$2`, now, operation.ID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=NULL,updated_at=$1,
- config_json=CASE WHEN $3 AND config_json::jsonb ? 'current_admission_operation_id' THEN (config_json::jsonb-'current_admission_operation_id')::text ELSE config_json END
+ config_json=CASE WHEN $3 AND (config_json::jsonb ?| array['current_admission_operation_id','current_recovery_artifact_admission_id']) THEN (config_json::jsonb-'current_admission_operation_id'-'current_recovery_artifact_admission_id')::text ELSE config_json END
  WHERE id=1 AND active_operation_id=$2`, now, operation.ID, changesClusterMembership(operation.Kind)); err != nil {
 		return err
 	}
@@ -2317,8 +2341,11 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			return r.nodeActionJob(ctx, operation, step, node, "PrepareApplicationRestore")
 		case "inspect_health":
 			return r.nodeActionJob(ctx, operation, step, node, "InspectHealth")
-		case "minimum_ready_soak":
-			return r.minimumReadySoak(ctx, node.Name)
+		case "minimum_ready_soak", "minimum_role_soak":
+			if err := r.minimumReadySoak(ctx, node.Name); err != nil {
+				return err
+			}
+			return r.verifyMaintenanceArtifact(ctx, operation, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout))
 		case "restore_roles":
 			if operation.Kind == "node_maintenance" {
 				if err := r.maintenanceRoleLabels(ctx, operation, node, true); err != nil {
@@ -2336,8 +2363,6 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			return nil
 		case "inspect_role_health":
 			return r.nodeActionJob(ctx, operation, step, node, "InspectHealth")
-		case "minimum_role_soak":
-			return r.minimumReadySoak(ctx, node.Name)
 		case "exit_drain":
 			if err := r.nodeActionJob(ctx, operation, step, node, "ExitApplicationDrain"); err != nil {
 				return err
@@ -4104,6 +4129,9 @@ func clusterNodeActionArgs(operation clusterControllerOperation, verb string) []
 			"--cluster-vip", cleanText(operation.Payload["cluster_vip"]),
 			"--target-sha", cleanText(operation.Payload["baseline_sha"]),
 		)
+		if operation.Payload[requireConversionRecoveryArtifact] == true {
+			args = append(args, "--require-recovery-artifact")
+		}
 	}
 	return args
 }

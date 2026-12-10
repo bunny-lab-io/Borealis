@@ -292,6 +292,7 @@ func client(args []string) {
 	k3sVersion := flags.String("k3s-version", "", "Stable K3s version")
 	reason := flags.String("reason", "", "Single-line drain reason")
 	clusterVIP := flags.String("cluster-vip", "", "Borealis Cluster Virtual IP")
+	requireRecoveryArtifact := flags.Bool("require-recovery-artifact", false, "Verify the original artifact seed during cluster conversion")
 	operationID := flags.String("operation-id", "", "Removal operation UUID")
 	nodeID := flags.String("node-id", "", "Durable removal target UUID")
 	removalNodeName := flags.String("node-name", "", "Expected target node name")
@@ -337,6 +338,9 @@ func client(args []string) {
 	}
 	if strings.TrimSpace(*clusterVIP) != "" {
 		params["cluster_vip"] = strings.TrimSpace(*clusterVIP)
+	}
+	if *requireRecoveryArtifact {
+		params["require_recovery_artifact"] = true
 	}
 	for key, value := range map[string]string{"operation_id": *operationID, "node_id": *nodeID, "node_name": *removalNodeName, "node_uid": *nodeUID, "etcd_member_name": *etcdMemberName} {
 		if value != "" {
@@ -895,7 +899,14 @@ func (m *manager) enrollCluster(ctx context.Context, params map[string]any, base
 	if release != "" && !validPinnedRelease(release, baselineSHA) {
 		return nil, errors.New("invalid conversion release binding")
 	}
-	output, err := run(ctx, m.repoRoot, "/usr/bin/env", "BOREALIS_CLUSTER_PUBLISHED_RELEASE="+release, "BOREALIS_CLUSTER_ENROLL_OPERATION=1", "BOREALIS_CLUSTER_BASELINE_SHA="+baselineSHA, "/usr/bin/bash", enginePath, "--cluster-enable", "--cluster-vip", clusterVIP)
+	requireArtifact := "0"
+	if required, present := params["require_recovery_artifact"]; present {
+		if required != true {
+			return nil, errors.New("invalid recovery artifact requirement")
+		}
+		requireArtifact = "1"
+	}
+	output, err := run(ctx, m.repoRoot, "/usr/bin/env", "BOREALIS_CLUSTER_PUBLISHED_RELEASE="+release, "BOREALIS_CLUSTER_ENROLL_OPERATION=1", "BOREALIS_CLUSTER_BASELINE_SHA="+baselineSHA, "BOREALIS_CLUSTER_REQUIRE_RECOVERY_ARTIFACT="+requireArtifact, "/usr/bin/bash", enginePath, "--cluster-enable", "--cluster-vip", clusterVIP)
 	if err != nil {
 		return nil, err
 	}

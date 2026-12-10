@@ -151,6 +151,7 @@ func main() {
 	mux.HandleFunc("/startup", apiStartupHandler())
 	mux.HandleFunc("/live", apiLivenessHandler())
 	mux.HandleFunc("/ready", apiReadinessHandler(auth))
+	registerRecoveryArtifactRead(mux, auth)
 	mux.HandleFunc("/api/system/go-backend/status", statusHandler(cfg))
 	registerRealtimeRoutes(mux, auth, operatorRealtime)
 	registerAuthRoutes(mux, auth, fallback)

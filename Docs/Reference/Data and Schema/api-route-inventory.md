@@ -6,7 +6,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 
 | Route pattern | Class | Authentication | Source |
 | --- | --- | --- | --- |
-| `/` | `fallback` | `shared-public-gate` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:183` |
+| `/` | `fallback` | `shared-public-gate` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:205` |
 | `/api/admin/device-approvals` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/admin_approvals.go:50` |
 | `/api/admin/enrollment-codes` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/admin_approvals.go:48` |
 | `/api/agent/hash` | `agent` | `device-token-dpop` | `Data/Engine/Containers/api-backend/cmd/api-backend/agent_hash.go:53` |
@@ -59,21 +59,21 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `/api/sites` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/sites.go:43` |
 | `/api/sites/device_map` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/sites.go:44` |
 | `/api/software/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/software.go:35` |
-| `/api/system/go-backend/status` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:133` |
+| `/api/system/go-backend/status` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:155` |
 | `/api/user_site_assignments/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/user_site_assignments.go:43` |
 | `/api/users` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/users.go:54` |
 | `/api/users/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/users.go:55` |
 | `/api/watchdogs` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/watchdogs.go:168` |
 | `/api/watchdogs/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/watchdogs.go:169` |
 | `/api/workflows/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/workflows.go:105` |
-| `/health` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:129` |
+| `/health` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:150` |
 | `/healthz` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:223` |
 | `/live` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:225` |
-| `/live` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:131` |
+| `/live` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:152` |
 | `/ready` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:226` |
-| `/ready` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:132` |
+| `/ready` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:153` |
 | `/startup` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:224` |
-| `/startup` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:130` |
+| `/startup` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:151` |
 | `/v1/command` | `operator` | `operator-hmac` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:227` |
 | `DELETE /api/admin/enrollment-codes/{code_id}` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/admin_approvals.go:49` |
 | `GET /api/aegis/status` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/aegis.go:19` |
@@ -221,6 +221,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `POST /internal/cluster/existing-identity-plan` | `internal-cluster` | `operator-derived-aead-and-controller-reservation` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go:393` |
 | `POST /internal/cluster/k3s-join-result` | `internal-cluster` | `operator-derived-aead-and-pending-native-job-receipt` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go:391` |
 | `POST /internal/cluster/preparation-release` | `internal-cluster` | `operator-derived-aead-and-inspection-or-confirmation-bound-release-read` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_preparation_release.go:264` |
+| `POST /internal/cluster/recovery/artifact-read` | `internal-cluster` | `operator-derived-aead-and-member-restore-lease` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_automatic_recovery_artifact_rpc.go:105` |
 | `POST /internal/cluster/ssh-k3s-join` | `internal-cluster` | `operator-derived-aead-and-confirmed-source-preparation-lease` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go:390` |
 | `POST /internal/cluster/ssh-prejoin-custody` | `internal-cluster` | `operator-derived-aead-and-preparation-phase-lease` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go:397` |
 | `POST /internal/cluster/ssh-preparation-clean-targets` | `internal-cluster` | `operator-derived-aead-and-confirmed-waiting-proposal` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_preparation_clean_broker.go:112` |

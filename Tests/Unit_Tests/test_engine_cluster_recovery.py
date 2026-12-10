@@ -4,6 +4,7 @@ import hashlib
 import json
 import pathlib
 import pty
+import runpy
 import socket
 import subprocess
 import tempfile
@@ -14,6 +15,64 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 class EngineClusterRecoveryTests(unittest.TestCase):
+    def test_conversion_seeds_original_publisher_manifest_once(self):
+        cluster = REPO_ROOT / "Data/Engine/K3s/cluster"
+        module = runpy.run_path(str(cluster / "seed-recovery-artifact.py"))
+        seed = module["seed_marker"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            api = root / "Engine/Services/api-backend"
+            cache = api / "cache/AgentUpdates"
+            dist = root / "dist"
+            for target in ("windows-amd64/Agent.exe", "linux-amd64/Agent"):
+                path = dist / target
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"artifact fixture")
+            result = self.run_engine_library(
+                'RUNTIME_ROOT="$TEST_ROOT/Engine"\n'
+                'AGENT_UPDATE_CACHE_ROOT="$RUNTIME_ROOT/Services/api-backend/cache/AgentUpdates"\n'
+                'package_engine_agent_install_cache "$TEST_BUILD_ID" "$TEST_ROOT/dist"',
+                extra_env={"TEST_ROOT": directory, "TEST_BUILD_ID": "a" * 64},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = api / "config/agent_artifact.json"
+            publisher = json.loads(config.read_text())
+            artifact_id = publisher["artifact"]["artifact_id"]
+            sibling = cache / (artifact_id + ".json")
+            marker = {"artifact_id": artifact_id, "artifact_sha256": publisher["artifact"]["artifact_sha256"]}
+            original = (json.dumps(marker, sort_keys=True, separators=(",", ":")) + "\n").encode()
+            reference = seed(api)
+            self.assertEqual(reference, {"artifact_id": artifact_id, "manifest_size": len(original),
+                                         "manifest_sha256": hashlib.sha256(original).hexdigest()})
+            self.assertEqual(seed(api), reference)
+
+            # Run the seed Pod's real shell command against disposable directories.
+            # Keep the export's default 077 umask to exercise a squashed writer.
+            target = root / "volume"
+            target.mkdir()
+            workflow = (cluster / "cluster-node-workflow.sh").read_text()
+            command = workflow[workflow.index("          find /source -type d"):].split("      resources:", 1)[0]
+            command = command.replace(r"\$", "$").replace("/source", str(cache)).replace("/target", str(target))
+            def copy_seed():
+                return subprocess.run(["sh", "-eu", "-c", "umask 077\n" + command], capture_output=True, text=True)
+            self.assertEqual(copy_seed().returncode, 0)
+            fixed = target / "recovery-artifact.json"
+            self.assertEqual(fixed.read_bytes(), original)
+            self.assertEqual(fixed.stat().st_mode & 0o777, 0o444)
+            self.assertEqual((target / sibling.name).stat().st_mode & 0o777, 0o600)
+            self.assertEqual(copy_seed().returncode, 0)
+
+            # Ordinary publication can rewrite an artifact with the same ID.
+            publisher["artifact"]["artifact_sha256"] = "b" * 64
+            config.write_text(json.dumps(publisher))
+            with self.assertRaises(module["SeedError"]):
+                seed(api)
+            sibling.write_text(json.dumps(publisher["artifact"], indent=2, sort_keys=True) + "\n")
+            with self.assertRaises(module["SeedError"]):
+                seed(api)
+            self.assertEqual((cache / "recovery-artifact.json").read_bytes(), original)
+            self.assertEqual(fixed.read_bytes(), original)
+
     def run_engine_library(self, script: str, *, extra_env=None):
         env = os.environ.copy()
         env.update(

@@ -56,7 +56,8 @@
       "TestPostgresLeaseTransportBlackholeAndRecovery",
       "TestSchedulerPatchPolicyEnforcementPostgresDispatch",
       "TestSchedulerPatchPolicyEnforcementPostgresIntent",
-      "TestSchedulerPostgresSnapshotOutlivesOwnershipTransactionBudget"
+      "TestSchedulerPostgresSnapshotOutlivesOwnershipTransactionBudget",
+      "TestMaintenanceArtifactPostgresRestore"
     ],
     [
       "TestClusterAutomaticRecoveryApplicationPostgresAuthority",

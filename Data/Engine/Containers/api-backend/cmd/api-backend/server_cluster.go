@@ -335,7 +335,8 @@ func clusterEnableHandler(auth *authService) http.HandlerFunc {
 			errs = append(errs, publicValidationError{Field: "release", Message: "cluster enable requires a stable release or clean development baseline pinned to a commit SHA"})
 		}
 		return clusterMutation{Kind: "cluster_enable", Payload: map[string]any{
-			"cluster_vip": clusterVIP,
+			"cluster_vip":                     clusterVIP,
+			requireConversionRecoveryArtifact: true,
 			// Legacy storage keys remain synchronized while existing cluster_state
 			// rows migrate to one operator-facing Cluster Virtual IP contract.
 			"control_plane_vip": clusterVIP,

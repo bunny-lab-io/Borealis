@@ -137,6 +137,12 @@ REVIEWED_ROUTE_TESTS.update(
 )
 
 
+REVIEWED_ROUTE_TESTS[(
+    "POST /internal/cluster/recovery/artifact-read",
+    "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_automatic_recovery_artifact_rpc.go",
+)] = "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_automatic_recovery_artifact_rpc_test.go"
+
+
 def classify(pattern: str) -> tuple[str, str]:
     route_path = pattern.split(" ", 1)[-1]
     if route_path in {"/health", "/healthz", "/startup", "/ready", "/live"}:
@@ -145,6 +151,8 @@ def classify(pattern: str) -> tuple[str, str]:
         return "operator", "operator-hmac"
     if route_path.startswith("/api/internal/"):
         return "internal-scheduler", "internal-hmac"
+    if route_path == "/internal/cluster/recovery/artifact-read":
+        return "internal-cluster", "operator-derived-aead-and-member-restore-lease"
     if route_path == "/internal/cluster/existing-identity-plan":
         return "internal-cluster", "operator-derived-aead-and-controller-reservation"
     if route_path == "/internal/cluster/existing-identity-custody":
