@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"sync"
@@ -11,15 +13,16 @@ import (
 )
 
 type automaticRecoveryPostgresFixture struct {
-	c      *clusterAutomaticRecoveryCoordinator
-	ctx    context.Context
-	nodeID string
-	health clusterAutomaticRecoveryHealth
+	c           *clusterAutomaticRecoveryCoordinator
+	ctx         context.Context
+	nodeID      string
+	admissionID string
+	health      clusterAutomaticRecoveryHealth
 }
 
 func newAutomaticRecoveryPostgresFixture(t *testing.T) automaticRecoveryPostgresFixture {
 	t.Helper()
-	store, ctx, _, _ := clusterAdmissionFixture(t)
+	store, ctx, clusterID, _ := clusterAdmissionFixture(t)
 	store.db.SetMaxOpenConns(1)
 	t.Cleanup(seedAdmissionPeer(t, store, ctx, "admission-test-02", "192.168.90.11"))
 	t.Cleanup(seedAdmissionPeer(t, store, ctx, "admission-test-03", "192.168.90.12"))
@@ -29,6 +32,44 @@ func newAutomaticRecoveryPostgresFixture(t *testing.T) automaticRecoveryPostgres
 		t.Fatal("target missing")
 	}
 	f.health = clusterAutomaticRecoveryHealth{NodeName: "admission-test-02", NodeUID: newClusterUUID(), Node: true, Application: true, Database: true, Storage: true, Roles: true, AgentPaths: true}
+	f.admissionID = newClusterUUID()
+	f.exec(t, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{current_admission_operation_id}',to_jsonb($1::text))::text WHERE id=1`, f.admissionID)
+	const payload = `{"ssh_preparation_authorization":{"controller_holder":"admitting-controller"}}`
+	sum := sha256.Sum256([]byte(payload))
+	receipt := clusterSSHAdmittedMembers{Version: 1, OperationID: f.admissionID, ClusterID: clusterID, KubeSystemUID: newClusterUUID(),
+		Attempt: 1, Controller: "admitting-controller", PayloadSHA256: hex.EncodeToString(sum[:])}
+	rows, err := store.db.QueryContext(ctx, `SELECT id,node_name FROM engine.cluster_nodes WHERE membership_state='Active' ORDER BY node_name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		m := clusterSSHAdmittedMember{NodeUID: newClusterUUID()}
+		if err := rows.Scan(&m.NodeID, &m.NodeName); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if m.NodeName != "admission-test-01" {
+			m.TargetID, m.MemberName = m.NodeID, m.NodeName+"-00000001"
+		}
+		if m.NodeID == f.nodeID {
+			m.NodeUID = f.health.NodeUID
+		}
+		receipt.Members = append(receipt.Members, m)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || !receipt.valid() {
+		t.Fatal("invalid fixture roster", err)
+	}
+	t.Cleanup(func() {
+		f.exec(t, `DELETE FROM engine.cluster_operation_events WHERE operation_id=$1`, f.admissionID)
+		f.exec(t, `DELETE FROM engine.cluster_operations WHERE id=$1`, f.admissionID)
+	})
+	f.exec(t, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,requested_by,payload_json,attempt,created_at,updated_at)
+ VALUES($1,'ssh_onboarding','succeeded','complete','fixture',$2,1,1,1)`, f.admissionID, payload)
+	f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at) VALUES
+ ($1,$2,'membership_admitted','running','fixture',$3,1),($1,$2,'operation_succeeded','succeeded','fixture','{}',2)`, f.admissionID, clusterID,
+		marshalClusterJSON(map[string]any{"admitted_members": receipt}))
 	f.exec(t, `INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at) VALUES($1,$2,$3,$4)`, clusterControllerLeaseName, f.c.controller.holder, time.Now().Unix()+300, time.Now().Unix())
 	t.Cleanup(func() {
 		_, _ = store.db.ExecContext(context.Background(), `DELETE FROM engine.cluster_application_leases WHERE name=$1`, clusterControllerLeaseName)
@@ -96,8 +137,13 @@ func TestClusterAutomaticRecoveryPostgresReservationAndGenericFences(t *testing.
 	if _, err := f.c.Reserve(f.ctx, f.nodeID, f.observer(t, true)); err == nil {
 		t.Fatal("healthy node gained automatic recovery intent")
 	}
+	if _, err := f.c.Reserve(f.ctx, f.nodeID, func(context.Context, clusterControllerNode) (clusterAutomaticRecoveryHealth, error) {
+		return clusterAutomaticRecoveryHealth{NodeName: f.health.NodeName, NodeUID: newClusterUUID()}, nil
+	}); err == nil {
+		t.Fatal("same-name replacement established original recovery identity")
+	}
 	r := f.reserve(t)
-	if !r.valid() || r.Attempt != 1 || r.Controller != f.c.controller.holder || r.NodeUID != f.health.NodeUID {
+	if !r.valid() || r.AdmissionID != f.admissionID || r.Attempt != 1 || r.Controller != f.c.controller.holder || r.NodeUID != f.health.NodeUID {
 		t.Fatal("reservation lost exact origin", r)
 	}
 	f.assertInert(t, r.OperationID)
@@ -175,13 +221,23 @@ func TestClusterAutomaticRecoveryPostgresObservationAndRestart(t *testing.T) {
 	}
 	reset.DetectedAt, reset.RecoveryDeadline, reset.LastObservedAt = now-301, now-1, now
 	f.writeRecord(t, reset)
-	blocked, err := replacement.Observe(f.ctx, r.OperationID, f.observer(t, true))
-	if err != nil || blocked.Phase != "blocked" || blocked.Reason != "recovery_deadline" {
-		t.Fatal("expired recovery restarted budget", err, blocked)
+	watching, err := replacement.Observe(f.ctx, r.OperationID, f.observer(t, false))
+	if err != nil || watching.ReturnWatchAt <= reset.RecoveryDeadline || watching.RecoveryDeadline != reset.RecoveryDeadline || watching.HealthySince != 0 {
+		t.Fatal("prolonged outage lost its original budget", err, watching)
 	}
-	assertTimes(blocked, true)
+	assertTimes(watching, false)
+	resumed, err := newClusterAutomaticRecoveryCoordinator(replacement.controller).Observe(f.ctx, r.OperationID, f.observer(t, true))
+	if err != nil || resumed.Phase != "return_soaking" || resumed.ReturnWatchAt != watching.ReturnWatchAt || resumed.RecoveryDeadline != reset.RecoveryDeadline {
+		t.Fatal("late return lost the original outage across restart", err, resumed)
+	}
+	var ended int
+	if err := f.c.controller.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='automatic_recovery_window_ended'`, r.OperationID).Scan(&ended); err != nil || ended != 1 {
+		t.Fatal("missing or repeated recovery-window event", ended, err)
+	}
+	f.c = replacement
+	f.assertInert(t, r.OperationID)
 	if _, err := f.c.controller.store.retryClusterOperation(f.ctx, "admission-test", r.OperationID); err == nil {
-		t.Fatal("failed observation became executable retry")
+		t.Fatal("late return observation became executable retry")
 	}
 	if _, err := replacement.Reserve(f.ctx, f.nodeID, f.observer(t, false)); err == nil {
 		t.Fatal("new reservation bypassed unresolved recovery deadline")
@@ -189,7 +245,62 @@ func TestClusterAutomaticRecoveryPostgresObservationAndRestart(t *testing.T) {
 }
 
 func TestClusterAutomaticRecoveryPostgresAuthorityAndDrift(t *testing.T) {
-	for _, mode := range []string{"holder", "expiry", "operator_drain", "membership", "active_operation", "attempt", "payload", "cancel", "node_name"} {
+	t.Run("admission provenance", func(t *testing.T) {
+		for _, tc := range []struct{ name, query string }{
+			{"missing receipt", `DELETE FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='membership_admitted'`},
+			{"superseded admission", `UPDATE engine.cluster_state SET config_json=(config_json::jsonb-'current_admission_operation_id')::text WHERE config_json::jsonb->>'current_admission_operation_id'=$1`},
+			{"changed admission attempt", `UPDATE engine.cluster_operations SET attempt=attempt+1 WHERE id=$1`},
+			{"changed payload bytes", `UPDATE engine.cluster_operations SET payload_json=payload_json||' ' WHERE id=$1`},
+			{"incomplete admission", `UPDATE engine.cluster_operations SET state='running',current_step='activate_member_boot' WHERE id=$1`},
+			{"ambiguous receipt", `INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at)
+ SELECT operation_id,cluster_id,event_type,state,message,details_json,created_at FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='membership_admitted'`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				f := newAutomaticRecoveryPostgresFixture(t)
+				f.exec(t, tc.query, f.admissionID)
+				_, err := f.c.Reserve(f.ctx, f.nodeID, func(context.Context, clusterControllerNode) (clusterAutomaticRecoveryHealth, error) {
+					t.Fatal("unverified admission reached native health observation")
+					return clusterAutomaticRecoveryHealth{}, nil
+				})
+				if err == nil {
+					t.Fatal("unverified admission reserved recovery")
+				}
+			})
+		}
+	})
+	t.Run("legacy observation can be cancelled", func(t *testing.T) {
+		f := newAutomaticRecoveryPostgresFixture(t)
+		r := f.reserve(t)
+		r.Version, r.AdmissionID, r.KubeSystemUID = 1, "", ""
+		f.writeRecord(t, r)
+		if _, err := f.c.Observe(f.ctx, r.OperationID, f.observer(t, true)); err == nil {
+			t.Fatal("legacy observation acquired new admission authority")
+		}
+		if _, err := f.c.controller.store.cancelClusterOperation(f.ctx, "admission-test", r.OperationID); err != nil {
+			t.Fatal("cancel untouched legacy observation", err)
+		}
+		f.assertInert(t, r.OperationID)
+	})
+	for _, field := range []string{"node UID", "namespace UID"} {
+		t.Run("corrupt retained "+field, func(t *testing.T) {
+			f := newAutomaticRecoveryPostgresFixture(t)
+			r := f.reserve(t)
+			if field == "namespace UID" {
+				r.KubeSystemUID = newClusterUUID()
+			} else {
+				r.NodeUID = newClusterUUID()
+			}
+			f.writeRecord(t, r)
+			_, err := f.c.Observe(f.ctx, r.OperationID, func(context.Context, clusterControllerNode) (clusterAutomaticRecoveryHealth, error) {
+				t.Fatal("changed retained identity reached native observation")
+				return clusterAutomaticRecoveryHealth{}, nil
+			})
+			if err == nil {
+				t.Fatal("changed retained identity accepted")
+			}
+		})
+	}
+	for _, mode := range []string{"holder", "expiry", "operator_drain", "membership", "admission", "active_operation", "attempt", "payload", "cancel", "node_name"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			r := f.reserve(t)
@@ -205,6 +316,8 @@ func TestClusterAutomaticRecoveryPostgresAuthorityAndDrift(t *testing.T) {
 					f.exec(t, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason='operator maintenance' WHERE id=$1`, f.nodeID)
 				case "membership":
 					f.exec(t, `UPDATE engine.cluster_nodes SET membership_state='Removed' WHERE id=$1`, f.nodeID)
+				case "admission":
+					f.exec(t, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{current_admission_operation_id}',to_jsonb($1::text))::text WHERE id=1`, newClusterUUID())
 				case "active_operation":
 					f.exec(t, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, newClusterUUID())
 				case "attempt":

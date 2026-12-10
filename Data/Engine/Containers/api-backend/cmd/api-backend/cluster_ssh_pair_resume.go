@@ -144,7 +144,7 @@ func grantPairRecovery(r *http.Request, auth *authService, store *postgresOperat
 		if err != nil {
 			return fmt.Errorf("target %d: fresh credential sealing rejected", i+1)
 		}
-		targets = append(targets, clusterSSHPlannedTarget{original.Binding, t.key, base64.StdEncoding.EncodeToString(t.key.PublicKey), sealed})
+		targets = append(targets, clusterSSHPlannedTarget{Binding: original.Binding, Key: t.key, KeyBase64: base64.StdEncoding.EncodeToString(t.key.PublicKey), Sealed: sealed})
 	}
 	return store.resumeStoppedPair(ctx, admin.Username, pin.Plan, p, targets)
 }

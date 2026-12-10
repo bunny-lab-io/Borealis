@@ -271,7 +271,7 @@ func (r *clusterSSHInspectionRuntime) qualifyOnce(ctx context.Context) error {
 		}
 	}
 	qualificationCtx, cancel := context.WithDeadline(ctx, work.deadline())
-	releaseCtx := clusterContextWithGitHubToken(qualificationCtx, r.store, r.aegis)
+	releaseCtx := clusterSSHReleaseContext(qualificationCtx, r.store, r.aegis, len(work.Claims) == 2)
 	report := runClusterSSHQualification(releaseCtx, r.store, r.aegis, work)
 	cancel()
 	if ctx.Err() != nil {

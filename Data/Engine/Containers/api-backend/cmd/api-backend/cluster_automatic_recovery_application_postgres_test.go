@@ -20,6 +20,8 @@ func TestClusterAutomaticRecoveryApplicationPostgresAuthority(t *testing.T) {
 			b, objects := automaticRecoveryApplicationFixture()
 			originalName := b.Node.NodeName
 			b.Node.ClusterID, b.Node.NodeID, b.Node.NodeName, b.Node.NodeUID, b.Node.Controller = r.ClusterID, r.NodeID, r.NodeName, r.NodeUID, r.Controller
+			b.Node.KubeSystemUID = r.KubeSystemUID
+			clusterSSHStorageMap(objects["/api/v1/namespaces/kube-system"], "metadata")["uid"] = r.KubeSystemUID
 			// Rebind only fixture values to this SQL reservation's original node.
 			var rebind func(any)
 			rebind = func(value any) {

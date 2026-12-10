@@ -139,15 +139,16 @@ func observeClusterSSHSiteWorkerResources(readList func(string, string, string, 
 }
 
 // The current producer has exactly one required active-node expression. Refuse
-// unaccounted selectors/affinities/spread/schedulers instead of guessing where a
-// source worker could be recreated. Current nodeName is separately source-bound.
+// unaccounted placement restrictions. Older workers have no explicit spread
+// policy. The current soft preference also permits placement on any active host.
 func clusterSSHSiteWorkerPlacement(spec map[string]any) bool {
 	affinity := clusterSSHStorageMap(spec, "affinity")
 	node := clusterSSHStorageMap(affinity, "nodeAffinity")
 	required := clusterSSHStorageMap(node, "requiredDuringSchedulingIgnoredDuringExecution")
 	terms, ok := required["nodeSelectorTerms"].([]any)
 	if len(affinity) != 1 || len(node) != 1 || len(required) != 1 || !ok || len(terms) != 1 ||
-		!clusterSSHStorageEmptyMap(spec["nodeSelector"]) || !clusterSSHStorageEmptyList(spec["topologySpreadConstraints"]) ||
+		!clusterSSHStorageEmptyMap(spec["nodeSelector"]) ||
+		(!clusterSSHStorageEmptyList(spec["topologySpreadConstraints"]) && !sourceJSONEqual(spec["topologySpreadConstraints"], siteWorkerTopologySpread())) ||
 		!(clusterSSHStorageEmptyText(spec["schedulerName"]) || spec["schedulerName"] == "default-scheduler") {
 		return false
 	}

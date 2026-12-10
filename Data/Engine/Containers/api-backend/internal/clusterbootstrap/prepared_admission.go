@@ -15,11 +15,12 @@ const PreparedAdmissionRequestLimit = 24 << 10
 // operation, independent quorum evidence, Job lifetime and admission ordering.
 // A distinct verb makes older managers reject instead of ignoring new params.
 type PreparedAdmissionRequest struct {
-	Version     int                       `json:"version"`
-	Action      string                    `json:"action"`
-	StartBefore int64                     `json:"start_before,omitempty"`
-	Expected    PreparationExpected       `json:"expected"`
-	Receipt     PrejoinPreparationReceipt `json:"receipt"`
+	Version           int                       `json:"version"`
+	Action            string                    `json:"action"`
+	RequireMemberBoot bool                      `json:"require_member_boot,omitempty"`
+	StartBefore       int64                     `json:"start_before,omitempty"`
+	Expected          PreparationExpected       `json:"expected"`
+	Receipt           PrejoinPreparationReceipt `json:"receipt"`
 }
 
 func (PreparedAdmissionRequest) String() string   { return "prepared admission request [private]" }

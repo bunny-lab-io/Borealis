@@ -214,8 +214,8 @@ func readClusterAutomaticRecoveryApplication(ctx context.Context, get func(conte
 		return fail()
 	}
 	read := func() (map[string]map[string]any, error) {
-		if _, err := readClusterAutomaticRecoveryNodeHealth(ctx, get, b.Node); err != nil {
-			return nil, err
+		if health, err := readClusterAutomaticRecoveryNodeHealth(ctx, get, b.Node); err != nil || !health.Node {
+			return nil, errClusterConflict
 		}
 		objects := map[string]map[string]any{}
 		type objectRef struct{ key, path, version, kind, name, uid, namespace string }

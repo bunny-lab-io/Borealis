@@ -54,6 +54,12 @@ When only Agent source changed, use `bash Engine.sh --redeploy-agent-binaries` f
         sudo bash Engine.sh --network-mode local deploy dev
         ```
 
+## Upgrade a standalone Engine from 2026.08.7
+
+Schedule a maintenance window and verify an off-host backup of the database and Engine recovery material. Record an existing device or site so you can check it after the upgrade. Use the published destination stable installer above with the original installation directory and network mode.
+
+Version `2026.08.7` already stores PostgreSQL on a K3s volume. The upgrade checks that the standalone Engine owns the database and updates its schema in place. If database ownership or cluster membership cannot be verified, restore access to the original database and volume before retrying. After deployment, sign in with your existing administrator and check the device or site you recorded.
+
 ??? example "Detailed Codex Breakdown"
 
     ### Related documentation
@@ -72,6 +78,7 @@ When only Agent source changed, use `bash Engine.sh --redeploy-agent-binaries` f
 
     ### Runtime behavior
 
+    - For production upgrades from the pre-clustering standalone schema, `Engine.sh` checks the original writable PostgreSQL, its application tables, absence of Engine cluster relations and the cluster CRD, and placement on the sole Kubernetes Node. A failed Kubernetes owner read or a retained PostgreSQL PVC without its StatefulSet stops source selection. Existing clustered Engines use the managed update path. The full predecessor-to-destination installation and preserved Agent, signing and storage identities require live qualification under row 8a.
     - Stable update starts from exact `Install-Engine.sh` release asset. Bootstrap requires immutable, published, non-prerelease GitHub release; verifies GitHub asset digests plus manifest release, repository, Linux platform, artifact URLs, sizes, and hashes; resolves tag commit SHA; then calls `Engine.sh --release VERSION --release-sha COMMIT_SHA`.
     - Stable `Engine.sh` sync fetches exact tag and refuses missing, malformed, or mismatched release/SHA identity. It never resolves latest tag and never falls back to mutable branch.
     - Development repo sync requires explicit `--release-channel unstable`; ref defaults to `main` when developer does not provide `--repo-branch`.

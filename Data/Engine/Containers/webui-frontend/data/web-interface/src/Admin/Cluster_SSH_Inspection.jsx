@@ -36,7 +36,7 @@ export function validObservedKey(payload, address, port) {
 
 // Mounted only while open. No credentials enter storage, URLs, notifications or
 // parent page state; unmount aborts the request and drops the complete form.
-export default function ClusterSSHInspection({ onClose, onApprovedTarget, title = "Connect joining host", submitLabel = "Check SSH access", onBack }) {
+export default function ClusterSSHInspection({ onClose, onApprovedTarget, title = "Connect joining host", submitLabel = "Check SSH access", firstPrerequisiteHost, onBack }) {
   const [address, setAddress] = useState("");
   const [port, setPort] = useState("22");
   const [key, setKey] = useState(null);
@@ -63,7 +63,7 @@ export default function ClusterSSHInspection({ onClose, onApprovedTarget, title 
     setSecrets(emptySecrets());
     onClose();
   };
-  const request = async (inspect) => {
+  const request = async (inspect, preparePrerequisites = false) => {
     if (pending.current) return;
     const validation = validateSSHInspectionTarget(address, port)
       || (inspect && (!key || !approved) ? "Approve the host key before authenticating." : "")
@@ -81,7 +81,7 @@ export default function ClusterSSHInspection({ onClose, onApprovedTarget, title 
       };
       setBusy(true); setError("");
       try {
-        const issue = await onApprovedTarget({ ...submitted });
+        const issue = await onApprovedTarget({ ...submitted }, preparePrerequisites);
         if (issue) setError(issue);
         else setSecrets(emptySecrets());
       } catch { setError("Inspection request could not be prepared. Check the target details."); }
@@ -157,6 +157,7 @@ export default function ClusterSSHInspection({ onClose, onApprovedTarget, title 
     <DialogContent sx={{ ...DIALOG_CONTENT_SX, overflowY: "auto" }}>
       <Stack spacing={2} sx={{ pt: 1.25 }}>
         <Typography>{onApprovedTarget ? "Approve this host's SSH identity and provide one-time Linux credentials for inspection from this Engine." : "Check SSH access from this Engine before preparing a joining host."}</Typography>
+        {firstPrerequisiteHost && approved && <Alert severity="info">Preparing prerequisites on <strong>{firstPrerequisiteHost}</strong> and <strong>{address}:{port}</strong> runs the matching release script with sudo. It installs Git and CA certificates if Git is missing, then reloads systemd. Installing and joining the Engines requires separate approval.</Alert>}
         {error ? <Alert severity="error">{error}</Alert> : null}
         <TextField sx={DIALOG_INPUT_SX} label="Private IPv4 address" value={address} disabled={busy} inputProps={{ maxLength: 15 }} onChange={(event) => { invalidateTarget(); setAddress(event.target.value); }} />
         <TextField sx={DIALOG_INPUT_SX} label="SSH port" value={port} disabled={busy} inputProps={{ maxLength: 5, inputMode: "numeric" }} onChange={(event) => { invalidateTarget(); setPort(event.target.value); }} />
@@ -190,6 +191,7 @@ export default function ClusterSSHInspection({ onClose, onApprovedTarget, title 
       <Button sx={DIALOG_BUTTON_SX} onClick={close}>{busy ? "Cancel check" : "Close"}</Button>
       {onBack ? <Button sx={DIALOG_BUTTON_SX} disabled={busy} onClick={onBack}>Start over</Button> : null}
       {!key ? <Button sx={DIALOG_PRIMARY_BUTTON_SX} disabled={busy} onClick={() => void request(false)}>Discover host key</Button> : <Button sx={DIALOG_PRIMARY_BUTTON_SX} disabled={busy || !approved} onClick={() => void request(true)}>{submitLabel}</Button>}
+      {key && firstPrerequisiteHost && <Button sx={DIALOG_PRIMARY_BUTTON_SX} disabled={busy || !approved} onClick={() => void request(true, true)}>Prepare prerequisites and inspect</Button>}
     </DialogActions>
   </Dialog>;
 }

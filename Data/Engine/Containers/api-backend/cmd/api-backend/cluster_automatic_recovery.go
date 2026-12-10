@@ -22,6 +22,8 @@ const (
 // Runtime dispatch must separately prove an exact automatic maintenance entry.
 type clusterAutomaticRecoveryRecord struct {
 	Version          int    `json:"version"`
+	AdmissionID      string `json:"admission_operation_id,omitempty"`
+	KubeSystemUID    string `json:"kube_system_uid,omitempty"`
 	Origin           string `json:"origin"`
 	ClusterID        string `json:"cluster_id"`
 	OperationID      string `json:"operation_id"`
@@ -35,6 +37,7 @@ type clusterAutomaticRecoveryRecord struct {
 	Sequence         int64  `json:"sequence"`
 	DetectedAt       int64  `json:"detected_at"`
 	RecoveryDeadline int64  `json:"recovery_deadline"`
+	ReturnWatchAt    int64  `json:"return_watch_at,omitempty"`
 	LastObservedAt   int64  `json:"last_observed_at"`
 	RecoveredAt      int64  `json:"recovered_at"`
 	HealthySince     int64  `json:"healthy_since"`
@@ -74,18 +77,37 @@ func (r clusterAutomaticRecoveryRecord) valid() bool {
 			return false
 		}
 	}
-	if r.Version != 1 || r.Origin != "automatic" || !clusterControllerNodeRegex.MatchString(r.NodeName) ||
+	switch r.Version {
+	case 1:
+		if r.AdmissionID != "" || r.KubeSystemUID != "" || r.ReturnWatchAt != 0 {
+			return false
+		}
+	case 2:
+		if !vipScopeUUID(r.AdmissionID) || !vipScopeUUID(r.KubeSystemUID) {
+			return false
+		}
+	default:
+		return false
+	}
+	if r.Origin != "automatic" || !clusterControllerNodeRegex.MatchString(r.NodeName) ||
 		r.Attempt < 1 || r.Sequence < 1 || r.DetectedAt <= 0 || r.DetectedAt > math.MaxInt64-int64(clusterAutomaticRecoveryTime/time.Second) ||
 		r.RecoveryDeadline != r.DetectedAt+int64(clusterAutomaticRecoveryTime/time.Second) || r.LastObservedAt < r.DetectedAt {
+		return false
+	}
+	if r.ReturnWatchAt != 0 && (r.ReturnWatchAt <= r.RecoveryDeadline || r.ReturnWatchAt > r.LastObservedAt) {
 		return false
 	}
 	switch r.Phase {
 	case "recovering", "blocked":
 		return r.HealthySince == 0 && r.RecoveredAt == 0 && textInSet(r.Reason, "required_health_unavailable", "observation_unknown", "observation_gap", "observer_changed", "recovery_deadline", "node_identity_changed", "clock_regressed")
-	case "soaking", "health_observed":
-		return r.Reason == "" && r.HealthySince >= r.DetectedAt && r.RecoveredAt == r.HealthySince &&
-			r.RecoveredAt <= r.RecoveryDeadline && r.HealthySince <= r.LastObservedAt &&
-			(r.Phase != "health_observed" || r.LastObservedAt-r.HealthySince >= int64(clusterAutomaticHealthyTime/time.Second))
+	case "soaking", "health_observed", "return_soaking", "return_health_observed":
+		late := r.Phase == "return_soaking" || r.Phase == "return_health_observed"
+		if late != (r.ReturnWatchAt != 0) || (late && r.HealthySince < r.ReturnWatchAt) || (!late && r.HealthySince > r.RecoveryDeadline) {
+			return false
+		}
+		soaked := r.Phase == "health_observed" || r.Phase == "return_health_observed"
+		return r.Reason == "" && r.HealthySince >= r.DetectedAt && r.RecoveredAt == r.HealthySince && r.HealthySince <= r.LastObservedAt &&
+			(!soaked || r.LastObservedAt-r.HealthySince >= int64(clusterAutomaticHealthyTime/time.Second))
 	default:
 		return false
 	}
@@ -143,7 +165,14 @@ func advanceClusterAutomaticRecovery(r clusterAutomaticRecoveryRecord, controlle
 		}
 	}
 	if next.HealthySince == 0 && now > next.RecoveryDeadline {
-		return block("recovery_deadline")
+		if r.Version == 1 {
+			return block("recovery_deadline")
+		}
+		// The original incident window is over. Only an admission-bound
+		// observation can watch for a later return of the same member.
+		if next.ReturnWatchAt == 0 {
+			next.ReturnWatchAt = now
+		}
 	}
 	if observationErr == nil && health.healthy() {
 		if next.HealthySince == 0 {
@@ -152,6 +181,9 @@ func advanceClusterAutomaticRecovery(r clusterAutomaticRecoveryRecord, controlle
 		next.Phase, next.Reason = "soaking", ""
 		if now-next.HealthySince >= int64(clusterAutomaticHealthyTime/time.Second) {
 			next.Phase = "health_observed"
+		}
+		if next.ReturnWatchAt != 0 {
+			next.Phase = "return_" + next.Phase
 		}
 	}
 	return next, nil

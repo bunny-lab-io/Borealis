@@ -1004,6 +1004,82 @@ cluster_hmr_guard dev webui-frontend
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("UNEXPECTED API CALL", result.stderr)
 
+    def test_production_upgrade_recognizes_precluster_standalone(self):
+        fixture = r'''
+K3S_KUBECONFIG="$TEST_CONFIG"
+k3s_cluster_installed() { return 0; }
+k3s_kubectl() {
+  case "$*" in
+    *'get crd '*) [[ "$TEST_CASE" != crd ]] || printf 'customresourcedefinition/borealisclusters.borealis.io\n' ;;
+    *'get borealiscluster/'*) return 0 ;;
+    *'SELECT EXISTS (SELECT 1 FROM engine.cluster_state);'*) return 1 ;;
+    *'starts_with(c.relname,'*) [[ "$TEST_CASE" != db_error ]] || return 1
+      [[ "$TEST_CASE" == partial_schema ]] && printf 'f' || printf 't' ;;
+    *'get statefulset postgres-db --ignore-not-found=true'*) [[ "$TEST_CASE" != shadow ]] && printf 'postgres-db|k3s' || printf 'postgres-db|docker-compose' ;;
+    *'get pod postgres-db-0'*) printf 'previous-standalone\n' ;;
+    *'get nodes -o name'*) printf 'node/previous-standalone\n'
+      [[ "$TEST_CASE" != extra_node ]] || printf 'node/peer\n' ;;
+    *) return 99 ;;
+  esac
+}
+cluster_hmr_guard "$TEST_MODE" all
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            config = pathlib.Path(directory, "kubeconfig")
+            config.write_text("fixture\n")
+            for mode, case in (("prod", "standalone"), ("dev", "standalone"), ("prod", "crd"), ("prod", "db_error"),
+                               ("prod", "partial_schema"), ("prod", "extra_node"), ("prod", "shadow")):
+                with self.subTest(mode=mode, case=case):
+                    result = self.run_engine_library(fixture, extra_env={"TEST_CONFIG": str(config), "TEST_MODE": mode, "TEST_CASE": case})
+                    if (mode, case) == ("prod", "standalone"):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn("Cluster membership unavailable", result.stderr)
+
+    def test_deploy_requires_known_postgres_owner_before_legacy_cutover(self):
+        fixture = r'''
+for stage in cluster_hmr_guard log_deploy_header ensure_engine_dependencies ensure_k3s_cluster_baseline \
+  ensure_longhorn_storage_baseline ensure_no_host_postgres_conflict prepare_runtime ensure_profile_csi_resources \
+  ensure_engine_agent_install_cache build_images ensure_borealis_node_manager export_image_manifest_env write_image_manifest; do
+  eval "$stage() { :; }"
+done
+resolve_engine_network_mode() { printf local; }
+ensure_k3s_postgres_statefulset() { printf 'shadow=%s\n' "$2"; exit 0; }
+ensure_borealis_operator_bridge() { printf 'preserved\n'; exit 0; }
+k3s_kubectl() {
+  case "$*" in
+    *'get statefulset postgres-db --ignore-not-found=true'*)
+      [[ "$TEST_CASE" != api_error ]] || return 1
+      printf '%s' "$TEST_STATEFULSET" ;;
+    *'get pvc postgres-data-postgres-db-0 --ignore-not-found=true -o name'*)
+      [[ "$TEST_CASE" != storage_error ]] || return 1
+      printf '%s' "$TEST_PVC" ;;
+    *) return 99 ;;
+  esac
+}
+deploy_engine prod
+'''
+        for case, statefulset, pvc, expected in (
+            ("existing", "postgres-db|k3s", "", "preserved"),
+            ("shadow", "postgres-db|docker-compose", "", "shadow=docker-compose"),
+            ("fresh", "", "", "shadow=docker-compose"),
+            ("missing_owner", "postgres-db|", "", None),
+            ("wrong_owner", "postgres-db|other", "", None),
+            ("api_error", "", "", None),
+            ("storage_error", "", "", None),
+            ("retained_database", "", "persistentvolumeclaim/postgres-data-postgres-db-0", None),
+        ):
+            with self.subTest(case=case):
+                result = self.run_engine_library(fixture, extra_env={"TEST_CASE": case, "TEST_STATEFULSET": statefulset, "TEST_PVC": pvc})
+                if expected:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(expected, result.stdout.splitlines())
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("shadow=", result.stdout)
+                    self.assertNotIn("preserved", result.stdout)
+
     def test_missing_cluster_resource_requires_standalone_database_proof(self):
         for resource in ("no_crd", "no_cluster"):
             for state in ("enabling", "failed_conversion", "unavailable", "invalid"):

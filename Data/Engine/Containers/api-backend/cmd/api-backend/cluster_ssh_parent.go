@@ -76,14 +76,17 @@ func (p clusterSSHParentProgress) valid() error {
 	return nil
 }
 
-// This controller phase can only inspect. A waiting qualification boundary is
-// not completion, operator approval, preparation authority or membership change.
+// Read-only inspection is the default. An explicitly opted-in pair passes this
+// same clean cohort check before prerequisites and again before qualification.
 func (c *clusterController) runSSHInspectionParent(parent context.Context, operation clusterControllerOperation, observe func(context.Context, string, any) error) error {
 	if operation.Kind != "ssh_onboarding" || (operation.CurrentStep != "preflight" && operation.CurrentStep != clusterSSHInspectionOperationStep) {
 		return errClusterConflict
 	}
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
+	if operation.Payload["joining_host_prerequisites"] == true && operation.Payload["prerequisite_phase"] == "running" {
+		return c.reconcileSSHPrerequisites(ctx, operation)
+	}
 	p, err := readClusterSSHParentProgress(ctx, c.store.db, operation, c.holder)
 	if err != nil {
 		return err
@@ -112,6 +115,13 @@ func (c *clusterController) runSSHInspectionParent(parent context.Context, opera
 		return c.transitionSSHInspectionParent(ctx, operation, "fail", nil, err)
 	}
 	proof := &clusterSSHParentProof{Version: 1, Cohort: cohort, Source: source}
+	if operation.Payload["joining_host_prerequisites"] == true && operation.Payload["prerequisite_phase"] == nil {
+		for _, target := range cohort.Targets {
+			if !target.Report.PrerequisiteClean {
+				return c.transitionSSHInspectionParent(ctx, operation, "fail", nil, errClusterSSHPrerequisiteResidue)
+			}
+		}
+	}
 	return c.transitionSSHInspectionParent(ctx, operation, "review", proof, nil)
 }
 
@@ -161,10 +171,19 @@ func (c *clusterController) transitionSSHInspectionParent(ctx context.Context, o
 			wireKeys = append(wireKeys, base64.StdEncoding.EncodeToString(target.Key.PublicKey))
 		}
 	}
+	prerequisites := action == "review" && payload["joining_host_prerequisites"] == true && payload["prerequisite_phase"] == nil
+	if prerequisites {
+		if len(targets) != 2 || len(proof.Source.Members) != 1 || payload["inspection_only"] != false {
+			return errClusterSSHCohort
+		}
+		payload["prerequisite_phase"] = "running"
+	}
 	newPayload := marshalClusterJSON(payload)
 	state, step, event, message := "running", clusterSSHInspectionOperationStep, "ssh_inspection_started", "SSH target inspections started; host preparation is not authorized."
 	errorText := ""
-	if action == "review" {
+	if prerequisites {
+		event, message = "ssh_prerequisites_approved", "The pinned pair passed clean-host inspection. Joining-host prerequisite preparation can start."
+	} else if action == "review" {
 		state, step, event, message = "waiting", clusterSSHQualificationStep, "ssh_inspection_complete", "SSH inspection complete. Checking installation requirements for both hosts."
 		if len(targets) == 1 {
 			errorText = clusterSSHStagePending
@@ -173,7 +192,7 @@ func (c *clusterController) transitionSSHInspectionParent(ctx context.Context, o
 	} else if action == "fail" {
 		state, step, event, message = "failed", operation.CurrentStep, "ssh_inspection_failed", "SSH inspection stopped without changing cluster membership or application state."
 		errorText = errClusterSSHCohort.Error()
-		for _, known := range []error{errClusterSSHCredentials, errClusterSSHCohortIdentity, errClusterSSHCohortNetwork, errClusterSSHCohortExisting, errClusterSSHCohortPlatform} {
+		for _, known := range []error{errClusterSSHCredentials, errClusterSSHCohortIdentity, errClusterSSHCohortNetwork, errClusterSSHCohortExisting, errClusterSSHCohortPlatform, errClusterSSHPrerequisiteResidue} {
 			if errors.Is(cause, known) {
 				errorText = known.Error()
 			}
@@ -247,6 +266,16 @@ func (c *clusterController) transitionSSHInspectionParent(ctx context.Context, o
  finished_at=CASE WHEN $1='failed' THEN $5 ELSE finished_at END,updated_at=$5 WHERE id=$6`, state, step, newPayload, nullClusterString(errorText), now, operation.ID); err != nil {
 		return errClusterUnavailable
 	}
+	if prerequisites {
+		result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets SET current_step='prerequisites',updated_at=$2
+ WHERE operation_id=$1 AND current_step='inspection_complete' AND state='queued'`, operation.ID, now)
+		if err != nil {
+			return errClusterUnavailable
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 2 {
+			return errClusterConflict
+		}
+	}
 	if action == "fail" {
 		if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets SET state='failed',credential_state='required',
  lease_holder='',lease_generation=lease_generation+1,lease_expires_at=0,updated_at=$2 WHERE operation_id=$1`, operation.ID, now); err != nil {
@@ -284,7 +313,7 @@ func cancelClusterSSHInspectionTargets(ctx context.Context, tx *sql.Tx, operatio
 			return errClusterUnavailable
 		}
 		count++
-		safe = safe && textInSet(state, "queued", "running", "recovery_required") && textInSet(targetStep, "inspect", "inspection_complete", "qualify", "qualification_complete")
+		safe = safe && textInSet(state, "queued", "running", "recovery_required") && textInSet(targetStep, "inspect", "inspection_complete", "qualify", "qualification_complete", "prerequisites", "prerequisite_done", "prerequisite_failed", "prerequisite_exit_failed", "prerequisite_stopped")
 	}
 	scanErr, closeErr := rows.Err(), rows.Close()
 	if scanErr != nil || closeErr != nil {

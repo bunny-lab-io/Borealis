@@ -1224,6 +1224,21 @@ func (o *borealisOperator) siteWorkerServiceManifest(serviceName string, siteID 
 	}
 }
 
+// Services select a single site's worker. Count all managed site workers when
+// scoring a new placement so the scheduler also sees load from other sites.
+func siteWorkerTopologySpread() []map[string]any {
+	return []map[string]any{{
+		"topologyKey":        "kubernetes.io/hostname",
+		"maxSkew":            1,
+		"whenUnsatisfiable":  "ScheduleAnyway",
+		"nodeAffinityPolicy": "Honor",
+		"nodeTaintsPolicy":   "Honor",
+		"labelSelector": map[string]any{"matchLabels": map[string]string{
+			"app.kubernetes.io/name": "site-worker", "app.kubernetes.io/managed-by": "borealis-operator",
+		}},
+	}}
+}
+
 func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName string, serviceHost string, siteID int64, siteName string, siteSlug string, workerGUID string, imageRef string, profileName string, profile borealisOperatorResourceProfile, remoteOpsPort int64, remoteDesktopPort int64) map[string]any {
 	projectRoot := envDefault("BOREALIS_PROJECT_ROOT", "/opt/Borealis")
 	apiRoot := filepath.Join(projectRoot, "Engine", "Services", "api-backend")
@@ -1272,6 +1287,7 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 			"dnsPolicy":                     "ClusterFirst",
 			"restartPolicy":                 "OnFailure",
 			"terminationGracePeriodSeconds": int64(60),
+			"topologySpreadConstraints":     siteWorkerTopologySpread(),
 			"affinity": map[string]any{
 				"nodeAffinity": map[string]any{
 					"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{

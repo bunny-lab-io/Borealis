@@ -88,6 +88,7 @@
     [
       "TestClusterControllerClaimPinsOperationActionImage",
       "TestClusterExistingIdentityPostgresConcurrentInspection",
+      "TestClusterMaintenanceRestorePostgresRoleWithdrawal",
       "TestClusterMembershipAdmissionReactivatesRetainedNodeIdentity",
       "TestClusterRemovalCompletionPostgresAllowsObservationChanges",
       "TestClusterSSHCredentialsPostgresExpiryRotationResetAndTerminalCleanup",
@@ -136,6 +137,7 @@
       "TestClusterSSHPreparedAdmissionStorePostgresProofCleanup",
       "TestClusterSSHPreparedAdmissionWorkflowPostgres",
       "TestClusterSSHPreparedMembershipPostgresAuthority",
+      "TestClusterSSHPrerequisitesPostgresDurableDispatch",
       "TestClusterSSHVIPBrokerPostgresLiveAuthorityAndFreshJobs",
       "TestClusterSSHWorkerCensusPostgresDemandAndPoolRelease",
       "TestClusterSSHWorkerPostgresAuthorityLocksAndPhaseClaims",
@@ -190,6 +192,7 @@
       "TestClusterSSHPreparationRecoveryReissuePostgresJoinsCancellation",
       "TestClusterSSHPreparationRecoveryReissuePostgresRechecksAfterWait",
       "TestClusterSSHPreparationRecoveryScopePostgresOneUseAndCopies",
+      "TestClusterSSHAdmittedMemberBootPostgres",
       "TestClusterSSHPreparedAdmissionCompletionPostgresLifecycle",
       "TestClusterSSHPreparedAdmissionControllerPostgresEntry",
       "TestClusterSSHPreparedAdmissionPostgresProof",

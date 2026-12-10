@@ -674,17 +674,17 @@ func clusterMutationHandler(auth *authService, kind string, parse func(map[strin
 			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "cluster_control_unavailable"})
 			return
 		}
-		ctx, cancel := requestTimeout(r.Context(), auth)
-		defer cancel()
-		if kind == "cluster_enable" && os.Getenv("BOREALIS_DEVELOPMENT_CATALOG_ENABLED") == "true" && clusterDevelopmentReleaseRE.MatchString(cleanText(mutation.Payload["baseline_release"])) {
-			tag, sha, err := initialDevelopmentAncestor(clusterContextWithGitHubToken(ctx, auth.store, auth.aegis), cleanText(mutation.Payload["baseline_sha"]), cleanText(mutation.Payload["k3s_version"]))
+		if kind == "cluster_enable" {
+			checkCtx, finish := context.WithTimeout(r.Context(), clusterGitHubCredentialTimeout)
+			err := verifyClusterConversionCredential(checkCtx, auth, mutation)
+			finish()
 			if err != nil {
-				writeClusterError(w, fmt.Errorf("%w: could not verify the installed development source's release ancestry: %v", errClusterConflict, err))
+				writeClusterGitHubCredentialError(w, err)
 				return
 			}
-			mutation.Payload["development_ancestor_release"] = tag
-			mutation.Payload["development_ancestor_sha"] = sha
 		}
+		ctx, cancel := requestTimeout(r.Context(), auth)
+		defer cancel()
 		result, err := store.createClusterOperation(ctx, identity.Username, mutation)
 		if err != nil {
 			writeClusterError(w, err)
@@ -1397,16 +1397,27 @@ func clusterGitHubJSON(ctx context.Context, endpoint string, output any) error {
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Borealis-Cluster-Controller")
-	if token, _ := ctx.Value(clusterGitHubTokenContextKey{}).(string); token != "" && clusterGitHubAPIEndpoint(endpoint) {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if clusterGitHubAPIEndpoint(endpoint) {
+		token, _ := ctx.Value(clusterGitHubTokenContextKey{}).(string)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		} else if clusterGitHubCredentialRequired(ctx) {
+			return fmt.Errorf("%w: configure a GitHub API token in %s", errClusterConflict, clusterGitHubSettings)
+		}
 	}
 	client := *http.DefaultClient
+	client.Jar = nil
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	response, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
+	if clusterGitHubCredentialRequired(ctx) && clusterGitHubAPIEndpoint(endpoint) {
+		if err := checkClusterGitHubResponse(response, false); err != nil {
+			return err
+		}
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		return fmt.Errorf("GitHub returned HTTP %d", response.StatusCode)

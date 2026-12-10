@@ -16,6 +16,32 @@ func preparedAdmissionFixture(t *testing.T) PreparedAdmissionRequest {
 	return PreparedAdmissionRequest{Version: 1, Action: "PromoteCandidate", StartBefore: 2000000000, Expected: e, Receipt: preparationReceiptFixture(e, *r.IdentitySource)}
 }
 
+func TestPreparedAdmissionBootCapabilityRequiresReleaseMatchedAcknowledgement(t *testing.T) {
+	legacy := preparedAdmissionFixture(t)
+	current := legacy
+	current.RequireMemberBoot = true
+	legacyWire, _ := json.Marshal(legacy)
+	currentWire, _ := json.Marshal(current)
+	if bytes.Contains(legacyWire, []byte("require_member_boot")) || !bytes.Contains(currentWire, []byte(`"require_member_boot":true`)) || legacy.SHA256() == current.SHA256() {
+		t.Fatal("boot capability did not bind the request digest")
+	}
+	// Old readers enforce canonical byte-for-byte re-encoding of the known fields.
+	var older struct {
+		Version     int                       `json:"version"`
+		Action      string                    `json:"action"`
+		StartBefore int64                     `json:"start_before,omitempty"`
+		Expected    PreparationExpected       `json:"expected"`
+		Receipt     PrejoinPreparationReceipt `json:"receipt"`
+	}
+	if membershipCanonical(legacyWire, PreparedAdmissionRequestLimit, &older) != nil || membershipCanonical(currentWire, PreparedAdmissionRequestLimit, &older) == nil {
+		t.Fatal("legacy helper recognized an unsupported capability")
+	}
+	ack, _ := json.Marshal(map[string]any{"ok": true, "verb": PreparedAdmissionVerb, "result": map[string]any{"version": 1, "request_sha256": legacy.SHA256()}})
+	if ValidatePreparedAdmissionAcknowledgement(ack, current) == nil {
+		t.Fatal("legacy acknowledgement granted boot authorization")
+	}
+}
+
 func TestPreparedAdmissionProtocol(t *testing.T) {
 	r := preparedAdmissionFixture(t)
 	for _, action := range []string{"RunK3sProbeConformance", "RedeployRevision", "InspectCandidateHealth", "PromoteCandidate", "InspectHealth", "EnterApplicationDrain", "ExitApplicationDrain", "ReconcilePreparedAdmissionStopped"} {

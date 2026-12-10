@@ -362,7 +362,7 @@
   {
     "pattern": "/api/server/k3s/operator",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go",
-    "line": 2205,
+    "line": 2221,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator_test.go",
@@ -929,7 +929,7 @@
   {
     "pattern": "GET /api/server/cluster/onboarding/operations/{id}",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_onboarding.go",
-    "line": 46,
+    "line": 47,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_onboarding_test.go",
@@ -1694,7 +1694,7 @@
   {
     "pattern": "POST /api/server/cluster/onboarding/operations",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_onboarding.go",
-    "line": 45,
+    "line": 46,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_onboarding_test.go",

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Alert, Button, MenuItem, Stack, TextField, Typography } from "@mui/material";
 import { DIALOG_BUTTON_SX, DIALOG_INPUT_SX, DIALOG_SELECT_SX } from "../DialogStyles.jsx";
+import { APP_PATHS } from "../app/routes/paths.js";
 import { clearPendingSSHPreparation, createSSHPreparationRequest, preparationProgressBinding, preparationProgressEligible, preparationProgressFresh,
   readPendingSSHPreparation, retainPendingSSHPreparation,
   sameSSHPreparationPlan, SSH_PREPARATION_CONFIRMATION, SSH_PREPARATION_UI_FRESH_MS, validSSHPreparationPlan, validSSHPreparationReceipt } from "./clusterSSHPreparation.js";
@@ -13,7 +14,9 @@ const pendingIntent = (operationID) => {
   catch { return { unavailable: true }; }
 };
 const rejected = new Set([400, 401, 403, 404, 409, 413, 422, 429]);
-const errorMessage = (status) => status === 401 || status === 403 ? "An active administrator session is required to review or confirm preparation." : unavailable;
+const credentialBlocked = (payload) => payload?.error === "cluster_github_credential_blocked" && typeof payload.message === "string" && payload.message.length > 0;
+const errorMessage = (status, payload) => credentialBlocked(payload) ? payload.message
+  : status === 401 || status === 403 ? "An active administrator session is required to review or confirm preparation." : unavailable;
 
 export default function ClusterSSHPreparation({ operationID, progress, receivedAt, cancelling, acquireMutation, onConfirmed }) {
   const [review, setReview] = useState(null);
@@ -57,7 +60,9 @@ export default function ClusterSSHPreparation({ operationID, progress, receivedA
     && preparationProgressFresh(current.current.receivedAt);
   const request = async (action, suffix, init = {}) => {
     action.controller = new AbortController();
-    const timer = setTimeout(() => action.controller.abort(), init.method === "POST" ? 15000 : 10000);
+    // An explicit pair review or confirmation includes bounded GitHub access
+    // verification. Ordinary inspection status polling uses its own deadline.
+    const timer = setTimeout(() => action.controller.abort(), init.method === "POST" ? 40000 : 30000);
     try {
       const response = await fetch(`/api/server/cluster/onboarding/operations/${action.operationID}/${suffix}`, {
         credentials: "include", redirect: "error", cache: "no-store", ...init, signal: action.controller.signal,
@@ -89,7 +94,7 @@ export default function ClusterSSHPreparation({ operationID, progress, receivedA
       const { response, payload } = await request(action, "preparation-plan");
       if (!isCurrent(action)) return;
       if (response.status !== 200 || !validSSHPreparationPlan(payload, current.current.progress, action.operationID)) {
-        setError(errorMessage(response.status)); return;
+        setError(errorMessage(response.status, payload)); return;
       }
       acceptReview(payload, action);
       const pending = pendingIntent(action.operationID);
@@ -129,7 +134,7 @@ export default function ClusterSSHPreparation({ operationID, progress, receivedA
       if (!isCurrent(action)) return;
       if (latest.response.status !== 200 || !validSSHPreparationPlan(latest.payload, current.current.progress, action.operationID)) {
         setReview((value) => value ? { ...value, usable: false } : value);
-        setError(errorMessage(latest.response.status)); return;
+        setError(errorMessage(latest.response.status, latest.payload)); return;
       }
       if (!sameSSHPreparationPlan(reviewed, latest.payload)) {
         acceptReview(latest.payload, action);
@@ -154,11 +159,11 @@ export default function ClusterSSHPreparation({ operationID, progress, receivedA
         callbacks.current.onConfirmed?.();
       } else {
         setReview((value) => value ? { ...value, usable: false } : value);
-        if (!rejected.has(result.response.status)) { setUncertain(action.pending); setError(uncertainMessage); }
+        if (!rejected.has(result.response.status) && !credentialBlocked(result.payload)) { setUncertain(action.pending); setError(uncertainMessage); }
         else {
           try { clearPendingSSHPreparation(action.operationID, action.pending); }
           catch { setUncertain(action.pending); }
-          setError(errorMessage(result.response.status));
+          setError(errorMessage(result.response.status, result.payload));
         }
       }
     } catch {
@@ -177,6 +182,7 @@ export default function ClusterSSHPreparation({ operationID, progress, receivedA
   return <Stack spacing={1.5} aria-label="Preparation confirmation">
     <Typography sx={{ fontWeight: 600 }}>Preparation confirmation</Typography>
     <Typography variant="body2">{progress?.qualification?.version === 2 ? "Review both hosts and the Engine whose shared identity they will inherit. Approval starts installation. Both hosts stay drained until the original Engine admits them together." : "Review the replacement host and choose the surviving Engine whose shared identity it will inherit."}</Typography>
+    {progress?.qualification?.version === 2 ? <Typography variant="body2">The original Engine verifies release access and quota when you review and confirm. Set its token in <a href={APP_PATHS.credentials}>Access Management → Credentials → GitHub API Token</a>.</Typography> : null}
     {!eligible || !fresh || cancelling ? <Alert severity="warning">Preparation confirmation needs current, completed inspection checks and available credentials. Retained readiness results above remain observations.</Alert> : null}
     {error ? <Alert severity="warning">{error}</Alert> : null}
     <Button sx={DIALOG_BUTTON_SX} disabled={!eligible || !fresh || cancelling || busy} onClick={() => void load()}>Review preparation</Button>

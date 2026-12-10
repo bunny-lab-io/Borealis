@@ -124,6 +124,47 @@ func TestClusterAutomaticRecoveryDeadlineAndUncertainOutcome(t *testing.T) {
 	}
 }
 
+func TestClusterAutomaticRecoveryObservesLateOriginalMember(t *testing.T) {
+	r, h := automaticRecoveryFixture()
+	r.Version, r.AdmissionID, r.KubeSystemUID = 2, newClusterUUID(), newClusterUUID()
+	initial := r
+	advance := func(now int64, observed clusterAutomaticRecoveryHealth, observationErr error) {
+		t.Helper()
+		var err error
+		r, err = advanceClusterAutomaticRecovery(r, r.Controller, r.Session, now, observed, observationErr)
+		if err != nil || !r.valid() || r.OperationID != initial.OperationID || r.Attempt != initial.Attempt || r.RecoveryDeadline != initial.RecoveryDeadline {
+			t.Fatal("late observation lost incident identity or deadline", r, err)
+		}
+	}
+	advance(6000, h, errors.New("unavailable"))
+	if r.ReturnWatchAt != 6000 || r.HealthySince != 0 {
+		t.Fatal("unknown result counted as return", r)
+	}
+	advance(6010, h, nil)
+	missing := h
+	missing.Storage = false
+	advance(6020, missing, nil)
+	if r.HealthySince != 0 || r.ReturnWatchAt != 6000 {
+		t.Fatal("missing storage retained healthy time", r)
+	}
+	for now := int64(6030); now <= 6330; now += 10 {
+		advance(now, h, nil)
+		want := "return_soaking"
+		if now == 6330 {
+			want = "return_health_observed"
+		}
+		if r.Phase != want || r.HealthySince != 6030 || r.ReturnWatchAt != 6000 {
+			t.Fatal("late return skipped its own healthy interval", r)
+		}
+	}
+	replacement := h
+	replacement.NodeUID = newClusterUUID()
+	advance(6331, replacement, nil)
+	if r.Phase != "blocked" || r.Reason != "node_identity_changed" {
+		t.Fatal("replacement inherited late return", r)
+	}
+}
+
 func TestClusterAutomaticRecoveryPayloadAndGenericRetryFence(t *testing.T) {
 	r, _ := automaticRecoveryFixture()
 	payload := map[string]any{clusterAutomaticRecoveryField: r}

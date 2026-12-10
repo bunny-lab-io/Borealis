@@ -288,6 +288,18 @@ func TestClusterEnableDerivesAMD64NodeIdentityAndSynchronizesVIPStorage(t *testi
 	t.Setenv("BOREALIS_ENGINE_MANAGEMENT_IP", "10.20.30.12")
 	store := &clusterTestStore{profile: operatorProfile{Username: "operator", Role: "Admin"}}
 	auth, token := clusterTestAuth(t, store)
+	setClusterTestCredential(auth, store)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/releases") || r.URL.Query().Get("per_page") != "1" || r.Header.Get("Authorization") != "Bearer "+bootstrapTestToken {
+			t.Error("development conversion did not verify release access with the configured token")
+		}
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "4999")
+		_ = json.NewEncoder(w).Encode([]clusterGitHubRelease{})
+	}))
+	defer server.Close()
+	t.Setenv("BOREALIS_GITHUB_API_BASE_URL", server.URL)
+	t.Setenv("BOREALIS_DEVELOPMENT_CATALOG_ENABLED", "false")
 	mux := http.NewServeMux()
 	registerServerClusterRoutes(mux, auth)
 	recorder := httptest.NewRecorder()

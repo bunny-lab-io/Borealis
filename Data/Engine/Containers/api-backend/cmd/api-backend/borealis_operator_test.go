@@ -463,6 +463,19 @@ func TestBorealisOperatorLaunchSiteWorkerBuildsSafePod(t *testing.T) {
 	}
 	spec := nestedMap(createdPod, "spec")
 	containers, _ := spec["containers"].([]any)
+	spread := anySlice(spec["topologySpreadConstraints"])
+	if len(spread) != 1 {
+		t.Fatal("worker does not declare a single host spread preference")
+	}
+	preference := mapStringAny(spread[0])
+	selector := nestedMap(nestedMap(preference, "labelSelector"), "matchLabels")
+	workerLabels := nestedMap(nestedMap(createdPod, "metadata"), "labels")
+	if preference["whenUnsatisfiable"] != "ScheduleAnyway" || preference["topologyKey"] != "kubernetes.io/hostname" ||
+		coerceInt64(preference["maxSkew"]) != 1 || preference["nodeTaintsPolicy"] != "Honor" || preference["nodeAffinityPolicy"] != "Honor" ||
+		len(selector) != 2 || selector["app.kubernetes.io/name"] != workerLabels["app.kubernetes.io/name"] ||
+		selector["app.kubernetes.io/managed-by"] != workerLabels["app.kubernetes.io/managed-by"] {
+		t.Fatalf("worker scheduling preference lost active-host or cross-site scope: %#v", preference)
+	}
 	if len(containers) != 1 {
 		t.Fatalf("expected one site-worker container: %#v", containers)
 	}

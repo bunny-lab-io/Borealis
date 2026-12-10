@@ -133,7 +133,7 @@ func TestClusterSSHSiteWorkerSiteUniqueness(t *testing.T) {
 }
 
 func TestClusterSSHSiteWorkerResources(t *testing.T) {
-	for _, mode := range []string{"expansion", "replacement", "empty", "empty member", "canonical units", "ordering", "denied", "missing list", "pagination", "too many", "duplicate UID", "duplicate worker", "foreign manager", "foreign namespace", "owned by controller", "name mismatch", "site malformed", "worker malformed", "wrong node", "deleting", "missing affinity", "extra affinity", "extra expression", "inactive placement", "node selector", "spread", "scheduler", "missing main bounds", "missing init bounds", "init drift", "extra container", "restartable init", "pod resources", "overhead", "resize", "resize condition", "runtime drift", "allocation drift", "pending", "unsupported quantity"} {
+	for _, mode := range []string{"expansion", "replacement", "empty", "empty member", "canonical units", "ordering", "legacy spread", "denied", "missing list", "pagination", "too many", "duplicate UID", "duplicate worker", "foreign manager", "foreign namespace", "owned by controller", "name mismatch", "site malformed", "worker malformed", "wrong node", "deleting", "missing affinity", "extra affinity", "extra expression", "inactive placement", "node selector", "spread", "hard spread", "scheduler", "missing main bounds", "missing init bounds", "init drift", "extra container", "restartable init", "pod resources", "overhead", "resize", "resize condition", "runtime drift", "allocation drift", "pending", "unsupported quantity"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSSHStorageFixture(t, mode == "replacement" || mode == "empty member" || strings.HasPrefix(mode, "duplicate"))
 			sshSiteWorkerPopulate(t, f)
@@ -193,6 +193,10 @@ func TestClusterSSHSiteWorkerResources(t *testing.T) {
 				expressions[0].(map[string]any)["values"] = []any{"candidate"}
 			case "node selector":
 				spec["nodeSelector"] = map[string]any{"kubernetes.io/hostname": "other"}
+			case "legacy spread":
+				delete(spec, "topologySpreadConstraints")
+			case "hard spread":
+				spec["topologySpreadConstraints"].([]any)[0].(map[string]any)["whenUnsatisfiable"] = "DoNotSchedule"
 			case "spread":
 				spec["topologySpreadConstraints"] = []any{map[string]any{}}
 			case "scheduler":
@@ -231,7 +235,7 @@ func TestClusterSSHSiteWorkerResources(t *testing.T) {
 				return f.get(ctx, p, out)
 			}
 			got, err := observeClusterSSHStorage(context.Background(), f.a.Source, get)
-			valid := slices.Contains([]string{"expansion", "replacement", "empty", "empty member", "canonical units", "ordering"}, mode)
+			valid := slices.Contains([]string{"expansion", "replacement", "empty", "empty member", "canonical units", "ordering", "legacy spread"}, mode)
 			if (err == nil) != valid {
 				t.Fatal("unsafe worker observation", err)
 			}

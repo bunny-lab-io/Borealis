@@ -39,7 +39,9 @@ func preparationProposalPackageConstants() string {
 }
 
 var preparationProposalLibraryScript = `import base64, hashlib, json, os, re, resource, selectors, stat, subprocess, sys, time
-` + observationFileLibraryScript + observationBusLibraryScript + packageProfileLibraryScript + preparationProposalPackageConstants() + `
+` + observationFileLibraryScript + observationBusLibraryScript + packageProfileLibraryScript + preparationProposalPackageConstants() + preparationHostInventoryLibrary + preparationProposalChecks
+
+const preparationHostInventoryLibrary = `
 
 ROOT = "/"
 EXPECTED_UID = 0
@@ -204,7 +206,9 @@ def command(args, limit=LIMIT, seconds=3):
 def text(raw, limit, newline=True):
     require(0 < len(raw) <= limit and b"\x00" not in raw and (not newline or raw.endswith(b"\n")))
     return raw.decode("utf-8", "strict")
+`
 
+const preparationProposalChecks = `
 def platform(snapshot):
     parent = snapshot.directory("etc")
     try:

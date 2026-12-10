@@ -326,6 +326,23 @@ describe("explicit preparation intent", () => {
     expect(screen.queryByText(/private storage/)).toBeNull();
   });
 
+  it("shows a credential rejection before mutation and disables confirmation until a fresh review", async () => {
+    const { props, plan } = fixture();
+    const message = "GitHub did not confirm release access. Retry verification when service returns.";
+    const blocked = response({ error: "cluster_github_credential_blocked", message }, 503);
+    const fetch = vi.fn().mockResolvedValueOnce(response(plan)).mockResolvedValueOnce(response(plan)).mockResolvedValueOnce(blocked);
+    vi.stubGlobal("fetch", fetch);
+    render(<ClusterSSHPreparation {...props} />);
+    expect(screen.getByRole("link", { name: /GitHub API Token/ })).toHaveAttribute("href", "/credentials");
+    await reviewPlan();
+    await confirmFields();
+    fireEvent.click(screen.getByRole("button", { name: "Record preparation confirmation" }));
+    expect(await screen.findByText(message)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Record preparation confirmation" })).toBeDisabled();
+    expect(readPendingSSHPreparation(operationID)).toBeNull();
+    expect(props.onConfirmed).not.toHaveBeenCalled();
+  });
+
   it.each(["request", "digest", "source", "authorized", "state"])("retains uncertainty for substituted POST receipt %s", async (mode) => {
     const { props, plan } = fixture();
     const fetch = vi.fn().mockResolvedValueOnce(response(plan)).mockResolvedValueOnce(response(plan))

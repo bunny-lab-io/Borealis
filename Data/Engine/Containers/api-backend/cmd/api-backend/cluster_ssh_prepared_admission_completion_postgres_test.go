@@ -25,9 +25,17 @@ func preparedAdmissionCompletionMemberCleanup(t *testing.T, f sshPreparationAuth
 	})
 }
 
-func preparedAdmissionCompletionFixture(t *testing.T, replacement bool) (sshPreparationAuthorityFixture, clusterSSHPreparationAuthority, clusterSSHPreparedAuthority, map[string]string) {
+func preparedAdmissionCompletionFixture(t *testing.T, replacement bool, requireBoot ...bool) (sshPreparationAuthorityFixture, clusterSSHPreparationAuthority, clusterSSHPreparedAuthority, map[string]string) {
 	t.Helper()
 	f, source, targets := newSSHPreparedAuthorityFixture(t, replacement)
+	if len(requireBoot) > 0 && requireBoot[0] {
+		f.exec(t, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{require_member_boot}','true')::text WHERE id=$1`, f.op.ID)
+		var err error
+		f.op, _, err = f.c.claimOperation(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, target := range f.targets {
 		preparedAdmissionCompletionMemberCleanup(t, f, target.Binding.TargetID)
 	}

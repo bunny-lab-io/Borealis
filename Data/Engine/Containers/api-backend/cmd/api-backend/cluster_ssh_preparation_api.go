@@ -72,6 +72,11 @@ func (s *clusterSSHPreparationAPI) plan(w http.ResponseWriter, r *http.Request) 
 		}
 		confirmation = map[string]any{"request_id": stored.RequestID, "confirmed_at": stored.ConfirmedAt, "source_id": stored.IdentitySource.SourceID}
 	}
+	// Plan review is an explicit operator action. Status polling never calls
+	// GitHub. A recorded receipt remains readable even if access later expires.
+	if confirmation == nil && !s.checkPairCredential(r.Context(), w, snapshot) {
+		return
+	}
 	targets := make([]map[string]any, 0, len(snapshot.work.Proof.Cohort.Targets))
 	for _, target := range snapshot.work.Proof.Cohort.Targets {
 		targets = append(targets, map[string]any{"target_id": target.Binding.TargetID, "address": target.Binding.Address,
@@ -106,7 +111,8 @@ func (s *clusterSSHPreparationAPI) request(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	defer clear(raw)
-	if _, _, _, err := parseClusterSSHPreparationRequestBody(raw); err != nil {
+	_, submittedPlan, _, err := parseClusterSSHPreparationRequestBody(raw)
+	if err != nil {
 		writePublicValidationErrors(w, []publicValidationError{{Field: "body", Message: "exact preparation confirmation fields required"}})
 		return
 	}
@@ -121,6 +127,22 @@ func (s *clusterSSHPreparationAPI) request(w http.ResponseWriter, r *http.Reques
 		writeClusterSSHOnboardingError(w, errClusterUnavailable)
 		return
 	}
+	lookup, done := context.WithTimeout(r.Context(), 5*time.Second)
+	snapshot, _, err := s.store.clusterSSHPreparationProposal(lookup, r.PathValue("id"))
+	done()
+	if err != nil {
+		writeClusterSSHOnboardingError(w, err)
+		return
+	}
+	if plan, err := clusterSSHPreparationPlanDigest(snapshot.work.Authorization); err != nil || plan != submittedPlan {
+		writeClusterSSHOnboardingError(w, errClusterConflict)
+		return
+	}
+	if !s.checkPairCredential(r.Context(), w, snapshot) {
+		return
+	}
+	// The store rechecks the submitted plan digest and source under its own
+	// confirmation transaction after the external verification completes.
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	confirmation, err := s.store.requestClusterSSHPreparation(ctx, r.PathValue("id"), identity.Username, raw)
@@ -131,4 +153,18 @@ func (s *clusterSSHPreparationAPI) request(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusAccepted, map[string]any{"operation_id": confirmation.OperationID, "request_id": confirmation.RequestID,
 		"plan_sha256": confirmation.PlanSHA256, "confirmed_at": confirmation.ConfirmedAt, "source_id": confirmation.IdentitySource.SourceID,
 		"state": "awaiting_readiness", "preparation_authorized": false})
+}
+
+func (s *clusterSSHPreparationAPI) checkPairCredential(ctx context.Context, w http.ResponseWriter, snapshot clusterSSHPreparationApprovalSnapshot) bool {
+	if len(snapshot.work.Authorization.Targets) != 2 {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, clusterGitHubCredentialTimeout)
+	defer cancel()
+	baseline := snapshot.work.Baseline
+	if err := verifyClusterGitHubCredential(ctx, s.auth, baseline.Release, baseline.SourceSHA); err != nil {
+		writeClusterGitHubCredentialError(w, err)
+		return false
+	}
+	return true
 }

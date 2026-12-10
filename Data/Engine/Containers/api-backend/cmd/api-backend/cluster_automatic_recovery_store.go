@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"time"
@@ -14,19 +15,21 @@ type clusterAutomaticRecoveryReader interface {
 }
 
 type clusterAutomaticRecoverySnapshot struct {
-	ClusterID string
-	Nodes     []clusterControllerNode
+	ClusterID   string
+	AdmissionID string
+	Nodes       []clusterControllerNode
 }
 
 func readClusterAutomaticRecoverySnapshot(ctx context.Context, db clusterAutomaticRecoveryReader, holder string) (clusterAutomaticRecoverySnapshot, int64, error) {
 	var s clusterAutomaticRecoverySnapshot
 	var now int64
-	err := db.QueryRowContext(ctx, `SELECT c.cluster_id,floor(extract(epoch FROM clock_timestamp()))::bigint
+	err := db.QueryRowContext(ctx, `SELECT c.cluster_id,floor(extract(epoch FROM clock_timestamp()))::bigint,
+ c.config_json::jsonb->>'current_admission_operation_id'
  FROM engine.cluster_state c JOIN engine.cluster_application_leases l ON l.name=$1
  WHERE c.id=1 AND c.enabled=1 AND c.active_size=3 AND c.desired_size=3 AND c.hmr_state='inactive'
  AND c.status IN ('Healthy','Degraded Quorum','Degraded Database') AND COALESCE(c.active_operation_id,'')=''
- AND l.holder=$2 AND l.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint`, clusterControllerLeaseName, holder).Scan(&s.ClusterID, &now)
-	if err != nil || !clusterUUIDRE.MatchString(s.ClusterID) {
+ AND l.holder=$2 AND l.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint`, clusterControllerLeaseName, holder).Scan(&s.ClusterID, &now, &s.AdmissionID)
+	if err != nil || !vipScopeUUID(s.ClusterID) || !vipScopeUUID(s.AdmissionID) {
 		return s, 0, errClusterConflict
 	}
 	rows, err := db.QueryContext(ctx, `SELECT id,node_name,application_state,COALESCE(drain_reason,'')
@@ -47,6 +50,42 @@ func readClusterAutomaticRecoverySnapshot(ctx context.Context, db clusterAutomat
 		return s, 0, errClusterConflict
 	}
 	return s, now, nil
+}
+
+// Only the latest completed topology operation can identify this cohort. A
+// legacy or invitation-only admission without native identity evidence cannot
+// be backfilled by observing a Node after an incident.
+func readAutomaticRecoveryAdmittedNode(ctx context.Context, db clusterAutomaticRecoveryReader, s clusterAutomaticRecoverySnapshot, nodeID, holder string) (clusterAutomaticRecoveryNodeBinding, error) {
+	var details, digest, originalHolder string
+	var attempt int64
+	err := db.QueryRowContext(ctx, `SELECT (SELECT CASE WHEN octet_length(e.details_json)<=16384 THEN e.details_json END FROM engine.cluster_operation_events e
+ WHERE e.operation_id=o.id AND e.cluster_id=$2 AND e.event_type='membership_admitted'
+),o.attempt,encode(sha256(convert_to(o.payload_json,'UTF8')),'hex'),o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}'
+ FROM engine.cluster_operations o WHERE o.id=$1 AND o.kind='ssh_onboarding' AND o.state='succeeded'
+ AND o.current_step='complete' AND octet_length(o.payload_json)<=262144`, s.AdmissionID, s.ClusterID).Scan(&details, &attempt, &digest, &originalHolder)
+	var raw json.RawMessage
+	if err != nil || clusterBootstrapObject([]byte(details), map[string]any{"admitted_members": &raw}) != nil {
+		return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
+	}
+	receipt, err := parseClusterSSHAdmittedMembers(raw)
+	if err != nil || receipt.OperationID != s.AdmissionID || receipt.ClusterID != s.ClusterID || receipt.Attempt != attempt || receipt.Controller != originalHolder ||
+		receipt.PayloadSHA256 != digest || len(s.Nodes) != len(receipt.Members) {
+		return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
+	}
+	var target clusterSSHAdmittedMember
+	for _, member := range receipt.Members {
+		if clusterNodeByID(s.Nodes, member.NodeID).Name != member.NodeName {
+			return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
+		}
+		if member.NodeID == nodeID {
+			target = member
+		}
+	}
+	if target.NodeID == "" {
+		return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
+	}
+	return clusterAutomaticRecoveryNodeBinding{ClusterID: receipt.ClusterID, KubeSystemUID: receipt.KubeSystemUID,
+		NodeID: target.NodeID, NodeName: target.NodeName, NodeUID: target.NodeUID, Controller: holder}, nil
 }
 
 func lockClusterAutomaticRecovery(ctx context.Context, tx *sql.Tx, operationID string) error {
@@ -91,12 +130,13 @@ func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeI
 		return fail()
 	}
 	node := clusterNodeByID(snapshot.Nodes, nodeID)
-	if node.ID == "" {
+	member, err := readAutomaticRecoveryAdmittedNode(ctx, db, snapshot, nodeID, c.controller.holder)
+	if err != nil || node.ID == "" {
 		return fail()
 	}
 	// The pool is free throughout observation. This boundary grants no host action.
 	health, err := observe(ctx, node)
-	if err != nil || health.NodeName != node.Name || !clusterUUIDRE.MatchString(health.NodeUID) {
+	if err != nil || health.NodeName != member.NodeName || health.NodeUID != member.NodeUID {
 		return fail()
 	}
 	if health.healthy() {
@@ -120,7 +160,7 @@ func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeI
 		return fail()
 	}
 	r := clusterAutomaticRecoveryRecord{
-		Version: 1, Origin: "automatic", ClusterID: snapshot.ClusterID, OperationID: newClusterUUID(), NodeID: node.ID, NodeName: node.Name, NodeUID: health.NodeUID,
+		Version: 2, Origin: "automatic", AdmissionID: snapshot.AdmissionID, KubeSystemUID: member.KubeSystemUID, ClusterID: snapshot.ClusterID, OperationID: newClusterUUID(), NodeID: node.ID, NodeName: node.Name, NodeUID: member.NodeUID,
 		OriginController: c.controller.holder, Controller: c.controller.holder, Session: c.session, Attempt: 1, Sequence: 1,
 		DetectedAt: detectedAt, RecoveryDeadline: detectedAt + int64(clusterAutomaticRecoveryTime/time.Second), LastObservedAt: now,
 		Phase: "recovering", Reason: "required_health_unavailable",
@@ -177,7 +217,11 @@ func (c *clusterAutomaticRecoveryCoordinator) observe(ctx context.Context, opera
 	}
 	snapshot, _, err := readClusterAutomaticRecoverySnapshot(ctx, db, c.controller.holder)
 	node := clusterNodeByID(snapshot.Nodes, before.Record.NodeID)
-	if err != nil || snapshot.ClusterID != before.Record.ClusterID || node.Name != before.Record.NodeName {
+	if err != nil || snapshot.ClusterID != before.Record.ClusterID || snapshot.AdmissionID != before.Record.AdmissionID || node.Name != before.Record.NodeName {
+		return fail()
+	}
+	member, err := readAutomaticRecoveryAdmittedNode(ctx, db, snapshot, node.ID, c.controller.holder)
+	if err != nil || member.KubeSystemUID != before.Record.KubeSystemUID || member.NodeUID != before.Record.NodeUID {
 		return fail()
 	}
 	health, observationErr := observe(ctx, node)
@@ -216,6 +260,11 @@ func (c *clusterAutomaticRecoveryCoordinator) observe(ctx context.Context, opera
  finished_at=CASE WHEN $2='failed' THEN $5::bigint ELSE NULL END WHERE id=$1`, operationID, state, marshalClusterJSON(payload), next.Attempt, now); err != nil {
 		return fail()
 	}
+	if next.ReturnWatchAt != 0 && row.Record.ReturnWatchAt == 0 {
+		if err := insertClusterEvent(ctx, tx, operationID, "", next.ClusterID, "automatic_recovery_window_ended", state, "The recovery window ended. Watching for the original Engine to become healthy.", automaticRecoveryEventDetails(next), now); err != nil {
+			return fail()
+		}
+	}
 	if next.Phase != row.Record.Phase || next.Reason != row.Record.Reason || next.HealthySince != row.Record.HealthySince || next.Attempt != row.Record.Attempt {
 		if err := insertClusterEvent(ctx, tx, operationID, "", next.ClusterID, "automatic_recovery_observation_changed", state, "Automatic recovery observation changed; runtime authority is unchanged.", automaticRecoveryEventDetails(next), now); err != nil {
 			return fail()
@@ -229,7 +278,7 @@ func (c *clusterAutomaticRecoveryCoordinator) observe(ctx context.Context, opera
 
 func automaticRecoveryEventDetails(r clusterAutomaticRecoveryRecord) map[string]any {
 	return map[string]any{"node_id": r.NodeID, "phase": r.Phase, "reason": r.Reason, "attempt": r.Attempt,
-		"sequence": r.Sequence, "recovery_deadline": r.RecoveryDeadline, "healthy_since": r.HealthySince,
+		"sequence": r.Sequence, "recovery_deadline": r.RecoveryDeadline, "return_watch_at": r.ReturnWatchAt, "healthy_since": r.HealthySince,
 		"healthy_required_seconds": int64(clusterAutomaticHealthyTime / time.Second), "runtime_dispatched": false}
 }
 

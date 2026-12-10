@@ -63,6 +63,10 @@ func (c *clusterAutomaticRecoveryCoordinator) nativeHealthObserver(binding clust
 		if err != nil || before.ClusterID != binding.ClusterID || !reflect.DeepEqual(clusterNodeByID(before.Nodes, binding.NodeID), node) {
 			return fail()
 		}
+		admitted, err := readAutomaticRecoveryAdmittedNode(ctx, c.controller.store.db, before, node.ID, binding.Controller)
+		if err != nil || admitted != binding {
+			return fail()
+		}
 		health, err := read(ctx, &kube)
 		if err != nil || !cleanup.clean() || ctx.Err() != nil {
 			return fail()
@@ -110,19 +114,32 @@ func readClusterAutomaticRecoveryNodeHealth(ctx context.Context, getJSON func(co
 		_, err := read("/api/v1/namespaces/kube-system", "Namespace", "kube-system", binding.KubeSystemUID)
 		return err
 	}
-	node := func() error {
+	readiness := func() (string, error) {
 		object, err := read("/api/v1/nodes/"+binding.NodeName, "Node", binding.NodeName, binding.NodeUID)
 		status := clusterSSHStorageMap(object, "status")
-		if err != nil || !validSourceConditions(status) || !sourceConditionTrue(status, "Ready") {
-			return errClusterConflict
+		if err != nil || !validSourceConditions(status) {
+			return "", errClusterConflict
 		}
-		return nil
+		for _, raw := range anySlice(status["conditions"]) {
+			condition, _ := raw.(map[string]any)
+			if condition["type"] == "Ready" {
+				return cleanText(condition["status"]), nil
+			}
+		}
+		return "", errClusterConflict
 	}
-	// Repeated exact identity reads detect replacements during observation.
-	if namespace() != nil || node() != nil || node() != nil || namespace() != nil || ctx.Err() != nil {
+	if namespace() != nil {
 		return fail()
 	}
-	// This proves current API-reported Ready only, not independent kubelet or
-	// application liveness. Every unavailable downstream surface stays unknown.
-	return clusterAutomaticRecoveryHealth{NodeName: binding.NodeName, NodeUID: binding.NodeUID, Node: true}, nil
+	first, err := readiness()
+	if err != nil {
+		return fail()
+	}
+	second, err := readiness()
+	if err != nil || second != first || namespace() != nil || ctx.Err() != nil {
+		return fail()
+	}
+	// Consistent False or Unknown can identify the admitted target during an
+	// outage. Neither is positive readiness or authority for an action.
+	return clusterAutomaticRecoveryHealth{NodeName: binding.NodeName, NodeUID: binding.NodeUID, Node: first == "True"}, nil
 }

@@ -132,14 +132,22 @@ func (s *postgresOperatorStore) queueClusterSSHInspections(ctx context.Context, 
 		return nil, err
 	}
 	operationID := targets[0].Binding.OperationID
+	prerequisites := targets[0].Prerequisites
 	for _, target := range targets {
+		if target.Prerequisites != prerequisites || (prerequisites && expected != 2) {
+			return nil, errClusterConflict
+		}
 		if target.Binding.ClusterID != source.ClusterID || target.Binding.OperationID != operationID ||
 			target.Binding.Address == source.ControlVIP || target.Binding.Address == source.EdgeVIP {
 			return nil, errClusterConflict
 		}
 	}
-	payload := marshalClusterJSON(map[string]any{"inspection_only": true, "baseline_release": source.Release, "baseline_sha": source.SHA,
-		"source_k3s_version": cleanText(parseClusterJSON(source.ConfigJSON)["k3s_version"]), "target_count": len(targets)})
+	input := map[string]any{"inspection_only": !prerequisites, "baseline_release": source.Release, "baseline_sha": source.SHA,
+		"source_k3s_version": cleanText(parseClusterJSON(source.ConfigJSON)["k3s_version"]), "target_count": len(targets), "require_member_boot": true}
+	if prerequisites {
+		input["joining_host_prerequisites"] = true
+	}
+	payload := marshalClusterJSON(input)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, errClusterUnavailable
@@ -182,8 +190,13 @@ func (s *postgresOperatorStore) queueClusterSSHInspections(ctx context.Context, 
 	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=$1,updated_at=$2 WHERE id=1`, operationID, now); err != nil {
 		return nil, errClusterUnavailable
 	}
-	details := map[string]any{"target_count": len(targets), "inspection_only": true}
-	if insertClusterEvent(ctx, tx, operationID, "", source.ClusterID, "ssh_inspection_queued", "queued", "SSH target inspection queued.", details, now) != nil ||
+	details := map[string]any{"target_count": len(targets), "inspection_only": !prerequisites}
+	message := "SSH target inspection queued."
+	if prerequisites {
+		message = "Joining-host prerequisites and inspection requested for the pair. Full installation requires separate approval."
+		details["joining_host_prerequisites"] = true
+	}
+	if insertClusterEvent(ctx, tx, operationID, "", source.ClusterID, "ssh_inspection_queued", "queued", message, details, now) != nil ||
 		insertClusterAudit(ctx, tx, actor, "ssh_inspection_queued", operationID, "queued", details, now) != nil || tx.Commit() != nil {
 		return nil, errClusterUnavailable
 	}
@@ -227,9 +240,9 @@ func (s *postgresOperatorStore) clusterSSHInspectionProgress(ctx context.Context
  (o.state IN ('queued','running','waiting') AND t.state IN ('queued','running','recovery_required')
  AND t.operation_attempt=o.attempt AND t.credential_state='available' AND EXISTS (SELECT 1 FROM engine.cluster_onboarding_credentials p JOIN engine.aegis_cipher_state a
  ON a.id=1 AND a.verification_token=p.aegis_generation WHERE p.target_id=t.id AND p.expires_at>extract(epoch FROM statement_timestamp()))),
- COALESCE((o.payload_json::json->'ssh_qualification')::text,''), COALESCE(o.error_text,'')=$2
+ COALESCE((o.payload_json::json->'ssh_qualification')::text,''), COALESCE(o.error_text,'') IN ($2,$3)
  FROM engine.cluster_operations o JOIN engine.cluster_onboarding_targets t ON t.operation_id=o.id
- WHERE o.id=$1 AND o.kind='ssh_onboarding' ORDER BY t.ordinal LIMIT 3`, operationID, clusterSSHPairStopReason)
+ WHERE o.id=$1 AND o.kind='ssh_onboarding' ORDER BY t.ordinal LIMIT 3`, operationID, clusterSSHPairStopReason, clusterSSHPrerequisiteStopReason)
 	if err != nil {
 		return fail(errClusterUnavailable)
 	}
@@ -284,6 +297,8 @@ func (s *postgresOperatorStore) clusterSSHInspectionProgress(ctx context.Context
 		if err != nil || string(canonical) != raw {
 			return fail(errClusterUnavailable)
 		}
+		// Keep the supplemental clean-host dispatch evidence in the internal pair proof.
+		report.PrerequisiteClean = false
 		progress.Targets[i].Report = &report
 	}
 	return progress, nil

@@ -5968,15 +5968,30 @@ postgres_shadow_import_summary() {
 }
 
 current_k3s_postgres_traffic_owner() {
-  k3s_cluster_installed || return 0
-  [[ -s "${K3S_KUBECONFIG}" ]] || return 0
-  k3s_kubectl -n "${K3S_NAMESPACE}" get statefulset postgres-db \
-    -o jsonpath='{.metadata.annotations.borealis\.io/traffic-owner}' 2>/dev/null || true
+  local statefulset retained_claim
+  statefulset="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get statefulset postgres-db --ignore-not-found=true \
+    -o jsonpath='{.metadata.name}{"|"}{.metadata.annotations.borealis\.io/traffic-owner}')" \
+    || die "Cannot determine the current PostgreSQL owner. Check K3s access before retrying the deployment."
+  case "${statefulset}" in
+    'postgres-db|k3s'|'postgres-db|docker-compose')
+      printf '%s\n' "${statefulset#*|}"
+      ;;
+    '')
+      # A StatefulSet can disappear while its database PVC survives. An old
+      # Compose database must never be imported into that retained volume.
+      retained_claim="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get pvc postgres-data-postgres-db-0 --ignore-not-found=true -o name)" \
+        || die "Cannot verify the existing PostgreSQL volume. Check K3s access before retrying the deployment."
+      [[ -z "${retained_claim}" ]] || die "PostgreSQL volume postgres-data-postgres-db-0 exists without its StatefulSet. Recover the original database owner before retrying deployment."
+      ;;
+    *)
+      die "The existing postgres-db StatefulSet has an unrecognized traffic owner. Check database ownership before retrying deployment."
+      ;;
+  esac
 }
 
 ensure_k3s_postgres_shadow_traffic_owner() {
   local owner=""
-  owner="$(current_k3s_postgres_traffic_owner)"
+  owner="$(current_k3s_postgres_traffic_owner)" || return 1
   if [[ "${owner}" != "docker-compose" ]]; then
     die "Refusing K3s PostgreSQL shadow import because StatefulSet traffic owner is '${owner:-unknown}', not docker-compose."
   fi
@@ -6250,7 +6265,7 @@ validate_k3s_postgres_shadow_import() {
 
   ensure_k3s_cluster_baseline
   ensure_longhorn_storage_baseline
-  current_owner="$(current_k3s_postgres_traffic_owner)"
+  current_owner="$(current_k3s_postgres_traffic_owner)" || return 1
   if [[ -n "${current_owner}" && "${current_owner}" != "docker-compose" ]]; then
     die "Refusing K3s PostgreSQL shadow import because StatefulSet traffic owner is '${current_owner}', not docker-compose."
   fi
@@ -10691,7 +10706,7 @@ deploy_engine() {
   if [[ "${desired_postgres_traffic_owner}" == "k3s" ]] && ! k3s_postgres_enabled; then
     die "K3s PostgreSQL is the only supported PostgreSQL traffic owner. Do not disable BOREALIS_K3S_POSTGRES_ENABLED after Stage 9 cutover."
   fi
-  previous_postgres_traffic_owner="$(current_k3s_postgres_traffic_owner)"
+  previous_postgres_traffic_owner="$(current_k3s_postgres_traffic_owner)" || return 1
   if [[ "${desired_postgres_traffic_owner}" == "k3s" && "${previous_postgres_traffic_owner}" != "k3s" ]]; then
     postgres_cutover_pending=1
     ensure_k3s_postgres_statefulset "${mode}" "docker-compose"
@@ -12095,11 +12110,12 @@ cluster_hmr_membership_status() {
     return 1
   fi
   [[ -s "${K3S_KUBECONFIG}" ]] || return 2
-  local resource=""
+  local resource="" cluster_definition_present=0
   if ! resource="$(k3s_kubectl --request-timeout=10s get crd borealisclusters.borealis.io --ignore-not-found -o name 2>/dev/null)"; then
     return 2
   fi
   if [[ -n "${resource}" ]]; then
+    cluster_definition_present=1
     if ! resource="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get borealiscluster/borealis --ignore-not-found -o name 2>/dev/null)"; then
       return 2
     fi
@@ -12108,10 +12124,27 @@ cluster_hmr_membership_status() {
   # Conversion records cluster_state before publishing its Kubernetes CR.
   # Missing CR alone cannot prove standalone, including failed conversion.
   local recorded_cluster=""
-  if ! recorded_cluster="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" exec postgres-db-0 -c postgres-db -- sh -c \
-    'PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c statement_timeout=5000 -c default_transaction_read_only=on" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "$1"' \
-    sh 'SELECT EXISTS (SELECT 1 FROM engine.cluster_state);' 2>/dev/null)"; then
-    return 2
+  local -a membership_query=(--request-timeout=10s -n "${K3S_NAMESPACE}" exec postgres-db-0 -c postgres-db -- sh -c
+    'PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c statement_timeout=5000 -c default_transaction_read_only=on" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "$1"' sh)
+  if ! recorded_cluster="$(k3s_kubectl "${membership_query[@]}" 'SELECT EXISTS (SELECT 1 FROM engine.cluster_state);' 2>/dev/null)"; then
+    # The published pre-clustering standalone has a populated Engine schema
+    # but no cluster tables. Prove that layout on its original K3s primary.
+    [[ "${1:-}" == prod && "${cluster_definition_present}" == 0 ]] || return 2
+    local legacy_database nodes owner primary_node
+    legacy_database="$(k3s_kubectl "${membership_query[@]}" "
+      SELECT NOT pg_is_in_recovery()
+        AND to_regclass('engine.users') IS NOT NULL
+        AND to_regclass('engine.sites') IS NOT NULL
+        AND to_regclass('engine.devices') IS NOT NULL
+        AND to_regclass('assemblies.user_created_assemblies') IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname='engine' AND starts_with(c.relname, 'cluster_'));" 2>/dev/null)" || return 2
+    [[ "${legacy_database}" == t ]] || return 2
+    owner="$(current_k3s_postgres_traffic_owner)" && [[ "${owner}" == k3s ]] || return 2
+    nodes="$(k3s_kubectl --request-timeout=10s get nodes -o name 2>/dev/null)" || return 2
+    primary_node="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get pod postgres-db-0 -o jsonpath='{.spec.nodeName}' 2>/dev/null)" || return 2
+    [[ -n "${primary_node}" && "${nodes}" == "node/${primary_node}" ]] || return 2
+    return 1
   fi
   case "${recorded_cluster}" in
     t) return 0 ;;
@@ -12124,7 +12157,7 @@ cluster_hmr_guard() {
   local mode="$1"
   [[ "${mode}" == "dev" || "${mode}" == "prod" ]] || return 0
   local membership_status=0
-  cluster_hmr_membership_status || membership_status=$?
+  cluster_hmr_membership_status "${mode}" || membership_status=$?
   case "${membership_status}" in
     0) ;;
     1) return 0 ;;

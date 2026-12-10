@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"errors"
+	"os"
 	"strings"
 
 	"borealis/api-backend/internal/clusterremote"
@@ -60,10 +61,11 @@ var clusterSSHSchemaStatements = []string{
 }
 
 type clusterSSHPlannedTarget struct {
-	Binding   clusterSSHCredentialBinding
-	Key       clusterremote.HostKey
-	KeyBase64 string
-	Sealed    sealedClusterSSHCredentials
+	Prerequisites bool
+	Binding       clusterSSHCredentialBinding
+	Key           clusterremote.HostKey
+	KeyBase64     string
+	Sealed        sealedClusterSSHCredentials
 }
 
 func validateClusterSSHPlannedTargets(targets []clusterSSHPlannedTarget, expected int) error {
@@ -117,15 +119,16 @@ func insertClusterSSHPlannedTargets(ctx context.Context, tx *sql.Tx, operationID
 }
 
 type clusterSSHTargetLease struct {
-	TargetID         string
-	OperationID      string
-	Holder           string
-	Generation       int64
-	Step             string
-	ControllerHolder string
-	OperationAttempt int64
-	OperationStep    string
-	OperationKind    string
+	TargetID                 string
+	OperationID              string
+	Holder                   string
+	Generation               int64
+	Step                     string
+	ControllerHolder         string
+	OperationAttempt         int64
+	OperationStep            string
+	OperationKind            string
+	checkPrerequisiteResidue bool
 }
 
 // Lock parent authority before touching a target, in the same order used by
@@ -173,15 +176,16 @@ func (s *postgresOperatorStore) claimClusterSSHTarget(ctx context.Context, opera
 	err = tx.QueryRowContext(ctx, `WITH moment AS (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now)
 		UPDATE engine.cluster_onboarding_targets t
 		SET lease_holder=$3,lease_generation=t.lease_generation+1,lease_expires_at=moment.now+$4,state='running',updated_at=moment.now
-		FROM moment,engine.cluster_operations o,engine.cluster_state c,engine.cluster_onboarding_credentials p,engine.aegis_cipher_state a,engine.cluster_application_leases l
+		FROM moment,engine.cluster_operations o,engine.cluster_state c,engine.cluster_onboarding_credentials p,engine.aegis_cipher_state a,engine.cluster_application_leases l,(SELECT $6::text AS node_name) worker
 		WHERE t.id=$2 AND t.operation_id=$1 AND o.id=t.operation_id AND c.active_operation_id=o.id
 		  AND c.cluster_id=t.cluster_id AND o.state='running' AND o.attempt=t.operation_attempt
-		  AND o.kind='ssh_onboarding' AND o.current_step='inspect_ssh_targets' AND t.current_step='inspect'
+		  AND o.kind='ssh_onboarding' AND o.current_step='inspect_ssh_targets' AND `+clusterSSHInspectionClaimSteps+`
 		  AND l.name=$5 AND l.holder<>'' AND l.expires_at>moment.now
 		  AND t.state IN ('queued','running','recovery_required') AND t.credential_state='available' AND t.lease_expires_at<=moment.now
 		  AND p.target_id=t.id AND p.expires_at>moment.now AND a.id=1 AND p.aegis_generation=a.verification_token
-		RETURNING t.id,t.operation_id,t.lease_holder,t.lease_generation,t.current_step,l.holder,o.attempt,o.current_step,o.kind`, operationID, targetID, holder, clusterSSHTargetLeaseSeconds, clusterControllerLeaseName).
-		Scan(&lease.TargetID, &lease.OperationID, &lease.Holder, &lease.Generation, &lease.Step, &lease.ControllerHolder, &lease.OperationAttempt, &lease.OperationStep, &lease.OperationKind)
+		RETURNING t.id,t.operation_id,t.lease_holder,t.lease_generation,t.current_step,l.holder,o.attempt,o.current_step,o.kind,
+		COALESCE(o.payload_json::jsonb->>'joining_host_prerequisites','')='true' AND COALESCE(o.payload_json::jsonb->>'prerequisite_phase','')<>'completed'`, operationID, targetID, holder, clusterSSHTargetLeaseSeconds, clusterControllerLeaseName, os.Getenv("BOREALIS_ENGINE_NODE_NAME")).
+		Scan(&lease.TargetID, &lease.OperationID, &lease.Holder, &lease.Generation, &lease.Step, &lease.ControllerHolder, &lease.OperationAttempt, &lease.OperationStep, &lease.OperationKind, &lease.checkPrerequisiteResidue)
 	if errors.Is(err, sql.ErrNoRows) {
 		return clusterSSHTargetLease{}, errClusterConflict
 	}
@@ -237,6 +241,9 @@ func (s *postgresOperatorStore) renewClusterSSHTargetEnvelope(ctx context.Contex
 	protected := lease.OperationStep == clusterSSHPreparationOperationStep || lease.Step == "stage_source" ||
 		lease.OperationStep == clusterSSHQualificationStep || lease.Step == "qualify" ||
 		lease.OperationStep == clusterSSHIdentityRecoveryOperationStep || lease.Step == clusterSSHIdentityRecoveryTargetStep
+	if textInSet(lease.Step, "prerequisites", "prerequisite_unknown") && (lease.OperationStep != clusterSSHInspectionOperationStep || lease.OperationKind != "ssh_onboarding" || generation == "" || ciphertext == "") {
+		return errClusterConflict
+	}
 	if protected && ((!validClusterSSHObservationLease(lease) && !validClusterSSHIdentityRecoveryLease(lease)) || generation == "" || ciphertext == "") {
 		return errClusterConflict
 	}
@@ -251,7 +258,9 @@ func (s *postgresOperatorStore) renewClusterSSHTargetEnvelope(ctx context.Contex
 	result, err := tx.ExecContext(ctx, `WITH moment AS (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS now)
 		UPDATE engine.cluster_onboarding_targets t SET lease_expires_at=moment.now+$6,updated_at=moment.now
 		FROM moment,engine.cluster_operations o,engine.cluster_state c,engine.cluster_onboarding_credentials p,engine.aegis_cipher_state a,engine.cluster_application_leases l
-		WHERE t.id=$1 AND t.operation_id=$2 AND t.lease_holder=$3 AND t.lease_generation=$4 AND t.current_step=$5
+		WHERE t.id=$1 AND t.operation_id=$2 AND t.lease_holder=$3 AND t.lease_generation=$4 AND (t.current_step=$5 OR ($5='prerequisites' AND t.current_step='prerequisite_started'))
+		  AND ($5<>'prerequisites' OR (o.payload_json::jsonb->>'joining_host_prerequisites'='true' AND o.payload_json::jsonb->>'prerequisite_phase'='running' AND (COALESCE(o.error_text,'')='' OR t.current_step='prerequisite_started')))
+		  AND ($5<>'prerequisite_unknown' OR (o.payload_json::jsonb->>'joining_host_prerequisites'='true' AND o.payload_json::jsonb->>'prerequisite_phase'='running' AND o.error_text='`+clusterSSHPrerequisiteStopReason+`'))
 		  AND t.lease_expires_at>moment.now AND t.state='running' AND t.credential_state='available' AND o.id=t.operation_id
 		  AND o.state=CASE WHEN $9='qualify_ssh_targets' THEN 'waiting' ELSE 'running' END
 		  AND c.active_operation_id=o.id AND c.cluster_id=t.cluster_id

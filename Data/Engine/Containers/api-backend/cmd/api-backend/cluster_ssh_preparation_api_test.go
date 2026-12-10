@@ -40,7 +40,10 @@ func (s *sshPreparationAPITestStore) requestClusterSSHPreparation(ctx context.Co
 
 func sshPreparationAPIService(t *testing.T) (*clusterSSHPreparationAPI, *sshPreparationAPITestStore, string, string) {
 	t.Helper()
-	auth, token := clusterTestAuth(t, &clusterTestStore{profile: operatorProfile{Username: "operator", Role: "Admin"}})
+	testStore := &clusterTestStore{profile: operatorProfile{Username: "operator", Role: "Admin"}}
+	auth, token := clusterTestAuth(t, testStore)
+	setClusterTestCredential(auth, testStore)
+	newBootstrapReleaseFixture(t)
 	cohort, source, _, baseline := sshPreparationFixture(t)
 	proof := clusterSSHParentProof{Version: 1, Cohort: cohort, Source: source}
 	report := newClusterSSHQualificationReport(cohort.Attempt)
@@ -173,5 +176,32 @@ func TestClusterSSHPreparationAPIPlanProjection(t *testing.T) {
 				t.Fatal("plan projection lost readiness boundary")
 			}
 		})
+	}
+}
+
+func TestClusterSSHPreparationAPIPairRechecksGitHubAfterReview(t *testing.T) {
+	s, backend, token, raw := sshPreparationAPIService(t)
+	base := "/api/server/cluster/onboarding/operations/" + backend.snapshot.work.Authorization.OperationID
+	review := sshPreparationAPIRequest(t, s, token, http.MethodGet, base+"/preparation-plan", "")
+	if review.Code != http.StatusOK {
+		t.Fatal("valid credential blocked plan review", review.Code, review.Body.String())
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+bootstrapTestToken {
+			t.Error("anonymous verification")
+		}
+		http.Error(w, bootstrapTestToken, http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	t.Setenv("BOREALIS_GITHUB_API_BASE_URL", server.URL)
+	for _, suffix := range []string{"/prepare", "/preparation-plan"} {
+		method, body := http.MethodPost, raw
+		if suffix == "/preparation-plan" {
+			method, body = http.MethodGet, ""
+		}
+		result := sshPreparationAPIRequest(t, s, token, method, base+suffix, body)
+		if result.Code != http.StatusConflict || !strings.Contains(result.Body.String(), "cluster_github_credential_blocked") || strings.Contains(result.Body.String(), bootstrapTestToken) || backend.actor != "" {
+			t.Fatal("revoked token failed to block pair confirmation", result.Code, result.Body.String())
+		}
 	}
 }

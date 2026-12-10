@@ -288,7 +288,7 @@ describe("Cluster Management", () => {
     renderClusterManagement("/cluster-management?tab=nodes");
     const row = (name) => screen.getByText(name).closest('[role="row"]');
     expect(await screen.findByText("engine-2")).toBeInTheDocument();
-    expect(within(row("engine-1")).getByText("Active / Active")).toBeInTheDocument();
+    expect(within(row("engine-1").querySelector('[col-id="node-status"]')).getByText("Active")).toBeInTheDocument();
     expect(within(row("engine-2")).getByText("Promote Candidate — passed")).toBeInTheDocument();
     expect(within(row("engine-2")).getByText("In progress · Verify workload health")).toBeInTheDocument();
     expect(within(row("engine-3")).getByText("Pending · Waiting for node turn")).toBeInTheDocument();
@@ -298,14 +298,14 @@ describe("Cluster Management", () => {
     state.operations = [{ ...state.operations[0], current_step: `node:${ids[2]}:enter_drain`, updated_at: now + 2 }];
     await act(async () => { poll(); });
     await waitFor(() => expect(within(row("engine-2")).queryByRole("list", { name: "Node task timeline" })).not.toBeInTheDocument());
-    expect(within(row("engine-2")).getByText("Active / Active")).toBeInTheDocument();
+    expect(within(row("engine-2").querySelector('[col-id="node-status"]')).getByText("Active")).toBeInTheDocument();
     expect(within(row("engine-3")).getByText("In progress · Enter maintenance")).toBeInTheDocument();
     state.operations = [{ ...state.operations[0], state: "failed", updated_at: now + 3 }];
     state.nodes = state.nodes.map((node, index) => index === 2 ? { ...node, application_state: "drained" } : node);
     await act(async () => { poll(); });
     await waitFor(() => expect(screen.queryByRole("list", { name: "Node task timeline" })).not.toBeInTheDocument());
-    expect(within(row("engine-2")).getByText("Active / Active")).toBeInTheDocument();
-    expect(within(row("engine-3")).getByText("Active / Drained")).toBeInTheDocument();
+    expect(within(row("engine-2").querySelector('[col-id="node-status"]')).getByText("Active")).toBeInTheDocument();
+    expect(within(row("engine-3")).getByText("Drained")).toBeInTheDocument();
   });
 
   it("anchors soak countdown to server clock, ticks once per second and stops after clock failure", async () => {
@@ -557,7 +557,7 @@ describe("Cluster Management", () => {
   });
 
   it("formats operator-facing node and operation labels", () => {
-    expect(clusterNodeStatusLabel({ membership_state: "Active", application_state: "drained" })).toBe("Active / Drained");
+    expect(clusterNodeStatusLabel({ membership_state: "Active", application_state: "drained" })).toBe("Drained");
     expect(clusterNodeStatusLabel({ membership_state: "Active", application_state: "active", cordoned: true })).toBe("Active / Cordoned");
     expect(friendlyClusterOperationName({ kind: "node_maintenance", payload: { action: "enter" } })).toBe("Maintenance Mode Enabled");
     expect(friendlyClusterOperationName({ kind: "node_maintenance", payload: { action: "exit" } })).toBe("Maintenance Mode Disabled");
@@ -679,20 +679,38 @@ describe("Cluster Management", () => {
     renderClusterManagement();
     fireEvent.click(screen.getByRole("tab", { name: "Nodes" }));
 
-    for (const column of ["Status", "Node", "IP Address", "Database", "Roles", "Probes", "Actions"]) {
+    for (const column of ["Status", "Node", "IP Address", "Database", "Roles", "Health Probes", "Actions"]) {
       expect(await screen.findByRole("columnheader", { name: column })).toBeInTheDocument();
     }
-    expect(await screen.findAllByText("Active / Active")).toHaveLength(3);
+    expect(await screen.findAllByText("Active", { selector: '[col-id="node-status"] span' })).toHaveLength(3);
     expect(screen.getByText("Cluster Virtual IP Owner")).toBeInTheDocument();
     const activeDatabaseLink = screen.getByRole("button", { name: "Active" });
     expect(activeDatabaseLink).toHaveStyle({ color: "#58a6ff", fontWeight: "500", textDecoration: "none" });
     expect(screen.getAllByText("Replica Healthy")).toHaveLength(2);
     expect(screen.queryByText(/PostgreSQL \(/)).not.toBeInTheDocument();
     expect(screen.getByText("9/9 Passed")).toBeInTheDocument();
+    fireEvent.mouseOver(screen.getByText("9/9 Passed"));
+    const tooltip = await screen.findByRole("tooltip");
+    expect(within(tooltip).getByText("Scheduler", { selector: "strong" }).parentElement).toHaveTextContent(/^Scheduler: Passed$/);
+    expect(within(tooltip).getByText("Wireguard", { selector: "strong" }).parentElement).toHaveTextContent(/^Wireguard: Passed$/);
     expect(screen.queryByText(/k3s version/i)).not.toBeInTheDocument();
 
     fireEvent.click(activeDatabaseLink);
     expect(screen.getByRole("tab", { name: "Database" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("shows only role-matched recorded results and marks a retained snapshot stale", () => {
+    const node = { membership_state: "Active", application_state: "active", last_seen_at: Date.now() / 1000,
+      roles: { scheduler_leader: true, wireguard_owner: true, edge_vip_owner: true, control_vip_owner: true, etcd_leader: true },
+      probe_health: { scheduler: "failed", wireguard: "passed", service: "passed", database: "passed" } };
+    expect(clusterNodeRolesPresentation(node).observations).toEqual([
+      { label: "Scheduler Leader", health: "Last probe failed" }, { label: "WireGuard Owner", health: "Last probe passed" },
+      { label: "Cluster Virtual IP Owner", health: "Unknown" }, { label: "etcd Leader", health: "Unknown" },
+    ]);
+    expect(clusterNodeRolesPresentation(node, true).observations.every(({ health }) => health === "Stale snapshot")).toBe(true);
+    expect(clusterNodeRolesPresentation({ ...node, probe_health: {} }).observations.every(({ health }) => health === "Unknown")).toBe(true);
+    expect(clusterNodeStatusLabel({ membership_state: "Joining", application_state: "drained" })).toBe("Joining / Drained");
+    expect(clusterNodeStatusLabel({ membership_state: "Active" })).toBe("Active / Unknown");
   });
 
   it("explains empty node inventory when Cluster Management is not enabled", async () => {
@@ -761,6 +779,7 @@ describe("Cluster Management", () => {
     fireEvent.click(screen.getByRole("button", { name: "Enable Cluster" }));
     const enableDialog = screen.getByRole("dialog");
     expect(within(enableDialog).getByText("Enable cluster")).toBeInTheDocument();
+    expect(within(enableDialog).getByRole("link", { name: /GitHub API Token/ })).toHaveAttribute("href", "/credentials");
     expect(within(enableDialog).getByText("Set address shared by K3s API, ingress, and WireGuard.")).toBeInTheDocument();
     expect(screen.getByLabelText("Cluster Virtual IP")).toBeInTheDocument();
     for (const removedField of ["Control-plane VIP", "Borealis edge VIP", "Current node management IPv4", "Current node name", "Architecture"]) {
@@ -942,7 +961,7 @@ describe("Cluster Management", () => {
 
     expect(screen.getByText(/active cluster members remain application-drained/)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Nodes" }));
-    expect(await screen.findByText("Active / Drained")).toBeInTheDocument();
+    expect(await screen.findByText("Drained")).toBeInTheDocument();
     await openNodeActions("engine-1");
     expect(screen.getByRole("menuitem", { name: /Exit Maintenance/ })).not.toHaveAttribute("aria-disabled", "true");
     expect(screen.getByRole("menuitem", { name: /Update Node/ })).toHaveAttribute("aria-disabled", "true");

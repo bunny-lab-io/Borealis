@@ -90,6 +90,7 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
   const [submittingID, setSubmittingID] = useState("");
   const [progress, setProgress] = useState(null);
   const [error, setError] = useState("");
+  const [submissionIssue, setSubmissionIssue] = useState(null);
   const [receivedAt, setReceivedAt] = useState(0);
   const [cancelling, setCancelling] = useState(false);
   const [mutationPending, setMutationPending] = useState(false);
@@ -129,7 +130,7 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
     if (initialOperationID && initialOperationID !== submittingID && initialOperationID !== operationID) {
       requests.current.forEach((controller) => controller.abort());
       clearCredentials(drafts.current); drafts.current = [];
-      setProgress(null); setReceivedAt(0); setSubmissionRejected(false);
+      setProgress(null); setReceivedAt(0); setSubmissionRejected(false); setSubmissionIssue(null);
       cancelAction.current = null; setCancelling(false);
       setOperationID(initialOperationID);
     }
@@ -160,11 +161,11 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
     return () => { stopped = true; clearTimeout(timer); activeRequest?.abort(); };
   }, [operationID, refresh, submissionRejected]);
 
-  const selectTarget = async (target) => {
+  const selectTarget = async (target, preparePrerequisites = false) => {
     const targets = [...drafts.current, target];
     if (![1, 2].includes(targetCount) || targets.length > targetCount) { clearCredentials([target]); return "Choose one replacement or two joining Engine hosts."; }
     let body;
-    try { body = createSSHInspectionSubmission(targets); }
+    try { body = createSSHInspectionSubmission(targets, undefined, preparePrerequisites); }
     catch (failure) { clearCredentials([target]); return failure.message; }
     if (targets.length < targetCount) { drafts.current = targets; setIndex(index + 1); return ""; }
     const id = body.request_id;
@@ -174,10 +175,14 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
     try {
       const { response, payload } = await request("/api/server/cluster/onboarding/operations", { method: "POST", headers: { "Content-Type": "application/json" }, body: encoded }, 25000);
       if (mounted.current && (response.status !== 202 || payload?.operation_id !== id)) {
-        setError("Submission needs status verification. No request has been replayed.");
+        if (payload?.error === "cluster_github_credential_blocked" && [409, 503].includes(response.status)) {
+          setSubmissionIssue({ message: typeof payload.message === "string" ? payload.message : "Verify the GitHub API token on the original Engine.", credentials: true });
+        } else if (payload?.error === "cluster_prerequisite_release_required" && response.status === 409) {
+          setSubmissionIssue({ message: "Automatic prerequisite preparation requires a published release. Prepare these development hosts from the matching trusted source and use Inspect hosts." });
+        } else setError("Submission needs status verification. No request has been replayed.");
         // Only definitive rejection plus a later 404 permits a new request.
         // A timeout, lost receipt or server failure can hide a committed queue.
-        setSubmissionRejected([400, 401, 403, 409, 413, 422, 429].includes(response.status));
+        setSubmissionRejected((response.status === 503 && payload?.error === "cluster_github_credential_blocked") || [400, 401, 403, 409, 413, 422, 429].includes(response.status));
       }
     } catch { if (mounted.current) setError("Submission response was lost. Checking the original request's status."); }
     finally {
@@ -222,23 +227,26 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
   };
 
   if (!operationID && !submittingID) return <ClusterSSHInspection key={index} title={`Inspect Engine host ${index + 1} of ${targetCount}`}
+    firstPrerequisiteHost={targetCount === 2 && index === 1 ? `${drafts.current[0].address}:${drafts.current[0].port}` : undefined}
     submitLabel={index + 1 < targetCount ? "Next host" : "Inspect hosts"} onApprovedTarget={selectTarget} onClose={onClose}
     onBack={index ? () => { clearCredentials(drafts.current); drafts.current = []; setIndex(0); } : undefined} />;
 
   const installingPair = progress?.state === "running" && progress.current_step === "prepare_ssh_targets" && progress.qualification?.version === 2 && !progress.stop_requested;
-  const canCancel = !submittingID && !cancelling && !mutationPending && receivedAt > 0 && Date.now() - receivedAt <= 15000 && ["queued", "running", "waiting"].includes(progress?.state) && (installingPair || (phases.has(progress?.current_step)
-    && progress.targets.every((target) => ["queued", "running", "recovery_required"].includes(target.state) && ["inspect", "inspection_complete", "qualify", "qualification_complete"].includes(target.current_step))));
+  const preparingHosts = progress?.state === "running" && progress.current_step === "inspect_ssh_targets" && progress.targets.some((target) => target.current_step.startsWith("prerequisite"));
+  const canCancel = !submittingID && !cancelling && !mutationPending && !progress?.stop_requested && receivedAt > 0 && Date.now() - receivedAt <= 15000 && ["queued", "running", "waiting"].includes(progress?.state) && (installingPair || preparingHosts || (phases.has(progress?.current_step)
+    && progress.targets.every((target) => ["queued", "running", "recovery_required"].includes(target.state) && ["inspect", "inspection_complete", "qualify", "qualification_complete", "prerequisites", "prerequisite_failed", "prerequisite_done"].includes(target.current_step))));
   return <Dialog open onClose={onClose} maxWidth="sm" fullWidth PaperProps={{ sx: DIALOG_PAPER_SX }}>
     <DialogTitle sx={DIALOG_TITLE_SX}>{progress?.qualification?.version === 2 ? "Engine pair installation" : "Engine host inspection"}</DialogTitle>
     <DialogContent sx={{ ...DIALOG_CONTENT_SX, overflowY: "auto" }}><Stack spacing={2} sx={{ pt: 1.25 }}>
+      {submissionIssue && <Alert severity="warning">{submissionIssue.message}{submissionIssue.credentials && <> <a href="/credentials">Open Credentials</a></>}</Alert>}
       {operationID && !validSSHInspectionID(operationID) ? <Alert severity="error">Invalid inspection request ID. Open an inspection from operation history.</Alert> : error ? <Alert severity="warning">{error}</Alert> : null}
       <Typography>{submittingID ? "Submitting approved hosts…" : progress?.state === "waiting" ? (progress.qualification ? "Readiness checks recorded. Review results below." : "Inspection complete. Checking host readiness…") : progress?.state === "cancelled" ? "Inspection ended. Temporary credentials and host reservations released." : progress?.state === "failed" ? "Inspection stopped. Review retained host results before starting over." : progress?.state === "succeeded" ? "Operation finished. Review recorded results and cluster membership." : "Checking approved hosts from this Engine…"}</Typography>
       {progress?.state === "waiting" && !progress.qualification?.ready ? <Typography>Joining requires further readiness checks. End inspection to release hosts and temporary credentials.</Typography> : null}
-      {progress?.stop_requested && <Alert severity="warning">Installation stopped. Both hosts remain reserved for reconciliation.</Alert>}
+      {progress?.stop_requested && <Alert severity="warning">{preparingHosts ? "Stop requested. Both hosts remain reserved while Borealis checks the outcome of dispatched prerequisite commands. If a host outcome is unknown, use the recovery steps in the cluster maintenance guide." : "Installation stopped. Both hosts remain reserved for reconciliation."}</Alert>}
       {progress?.targets.map((target) => <Stack key={target.id} spacing={0.5} sx={{ p: 1.5, border: "1px solid rgba(148,163,184,0.2)", borderRadius: 2 }}>
         <Typography sx={{ fontWeight: 600 }}>{target.address}:{target.port}</Typography>
         <Typography variant="caption" sx={{ overflowWrap: "anywhere" }}>{target.host_key_fingerprint}</Typography>
-        <Typography>{({ inspection_complete: "Host inspection recorded", qualify: "Checking host readiness", qualification_complete: "Readiness results recorded" })[target.current_step] || target.state.replaceAll("_", " ")}</Typography>
+        <Typography>{({ prerequisites: "Waiting for verified prerequisite dispatch", prerequisite_started: "Preparing joining-host prerequisites", prerequisite_done: "Prerequisites completed", prerequisite_failed: "Prerequisites blocked before dispatch. Review Cluster Events.", prerequisite_exit_failed: "Prerequisite command failed. Some packages may have been installed. Review Cluster Events.", prerequisite_stopped: "Original host reboot verified. The previous prerequisite command stopped. Packages may remain.", prerequisite_unknown: "Prerequisite outcome unknown. Host reserved for reconciliation. Review Cluster Events.", inspection_complete: "Host inspection recorded", qualify: "Checking host readiness", qualification_complete: "Readiness results recorded" })[target.current_step] || target.state.replaceAll("_", " ")}</Typography>
         <Typography variant="body2">{target.credentials_available ? "Temporary credentials available" : "Temporary credentials unavailable"}</Typography>
         {progress.sizing?.[target.id] && <Typography variant="body2">System disk {(progress.sizing[target.id].system_disk_bytes / 1e9).toFixed(1)} GB · installation requires {(progress.sizing[target.id].required_cpu_milli / 1000).toFixed(2)} CPU cores and {(progress.sizing[target.id].required_memory_bytes / 1073741824).toFixed(1)} GiB RAM including the host reserve</Typography>}
         {target.report ? <Typography variant="body2">{target.report.hostname} · {target.report.cpu_count} CPUs · {(target.report.memory_kib / 1048576).toFixed(1)} GiB RAM<br />Recorded {new Date(target.inspected_at * 1000).toLocaleString()} · attempt {target.inspected_attempt}, generation {target.inspected_generation}</Typography> : null}
@@ -264,7 +272,7 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
     <DialogActions sx={DIALOG_ACTIONS_SX}>
       <Button sx={DIALOG_BUTTON_SX} onClick={onClose}>Close</Button>
       <Button sx={DIALOG_BUTTON_SX} disabled={!validSSHInspectionID(operationID) || Boolean(submittingID) || mutationPending} onClick={() => { setReceivedAt(0); setRefresh((n) => n + 1); }}>Refresh status</Button>
-      <Button sx={DIALOG_DANGER_BUTTON_SX} disabled={!canCancel} onClick={() => void cancel()}>{installingPair ? "Stop installation" : "End inspection"}</Button>
+      <Button sx={DIALOG_DANGER_BUTTON_SX} disabled={!canCancel} onClick={() => void cancel()}>{preparingHosts ? "Stop prerequisites" : installingPair ? "Stop installation" : "End inspection"}</Button>
     </DialogActions>
   </Dialog>;
 }

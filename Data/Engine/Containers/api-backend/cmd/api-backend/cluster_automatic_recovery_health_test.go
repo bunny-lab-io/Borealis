@@ -24,7 +24,7 @@ func automaticRecoveryNativeFixture() (clusterAutomaticRecoveryNodeBinding, map[
 }
 
 func TestClusterAutomaticRecoveryNativeNodeObservation(t *testing.T) {
-	for _, mode := range []string{"ready", "wrong node", "wrong uid", "replaced node", "deleting node", "aliased node deletion", "aliased node namespace", "nonready", "unknown readiness", "missing readiness", "duplicate readiness", "malformed condition", "duplicate uid", "aliased uid", "duplicate status", "wrong kind", "missing revision", "wrong namespace", "namespace drift", "deleting namespace", "aliased namespace deletion", "aliased namespace scope", "duplicate namespace uid", "trailing object", "trailing junk", "oversize", "redirect", "non200", "http failure", "cancelled before", "cancelled during", "expired read"} {
+	for _, mode := range []string{"ready", "wrong node", "wrong uid", "replaced node", "deleting node", "aliased node deletion", "aliased node namespace", "nonready", "unknown readiness", "flapping readiness", "missing readiness", "duplicate readiness", "malformed condition", "duplicate uid", "aliased uid", "duplicate status", "wrong kind", "missing revision", "wrong namespace", "namespace drift", "deleting namespace", "aliased namespace deletion", "aliased namespace scope", "duplicate namespace uid", "trailing object", "trailing junk", "oversize", "redirect", "non200", "http failure", "cancelled before", "cancelled during", "expired read"} {
 		t.Run(mode, func(t *testing.T) {
 			b, namespace, node := automaticRecoveryNativeFixture()
 			ctx, cancel := context.WithCancel(context.Background())
@@ -81,8 +81,11 @@ func TestClusterAutomaticRecoveryNativeNodeObservation(t *testing.T) {
 						meta["DeletionTimestamp"] = "2026-10-28T00:00:00Z"
 					case "aliased node namespace":
 						meta["Namespace"] = "other"
-					case "nonready", "unknown readiness":
+					case "nonready", "unknown readiness", "flapping readiness":
 						state := "False"
+						if mode == "flapping readiness" && call == 3 {
+							state = "True"
+						}
 						if mode == "unknown readiness" {
 							state = "Unknown"
 						}
@@ -147,6 +150,12 @@ func TestClusterAutomaticRecoveryNativeNodeObservation(t *testing.T) {
 			defer server.Close()
 			kube := &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}
 			health, err := readClusterAutomaticRecoveryNodeHealth(ctx, kube.getClusterAutomaticRecoveryJSON, b)
+			if mode == "nonready" || mode == "unknown readiness" {
+				if err != nil || calls.Load() != 4 || health != (clusterAutomaticRecoveryHealth{NodeName: b.NodeName, NodeUID: b.NodeUID}) {
+					t.Fatalf("lost identity of unavailable member: %+v %v", health, err)
+				}
+				return
+			}
 			if mode != "ready" {
 				if err == nil || health != (clusterAutomaticRecoveryHealth{}) {
 					t.Fatalf("uncertain native evidence became health: %+v %v", health, err)

@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -62,9 +63,10 @@ type actionRequest struct {
 }
 
 type manager struct {
-	repoRoot string
-	nodeName string
-	secret   []byte
+	memberLifecycle sync.Mutex
+	repoRoot        string
+	nodeName        string
+	secret          []byte
 }
 
 func main() {
@@ -295,6 +297,7 @@ func client(args []string) {
 	removalNodeName := flags.String("node-name", "", "Expected target node name")
 	nodeUID := flags.String("node-uid", "", "Expected Kubernetes Node UID")
 	etcdMemberName := flags.String("etcd-member-name", "", "Expected K3s etcd member name")
+	admittedBoot := flags.String("admitted-boot", "", "Exact admitted-member boot activation request")
 	preparedAdmission := flags.String("prepared-admission", "", "Exact private prepared admission request")
 	_ = flags.Parse(args)
 	allowed := map[string]bool{
@@ -306,11 +309,12 @@ func client(args []string) {
 		"PreflightRelease": true, "StagePinnedRelease": true, "RedeployRevision": true, "RedeployStagedRevision": true,
 		"StageRevisionImages": true,
 		"InspectHealth":       true, "InspectSourceNetwork": true, "InspectCandidateHealth": true, "PromoteCandidate": true, "EnrollCluster": true,
-		"RunSchemaPhase":                       true,
-		"PrepareMemberRemoval":                 true,
-		"RunK3sProbeConformance":               true,
-		"CreateEtcdSnapshot":                   true,
-		clusterbootstrap.PreparedAdmissionVerb: true,
+		"RunSchemaPhase":                        true,
+		"PrepareMemberRemoval":                  true,
+		"RunK3sProbeConformance":                true,
+		"CreateEtcdSnapshot":                    true,
+		clusterbootstrap.PreparedAdmissionVerb:  true,
+		clusterbootstrap.AdmittedMemberBootVerb: true,
 	}
 	if !allowed[strings.TrimSpace(*verb)] {
 		fatalf("unsupported fixed verb %q", *verb)
@@ -347,6 +351,15 @@ func client(args []string) {
 			fatalf("invalid prepared admission request")
 		}
 		params["payload"] = *preparedAdmission
+	}
+	var bootTarget clusterbootstrap.AdmittedMemberBoot
+	if *admittedBoot != "" || strings.TrimSpace(*verb) == clusterbootstrap.AdmittedMemberBootVerb {
+		var err error
+		bootTarget, err = clusterbootstrap.ParseAdmittedMemberBoot(*admittedBoot)
+		if err != nil || strings.TrimSpace(*verb) != clusterbootstrap.AdmittedMemberBootVerb || len(params) != 0 || flags.NArg() != 0 {
+			fatalf("invalid admitted-member boot action")
+		}
+		params["payload"] = *admittedBoot
 	}
 	var removalTarget memberRemovalIdentity
 	var identityTarget identityConsumerTarget
@@ -401,6 +414,11 @@ func client(args []string) {
 	responseRaw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if response.StatusCode != http.StatusOK {
 		fatalf("node-manager action rejected HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseRaw)))
+	}
+	if strings.TrimSpace(*verb) == clusterbootstrap.AdmittedMemberBootVerb {
+		if err := validateMemberBootAcknowledgement(responseRaw, bootTarget); err != nil {
+			fatalf("boot verification failed: %v", err)
+		}
 	}
 	if strings.TrimSpace(*verb) == "PrepareMemberRemoval" {
 		if err := validateRemovalAcknowledgement(responseRaw, removalTarget); err != nil {
@@ -667,7 +685,11 @@ func (m *manager) execute(ctx context.Context, request actionRequest) (map[strin
 		return m.promoteCandidate(ctx, requiredSHA(request.Params), snapshot)
 	case "RunSchemaPhase":
 		return m.runSchemaPhase(ctx, requiredSchemaPhase(request.Params), requiredSHA(request.Params), snapshot)
+	case clusterbootstrap.AdmittedMemberBootVerb:
+		return m.activateMemberBoot(ctx, request.Params)
 	case "PrepareMemberRemoval":
+		m.memberLifecycle.Lock()
+		defer m.memberLifecycle.Unlock()
 		return m.prepareMemberRemoval(ctx, request.Params)
 	case "RunK3sProbeConformance":
 		return m.runK3sProbeConformance(ctx, requiredK3sVersion(request.Params))

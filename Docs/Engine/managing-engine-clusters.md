@@ -75,6 +75,8 @@ For a directly mounted ext4 root on the final partition, preview the change with
 
 Verify your recovery point and review the [controller](#set-controller-resource-bounds), [storage service](#set-storage-service-bounds) and [storage-process](#set-storage-process-bounds) resource bounds before conversion.
 
+On the original Engine, unlock Aegis and configure **Access Management → Credentials → GitHub API Token**. **Enable Cluster** checks that the token can read the installed release and its node bootstrap manifest and has available GitHub API quota. For a local development baseline it checks repository release access. If verification fails, the Engine continues serving standalone. Correct the reported issue or wait until the displayed quota reset time, then confirm again.
+
 #### Prepare the first host for conversion
 
 If the [initial setup](deploying-the-engine.md#review-the-installation-settings) allowed the management addresses of all three Engines and the installer completed probe conformance, continue to **Convert the First Engine** in the WebUI. The installer applied the peer firewall rules and supplied the check result to the API before displaying the WebUI address.
@@ -167,36 +169,28 @@ For disaster recovery, preserve the coordinated Engine checkpoint, including the
 
 ### Add two Engines through the WebUI
 
+Use clean Ubuntu hosts for both initial expansion and replacement. If inspection reports an existing Engine, K3s data or uncertain membership, leave the host untouched and select a clean host. A rebuilt machine with an old member's hostname still needs replacement admission.
+
 #### Configure GitHub access on the original Engine
 
-Before starting **Inspect Engine Hosts**, open **Access Management → Credentials → GitHub API Token** on the original Engine. Enter your GitHub personal access token, select **Save Token**, and confirm that the Credentials page shows a verified GitHub connection. The original Engine uses this credential to fetch release files for both joining hosts.
-
-Without a usable token, Borealis uses GitHub’s anonymous quota for public releases. Both hosts can pass inspection and preparation can still stop when the Engine downloads image archives. If an earlier attempt stopped before target installation and released temporary access, verify the token and start a fresh paired inspection.
+Before enabling clustering, open **Access Management → Credentials → GitHub API Token** on the original Engine. Save your token and verify the connection. Borealis checks that the token can read the selected release and has authenticated GitHub quota. If access fails, the WebUI shows the problem and links to Credentials. Check the token, its repository access and the reported quota before retrying.
 
 #### Provision a Minimal joining host
 
-Before starting **Inspect Engine Hosts**, prepare **both joining hosts**. The original Engine must be able to reach the SSH server on each host. Use an account that can log in through SSH and run commands with `sudo`.
+Provision two clean Ubuntu AMD64 hosts with separate machine identities and permanent private addresses. Enable OpenSSH Server and use an account that can log in over SSH and run `sudo`. The initial inspection uses standard systemd and shell utilities, including `coreutils`, `python3` and `iproute2`. Confirm each SSH host key from its trusted console.
 
-| When needed | Ubuntu packages | Purpose |
-|---|---|---|
-| Before SSH inspection on a systemd host | `openssh-server`, `sudo`, `coreutils`, `python3`, `iproute2`, `git` | Borealis runs time-limited checks through SSH, inspects the host with Python and the `ip` command, and checks that `/usr/bin/git` is available for source verification. |
-| To download and verify the prerequisite script below | `ca-certificates`, `curl`, `coreutils`, `bash` | These provide HTTPS certificate verification, the download command, `sha256sum`, and the shell that runs the script. |
+Use **Prepare prerequisites and inspect** on the original Engine. Review both host addresses before confirming. Borealis checks both hosts for an existing installation before it changes either one. It runs the verified prerequisite script from the original Engine's published release, then repeats inspection. On Ubuntu the script installs Git and CA certificates if Git is missing and reloads systemd unit definitions. Full installation and admission require a later confirmation.
 
-You can include these packages in a clean VM baseline. To install any missing packages on Ubuntu Minimal, run:
+??? note "Prepare hosts manually for read-only inspection"
+    If the hosts are already prepared, use **Inspect hosts**. To prepare hosts yourself, ensure they have OpenSSH Server, sudo, Python 3, iproute2, coreutils, Bash, curl and CA certificates. Open the matching [Borealis release](https://github.com/bunny-lab-io/Borealis/releases), review the script and copy the SHA-256 digest for the **`Engine.sh`** asset.
 
-```bash
-sudo apt update && sudo apt install -y openssh-server sudo python3 iproute2 git ca-certificates curl coreutils bash
-```
+    Run the following command in Bash on each host. Enter the release tag installed on the original Engine and the digest with or without its `sha256:` prefix.
 
-Use the prerequisite script from the same release as the original Engine. On Ubuntu, it installs Git and CA certificates if Git is missing. It then reloads systemd’s unit definitions and exits. The WebUI inspection is read-only. After you approve the pair, Borealis installs missing runtime dependencies from the verified release packages, including Docker, iSCSI and NFS tools.
+    ```bash
+    cd ~ && read -r -p 'Release tag installed on the original Engine: ' TAG && read -r -p 'Engine.sh SHA-256: ' DIGEST && DIGEST="${DIGEST#sha256:}" && [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && curl --fail --location --proto '=https' --tlsv1.2 --output Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${TAG}/Engine.sh" && printf '%s  Engine.sh\n' "$DIGEST" | sha256sum --check - && sudo bash ./Engine.sh --joining-host-prerequisites
+    ```
 
-Open the matching [Borealis release](https://github.com/bunny-lab-io/Borealis/releases), review the script before running it, and copy the SHA-256 digest for the **`Engine.sh`** asset. Run this command in Bash on each joining host. Enter the exact release tag and paste the digest with or without its `sha256:` prefix.
-
-```bash
-cd ~ && read -r -p 'Release tag installed on the original Engine: ' TAG && read -r -p 'Engine.sh SHA-256: ' DIGEST && DIGEST="${DIGEST#sha256:}" && [[ "$DIGEST" =~ ^[0-9a-f]{64}$ ]] && curl --fail --location --proto '=https' --tlsv1.2 --output Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${TAG}/Engine.sh" && printf '%s  Engine.sh\n' "$DIGEST" | sha256sum --check - && sudo bash ./Engine.sh --joining-host-prerequisites
-```
-
-Expect `Engine.sh: OK` before the prerequisite script starts. If a later OS update leaves systemd reporting `NeedDaemonReload=yes`, rerun the verified prerequisite script on the affected host. If an inspection was already blocked, select **End inspection** and start a fresh inspection after both hosts are ready.
+    Expect `Engine.sh: OK` before the script starts. If a later OS update leaves systemd reporting `NeedDaemonReload=yes`, repeat verified preparation. A development baseline without a published prerequisite script requires manual preparation from the trusted matching source and **Inspect hosts**.
 
 During preparation, the installer checks for existing multipath maps before changing multipath services. An inactive Ubuntu vendor `multipathd.socket` can remain static if systemd reports no units that pull it in. A host using multipath storage requires operator review.
 
@@ -205,15 +199,21 @@ During preparation, the installer checks for existing multipath maps before chan
 On the original Engine, open **Admin Settings → Cluster Management → Inspect Engine Hosts**. This opens one inspection for the pair. If an inspection is already active, select **View Host Inspection** to reopen it.
 
 1. Enter each joining host’s private address and SSH port. Use **Next host** to advance from the first host to the second. Compare the displayed fingerprint with the fingerprint obtained directly from that host. Approve it before supplying administrative SSH and sudo credentials.
-2. Select **Inspect hosts**. Both hosts must have distinct identities, a supported Ubuntu AMD64 installation, administrative access, the inherited CPU and memory profile, a system disk of at least **240 GB**, adequate free space and reachability to the original cluster endpoint. Conflicting installations and foreign membership block installation.
+2. Select **Prepare prerequisites and inspect** to let the original Engine verify its GitHub credential, check both pinned hosts for a clean installation, run the matching published prerequisite script with sudo, and inspect both hosts again. Use **Inspect hosts** if you already prepared the pair or want read-only checks. The original Engine records per-host outcomes in **Cluster Events**. A lost command receipt retains the host reservations for reconciliation and prevents automatic replay. Both hosts must have distinct identities, a supported Ubuntu AMD64 installation, administrative access, the inherited CPU and memory profile, a system disk of at least **240 GB**, adequate free space and reachability to the original cluster endpoint. Conflicting installations and foreign membership block installation.
 3. If a host fails the capacity check, open **Cluster Events** for its required and available CPU (millicores) and memory (KiB). Review the per-filesystem figures. Required free space includes installation and image demand, provisioned replicas, rebuild headroom and the storage policy’s minimum free reserve. The source-tree scratch allowance uses the published archive size and the enforced maximum unpacked size. Package and image charges use the pinned inventories. The check runs again against current space before allocation.
 4. Select **Review preparation**, verify both hosts, release and original shared-identity source, type `PREPARE ENGINE NODES` and select **Record preparation confirmation**. One confirmation approves the displayed pair.
+
+    The original Engine verifies its GitHub credential again at review and confirmation. A missing, locked or rejected token, denied release access, unavailable GitHub service or exhausted quota blocks approval. Correct the reported issue and select **Review preparation** again.
 5. Follow **Cluster Events**. The two hosts can prepare at the same time. After both finish, the original Engine starts one K3s server and verifies its membership before starting the other. A new Node can take time to register after its server starts. Both stay outside application service until paired admission. Borealis checks the local images against the approved release and starts the matched node-manager service on each joining host. K3s can unpack an image when its workload starts. The original Engine uses the two node managers to verify membership before admitting workloads. It checks each promoted workload’s running image ID and readiness on its assigned node. A two-member cluster is transitional and needs both members for quorum.
-6. Wait for three healthy members, storage replicas, database readiness, shared identity, authenticated application and Agent checks, expected workloads and five continuous healthy minutes. A successful SSH command or K3s start is an intermediate checkpoint.
+6. Wait for Cluster Events to confirm K3s boot activation on each admitted joining host and report installation complete. Verify three healthy members, storage replicas, database readiness, shared identity, authenticated application and Agent checks, expected workloads and five continuous healthy minutes. A successful SSH command or K3s start is an intermediate checkpoint.
+
+If boot activation is unconfirmed, keep the cohort running and review the named host and action Job in Cluster Events. The admission decision has already committed. The operation stays reserved. If the original controller restarts, the current controller can finish the previously approved boot action for that same voter. Operations originally queued on an older release retain that release's boot behavior.
 
 Borealis encrypts the submitted SSH credentials and sets their expiry to eight hours from submission. Operations already in progress retain their recorded expiry.
 
-**End inspection** releases the pair before installation. **Stop installation** revokes further execution. If a host may already have changed, the operation retains both reservations and its journal evidence. Inspect the reported checkpoint and actual membership before recovery. Preserve the original Engine, target journals and shared identity during an interruption.
+**End inspection** releases the pair before host preparation. During prerequisites, **Stop prerequisites** withholds commands that have yet to start. Both reservations stay in place until each dispatched command has a known outcome. If a command exits with an error and cleanup finishes, review the per-host result and start a new inspection after correcting the problem. Packages already installed on a host can remain. If an SSH command has an unknown outcome, select **Stop prerequisites**. Use the trusted console to confirm the affected machine is the original clean joining host. When it is safe to do so, restart **only that joining host** normally. Keep its address and SSH key unchanged. While the approved credentials are valid, Borealis checks the host over SSH and records whether it can verify a new boot on the same machine. Once all issued commands have stopped, the reservations are released. Check both hosts before starting a fresh preparation. If the host cannot be reached, has changed identity, or its credentials have expired, preserve the operation ID and the hosts for recovery.
+
+**Stop installation** revokes further execution. If a host may already have changed, the operation retains both reservations and its journal evidence. Inspect the reported checkpoint and actual membership before recovery. Preserve the original Engine, target journals and shared identity during an interruption.
 
 If preparation stops after a joining host starts K3s, leave all Engines running. Check **Cluster Events** for the result of automatic reconciliation. A request can retain its reservation and show **Running** after reconciliation is blocked. Record the request ID and the failed check before planning coordinated recovery.
 
@@ -501,7 +501,7 @@ For initial deployment, follow [WebUI Cluster Deployment](#webui-cluster-deploym
 !!! info "Existing-member identity recovery still needs live qualification"
     Confirmed recovery requests verify one explicitly selected, maintenance-drained member over pinned SSH. The original controller can then authorize journaled delivery of shared identity from the selected source Engine, which must remain available with Aegis unlocked. Interrupted delivery requires proof-based reconciliation, not blind replay. Successful recovery leaves operator maintenance in effect and retains rollback journals. Exit maintenance through its normal guarded workflow after recovery completes; recovery does not restart services or change membership itself.
 
-After emergency removal records `2 active / 3 desired` `Degraded Quorum`, create one invitation and approve one replacement admission.  Single-invitation replacement is available only in this recorded recovery state.
+If the failed Engine cannot be repaired, first [power it off and confirm emergency removal](#emergency-remove-a-failed-node). Keep its old disks fenced. Provision a clean Ubuntu host that meets the [joining-host requirements](#requirements). After Borealis shows `2 active / 3 desired` and **Degraded Quorum**, create one invitation and approve one replacement. Verify **Healthy 3/3**, PostgreSQL replication and workload readiness.
 
 Normal cluster-changing operations remain blocked until supported three-node membership is restored.
 
@@ -609,11 +609,9 @@ Only one exclusive cluster operation may mutate placement, membership, HMR, or r
 
 Role owners and the PostgreSQL primary display operator-facing node names while APIs retain immutable node IDs.
 
-The Nodes table combines membership and application state into labels such as:
+The Nodes table shows **Active** for an active member serving applications and **Drained** for an active member with its applications drained. Other combinations show both states, including **Active / Cordoned**.
 
-* `Active / Active`
-* `Active / Drained`
-* `Active / Cordoned`
+**Roles** shows each assigned role with its last matching probe result. **Unknown** means no role-specific result is available. **Stale snapshot** means the browser has lost a current cluster observation. Hover over or focus **Health Probes** to see the last recorded result for each check. These observations have no independent probe timestamp.
 
 The Database column displays linked `Active` text for the PostgreSQL primary.  The link opens the Database view.
 
@@ -657,7 +655,7 @@ Node drain and restore boundaries update durable node state together with Kubern
 
 Maintenance admits one drained application node at a time.  Restore the existing drained node before draining another.
 
-Before maintenance drain starts, the controller moves PostgreSQL, scheduler, Cluster Virtual IP, and WireGuard ownership away from the target and verifies that the Cluster Virtual IP lease names an eligible non-target node.  The drained node remains ineligible for Cluster Virtual IP ownership until verified maintenance exit restores role eligibility.
+Before maintenance drain starts, the controller keeps a healthy synchronized PostgreSQL primary on an active peer, or transfers the primary if the target owns it. It moves scheduler, Cluster Virtual IP and WireGuard ownership away from the target and verifies that the Cluster Virtual IP lease names an eligible non-target node.  The drained node remains ineligible for Cluster Virtual IP ownership until verified maintenance exit restores role eligibility.
 
 Embedded-etcd voter membership remains active during application maintenance.  Maintenance drain is not cluster membership removal.
 
@@ -666,6 +664,45 @@ The durable application-capacity gate blocks updates, HMR start, membership chan
 Successful maintenance recovery clears failed-operation degradation only after every recorded active application node is active and supported membership plus observed PostgreSQL health remain intact.
 
 During Cluster-Wide Node Isolation, selecting "**Exit Maintenance Mode**" on the drained standby warns that isolation will end, requires `EXIT HMR`, and submits controller-owned isolation exit instead of an independent node restore.
+
+### Prepare for a planned shutdown
+
+For a reboot of **one member of a healthy three-Engine cluster**, enter maintenance on that member and wait for the surviving members to serve the database, VIP and applications. Shut down only the drained host. After it starts, verify its original identity and exit maintenance through the WebUI. Leave an intentional maintenance drain in force until the operator ends it.
+
+A **whole-installation checkpoint** takes the WebUI, Agent connections and job processing offline. Save these instructions and the observations below on a separate machine before starting. Arrange console access to every participating Engine and have the Aegis unlock material available. A standalone Engine also has a service outage during a reboot. Its PostgreSQL runs in a StatefulSet until cluster conversion.
+
+1. **Check the starting state.** Record the exact participating hosts, original database identity, bound database and artifact volumes, and available independent backup. Verify there is no active cluster operation, rollout, backup or unresolved job dispatch. Pause new work and wait for existing work to settle. Confirm every admitted host can start K3s on boot with `systemctl is-enabled k3s`. A disabled unit blocks an unattended restart. Keep power on if the current installation cannot meet the restart conditions.
+2. **Record what to restore.** At an Engine console with cluster administration access, list the nodes, workloads and storage. Keep the output off the Engines. Record each application's desired replica count, existing cordons and database setting, including whether the hibernation annotation is absent. Restrict changes to this installation's named resources.
+
+    ```bash
+    sudo k3s kubectl get nodes -o custom-columns='NAME:.metadata.name,UID:.metadata.uid,CORDONED:.spec.unschedulable'
+    sudo k3s kubectl -n borealis get deploy,sts -o custom-columns='WORKLOAD:.kind,NAME:.metadata.name,UID:.metadata.uid,DESIRED:.spec.replicas'
+    sudo k3s kubectl -n borealis get pods,pvc
+    sudo k3s kubectl get pv -o custom-columns='PV:.metadata.name,CLAIM:.spec.claimRef.name,NAMESPACE:.spec.claimRef.namespace,HANDLE:.spec.csi.volumeHandle'
+    sudo k3s kubectl -n longhorn-system get volumes.longhorn.io
+    ```
+
+3. **Stop application writes.** Cordon each participating Engine with `sudo k3s kubectl cordon NODE`. Scale the recorded Borealis application Deployments to zero with `sudo k3s kubectl -n borealis scale deployment/NAME --replicas=0`. Include the schedulers and cluster controllers. Leave Kubernetes, storage and the CloudNativePG operator running. Check for remaining client Pods, including site workers, and database connections from external clients. A cordon leaves existing Pods running. If a client still owns work or a dispatch outcome is unknown, keep the database online and resolve that work before continuing.
+
+    After work has settled and the schedulers and application operators have stopped, list the managed workers with `sudo k3s kubectl -n borealis get pods -l 'app.kubernetes.io/name=site-worker,app.kubernetes.io/managed-by=borealis-operator'`. Record their count. Gracefully terminate each confirmed idle worker by its exact Pod name with `sudo k3s kubectl -n borealis delete pod NAME --wait=true`. Verify the clients have exited and the worker list stays empty. During resume the scheduler and operator recreate the required workers. Verify the expected worker count before releasing queued work.
+4. **Stop the database cleanly.** On a standalone installation scale `statefulset/postgres-db` to zero after capturing its original replica count. On a converted installation request CloudNativePG hibernation and wait for it to finish. Confirm the serving database Pods have terminated cleanly. Keep the PVCs.
+
+    ```bash
+    # Converted Engine or cluster only
+    sudo k3s kubectl -n borealis annotate clusters.postgresql.cnpg.io/borealis-postgres cnpg.io/hibernation=on --overwrite
+    sudo k3s kubectl -n borealis get clusters.postgresql.cnpg.io/borealis-postgres \
+      -o 'jsonpath={.status.conditions[?(@.type=="cnpg.io/hibernation")]}'
+    ```
+
+    Wait for `status: True` and `reason: Hibernated`. [CloudNativePG hibernation](https://cloudnative-pg.io/docs/current/declarative_hibernation/)
+
+5. **Decide whether it is safe to power off.** Check all the recorded data volumes by their handle in `sudo k3s kubectl -n longhorn-system get volumes.longhorn.io`. Each must be `detached`. Check `sudo k3s kubectl get volumeattachments.storage.k8s.io` for remaining attachments to the recorded PVs. **Ready to power off** means the intended members are cordoned, clients and database are stopped, and every serving volume is detached with no remaining attachment. An unknown or different result keeps the installation powered on. Preserve the recorded state through the shutdown.
+6. **Capture the set.** Shut down each guest normally. Wait until the hypervisor confirms all participating guests are powered off before capturing the first snapshot. On shared storage, take one snapshot at a time. Record and verify the identity of every member of this set. Preserve the existing clean installation baselines.
+
+**Resume or cancel.** If shutdown has begun, start all original participating Engines from the same set and wait for Kubernetes quorum. If you cancel before shutdown, use the running cluster. Compare the node, workload and volume identities with the saved inventory. Reverse only the changes already made. Uncordon only nodes cordoned for this checkpoint. Restore the standalone StatefulSet's recorded replicas, or restore the converted database's previous hibernation annotation (remove it with `cnpg.io/hibernation-` if it was originally absent). Verify the original database and serving volumes are healthy before restoring the saved replica count of each application. Check the remaining artifact volumes as their consumers start. Following an all-cold restart, unlock Aegis once. Verify the original members, a writable database, replication when clustered, authenticated WebUI access, and Agent connectivity before resuming work.
+
+!!! warning
+    Leave a failed or mismatched member isolated and retain the original volumes. Restoring a single voter's old snapshot into a running cluster can reintroduce stale membership or data. A successful reboot verifies startup. Testing recovery from snapshots requires a separate coordinated restoration.
 
 ## Probe and Shutdown Contract
 
@@ -706,7 +743,9 @@ Returning from maintenance uses the reverse safety order.
 
 Borealis starts node workloads while the node remains application-drained, waits for ready endpoints and the minimum-ready soak, restores role eligibility, verifies WireGuard and role-aware health through another soak, and only then clears drain.
 
-A failed restore leaves the node drained instead of sending work to a partially restored service.
+When creating a site worker, Borealis asks Kubernetes to prefer an eligible Engine with fewer managed site workers across all sites. The scheduler also checks the worker's resource requests and the host's scheduling restrictions. This preference allows the remaining Engines to accept work during maintenance and a restored Engine to receive new workers. Running jobs keep their current assignment. [Kubernetes topology spread](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)
+
+If role restoration, its health check or its soak fails, the member stays drained. The controller keeps the operation open while it withdraws role eligibility. On a multi-member cluster it also waits for a surviving Virtual IP owner with a ready WireGuard deployment. After withdrawal completes, a retry starts with preflight and repeats the readiness checks.
 
 [ngrok probe guidance](https://ngrok.com/blog/probes) correctly treats readiness as traffic eligibility and liveness as a narrow local-health check.  Kubernetes starts endpoint removal and Pod termination concurrently, however, so Service withdrawal is not guaranteed to finish before `SIGTERM`.  Borealis therefore combines readiness withdrawal, EndpointSlice verification, `preStop`, signal handling, and connection draining.
 
@@ -1358,7 +1397,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     H04 [#539](https://github.com/bunny-lab-io/Borealis/issues/539) records bounded recovery observations through `clusterAutomaticRecoveryCoordinator`. Its waiting `node_maintenance` record never occupies `active_operation_id`, changes node state or grants host-action authority. Generic retry rejects its marker and retained observation step. The original cluster, Node UID, controller and five-minute recovery deadline remain bound across observer changes; takeover increments the operation attempt, invalidating late callbacks. Failed calls rotate the observer session even when database failure prevented persisting a reset.
 
-    Every Node, application, database, storage, role and Agent-path result must be positive. Unknown or unhealthy observations, a gap longer than the existing 15-second lease grace, session changes and clock rollback invalidate healthy continuity. Five uninterrupted healthy minutes produce only `health_observed` evidence. An unresolved expired record cannot be replaced to restart its recovery budget. SQL connections return to the pool before health callbacks; short transactions recheck cluster/node identity, exact payload and current lease after lock waits. Timestamp parameters use consistent explicit types across the canonical Python INTEGER schema and Go-created BIGINT schema; this requires no migration. Existing operator maintenance blocks this observation path.
+    Every Node, application, database, storage, role and Agent-path result must be positive. Unknown or unhealthy observations, a gap longer than the existing 15-second lease grace, session changes and clock rollback invalidate healthy continuity. Five uninterrupted healthy minutes produce observation evidence. For an admission-bound member, losing the continuous interval after the original deadline records `automatic_recovery_window_ended` once. Later samples can start a separate `return_soaking` interval and reach `return_health_observed`. The original deadline remains visible across controller changes. Neither outcome grants a maintenance action. Legacy observations cannot establish this return watch. SQL connections return to the pool before health callbacks; short transactions recheck cluster/node identity, exact payload and current lease after lock waits. Timestamp parameters use consistent explicit types across the canonical Python INTEGER schema and Go-created BIGINT schema; this requires no migration. Existing operator maintenance blocks this observation path.
 
     The callable native Node observer brackets fixed HTTPS namespace/Node/Node/namespace reads with existing controller SQL authority, releasing connections before HTTP. It binds the original logical cluster, distinct kube-system UID, target Node name/UID and controller; exact full-body decoding rejects duplicate or aliased policy fields, deletion, replacement, redirects and trailing or oversized responses. Shared native observer composition copies the HTTP client and reuses scoped response accounting: every body must close, any close error remains failed for that observation, and cancellation joins owned closure before returning. It never closes idle connections or changes the shared transport. SQL is not retained during cleanup, and a new observation gets fresh accounting. Its positive Node result proves current API-reported Ready only.
 
@@ -1374,11 +1413,13 @@ Before upgrading from a release without this ownership protocol, let active work
 
     Repository controller RBAC now grants only GET of Namespace `borealis`, Service `borealis/api-backend` and ReplicaSets within `borealis`, alongside existing permissions. Manifest policy rejects additional or aggregated ClusterRoles, altered bindings, broader names and verbs. Installed grants remain unverified and the adapter stays inactive. Original binding provenance, digest-only image support, container identity after restart, and live probe timing remain activation obligations. A restarted container cannot silently replace its original identity; current-name discovery cannot establish pre-incident identity custody.
 
-    The coordinator has no production caller. Original native UID provenance, complete independent downstream health observation, an exact automatic-maintenance entry receipt, controlled return through existing maintenance gates and live failure qualification remain required. `health_observed` cannot clear a drain or authorize admission.
+    New paired admissions retain the original Kubernetes cluster and Node UIDs with the admission operation, attempt, controller, payload digest and three-member roster. The recovery observer checks the current admission reference and each active member against that record before reading Kubernetes. A consistently unavailable original Node can establish a negative observation. A replacement with the same name cannot. Older cohorts without this record have no automatic-return authority.
+
+    The coordinator still has no production caller. Automatic return requires independent application, database, storage, role and Agent-path checks, a durable maintenance transition and a pressure-based placement decision. The five-minute majority-recovery target is measured while the failed Engine is isolated. A prolonged outage must remain visible even when the member later returns. Rechecking health or transferring controller ownership does not count toward the three safe recovery attempts. Live return and exhaustion still require qualification.
 
     Native recovery health and reissued source custody compose the same child-request deadline wrapper beneath owned HTTP accounting. A shorter client/request lifetime expiring during successful `Body.Close` still invalidates evidence while its enclosing scope remains live. Shared clients, transports, SQL lifecycle and all deadlines remain unchanged. The reissued reader's15-second ceiling and its material consumer's separate3-second refresh challenge are distinct bounds; tests of5/10-second native request expiry use the real typed reader directly under original SQL authority. The health observer's5-second outer scope uses a shorter borrowed client timeout to test this distinction.
 
-    Settled-v2 preparation already retains an authentic original logical NodeID/NodeUID roster and prepared TargetID/joined-NodeUID receipts. Its loader intentionally requires the running original-controller preparation operation; it is not a completed-admission reader. Current `membership_admit` settlement has no causal link to that SSH payload, TargetID-to-durable-NodeID mapping or retained native UID record. Recovery reservation records the supplied callback UID after incident detection, so that field cannot supply pre-incident authority. Future successful admission must atomically retain the original operation/attempt/controller/payload binding and complete durable member mapping before recovery can consume it. An inert roster projection, overwritten display snapshot or later current-name discovery cannot replace that completion evidence; legacy records remain fail closed.
+    For fresh SSH admissions with boot verification, the controller records `membership_admitted` during the admission transaction. Its `admitted_members` details bind the preparation payload digest, original operation, attempt, controller, logical cluster, kube-system UID and all three native Node UIDs to the durable member IDs. A replacement can reuse an older SQL row and receive a different provisioning target ID. Source members and newly joined targets remain distinct. An automatic recovery reservation requires a receipt from the most recent completed membership operation, verifies the current three-member roster and checks the observed target UID against that receipt. An older installation without this evidence cannot establish original identity from a hostname or a post-incident observation. The receipt supplies identity evidence only. The complete health producers, automatic maintenance entry, safe retries and return still require production integration and qualification.
 
     ### Completing interrupted account creation
 
@@ -2059,6 +2100,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     ### Prepared-cohort admission
 
+    - Current SSH plans require boot persistence. The release-matched prepared admission client and native manager both acknowledge the request digest, including that requirement. After final quorum and database proof, the original controller commits the member rows, deletes SSH credentials, and records a membership receipt and a separate grant for the fixed boot action. The grant binds its immutable client image and namespace to the exact admitted cohort. The operation remains reserved at `activate_member_boot`. For a paired expansion, a successor holding the current lease can deliver the original action to the two recorded joining voters. Single-host replacement retains the admitting controller's boot authority. Each node manager checks its live action Job, cluster UID, native node and etcd identities, local removal fences, and original active service before enabling K3s. A lost reply reuses the same Job or rechecks the enabled unit. The controller rechecks the current cluster and Node UIDs before acknowledging even a completed Job. On failure it retains the failed check, effect certainty, elapsed time and observed Job UID when available. A confirmed acknowledgement clears the active warning and keeps the event history. Each acknowledgement is durable before the next target. The final transition releases the reservation without changing current service health. A previously completed or unmarked in-flight operation retains its original release contract.
     - Normal `ssh_onboarding` processing consumes settled version2 preparation only under original-controller operation, payload, attempt, credential and target authority. One complete independent local-quorum collection moves `preparation_complete` to `apply_membership`; the existing admission runner then performs conformance, storage expansion, workload promotion, role activation and soak before `verify_quorum`. Final completion requires another independent whole-cohort quorum proof and atomically retains durable Node identities before releasing operation custody.
     - During the one-to-three CloudNativePG expansion, the prepared admission controller permits up to two fresh status GETs after a read timeout or HTTP 504 across the entire expansion check. Each uses the normal polling interval, live authority and existing deadlines. It discards incomplete observations, verifies the original cluster UID and policy, and requires primary SQL evidence for both standbys. Failed response cleanup, cancellation, identity or policy changes, and uncertain writes retain the original failure and containment behavior. A blocked event records the failed check, reason and number of reobservations. No installation flag is required.
 
@@ -2068,7 +2110,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     ### Admin SSH inspection submission API
 
-    - `POST /api/server/cluster/onboarding/operations` requires an Admin session, `application/json`, no query parameters and one exact UTF-8 JSON object bounded to256KiB. Outer fields are `request_id`, fixed `confirmation="INSPECT ENGINE NODES"` and `targets` containing one or two objects. Each target object is bounded to128KiB and uses the existing approved-pin/credential fields from connection inspection plus optional `sudo_password`. Reject unknown, duplicate or case-aliased fields at either level, mixed credential methods, duplicate addresses/keys and malformed second targets before any source read, encryption or queue work.
+    - `POST /api/server/cluster/onboarding/operations` requires an Admin session, `application/json`, no query parameters and one exact UTF-8 JSON object bounded to256KiB. Outer fields are `request_id`, fixed `confirmation="INSPECT ENGINE NODES"` (read-only) or `"PREPARE PREREQUISITES AND INSPECT"` (two pinned clean hosts, administrator opt-in), and `targets` containing one or two objects. Each target object is bounded to128KiB and uses the existing approved-pin/credential fields from connection inspection plus optional `sudo_password`. Reject unknown, duplicate or case-aliased fields at either level, mixed credential methods, duplicate addresses/keys and malformed second targets before any source read, encryption or queue work.
     - `request_id` is a public canonical UUID,36characters, generated by browser `crypto.randomUUID()` before submission and used as operation ID. It is not a credential or authorization grant. `confirmation` is a fixed enum,32character maximum; no free-text shell field exists. Per-target `sudo_password` is secret class, at most4096UTF-8 bytes, optional for NOPASSWD/root, without NUL/CR/LF; preserve whitespace and operational syntax. Other field classes/limits match the canonical SSH inspection contract above. `Admin/clusterSSHOnboarding.js` validates full request shape, UUID, cohort count, pins, credentials, sudo syntax and encoded byte limits with existing shared validation; it preserves field bytes rather than sanitizing secret/protocol syntax. Server independently parses SSH keys and encrypted-key passphrases. The cohort dialog uses this contract for one complete submission.
     - Successful submission returns202 with operation ID/state/step/attempt/target count after the whole cohort commits. Source snapshot returns its connection before Aegis encryption; queue rechecks it and Aegis generation under locks. Server generates distinct target UUIDs and binds every envelope to source cluster, caller request ID, target address/port and approved SSH fingerprint. Two concurrent submissions per API process are allowed; store/encryption work is bounded to20seconds. No SSH or host mutation occurs in the request handler; controller and existing Aegis-capable workers own subsequent read-only inspection.
     - `GET /api/server/cluster/onboarding/operations/{id}` requires Admin, canonical UUID and no query/body; bounded to5seconds. Returns the explicit public progress projection with original report ownership and current credential availability. Unknown operation returns404. All responses use `Cache-Control: no-store`; store/crypto diagnostics never enter public errors. Error codes distinguish unavailable service, conflict, expired/changed credentials, missing operation and timeout.

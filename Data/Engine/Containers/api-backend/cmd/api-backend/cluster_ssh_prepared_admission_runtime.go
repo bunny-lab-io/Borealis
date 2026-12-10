@@ -58,7 +58,7 @@ func (a *clusterSSHPreparedAdmissionRuntime) request(ctx context.Context, node c
 	}
 	for _, target := range a.authority.receipt.Targets {
 		if target.TargetID == node.ID && target.Prejoin != nil && target.Prejoin.Receipt.Node.Hostname == node.Name {
-			return clusterbootstrap.PreparedAdmissionRequest{Version: 1, Action: action, StartBefore: startBefore, Expected: target.Prejoin.Expected, Receipt: target.Prejoin.Receipt}, nil
+			return clusterbootstrap.PreparedAdmissionRequest{Version: 1, Action: action, StartBefore: startBefore, RequireMemberBoot: a.operation.Payload["require_member_boot"] == true, Expected: target.Prejoin.Expected, Receipt: target.Prejoin.Receipt}, nil
 		}
 	}
 	return clusterbootstrap.PreparedAdmissionRequest{}, errClusterConflict

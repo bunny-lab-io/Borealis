@@ -1149,6 +1149,30 @@ func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, 
 			return nil, fmt.Errorf("%w: running or completed operation cannot be cancelled", errClusterConflict)
 		}
 		if kind == "ssh_onboarding" {
+			if currentStep == clusterSSHInspectionOperationStep && parseClusterJSON(payloadJSON)["prerequisite_phase"] == "running" {
+				var dispatch bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_onboarding_targets WHERE operation_id=$1 AND current_step IN ('prerequisite_started','prerequisite_unknown'))`, operationID).Scan(&dispatch); err != nil {
+					return nil, err
+				}
+				if dispatch {
+					res, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET error_text=$2,updated_at=$3 WHERE id=$1 AND COALESCE(error_text,'')<>$2`, operationID, clusterSSHPrerequisiteStopReason, now)
+					if err != nil {
+						return nil, err
+					}
+					if n, err := res.RowsAffected(); err != nil {
+						return nil, err
+					} else if n == 1 {
+						details := map[string]any{"attempt": attempt}
+						if insertClusterEvent(ctx, tx, operationID, "", "", "ssh_prerequisites_stop_requested", state, clusterSSHPrerequisiteStopReason, details, now) != nil || insertClusterAudit(ctx, tx, actor, "operation_cancel", operationID, state, details, now) != nil {
+							return nil, errClusterUnavailable
+						}
+					}
+					if tx.Commit() != nil {
+						return nil, errClusterUnavailable
+					}
+					return map[string]any{"operation_id": operationID, "kind": kind, "state": state, "current_step": currentStep, "attempt": attempt, "stop_requested": true}, nil
+				}
+			}
 			if q, e := pairReport(payloadJSON); e == nil && q.Ready && state == "running" && currentStep == clusterSSHPreparationOperationStep {
 				var entered, completed bool
 				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2), (payload_json::jsonb ? 'ssh_preparation')

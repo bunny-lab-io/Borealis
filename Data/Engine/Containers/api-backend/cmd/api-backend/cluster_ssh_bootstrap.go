@@ -243,7 +243,10 @@ func selectClusterPackagedAssets(expected clusterbootstrap.Expected, release clu
 func fetchClusterPackagedRelease(ctx context.Context, expected clusterbootstrap.Expected) (clusterBootstrapRelease, string, error) {
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/tags/%s", clusterGitHubAPIBase(), expected.Repository, expected.Release)
 	var release clusterBootstrapRelease
-	if clusterGitHubJSON(ctx, endpoint, &release) != nil {
+	if err := clusterGitHubJSON(ctx, endpoint, &release); err != nil {
+		if clusterGitHubCredentialRequired(ctx) {
+			return release, "", clusterGitHubAccessError(err)
+		}
 		return release, "", errors.New("node bootstrap publication metadata unavailable")
 	}
 	sha, err := resolveClusterGitHubTagSHA(ctx, expected.Release)
@@ -294,6 +297,11 @@ func openClusterPackagedAsset(ctx context.Context, asset clusterBootstrapAsset, 
 	if err != nil || response == nil {
 		return nil, invalid
 	}
+	return finishClusterPackagedAssetDownload(ctx, response, asset)
+}
+
+func finishClusterPackagedAssetDownload(ctx context.Context, response *http.Response, asset clusterBootstrapAsset) (*http.Response, error) {
+	invalid := errors.New("node bootstrap asset download failed; remote diagnostics withheld")
 	if response.StatusCode == http.StatusFound {
 		location := response.Header.Get("Location")
 		// The next acquisition cannot outlive or ignore the first response's
@@ -338,6 +346,8 @@ func openClusterAssetFirstHop(ctx context.Context, apiURL string) (*http.Respons
 	}
 	if token, _ := ctx.Value(clusterGitHubTokenContextKey{}).(string); token != "" && clusterGitHubAPIEndpoint(apiURL) {
 		request.Header.Set("Authorization", "Bearer "+token)
+	} else if clusterGitHubCredentialRequired(ctx) {
+		return nil, errClusterSSHCredentials
 	}
 	return doClusterAssetRequest(request)
 }

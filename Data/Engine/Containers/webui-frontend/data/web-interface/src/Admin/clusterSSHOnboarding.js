@@ -2,6 +2,7 @@ import { validateSSHInspectionCredential, validateSSHInspectionTarget, validObse
 import { FIELD_CLASS, validateInputValue } from "../app/utils/inputValidation.js";
 
 export const SSH_INSPECTION_CONFIRMATION = "INSPECT ENGINE NODES";
+export const SSH_PREREQUISITE_CONFIRMATION = "PREPARE PREREQUISITES AND INSPECT";
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const byteLength = (value) => new TextEncoder().encode(value).length;
 const targetFields = new Set(["address", "port", "host_key_algorithm", "host_key_fingerprint", "host_key_base64", "host_key_approved", "username", "auth_method", "password", "private_key", "passphrase", "sudo_password"]);
@@ -12,8 +13,9 @@ export function validateSSHInspectionSubmission(body) {
   if (!body || typeof body !== "object" || Array.isArray(body)
     || Object.keys(body).some((key) => !["request_id", "targets", "confirmation"].includes(key))
     || typeof body.request_id !== "string" || !uuid.test(body.request_id)
-    || body.confirmation !== SSH_INSPECTION_CONFIRMATION) return "Start a new inspection request.";
+    || ![SSH_INSPECTION_CONFIRMATION, SSH_PREREQUISITE_CONFIRMATION].includes(body.confirmation)) return "Start a new inspection request.";
   if (!Array.isArray(body.targets) || body.targets.length < 1 || body.targets.length > 2) return "Choose one replacement or two joining Engine hosts.";
+  if (body.confirmation === SSH_PREREQUISITE_CONFIRMATION && body.targets.length !== 2) return "Prerequisite preparation requires two joining hosts.";
   const addresses = new Set();
   const fingerprints = new Set();
   for (const target of body.targets) {
@@ -40,8 +42,8 @@ export function validateSSHInspectionSubmission(body) {
   return "";
 }
 
-export function createSSHInspectionSubmission(targets, requestID = crypto.randomUUID()) {
-  const body = { request_id: requestID, confirmation: SSH_INSPECTION_CONFIRMATION, targets };
+export function createSSHInspectionSubmission(targets, requestID = crypto.randomUUID(), preparePrerequisites = false) {
+  const body = { request_id: requestID, confirmation: preparePrerequisites ? SSH_PREREQUISITE_CONFIRMATION : SSH_INSPECTION_CONFIRMATION, targets };
   const error = validateSSHInspectionSubmission(body);
   if (error) throw new Error(error);
   return body;

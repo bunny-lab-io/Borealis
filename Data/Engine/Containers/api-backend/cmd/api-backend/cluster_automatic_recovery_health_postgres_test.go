@@ -20,6 +20,8 @@ func TestClusterAutomaticRecoveryPostgresNativeNodeAuthority(t *testing.T) {
 			r := f.reserve(t)
 			b, namespace, node := automaticRecoveryNativeFixture()
 			b.ClusterID, b.NodeID, b.NodeName, b.NodeUID, b.Controller = r.ClusterID, r.NodeID, r.NodeName, r.NodeUID, r.Controller
+			b.KubeSystemUID = r.KubeSystemUID
+			clusterSSHStorageMap(namespace, "metadata")["uid"] = r.KubeSystemUID
 			clusterSSHStorageMap(node, "metadata")["name"], clusterSSHStorageMap(node, "metadata")["uid"] = b.NodeName, b.NodeUID
 			var calls atomic.Int32
 			changeAuthority := func() {

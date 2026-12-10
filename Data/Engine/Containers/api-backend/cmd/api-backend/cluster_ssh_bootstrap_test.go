@@ -46,6 +46,8 @@ func newBootstrapReleaseFixture(t *testing.T) *bootstrapReleaseFixture {
 		if r.Header.Get("Authorization") != "Bearer "+bootstrapTestToken {
 			t.Error("GitHub API authentication missing")
 		}
+		w.Header().Set("X-RateLimit-Limit", "5000")
+		w.Header().Set("X-RateLimit-Remaining", "4999")
 		switch {
 		case f.extraBodies[r.URL.Path] != "":
 			_, _ = io.WriteString(w, f.extraBodies[r.URL.Path])

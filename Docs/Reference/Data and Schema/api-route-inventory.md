@@ -46,7 +46,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `/api/scheduled_jobs` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/scheduled_jobs.go:134` |
 | `/api/scheduled_jobs/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/scheduled_jobs.go:135` |
 | `/api/server/ansible-runner-settings` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_settings.go:21` |
-| `/api/server/k3s/operator` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:2205` |
+| `/api/server/k3s/operator` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:2221` |
 | `/api/server/logs` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_logs.go:24` |
 | `/api/server/logs/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_logs.go:25` |
 | `/api/server/overview` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_overview.go:53` |
@@ -109,7 +109,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `GET /api/server/cluster/banner` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:118` |
 | `GET /api/server/cluster/events` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:119` |
 | `GET /api/server/cluster/nodes/{id}/identity-recovery/operations/{operation}` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_existing_identity_api.go:63` |
-| `GET /api/server/cluster/onboarding/operations/{id}` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_onboarding.go:46` |
+| `GET /api/server/cluster/onboarding/operations/{id}` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_onboarding.go:47` |
 | `GET /api/server/cluster/onboarding/operations/{id}/preparation-plan` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_preparation_api.go:27` |
 | `GET /api/server/cluster/releases` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:120` |
 | `GET /api/software/audit` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/software.go:32` |
@@ -194,7 +194,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `POST /api/server/cluster/nodes/{id}/remove` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:127` |
 | `POST /api/server/cluster/onboarding/host-key` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_preflight.go:46` |
 | `POST /api/server/cluster/onboarding/inspect` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_preflight.go:47` |
-| `POST /api/server/cluster/onboarding/operations` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_onboarding.go:45` |
+| `POST /api/server/cluster/onboarding/operations` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_onboarding.go:46` |
 | `POST /api/server/cluster/onboarding/operations/{id}/prepare` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_preparation_api.go:28` |
 | `POST /api/server/cluster/operations/{id}/cancel` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:134` |
 | `POST /api/server/cluster/operations/{id}/retry` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:133` |

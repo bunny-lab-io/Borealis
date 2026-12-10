@@ -2,7 +2,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 func (c *clusterController) advanceClusterSSHPreparedAdmission(ctx context.Context, operation clusterControllerOperation, original clusterSSHPreparedAuthority) error {
@@ -33,10 +38,17 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 	const health = `{"startup":"passed","readiness":"passed","liveness":"passed","direct_endpoint":"passed","service":"passed","database":"passed","scheduler":"passed","agent_path":"passed","wireguard":"passed"}`
 	event, message := "operation_step_completed", "Prepared targets completed admission deployment and health soaks; final quorum verification remains."
 	state := "running"
-	if complete {
-		event, message, state = "operation_succeeded", "Prepared cohort admitted after deployment, health soaks and independent quorum verification.", "succeeded"
+	bootRequired := operation.Payload["require_member_boot"] == true
+	if _, ok := operation.Payload["require_member_boot"]; ok && !bootRequired {
+		return errClusterConflict
 	}
-	details := marshalClusterJSON(map[string]any{"kind": operation.Kind, "attempt": operation.Attempt, "step": operation.CurrentStep})
+	if complete {
+		event, message = "membership_admitted", "Prepared cohort admitted after deployment, health soaks and independent quorum verification. Verifying K3s boot activation on the admitted hosts."
+		if !bootRequired {
+			event, state, message = "operation_succeeded", "succeeded", "Prepared cohort admitted under its original release contract. K3s boot persistence was not verified."
+		}
+	}
+	details := map[string]any{"kind": operation.Kind, "attempt": operation.Attempt, "step": operation.CurrentStep}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errClusterConflict
@@ -62,6 +74,7 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 		return errClusterConflict
 	}
 	if complete {
+		durableIDs := make(map[string]string, len(original.proof.Cohort.Targets))
 		for _, target := range original.proof.Cohort.Targets {
 			var durableID string
 			err := tx.QueryRowContext(ctx, `INSERT INTO engine.cluster_nodes
@@ -77,11 +90,34 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 			if err != nil || durableID == "" {
 				return errClusterConflict
 			}
+			durableIDs[target.Binding.TargetID] = durableID
+		}
+		if bootRequired {
+			encoded, err := encodeClusterSSHAdmittedMembers(operation, original, observed, durableIDs)
+			if err != nil {
+				return err
+			}
+			runner, ok := c.runner.(*kubernetesClusterStepRunner)
+			if !ok || runner.controllerHolder != c.holder || runner.namespace != "borealis" {
+				return errClusterConflict
+			}
+			image := clusterOperationActionImage(operation, runner.actionImage)
+			if !borealisOperatorImmutableImageRefPattern.MatchString(image) {
+				return errClusterConflict
+			}
+			details["admitted_members"] = json.RawMessage(encoded)
+			// Original admission authority grants only enablement of these exact
+			// newly admitted voters. A future controller may deliver and verify the
+			// immutable grant while the original reservation is still held.
+			details["member_boot_authorization"] = map[string]any{
+				"verb": clusterbootstrap.AdmittedMemberBootVerb, "namespace": runner.namespace, "image": image,
+				"admitted_members_sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(encoded))),
+			}
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO engine.cluster_operation_events
  (operation_id,cluster_id,event_type,state,message,details_json,created_at) VALUES($1,$2,$3,$4,$5,$6,$7)`,
-		operation.ID, original.queue.ClusterID, event, state, message, details, now); err != nil {
+		operation.ID, original.queue.ClusterID, event, state, message, marshalClusterJSON(details), now); err != nil {
 		return errClusterConflict
 	}
 	proofTime := int64(0)
@@ -98,10 +134,12 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 			_, err = tx.ExecContext(ctx, `DELETE FROM engine.cluster_onboarding_credentials WHERE target_id IN (SELECT id FROM engine.cluster_onboarding_targets WHERE operation_id=$1)`, operation.ID)
 		}
 		if err == nil {
-			_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state='succeeded',current_step='complete',error_text=NULL,finished_at=$2,updated_at=$2 WHERE id=$1`, operation.ID, now)
+			_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step=CASE WHEN $3 THEN 'activate_member_boot' ELSE 'complete' END,state=CASE WHEN $3 THEN 'running' ELSE 'succeeded' END,error_text=NULL,finished_at=CASE WHEN $3 THEN NULL ELSE $2::bigint END,updated_at=$2 WHERE id=$1`, operation.ID, now, bootRequired)
 		}
 		if err == nil {
-			result, stateErr := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_size=3,desired_size=3,status='Healthy',active_operation_id=NULL,updated_at=$2 WHERE id=1 AND active_operation_id=$1 AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active')=3`, operation.ID, now)
+			result, stateErr := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_size=3,desired_size=3,status='Healthy',
+ config_json=CASE WHEN config_json::jsonb ? 'current_admission_operation_id' THEN (config_json::jsonb-'current_admission_operation_id')::text ELSE config_json END,
+ active_operation_id=CASE WHEN $3 THEN active_operation_id ELSE NULL END,updated_at=$2 WHERE id=1 AND active_operation_id=$1 AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active')=3`, operation.ID, now, bootRequired)
 			if stateErr != nil {
 				return errClusterConflict
 			}

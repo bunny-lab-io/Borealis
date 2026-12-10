@@ -119,6 +119,8 @@ On a fresh host, the installer collects the following settings before it install
 1. During a full standalone production deployment, the installer runs ten K3s startup and liveness probe trials unless the installed version already has a passing result. When the installer finishes, the terminal displays `Borealis Engine Successfully Deployed: https://<your-engine-fqdn>`. Earlier installers, including `2026.12.1-rc.1`, show the URL in the **WebUI Accessible** dashboard row. Public deployment verifies the certificate for your hostname. If that check fails, see `/opt/Borealis/Engine/Deploy/build.log` and check DNS, TCP 443 reachability and any outer TLS passthrough.
 2. Open the displayed URL. Initialize Aegis, create the first administrator, enroll MFA and confirm you can sign in to the dashboard.
 
+Before taking a powered-off checkpoint, save the shutdown and resume procedure on a separate machine so it remains accessible while the WebUI is offline. [Prepare for a planned shutdown](managing-engine-clusters.md#prepare-for-a-planned-shutdown)
+
 !!! note "Installers through 2026.12.1-rc.5"
     These releases ask for settings at different points during deployment. Supply the network mode on the command line. They require a manual probe check and peer configuration before cluster conversion. See [Prepare the first host for conversion](managing-engine-clusters.md#prepare-the-first-host-for-conversion).
 

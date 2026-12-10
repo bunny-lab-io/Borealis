@@ -29,6 +29,8 @@ func TestClusterAutomaticRecoveryDatabasePostgresAuthority(t *testing.T) {
 				}
 			}
 			b.Node.ClusterID, b.Node.NodeID, b.Node.NodeName, b.Node.NodeUID, b.Node.Controller = r.ClusterID, r.NodeID, r.NodeName, r.NodeUID, r.Controller
+			b.Node.KubeSystemUID = r.KubeSystemUID
+			clusterSSHStorageMap(objects["/api/v1/namespaces/kube-system"], "metadata")["uid"] = r.KubeSystemUID
 			pods := objects[clusterSSHStoragePodsPath+"&limit=4"]["items"].([]any)
 			for i, n := range originalMembers {
 				m := &b.Members[i]

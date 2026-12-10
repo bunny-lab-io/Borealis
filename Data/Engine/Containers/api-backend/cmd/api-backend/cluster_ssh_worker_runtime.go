@@ -23,10 +23,11 @@ func (s *postgresOperatorStore) pendingClusterSSHInspections(ctx context.Context
 		JOIN engine.cluster_onboarding_credentials p ON p.target_id=t.id
 		JOIN engine.aegis_cipher_state a ON a.id=1 AND a.verification_token=p.aegis_generation
 		JOIN engine.cluster_application_leases l ON l.name=$2 AND l.holder<>''
-		WHERE o.kind='ssh_onboarding' AND t.current_step='inspect' AND t.state IN ('queued','running','recovery_required')
+		CROSS JOIN (SELECT $3::text AS node_name) worker
+		WHERE o.kind='ssh_onboarding' AND `+clusterSSHInspectionClaimSteps+` AND t.state IN ('queued','running','recovery_required')
 		  AND t.credential_state='available' AND t.lease_expires_at<=extract(epoch FROM clock_timestamp())
 		  AND p.expires_at>extract(epoch FROM clock_timestamp()) AND l.expires_at>extract(epoch FROM clock_timestamp())
-		ORDER BY t.ordinal,t.id LIMIT 2`, clusterSSHInspectionOperationStep, clusterControllerLeaseName)
+		ORDER BY t.ordinal,t.id LIMIT 2`, clusterSSHInspectionOperationStep, clusterControllerLeaseName, os.Getenv("BOREALIS_ENGINE_NODE_NAME"))
 	if err != nil {
 		return nil, errClusterUnavailable
 	}
@@ -73,12 +74,16 @@ func (r *clusterSSHInspectionRuntime) runOnce(ctx context.Context) error {
 			claimCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 			lease, err := r.store.claimClusterSSHTarget(claimCtx, item.OperationID, item.TargetID, newClusterUUID())
 			cancel()
-			if err != nil || lease.Step != "inspect" || lease.OperationStep != clusterSSHInspectionOperationStep || lease.OperationKind != "ssh_onboarding" {
+			if err != nil || !textInSet(lease.Step, "inspect", "prerequisites", "prerequisite_unknown") || lease.OperationStep != clusterSSHInspectionOperationStep || lease.OperationKind != "ssh_onboarding" {
 				return
 			}
-			// Failures retain lease/outcome until normal expiry/reconciliation. This
-			// step is read-only, so a later claim may inspect again; no write replay.
-			_ = r.worker.inspect(ctx, lease)
+			err = r.worker.inspect(ctx, lease)
+			if err != nil && lease.Step == "prerequisites" {
+				// A failure before dispatch never grants permission to replay a started command.
+				settleCtx, settleCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer settleCancel()
+				_ = r.store.settleSSHPrerequisite(settleCtx, lease, false, err)
+			}
 		}()
 	}
 	joined.Wait()
@@ -194,7 +199,7 @@ func newClusterSSHPreparationRuntime(store *postgresOperatorStore, aegis *goAegi
 		},
 		claim: store.claimFencedSSHPreparation,
 		execute: func(ctx context.Context, work clusterSSHPreparationWork) error {
-			return worker.prepare(clusterContextWithGitHubToken(ctx, store, aegis), work)
+			return worker.prepare(clusterSSHReleaseContext(ctx, store, aegis, len(work.Claims) == 2), work)
 		},
 	}
 }

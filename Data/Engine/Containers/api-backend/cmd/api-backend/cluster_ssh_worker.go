@@ -33,6 +33,7 @@ type clusterSSHInspectionReport struct {
 	Nodes                  []clusterSSHObservedNode `json:"nodes"`
 	SupportedPlatform      bool                     `json:"supported_platform"`
 	NoExistingInstallation bool                     `json:"no_existing_installation"`
+	PrerequisiteClean      bool                     `json:"prerequisite_clean,omitempty"`
 	ConnectedPrefix        string                   `json:"connected_prefix"`
 	BorealisPath           string                   `json:"borealis_path"`
 	BorealisConfig         string                   `json:"borealis_config"`
@@ -151,22 +152,37 @@ type clusterSSHInspectionWorker struct {
 	aegis         clusterSSHWorkerAegis
 	connect       func(context.Context, clusterremote.Target, clusterremote.HostKey, *clusterremote.Credential) (clusterSSHInspectionClient, error)
 	renewInterval time.Duration
+	prerequisite  func(context.Context, clusterSSHTargetLease, sealedClusterSSHCredentials, clusterSSHInspectionClient, []byte, clusterSSHInspectionReport) error
+	confirmReboot func(context.Context, clusterSSHTargetLease, sealedClusterSSHCredentials, clusterSSHInspectionReport) error
+	renewEnvelope func(context.Context, clusterSSHTargetLease, string, string) error
 }
 
 func newClusterSSHInspectionWorker(store *postgresOperatorStore, aegis *goAegisService) *clusterSSHInspectionWorker {
-	return &clusterSSHInspectionWorker{store: store, aegis: aegis, renewInterval: 5 * time.Second, connect: func(ctx context.Context, target clusterremote.Target, key clusterremote.HostKey, credential *clusterremote.Credential) (clusterSSHInspectionClient, error) {
-		return (clusterremote.Transport{}).Connect(ctx, target, key, credential)
-	}}
+	return &clusterSSHInspectionWorker{store: store, aegis: aegis, renewEnvelope: store.renewClusterSSHTargetEnvelope, confirmReboot: store.confirmSSHPrerequisiteReboot,
+		prerequisite: func(ctx context.Context, lease clusterSSHTargetLease, sealed sealedClusterSSHCredentials, client clusterSSHInspectionClient, sudo []byte, report clusterSSHInspectionReport) error {
+			return store.executeSSHPrerequisites(ctx, &authService{store: store, aegis: aegis}, lease, sealed, client, sudo, report)
+		}, renewInterval: 5 * time.Second, connect: func(ctx context.Context, target clusterremote.Target, key clusterremote.HostKey, credential *clusterremote.Credential) (clusterSSHInspectionClient, error) {
+			return (clusterremote.Transport{}).Connect(ctx, target, key, credential)
+		}}
 }
 
-// Caller claims under the existing controller operation. This executor owns
-// only read-only inspection and its fenced public result; it cannot authorize
-// preparation or change membership. Queue/controller dispatch is separate.
+// Both paths inspect the pinned host. Only a separate controller-approved
+// prerequisite lease can enter the root command after that inspection.
 func (w *clusterSSHInspectionWorker) inspect(parent context.Context, lease clusterSSHTargetLease) error {
-	if w == nil || w.store == nil || w.aegis == nil || w.connect == nil || lease.Step != "inspect" {
+	if w == nil || w.store == nil || w.aegis == nil || w.connect == nil || !textInSet(lease.Step, "inspect", "prerequisites", "prerequisite_unknown") {
 		return errClusterSSHInspectionWorker
 	}
-	ctx, cancel := context.WithTimeout(parent, time.Minute)
+	timeout := time.Minute
+	if lease.Step == "prerequisite_unknown" && (w.confirmReboot == nil || w.renewEnvelope == nil) {
+		return errClusterSSHInspectionWorker
+	}
+	if lease.Step == "prerequisites" {
+		if w.prerequisite == nil || w.renewEnvelope == nil {
+			return errClusterSSHInspectionWorker
+		}
+		timeout = 15 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 	sealed, err := w.store.loadClusterSSHTargetCredentials(ctx, lease)
 	if err != nil {
@@ -175,7 +191,16 @@ func (w *clusterSSHInspectionWorker) inspect(parent context.Context, lease clust
 	check := func(parent context.Context) error {
 		ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 		defer cancel()
-		if w.aegis.verifyClusterSSHGeneration(ctx, sealed.generation) != nil || w.store.renewClusterSSHTargetGeneration(ctx, lease, sealed.generation) != nil || ctx.Err() != nil {
+		if w.aegis.verifyClusterSSHGeneration(ctx, sealed.generation) != nil {
+			return errClusterSSHCredentials
+		}
+		var err error
+		if lease.Step != "inspect" {
+			err = w.renewEnvelope(ctx, lease, sealed.generation, sealed.ciphertext)
+		} else {
+			err = w.store.renewClusterSSHTargetGeneration(ctx, lease, sealed.generation)
+		}
+		if err != nil || ctx.Err() != nil {
 			return errClusterSSHInspectionWorker
 		}
 		return nil
@@ -232,7 +257,28 @@ func (w *clusterSSHInspectionWorker) inspect(parent context.Context, lease clust
 		return errClusterSSHInspectionWorker
 	}
 	report, err := clusterSSHReport(host, privileged, sealed.binding.Address)
-	if err != nil || w.store.completeClusterSSHInspection(ctx, lease, sealed.generation, report) != nil {
+	if err != nil {
+		return err
+	}
+	if lease.checkPrerequisiteResidue {
+		residue, ok := client.(interface {
+			InspectJoiningPrerequisiteResidue(context.Context, []byte) (bool, error)
+		})
+		if !ok {
+			return errClusterSSHInspectionWorker
+		}
+		report.PrerequisiteClean, err = residue.InspectJoiningPrerequisiteResidue(ctx, sudo)
+		if err != nil || check(ctx) != nil {
+			return errClusterSSHInspectionWorker
+		}
+	}
+	if lease.Step == "prerequisites" {
+		return w.prerequisite(ctx, lease, sealed, client, sudo, report)
+	}
+	if lease.Step == "prerequisite_unknown" {
+		return w.confirmReboot(ctx, lease, sealed, report)
+	}
+	if w.store.completeClusterSSHInspection(ctx, lease, sealed.generation, report) != nil {
 		return errClusterSSHInspectionWorker
 	}
 	return nil

@@ -173,6 +173,44 @@ func TestClusterSSHOnboardingRequiresAdminAndRejectsInvalidCohort(t *testing.T) 
 	}
 }
 
+func TestClusterSSHOnboardingPrerequisiteConsent(t *testing.T) {
+	for _, mode := range []string{"read only", "missing credential", "development baseline", "one host", "opt in"} {
+		t.Run(mode, func(t *testing.T) {
+			service, backend, session, body := sshOnboardingTestService(t)
+			f := newBootstrapReleaseFixture(t)
+			backend.source.Release, backend.source.SHA = f.expected.Release, f.expected.SourceSHA
+			tokens := setClusterTestCredential(service.auth, service.auth.store.(*clusterTestStore))
+			if mode != "read only" {
+				body["confirmation"] = clusterSSHPrerequisiteConfirmation
+			}
+			if mode == "read only" || mode == "missing credential" {
+				tokens.githubTokenRecord.Token = ""
+			}
+			if mode == "one host" {
+				body["targets"] = body["targets"].([]any)[:1]
+			}
+			if mode == "development baseline" {
+				backend.source.Release = "dev-" + backend.source.SHA[:12]
+			}
+			res := sshOnboardingTestRequest(t, service, session, http.MethodPost, "/api/server/cluster/onboarding/operations", marshalClusterJSON(body))
+			switch mode {
+			case "missing credential", "one host", "development baseline":
+				expected := http.StatusBadRequest
+				if mode != "one host" {
+					expected = http.StatusConflict
+				}
+				if res.Code != expected || len(backend.sealed) != 0 || len(backend.queued) != 0 {
+					t.Fatalf("blocked prerequisite action reached queue, status %d", res.Code)
+				}
+			default:
+				if res.Code != http.StatusAccepted || len(backend.queued) != 2 || backend.queued[0].Prerequisites != (mode == "opt in") || backend.queued[1].Prerequisites != (mode == "opt in") {
+					t.Fatalf("wrong action in queue, status %d", res.Code)
+				}
+			}
+		})
+	}
+}
+
 func TestClusterSSHOnboardingExactJSONBoundary(t *testing.T) {
 	service, backend, token, body := sshOnboardingTestService(t)
 	raw, err := json.Marshal(body)

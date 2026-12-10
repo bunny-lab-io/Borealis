@@ -26,6 +26,15 @@ describe("SSH inspection submission contract", () => {
     expect(validateSSHInspectionSubmission(createSSHInspectionSubmission(targets().slice(0, 1), requestID))).toBe("");
   });
 
+  it("validates explicit prerequisite consent for a pair only", () => {
+    const body = createSSHInspectionSubmission(targets(), requestID, true);
+    expect(body.confirmation).toBe("PREPARE PREREQUISITES AND INSPECT");
+    const checked = validateBorealisFetchRequest("/api/server/cluster/onboarding/operations", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }, "https://borealis.test");
+    expect(checked.errors).toEqual([]);
+    expect(JSON.parse(checked.init.body)).toEqual(body);
+    expect(() => createSSHInspectionSubmission(targets().slice(0, 1), requestID, true)).toThrow(/two joining hosts/);
+  });
+
   it.each(["unapproved", "duplicate address", "duplicate key", "invalid port", "sudo newline", "sudo byte limit", "sudo NUL", "mixed credentials", "null passphrase", "extra field", "invalid request ID", "too many targets"])("rejects %s before submission", (mode) => {
     const body = createSSHInspectionSubmission(targets(), requestID);
     const target = body.targets[1];
@@ -172,6 +181,48 @@ describe("SSH cohort inspection dialog", () => {
     expect(screen.getAllByText(/attempt 1, generation 2/)).toHaveLength(2);
     expect(screen.getByText(/Joining requires further readiness checks/)).toBeInTheDocument();
     expect(screen.queryByText(targets()[0].password)).toBeNull();
+  });
+
+  it("offers distinct pair prerequisite consent and keeps a credential rejection actionable", async () => {
+    vi.spyOn(crypto, "randomUUID").mockReturnValue(requestID);
+    const fetch = vi.fn((path, init) => {
+      if (path.endsWith("/operations")) return Promise.resolve(response({ error: "cluster_github_credential_blocked", message: "GitHub denied access to the selected release." }, 409));
+      if (path.endsWith(requestID)) return Promise.resolve(response({}, 404));
+      return mockDiscovery(path, init);
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<ClusterSSHOnboarding onClose={vi.fn()} />);
+    await fillHost(0);
+    expect(screen.queryByRole("button", { name: "Prepare prerequisites and inspect" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Next host" }));
+    await fillHost(1);
+    expect(screen.getByRole("button", { name: "Inspect hosts" })).toBeEnabled();
+    for (const { address, port } of targets()) expect(screen.getByText(`${address}:${port}`, { selector: "strong" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Prepare prerequisites and inspect" }));
+    expect(await screen.findByText(/GitHub denied access/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Open Credentials" })).toHaveAttribute("href", "/credentials");
+    const requests = fetch.mock.calls.filter(([path]) => path.endsWith("/operations"));
+    expect(requests).toHaveLength(1);
+    expect(JSON.parse(requests[0][1].body)).toEqual(createSSHInspectionSubmission(targets(), requestID, true));
+  });
+
+  it("can stop the remaining prerequisite work after reopening a running request", async () => {
+    const running = { ...progress("running"), current_step: "inspect_ssh_targets" };
+    running.targets[0].current_step = "prerequisite_started";
+    running.targets[1].current_step = "prerequisites";
+    const fetch = vi.fn().mockResolvedValueOnce(response(running))
+      .mockResolvedValueOnce(response({ state: "running", stop_requested: true }))
+      .mockResolvedValue(response({ ...running, stop_requested: true }));
+    vi.stubGlobal("fetch", fetch);
+    render(<ClusterSSHOnboarding initialOperationID={requestID} onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByRole("button", { name: "Stop prerequisites" }));
+    expect(await screen.findByText(/Stop requested. Both hosts remain reserved/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Stop prerequisites" })).toBeDisabled();
+    expect(fetch.mock.calls.map(([path]) => path)).toEqual([
+      `/api/server/cluster/onboarding/operations/${requestID}`,
+      `/api/server/cluster/operations/${requestID}/cancel`,
+      `/api/server/cluster/onboarding/operations/${requestID}`,
+    ]);
   });
 
   it("rejects a duplicate second host before operation submission", async () => {

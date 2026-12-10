@@ -7,6 +7,7 @@ import (
 	"errors"
 	"mime"
 	"net/http"
+	"slices"
 	"time"
 	"unicode/utf8"
 
@@ -51,9 +52,10 @@ func registerClusterSSHOnboardingRoutes(mux *http.ServeMux, auth *authService) {
 }
 
 type clusterSSHSubmissionTarget struct {
-	target   clusterremote.Target
-	key      clusterremote.HostKey
-	envelope clusterSSHCredentialEnvelope
+	target        clusterremote.Target
+	key           clusterremote.HostKey
+	envelope      clusterSSHCredentialEnvelope
+	prerequisites bool
 }
 
 func clearClusterSSHFields(body map[string]json.RawMessage) {
@@ -63,10 +65,12 @@ func clearClusterSSHFields(body map[string]json.RawMessage) {
 }
 
 func readClusterSSHSubmission(r *http.Request) (string, []clusterSSHSubmissionTarget, error) {
-	return readClusterSSHSubmissionFor(r, "INSPECT ENGINE NODES")
+	return readClusterSSHSubmissionFor(r, "INSPECT ENGINE NODES", clusterSSHPrerequisiteConfirmation)
 }
 
-func readClusterSSHSubmissionFor(r *http.Request, phrase string) (string, []clusterSSHSubmissionTarget, error) {
+const clusterSSHPrerequisiteConfirmation = "PREPARE PREREQUISITES AND INSPECT"
+
+func readClusterSSHSubmissionFor(r *http.Request, phrases ...string) (string, []clusterSSHSubmissionTarget, error) {
 	fail := func() (string, []clusterSSHSubmissionTarget, error) {
 		return "", nil, errors.New("invalid SSH inspection request")
 	}
@@ -88,12 +92,13 @@ func readClusterSSHSubmissionFor(r *http.Request, phrase string) (string, []clus
 	if err != nil || !clusterUUIDRE.MatchString(id) {
 		return fail()
 	}
-	confirmation, err := clusterSSHString(body, "confirmation", 32, false)
-	if err != nil || confirmation != phrase {
+	confirmation, err := clusterSSHString(body, "confirmation", len(clusterSSHPrerequisiteConfirmation), false)
+	if err != nil || !slices.Contains(phrases, confirmation) {
 		return fail()
 	}
 	var encoded []json.RawMessage
-	if json.Unmarshal(body["targets"], &encoded) != nil || len(encoded) < 1 || len(encoded) > 2 {
+	prerequisites := confirmation == clusterSSHPrerequisiteConfirmation
+	if json.Unmarshal(body["targets"], &encoded) != nil || len(encoded) < 1 || len(encoded) > 2 || (prerequisites && len(encoded) != 2) {
 		return fail()
 	}
 	defer func() {
@@ -141,7 +146,7 @@ func readClusterSSHSubmissionFor(r *http.Request, phrase string) (string, []clus
 			return fail()
 		}
 		addresses[target.Address], fingerprints[key.Fingerprint] = true, true
-		targets = append(targets, clusterSSHSubmissionTarget{target: target, key: key, envelope: envelope})
+		targets = append(targets, clusterSSHSubmissionTarget{target: target, key: key, envelope: envelope, prerequisites: prerequisites})
 	}
 	return id, targets, nil
 }
@@ -186,6 +191,16 @@ func (service *clusterSSHOnboarding) start(w http.ResponseWriter, r *http.Reques
 		writeClusterSSHOnboardingError(w, errClusterConflict)
 		return
 	}
+	if submitted[0].prerequisites {
+		if clusterReleaseChannel(source.Release) == "development" {
+			writeJSON(w, http.StatusConflict, map[string]any{"error": "cluster_prerequisite_release_required", "message": "Automatic prerequisite preparation requires a published release. Prepare these development hosts from the matching trusted source and use Inspect hosts."})
+			return
+		}
+		if err := verifyClusterGitHubCredential(ctx, service.auth, source.Release, source.SHA); err != nil {
+			writeClusterGitHubCredentialError(w, err)
+			return
+		}
+	}
 	// All request validation and the source read finish before encryption. The
 	// store repeats source/Aegis authority under its queue transaction afterwards.
 	var targets []clusterSSHPlannedTarget
@@ -197,7 +212,7 @@ func (service *clusterSSHOnboarding) start(w http.ResponseWriter, r *http.Reques
 			writeClusterSSHOnboardingError(w, errClusterSSHCredentials)
 			return
 		}
-		targets = append(targets, clusterSSHPlannedTarget{Binding: envelope.Binding, Key: target.key, KeyBase64: base64.StdEncoding.EncodeToString(target.key.PublicKey), Sealed: sealed})
+		targets = append(targets, clusterSSHPlannedTarget{Binding: envelope.Binding, Key: target.key, KeyBase64: base64.StdEncoding.EncodeToString(target.key.PublicKey), Sealed: sealed, Prerequisites: target.prerequisites})
 	}
 	result, err := service.store.queueClusterSSHInspections(ctx, identity.Username, source, targets)
 	if err != nil {

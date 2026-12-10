@@ -43,6 +43,7 @@ import { AllCommunityModule, ModuleRegistry, themeQuartz } from "ag-grid-communi
 import PageBodyFrame from "../PageBodyFrame.jsx";
 import ClusterSSHInspection from "./Cluster_SSH_Inspection.jsx";
 import ClusterSSHOnboarding, { validSSHInspectionID } from "./Cluster_SSH_Onboarding.jsx";
+import { APP_PATHS } from "../app/routes/paths.js";
 import ClusterOperationTimeline, { buildClusterNodeTimeline, buildClusterOperationTimeline, clusterSoakClock } from "./ClusterOperationTimeline.jsx";
 import {
   DIALOG_ACTIONS_SX,
@@ -518,10 +519,11 @@ export function clusterNodeStatusLabel(node) {
   const application = node?.cordoned === true || node?.unschedulable === true
     ? "Cordoned"
     : titleCase(valueLabel(node?.application_state, "Unknown"));
+  if (membership === "Active" && ["Active", "Drained"].includes(application)) return application;
   return `${membership} / ${application}`;
 }
 
-export function clusterNodeRolesPresentation(node) {
+export function clusterNodeRolesPresentation(node, stale = false) {
   const roles = node?.roles || {};
   const roleLabels = {
     control_vip_owner: "Cluster Virtual IP Owner",
@@ -530,11 +532,23 @@ export function clusterNodeRolesPresentation(node) {
     scheduler_leader: "Scheduler Leader",
     wireguard_owner: "WireGuard Owner",
   };
-  const ownershipLabels = [...new Set(Object.entries(roles)
-    .filter(([role, active]) => !["k3s_version", "postgres_primary"].includes(role) && active === true)
-    .map(([role]) => roleLabels[role] || titleCase(role)))];
+  const observed = new Map();
+  const roleProbes = { scheduler_leader: "scheduler", wireguard_owner: "wireguard" };
+  for (const [role, assigned] of Object.entries(roles)) {
+    if (assigned !== true || role === "k3s_version" || role === "postgres_primary") continue;
+    const label = roleLabels[role] || titleCase(role);
+    const probe = roleProbes[role];
+    const result = probe ? node?.probe_health?.[probe] : null;
+    let health = "Unknown";
+    if (stale) health = "Stale snapshot";
+    else if (result === "passed") health = "Last probe passed";
+    else if (result === "failed") health = "Last probe failed";
+    observed.set(label, { label, health });
+  }
+  const ownershipLabels = [...observed.keys()];
   return {
     ownershipLabels,
+    observations: [...observed.values()],
     label: ownershipLabels.length ? ownershipLabels.join(", ") : "Standby",
   };
 }
@@ -590,13 +604,13 @@ function ClusterNodeDatabaseCell({ status, onOpenDatabase }) {
   );
 }
 
-function clusterNodeProbeSummary(node) {
+function clusterNodeProbeSummary(node, stale) {
   const entries = Object.entries(node?.probe_health || {});
-  if (!entries.length) return { label: "Not Reported", detail: "No probe results reported." };
+  if (!entries.length) return { label: "Not Reported", entries: [] };
   const passed = entries.filter(([, status]) => String(status || "").toLowerCase() === "passed").length;
   return {
-    label: `${passed}/${entries.length} Passed`,
-    detail: entries.map(([name, status]) => `${titleCase(name)}: ${titleCase(status)}`).join(" · "),
+    label: stale ? "Stale snapshot" : `${passed}/${entries.length} Passed`,
+    entries: entries.map(([name, status]) => [titleCase(name), typeof status === "string" && status ? titleCase(status) : "Unknown"]),
   };
 }
 
@@ -1141,7 +1155,12 @@ export default function ClusterManagement() {
       void notify(`Cluster operation ${payload?.operation_id || "request"} queued.`, { variant: "success" });
       return payload;
     } catch (requestError) {
-      setError(requestError?.message || "Cluster operation failed.");
+      const message = requestError?.message || "Cluster operation failed.";
+      if (path === "/api/server/cluster/enable") {
+        setDialog((current) => current?.kind === "cluster_enable" ? { ...current, error: message } : current);
+      } else {
+        setError(message);
+      }
     } finally {
       setBusy(false);
     }
@@ -1271,8 +1290,9 @@ export default function ClusterManagement() {
   const nodeRows = useMemo(
     () => {
       const activeMemberCount = nodes.filter((member) => String(member?.membership_state || "").toLowerCase() === "active").length;
+      const stale = snapshotUnavailable || versionClock - snapshotReceivedAt > CLUSTER_SNAPSHOT_STALE_MS;
       return nodes.map((node) => {
-        const rolesPresentation = clusterNodeRolesPresentation(node);
+        const rolesPresentation = clusterNodeRolesPresentation(node, stale);
         const currentTask = operationRows.map((operation) => ({ operation, timeline: buildClusterNodeTimeline(node, operation, operation.timeline) }))
           .filter((task) => task.timeline).sort((left, right) => Number(right.timeline.current.timestamp) - Number(left.timeline.current.timestamp))[0];
         return {
@@ -1281,8 +1301,9 @@ export default function ClusterManagement() {
           currentTask,
           databaseStatus: clusterNodeDatabaseStatus(node, cluster?.leaders?.postgres_primary, database, activeMemberCount),
           rolesLabel: rolesPresentation.label,
-          probeSummary: clusterNodeProbeSummary(node),
-          engineVersion: clusterNodeVersionPresentation(node, operations, versionClock, snapshotUnavailable || versionClock - snapshotReceivedAt > CLUSTER_SNAPSHOT_STALE_MS),
+          roleObservations: rolesPresentation.observations,
+          probeSummary: clusterNodeProbeSummary(node, stale),
+          engineVersion: clusterNodeVersionPresentation(node, operations, versionClock, stale),
         };
       });
     },
@@ -1363,7 +1384,7 @@ export default function ClusterManagement() {
       field: "statusLabel",
       headerName: "Status",
       cellClass: "auto-col-tight status-pill-cell",
-      minWidth: 150,
+      minWidth: 110,
       maxWidth: 420,
       autoHeight: true,
       wrapText: true,
@@ -1419,17 +1440,28 @@ export default function ClusterManagement() {
       headerName: "Roles",
       minWidth: 150,
       flex: 1,
+      autoHeight: true,
       cellClass: "auto-col-tight",
+      cellRenderer: ({ data, value }) => data?.roleObservations?.length ? (
+        <Stack spacing={0.25} sx={{ py: 0.5, lineHeight: 1.3 }}>
+          {data.roleObservations.map(({ label, health }) => <Box key={label} sx={{ whiteSpace: "normal" }}>
+            <span>{label}</span>{" "}<Typography component="span" variant="caption" sx={{ color: health === "Last probe failed" ? "#ff8a8a" : "#94a3b8" }}>{health}</Typography>
+          </Box>)}
+        </Stack>
+      ) : value,
     },
     {
       colId: "probes",
       field: "probeSummary.label",
-      headerName: "Probes",
+      headerName: "Health Probes",
       minWidth: 180,
       cellClass: "auto-col-tight",
       cellRenderer: (params) => (
-        <Tooltip title={params?.data?.probeSummary?.detail || "No probe results reported."} placement="top-start" arrow>
-          <Box component="span" sx={{ color: "#cbd5e1", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+        <Tooltip title={params.data?.probeSummary?.entries?.length ? <Box>
+          <Typography variant="caption">Last recorded results</Typography>
+          {params.data.probeSummary.entries.map(([name, status]) => <div key={name}><strong>{name}</strong>: {status}</div>)}
+        </Box> : "No probe results reported."} placement="top-start" arrow>
+          <Box component="span" tabIndex={0} sx={{ color: "#cbd5e1", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
             {params?.data?.probeSummary?.label || "Not Reported"}
           </Box>
         </Tooltip>
@@ -1743,6 +1775,10 @@ export default function ClusterManagement() {
           />
         </DialogTitle>
         <DialogContent sx={DIALOG_CONTENT_SX}>
+          {dialog?.kind === "cluster_enable" ? <Stack spacing={1} sx={{ mb: 2 }}>
+            <Typography variant="body2">The original Engine must have an unlocked GitHub API token with access to its release and available quota. Configure it in <a href={APP_PATHS.credentials}>Access Management → Credentials → GitHub API Token</a>.</Typography>
+            {dialog.error ? <Alert severity="error">{dialog.error}</Alert> : null}
+          </Stack> : null}
           {maintenanceExitDisablesIsolation ? <Alert severity="warning" sx={{ mb: 2 }}>Cluster-Wide Node Isolation will be disabled if the node exits maintenance mode.</Alert> : null}
           {dialog?.kind === "remove" ? <Alert severity="warning" sx={{ mb: 2 }}>Safe downscale removes two nodes sequentially. PostgreSQL replicas must vacate both targets before Borealis self-fences K3s and deletes membership.</Alert> : null}
           {dialog?.kind === "emergency_remove" ? <Alert severity="error" sx={{ mb: 2 }}>Emergency removal is only safe after external power fencing. Target must be powered off and unable to rejoin.</Alert> : null}
