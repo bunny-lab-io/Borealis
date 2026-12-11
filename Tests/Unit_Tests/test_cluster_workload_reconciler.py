@@ -513,7 +513,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 return json.dumps({"items": list(deployments.values())})
             if "get" in args and args[3] in {"deployment/" + r for r in roles}:
                 role = args[3].split("/")[1]
-                return patched_generic_deployment(role, images[role], revision)
+                return patched_generic_deployment(role, deployments["deployment/" + MODULE.deployment_name(role, node)]["spec"]["template"]["spec"]["containers"][0]["image"], revision)
             return ""
         argv = ["reconcile", "--node", node, "--revision", revision, "--promote-candidate",
                 "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
@@ -532,6 +532,14 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "changed verified promotion"):
                 MODULE.main()
             env.pop()
+            role = roles[0]
+            digest_ref = images[role]
+            for repository in (f"borealis-engine/{role}", f"docker.io/borealis-engine/{role}"):
+                images[role] = repository + ":sha-" + revision[:12]
+                with mock.patch.object(MODULE, "local_image_digest", return_value=digest_ref.split("@")[1]):
+                    self.assertEqual(MODULE.promote_one(role, node, revision, images, incumbent=old),
+                                     MODULE.deployment_name(role, node))
+            images[role] = digest_ref
             pods[0]["status"]["containerStatuses"][0]["imageID"] = images[roles[0]][:-1] + "b"
             with self.assertRaisesRegex(RuntimeError, "pinned image"):
                 MODULE.main()

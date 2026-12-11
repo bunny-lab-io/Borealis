@@ -892,9 +892,9 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
         selected = images[service]
         if "@sha256:" not in selected:
             repository = selected.rsplit(":sha-", 1)[0]
+            if repository == f"borealis-engine/{service}":
+                repository = f"docker.io/borealis-engine/{service}"
             selected = repository + "@" + local_image_digest(selected)
-            if not selected.startswith("docker.io/") and selected.startswith("borealis-engine/"):
-                selected = "docker.io/" + selected
         verify_running_images(node, [base], {service: selected})
         generic = json.loads(kubectl("-n", NAMESPACE, "get", f"deployment/{base}", "-o", "json"))
         def role_images(obj):
