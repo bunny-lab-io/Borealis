@@ -124,10 +124,7 @@ func detectSupport() (bool, string) {
 	case "windows":
 		return true, ""
 	case "linux":
-		if _, err := exec.LookPath("dpkg-query"); err == nil {
-			return true, ""
-		}
-		if _, err := exec.LookPath("rpm"); err == nil {
+		if tool, _, _ := linuxInventoryCommand(); tool != "" {
 			return true, ""
 		}
 		return false, "No supported package inventory tools are available on this Linux agent."
@@ -398,19 +395,34 @@ func (m *Manager) collectWindowsSoftware(ctx context.Context) ([]Software, error
 	return parseWindowsSoftware(result.Stdout)
 }
 
-func (m *Manager) collectLinuxSoftware(ctx context.Context) ([]Software, error) {
-	if _, err := exec.LookPath("dpkg-query"); err == nil {
-		result, runErr := m.runner(ctx, softwareCommandTimeout, "dpkg-query", "-W", "-f=${Package}\t${Version}\n")
-		if runErr != nil || result.ExitCode != 0 {
-			return nil, commandError(result, runErr)
+// Look up package managers on the endpoint. Each command reads its local
+// installed-package database without refreshing repositories or changing packages.
+func linuxInventoryCommand() (tool, source string, args []string) {
+	for _, c := range []struct {
+		tool, source string
+		args         []string
+	}{
+		{"dpkg-query", "dpkg", []string{"-W", "-f=${Package}\t${Version}\n"}},
+		{"rpm", "rpm", []string{"-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"}},
+		{"pacman", "pacman", []string{"-Q"}},
+	} {
+		if _, err := exec.LookPath(c.tool); err == nil {
+			return c.tool, c.source, c.args
 		}
-		return parseLinuxPackages(result.Stdout, "dpkg"), nil
 	}
-	result, runErr := m.runner(ctx, softwareCommandTimeout, "rpm", "-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n")
-	if runErr != nil || result.ExitCode != 0 {
-		return nil, commandError(result, runErr)
+	return "", "", nil
+}
+
+func (m *Manager) collectLinuxSoftware(ctx context.Context) ([]Software, error) {
+	tool, source, args := linuxInventoryCommand()
+	if tool == "" {
+		return nil, fmt.Errorf("no supported Linux package inventory tool found")
 	}
-	return parseLinuxPackages(result.Stdout, "rpm"), nil
+	result, err := m.runner(ctx, softwareCommandTimeout, tool, args...)
+	if err != nil || result.ExitCode != 0 {
+		return nil, commandError(result, err)
+	}
+	return parseLinuxPackages(result.Stdout, source), nil
 }
 
 func (m *Manager) publishSoftware(ctx context.Context, snapshot Snapshot) error {
@@ -518,6 +530,12 @@ func parseLinuxPackages(output string, source string) []Software {
 			continue
 		}
 		parts := strings.SplitN(line, "\t", 2)
+		if source == "pacman" {
+			parts = strings.Fields(line)
+			if len(parts) != 2 {
+				continue
+			}
+		}
 		name := cleanText(parts[0])
 		if name == "" {
 			continue

@@ -3,6 +3,8 @@ package softwaremanagement
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -109,34 +111,49 @@ func TestHandleRefreshRequestRejectsInvalidPayloads(t *testing.T) {
 }
 
 func TestRefreshPublishesLinuxInventory(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Linux inventory command wiring is validated on Linux")
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux inventory command wiring")
 	}
-	manager := New(nil, "test-host", "system")
-	manager.supported = true
-	commands := []string{}
-	manager.runner = func(_ context.Context, _ time.Duration, name string, args ...string) (commandResult, error) {
-		commands = append(commands, strings.TrimSpace(name+" "+strings.Join(args, " ")))
-		return commandResult{Stdout: "bash\t5.2\ncoreutils\t9.1\n", ExitCode: 0}, nil
-	}
-	published := make(chan []Software, 1)
-	manager.publisher = func(_ context.Context, snapshot Snapshot) error {
-		published <- snapshot.Software
-		return nil
-	}
-	if err := manager.Refresh(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case rows := <-published:
-		if len(rows) != 2 || rows[0].Name != "bash" {
-			t.Fatalf("published rows = %#v", rows)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatalf("software inventory was not published")
-	}
-	if len(commands) != 1 || !strings.Contains(commands[0], "dpkg-query") && !strings.Contains(commands[0], "rpm") {
-		t.Fatalf("commands = %#v", commands)
+	for _, tc := range []struct{ tool, source, command, output string }{
+		{"dpkg-query", "dpkg", "dpkg-query -W -f=${Package}\t${Version}", "bash\t5.2\ncoreutils\t9.1\n"},
+		{"rpm", "rpm", "rpm -qa --qf %{NAME}\t%{VERSION}-%{RELEASE}", "bash\t5.2\ncoreutils\t9.1\n"},
+		{"pacman", "pacman", "pacman -Q", "bash 5.2\ncoreutils 9.1\n"},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, tc.tool), []byte("#!/bin/sh\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PATH", dir)
+			manager := New(nil, "test-host", "system")
+			if !manager.supported {
+				t.Fatal(manager.unsupportedReason)
+			}
+			commands := []string{}
+			manager.runner = func(_ context.Context, _ time.Duration, name string, args ...string) (commandResult, error) {
+				commands = append(commands, strings.TrimSpace(name+" "+strings.Join(args, " ")))
+				return commandResult{Stdout: tc.output, ExitCode: 0}, nil
+			}
+			published := make(chan []Software, 1)
+			manager.publisher = func(_ context.Context, snapshot Snapshot) error {
+				published <- snapshot.Software
+				return nil
+			}
+			if err := manager.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case rows := <-published:
+				if len(rows) != 2 || rows[0].Name != "bash" || rows[0].Version != "5.2" || rows[0].Source != tc.source {
+					t.Fatalf("published rows = %#v", rows)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("software inventory was not published")
+			}
+			if len(commands) != 1 || commands[0] != tc.command {
+				t.Fatalf("commands = %v", commands)
+			}
+		})
 	}
 }
 
