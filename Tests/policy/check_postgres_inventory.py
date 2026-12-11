@@ -108,8 +108,8 @@ def audit_python_results(directory: Path, shard: int = 1) -> None:
         raise ValueError("canonical PostgreSQL integration result missing")
     admission = (directory / "worker-admission-postgres.log").read_text(encoding="utf-8").splitlines()
     passed = [line.removeprefix("PASS PostgreSQL ") for line in admission if line.startswith("PASS PostgreSQL ")]
-    if len(set(passed)) != 18 or len(passed) != 18 or json.loads(admission[-1]) != {
-        "suite": "worker_admission_postgres", "passed": 18, "failed": 0, "skipped": 0, "cases": passed,
+    if len(set(passed)) != 19 or len(passed) != 19 or json.loads(admission[-1]) != {
+        "suite": "worker_admission_postgres", "passed": 19, "failed": 0, "skipped": 0, "cases": passed,
     }:
         raise ValueError("incomplete Python PostgreSQL admission evidence")
 

@@ -12,6 +12,7 @@ import uuid
 import pytest
 from werkzeug.wsgi import ClosingIterator
 
+from Data.Engine.database import _ensure_cluster_control_tables
 from Data.Engine.db import dbapi
 from Data.Engine.services.job_scheduler.queue import WORKER_ROUTE_SELECT_COLUMNS, ensure_job_scheduler_tables, heartbeat_worker, prune_worker_history, register_worker, stop_worker, upsert_worker_route
 from Data.Engine.services.job_scheduler.worker_admission import AdmissionError, WorkerAdmission
@@ -34,6 +35,7 @@ def _factory(path):
 def _initialize(factory):
     with factory() as conn:
         ensure_job_scheduler_tables(conn)
+        _ensure_cluster_control_tables(conn, logger=None)
         conn.execute("""CREATE TABLE IF NOT EXISTS activity_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,hostname TEXT,script_path TEXT,script_name TEXT,script_type TEXT,
             ran_at INTEGER,status TEXT,stdout TEXT,stderr TEXT,queue_lane TEXT,activity_kind TEXT,metadata_json TEXT,
@@ -82,6 +84,36 @@ def _set_placement(factory, owner, **changes):
         metadata = json.loads(conn.execute("SELECT metadata_json FROM job_scheduler_worker_routes WHERE worker_guid=?", (owner.worker_guid,)).fetchone()[0])
         metadata["worker_placement"].update(changes)
         conn.execute("UPDATE job_scheduler_worker_routes SET metadata_json=? WHERE worker_guid=?", (json.dumps(metadata), owner.worker_guid)).close()
+
+
+def _check_engine_dispatch_fence(factory, owner):
+    # The original grant can still settle after an Engine drain. No new grant
+    # or operation on that worker may pass while its Engine is in maintenance.
+    with factory() as conn:
+        conn.execute("INSERT INTO cluster_state(id,cluster_id,enabled,status,active_size,desired_size,created_at,updated_at) VALUES(1,?,1,'Healthy',3,3,1,1)", (str(uuid.uuid4()),)).close()
+        conn.execute("""INSERT INTO cluster_nodes(id,node_name,hostname,management_ip,architecture,os_version,membership_state,application_state,created_at,updated_at)
+            VALUES(?,?,?,'192.0.2.1','amd64','Ubuntu','Active','active',1,1)""", (str(uuid.uuid4()), owner.node_name, owner.node_name)).close()
+    try:
+        original = _admit(owner)
+        pending = owner.admit(kind="quick_job_run", hostname="LAB-ONE", agent_guid=AGENT_GUID)
+        with factory() as conn:
+            conn.execute("UPDATE cluster_nodes SET application_state='drained',drain_reason='fixture' WHERE node_name=?", (owner.node_name,)).close()
+        before = _admission_snapshot(factory)
+        with pytest.raises(AdmissionError, match="worker_engine_unavailable"):
+            owner.admit(kind="quick_job_run", hostname="LAB-ONE", agent_guid=AGENT_GUID)
+        assert owner.preflight(_preflight(pending), agent_guid=AGENT_GUID)["status"] == "deny"
+        assert _admission_snapshot(factory) == before
+        assert owner.complete(_receipt(original), agent_guid=AGENT_GUID)["status"] == "committed"
+    finally:
+        with factory() as conn:
+            conn.execute("DELETE FROM cluster_nodes WHERE node_name=?", (owner.node_name,)).close()
+            conn.execute("DELETE FROM cluster_state WHERE id=1").close()
+
+
+def test_durable_engine_drain_fences_new_work_and_allows_settlement(tmp_path):
+    factory = _factory(tmp_path / "admission.sqlite")
+    _initialize(factory)
+    _check_engine_dispatch_fence(factory, seed_worker(factory))
 
 
 @pytest.mark.parametrize("rank,peer_rank", [(rank, peer) for rank in range(4) for peer in range(4) if rank != peer])
@@ -823,6 +855,10 @@ def run_postgres_admission_checks():
         assert owner.preflight(_preflight(ticket),agent_guid=AGENT_GUID)["status"] == "execute"
         owner.complete(_receipt(ticket),agent_guid=AGENT_GUID)
         done("missing_route_publication_admit_stop_has_no_lock_inversion")
+        with factory() as conn:
+            assert conn.execute("SELECT COUNT(*) FROM cluster_state WHERE id=1").fetchone()[0] == 0
+        _check_engine_dispatch_fence(factory, fixture(8))
+        done("durable Engine drain excludes admissions and preserves terminal settlement")
     finally:
         # Exact namespace-owned synthetic rows only. This database subsequently
         # runs mandatory Go tests, whose global census must see no fixture debt.
@@ -846,7 +882,7 @@ def run_postgres_admission_checks():
             conn.execute(f"DELETE FROM job_scheduler_workers WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).close()
             assert conn.execute(f"SELECT COUNT(*) FROM job_scheduler_worker_routes WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).fetchone()[0] == 0
             assert conn.execute(f"SELECT COUNT(*) FROM job_scheduler_workers WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).fetchone()[0] == 0
-    assert len(passed) == 18 and len(set(passed)) == 18
+    assert len(passed) == 19 and len(set(passed)) == 19
     print(json.dumps({"suite":"worker_admission_postgres","passed":len(passed),"failed":0,"skipped":0,"cases":passed}),flush=True)
 
 

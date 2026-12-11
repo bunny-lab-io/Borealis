@@ -1134,6 +1134,9 @@ func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, 
 			return nil, fmt.Errorf("%w: another cluster operation is active", errClusterConflict)
 		}
 	} else {
+		if kind == "node_maintenance" && currentStep != clusterAutomaticRecoveryStep && parseClusterJSON(payloadJSON)[clusterAutomaticRecoveryField] != nil {
+			return nil, fmt.Errorf("%w: an automatic maintenance action owns this drain", errClusterConflict)
+		}
 		if kind == clusterExistingIdentityKind {
 			if state != "waiting" || (currentStep != clusterExistingIdentityReserved && currentStep != clusterExistingIdentityConfirmed) {
 				return nil, fmt.Errorf("%w: identity recovery cancellation requires untouched reservation", errClusterConflict)

@@ -458,7 +458,7 @@ func (c *clusterController) runOnce(ctx context.Context) error {
 		c.observeRuntimeRoles(runCtx, runner)
 		c.observeCustomResources(runCtx, runner)
 		if suspect := c.observeSharedArtifactStorage(runCtx, runner); suspect != "" {
-			err := c.recordAutomaticIsolation(runCtx, runner, suspect)
+			err := c.reconcileAutomaticIsolation(runCtx, runner, suspect)
 			if err != nil && err.Error() != c.lastIsolationError {
 				log.Printf("cluster outage observation pending: %v", err)
 				c.lastIsolationError = err.Error()

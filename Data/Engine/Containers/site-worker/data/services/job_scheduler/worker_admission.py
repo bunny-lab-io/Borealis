@@ -152,6 +152,26 @@ class WorkerAdmission:
         else:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", ("borealis.worker-admission.v1/node/" + node,)).close()
 
+    @staticmethod
+    def _require_serving_member(conn, node: str) -> None:
+        # Share locks allow concurrent admissions. A drain that commits first
+        # excludes this grant. A grant that commits first retains its ledger.
+        lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR SHARE"
+        cur = conn.execute("SELECT enabled FROM cluster_state WHERE id=1" + lock)
+        try:
+            cluster = cur.fetchone()
+        finally:
+            cur.close()
+        if cluster is None or cluster[0] == 0:
+            return
+        cur = conn.execute("SELECT membership_state,application_state FROM cluster_nodes WHERE node_name=?" + lock, (node,))
+        try:
+            member = cur.fetchone()
+        finally:
+            cur.close()
+        if cluster[0] != 1 or member is None or tuple(member) != ("Active", "active"):
+            raise AdmissionError("worker_engine_unavailable")
+
     def _route(self, conn, worker: str, *, lock: bool = False):
         cur = conn.execute("SELECT site_id,generation,status,metadata_json FROM job_scheduler_worker_routes WHERE worker_guid=?" + (self._locking(conn) if lock else ""), (worker,))
         try:
@@ -219,6 +239,7 @@ class WorkerAdmission:
         conn = self.db_factory()
         try:
             self._begin(conn, before["node_name"])
+            self._require_serving_member(conn, before["node_name"])
             row = self._route(conn, self.worker_guid, lock=True)
             placement = self._placement(row)
             if placement != before:
@@ -297,6 +318,7 @@ class WorkerAdmission:
             conn = self.db_factory()
             try:
                 self._begin(conn, expected["node_name"])
+                self._require_serving_member(conn, expected["node_name"])
                 row = self._route(conn, expected["worker_guid"], lock=True)
                 _, activity = self._activity(conn, request["job_id"], lock=True)
                 current = _binding(activity)

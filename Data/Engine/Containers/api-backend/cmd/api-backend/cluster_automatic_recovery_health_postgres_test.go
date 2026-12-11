@@ -251,7 +251,7 @@ func TestClusterAutomaticRecoveryPostgresNativeNodeAuthority(t *testing.T) {
 }
 
 func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
-	for _, mode := range []string{"isolated", "new admission", "uncertain old checkpoint", "unknown", "recovered", "second unavailable", "flapping peer", "replaced suspect", "replaced peer", "lease changed", "operator intervened", "operator drain", "legacy admission"} {
+	for _, mode := range []string{"isolated", "enter maintenance", "late operator action", "late return", "new admission", "uncertain old checkpoint", "unknown", "recovered", "second unavailable", "flapping peer", "replaced suspect", "replaced peer", "lease changed", "operator intervened", "operator drain", "legacy admission"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			c := f.c.controller
@@ -284,6 +284,11 @@ func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
 			var calls atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				call := calls.Add(1)
+				if mode == "late operator action" && call == 16 {
+					if _, err := c.store.db.ExecContext(f.ctx, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, newClusterUUID()); err != nil {
+						t.Error(err)
+					}
+				}
 				if r.Method != http.MethodGet || c.store.db.Stats().InUse != 0 {
 					t.Error("outage detection held SQL or attempted a mutation")
 				}
@@ -317,6 +322,10 @@ func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
 						switch mode {
 						case "unknown":
 							ready = "Unknown"
+						case "late return":
+							if call > 8 {
+								ready = "True"
+							}
 						case "recovered":
 							ready = "True"
 						case "replaced suspect":
@@ -349,6 +358,34 @@ func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
 				f.exec(t, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason='operator' WHERE id=$1`, f.nodeID)
 			case "legacy admission":
 				f.exec(t, `UPDATE engine.cluster_state SET config_json='{}' WHERE id=1`)
+			}
+			if mode == "enter maintenance" || mode == "late operator action" || mode == "late return" {
+				err = c.reconcileAutomaticIsolation(f.ctx, runner, f.nodeID)
+				if (err == nil) != (mode == "enter maintenance") {
+					t.Fatalf("maintenance entry: %v", err)
+				}
+				var id, step, app, reason string
+				if err := c.store.db.QueryRowContext(f.ctx, `SELECT o.id,o.current_step,n.application_state,COALESCE(n.drain_reason,'')
+					FROM engine.cluster_operations o JOIN engine.cluster_nodes n ON n.id=o.target_node_id
+					WHERE o.kind='node_maintenance' AND o.target_node_id=$1`, f.nodeID).Scan(&id, &step, &app, &reason); err != nil {
+					t.Fatal(err)
+				}
+				if mode != "enter maintenance" {
+					if step != clusterAutomaticRecoveryStep || app != "active" || reason != "" {
+						t.Fatalf("stale maintenance entry: %s %s %s", step, app, reason)
+					}
+					return
+				}
+				if step != automaticDispatchWithdrawn || app != "drained" || reason != automaticDrainReason(id) {
+					t.Fatal(step, app, reason)
+				}
+				if err := c.reconcileAutomaticIsolation(f.ctx, runner, f.nodeID); err != nil || calls.Load() != 16 {
+					t.Fatalf("repeated effects: %v (%d requests)", err, calls.Load())
+				}
+				if _, err := c.store.cancelClusterOperation(f.ctx, "admission-test", id); err == nil {
+					t.Fatal("generic cancellation released an automatic drain")
+				}
+				return
 			}
 			err = c.recordAutomaticIsolation(f.ctx, runner, f.nodeID)
 			if mode == "uncertain old checkpoint" {

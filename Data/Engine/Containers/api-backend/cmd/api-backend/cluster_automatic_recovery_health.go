@@ -176,33 +176,37 @@ func (c *clusterController) recordAutomaticIsolation(parent context.Context, run
 	}
 	coordinator := newClusterAutomaticRecoveryCoordinator(c)
 	_, err := coordinator.reserve(ctx, suspect, func(ctx context.Context, node clusterControllerNode, members []clusterAutomaticRecoveryNodeBinding) (clusterAutomaticRecoveryHealth, error) {
-		kube, responses := scopedRecoveryKubeReader(runner.kube)
-		var target clusterAutomaticRecoveryHealth
-		var peers [2]string
-		n := 0
-		ready, err := readRecoveryReadiness(ctx, kube.getClusterAutomaticRecoveryJSON, members)
-		if err != nil {
-			return target, err
-		}
-		for i, binding := range members {
-			if binding.NodeID == node.ID {
-				if ready[i] == "True" {
-					return target, errClusterAutomaticRecoveryHealthy
-				}
-				target.NodeName, target.NodeUID = binding.NodeName, binding.NodeUID
-			} else {
-				if ready[i] != "True" || n >= len(peers) {
-					return target, fmt.Errorf("second admitted Engine unavailable: %w", errClusterConflict)
-				}
-				peers[n] = binding.NodeID
-				n++
-			}
-		}
-		if n != 2 || target.NodeUID == "" || !responses.clean() {
-			return target, errClusterConflict
-		}
-		target.ReadyPeerIDs = peers
-		return target, nil
+		return observeOriginalIsolation(ctx, runner, node, members)
 	})
 	return err
+}
+
+func observeOriginalIsolation(ctx context.Context, runner *kubernetesClusterStepRunner, node clusterControllerNode, members []clusterAutomaticRecoveryNodeBinding) (clusterAutomaticRecoveryHealth, error) {
+	kube, responses := scopedRecoveryKubeReader(runner.kube)
+	var target clusterAutomaticRecoveryHealth
+	var peers [2]string
+	n := 0
+	ready, err := readRecoveryReadiness(ctx, kube.getClusterAutomaticRecoveryJSON, members)
+	if err != nil {
+		return target, err
+	}
+	for i, binding := range members {
+		if binding.NodeID == node.ID {
+			if ready[i] == "True" {
+				return target, errClusterAutomaticRecoveryHealthy
+			}
+			target.NodeName, target.NodeUID = binding.NodeName, binding.NodeUID
+		} else {
+			if ready[i] != "True" || n >= len(peers) {
+				return target, fmt.Errorf("second admitted Engine unavailable: %w", errClusterConflict)
+			}
+			peers[n] = binding.NodeID
+			n++
+		}
+	}
+	if n != 2 || target.NodeUID == "" || !responses.clean() {
+		return target, errClusterConflict
+	}
+	target.ReadyPeerIDs = peers
+	return target, nil
 }
