@@ -15,6 +15,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"borealis/api-backend/internal/wireguardcontrol"
 )
 
 var interfacePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
@@ -23,6 +25,7 @@ type routeConfig struct {
 	Interface string
 	EdgeVIP   string
 	CIDRs     []string
+	localVIP  func(string) (bool, error)
 }
 
 func main() {
@@ -62,6 +65,7 @@ func main() {
 
 func configFromEnv() (routeConfig, error) {
 	config := routeConfig{
+		localVIP:  wireguardcontrol.LocalEdgeVIP,
 		Interface: strings.TrimSpace(os.Getenv("BOREALIS_WIREGUARD_INTERFACE")),
 		EdgeVIP:   strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")),
 	}
@@ -109,10 +113,13 @@ func serve(ctx context.Context, config routeConfig) error {
 }
 
 func reconcile(config routeConfig) error {
-	interfaceAvailable := wireGuardInterfaceAvailable(config.Interface)
+	direct, err := config.directRoute()
+	if err != nil {
+		return err
+	}
 	for _, cidr := range config.CIDRs {
 		args := []string{"route", "replace", cidr}
-		if interfaceAvailable {
+		if direct {
 			args = append(args, "dev", config.Interface)
 		} else {
 			args = append(args, "via", config.EdgeVIP)
@@ -126,7 +133,10 @@ func reconcile(config routeConfig) error {
 }
 
 func verify(config routeConfig) error {
-	interfaceAvailable := wireGuardInterfaceAvailable(config.Interface)
+	direct, err := config.directRoute()
+	if err != nil {
+		return err
+	}
 	for _, cidr := range config.CIDRs {
 		prefix, err := netip.ParsePrefix(cidr)
 		if err != nil {
@@ -138,10 +148,10 @@ func verify(config routeConfig) error {
 		}
 		output, err := exec.Command("ip", "-j", family, "route", "show", "exact", cidr).Output()
 		expected := "via " + config.EdgeVIP
-		if interfaceAvailable {
+		if direct {
 			expected = "dev " + config.Interface
 		}
-		if err != nil || !matchesRoute(output, prefix.Masked(), config, interfaceAvailable) {
+		if err != nil || !matchesRoute(output, prefix.Masked(), config, direct) {
 			return fmt.Errorf("route %s through %s is unavailable", cidr, expected)
 		}
 	}
@@ -184,8 +194,17 @@ func matchesRoute(output []byte, prefix netip.Prefix, config routeConfig, direct
 	return route.Dev != config.Interface && route.Gateway == config.EdgeVIP
 }
 
-func wireGuardInterfaceAvailable(name string) bool {
-	return exec.Command("ip", "link", "show", "dev", name).Run() == nil
+func (config routeConfig) directRoute() (bool, error) {
+	owner, err := config.localVIP(config.EdgeVIP)
+	if err != nil {
+		return false, fmt.Errorf("locate cluster edge VIP: %w", err)
+	}
+	if owner {
+		if err := exec.Command("ip", "link", "show", "dev", config.Interface).Run(); err != nil {
+			return false, fmt.Errorf("local VIP is waiting for WireGuard interface %s: %w", config.Interface, err)
+		}
+	}
+	return owner, nil
 }
 
 func withdraw(config routeConfig) error {

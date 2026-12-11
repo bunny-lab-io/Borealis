@@ -93,7 +93,7 @@ esac
 			t.Setenv("FAMILY", family)
 			t.Setenv("CIDR", tc.cidr)
 			t.Setenv("ROUTES", tc.routes)
-			config := routeConfig{Interface: "wg0", EdgeVIP: "192.168.50.10", CIDRs: []string{tc.cidr}}
+			config := routeConfig{Interface: "wg0", EdgeVIP: "192.168.50.10", CIDRs: []string{tc.cidr}, localVIP: func(string) (bool, error) { return tc.owner, nil }}
 			if err := verify(config); (err == nil) != tc.healthy {
 				t.Fatalf("expected healthy=%t, got %v", tc.healthy, err)
 			}
@@ -104,5 +104,48 @@ esac
 				}
 			}
 		})
+	}
+}
+
+func TestReconcileVIPMovesBeforeInterface(t *testing.T) {
+	bin := t.TempDir()
+	cmdLog := filepath.Join(bin, "routes")
+	const ip = `#!/bin/sh
+case "$*" in
+  "link show dev wg0") exit "$LINK_STATUS" ;;
+  "route replace 10.0.0.0/24 "*) printf '%s\n' "$*" >> "$ROUTE_LOG" ;;
+  "-j -4 route show exact 10.0.0.0/24") printf '%s\n' "$ROUTES" ;;
+  *) exit 9 ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "ip"), []byte(ip), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("ROUTE_LOG", cmdLog)
+	t.Setenv("LINK_STATUS", "0")
+	owner := false
+	c := routeConfig{Interface: "wg0", EdgeVIP: "192.168.50.10", CIDRs: []string{"10.0.0.0/24"}, localVIP: func(string) (bool, error) { return owner, nil }}
+	t.Setenv("ROUTES", `[{"dst":"10.0.0.0/24","gateway":"192.168.50.10","dev":"ens18"}]`)
+	if err := reconcile(c); err != nil {
+		t.Fatal(err)
+	}
+	owner = true
+	t.Setenv("LINK_STATUS", "1")
+	if err := reconcile(c); err == nil {
+		t.Fatal("VIP owner with no tunnel installed a route via itself")
+	}
+	t.Setenv("LINK_STATUS", "0")
+	t.Setenv("ROUTES", `[{"dst":"10.0.0.0/24","dev":"wg0"}]`)
+	if err := reconcile(c); err != nil {
+		t.Fatal(err)
+	}
+	c.localVIP = func(string) (bool, error) { return false, os.ErrPermission }
+	if err := reconcile(c); err == nil {
+		t.Fatal("unknown VIP ownership accepted")
+	}
+	raw, err := os.ReadFile(cmdLog)
+	if err != nil || string(raw) != "route replace 10.0.0.0/24 via 192.168.50.10 proto static\nroute replace 10.0.0.0/24 dev wg0 proto static\n" {
+		t.Fatalf("incorrect route changes %q: %v", raw, err)
 	}
 }
