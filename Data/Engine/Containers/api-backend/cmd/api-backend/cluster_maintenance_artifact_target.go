@@ -27,7 +27,11 @@ func maintenanceArtifactPodsPath(node string) string {
 
 // Match deployment_name in reconcile-node-workloads.py, including long hostnames.
 func maintenanceAPIDeploymentName(node string) string {
-	const prefix = "api-backend-"
+	return nodeWorkloadDeploymentName("api-backend", node)
+}
+
+func nodeWorkloadDeploymentName(app, node string) string {
+	prefix := app + "-"
 	if len(prefix)+len(node) <= 63 {
 		return prefix + node
 	}

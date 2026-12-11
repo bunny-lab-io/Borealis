@@ -18,7 +18,14 @@ func (c *kubernetesAPIClient) readClusterVIPLease(parent context.Context) (clust
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
 	var raw json.RawMessage
-	if c.clusterSSHPrivateJSON(ctx, "GET", clusterbootstrap.VIPLeasePath, nil, &raw) != nil {
+	var status int
+	if c.clusterSSHPrivateJSONStatus(ctx, "GET", clusterbootstrap.VIPLeasePath, nil, &raw, &status) != nil {
+		if status >= 300 {
+			return clusterbootstrap.VIPLease{}, recoveryProbeHTTPStatus(status)
+		}
+		if ctx.Err() != nil {
+			return clusterbootstrap.VIPLease{}, ctx.Err()
+		}
 		return clusterbootstrap.VIPLease{}, clusterbootstrap.ErrPreparationConfig
 	}
 	return clusterbootstrap.ParseVIPLease(raw)

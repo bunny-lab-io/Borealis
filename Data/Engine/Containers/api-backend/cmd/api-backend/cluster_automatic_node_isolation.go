@@ -20,6 +20,7 @@ const (
 
 const automaticOriginalMissing = "automatic_original_member_missing"
 const automaticOriginalReturned = "original_engine_return_observed"
+const survivingEdgeVerified = "surviving_edge_verified"
 
 // A generic proxy 404, an expired read, or an untyped response cannot prove
 // that outstanding UID-conditional writes can no longer affect the old Node.
@@ -91,14 +92,14 @@ func readAutomaticMaintenance(ctx context.Context, db clusterAutomaticRecoveryRe
 	if s.host != (originalHostRepair{}) && !s.host.valid(r) {
 		return s, errClusterConflict
 	}
-	if (s.step == originalRepairStep || s.step == originalDrainPersisted || s.step == originalAPIStorageVerified) && s.host.Request.Operation != id {
+	if (s.step == originalRepairStep || s.step == originalDrainPersisted || s.step == originalAPIStorageVerified || s.step == survivingEdgeVerified) && s.host.Request.Operation != id {
 		return s, errClusterConflict
 	}
 	if err != nil || r.Version != 2 || r.OperationID != id || r.Attempt != attempt || r.ClusterID != s.snapshot.ClusterID || r.AdmissionID != s.snapshot.AdmissionID || r.NodeID != target {
 		return s, errClusterConflict
 	}
 	switch s.step {
-	case automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalReturned, originalDrainPersisted, originalAPIStorageVerified, originalRepairNeedsOperator, originalRepairReadbackRequired:
+	case automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalReturned, originalDrainPersisted, originalAPIStorageVerified, survivingEdgeVerified, originalRepairNeedsOperator, originalRepairReadbackRequired:
 		if s.active != "" || s.state != "waiting" {
 			return s, errClusterConflict
 		}
@@ -146,6 +147,10 @@ func readAutomaticMaintenance(ctx context.Context, db clusterAutomaticRecoveryRe
 }
 
 func (c *clusterController) commitAutomaticNodeStep(ctx context.Context, expected automaticMaintenanceState, next string, revision string) error {
+	return c.commitAutomaticNodeObservation(ctx, expected, next, revision, "", 0)
+}
+
+func (c *clusterController) commitAutomaticNodeObservation(ctx context.Context, expected automaticMaintenanceState, next, revision, owner string, elapsed time.Duration) error {
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -168,6 +173,11 @@ func (c *clusterController) commitAutomaticNodeStep(ctx context.Context, expecte
 	case expected.step == automaticWithdrawingNode && next == automaticAwaitOriginal && revision != "":
 	case expected.step == automaticAwaitOriginal && next == automaticOriginalReturned && revision != "":
 		message = "All three original Engines report Ready. The returning Ubuntu machine matches admission and remains drained."
+	case expected.step == originalAPIStorageVerified && next == survivingEdgeVerified && owner != "" && owner != expected.record.NodeName:
+		if !textInSet(owner, activeRoleTransferOwners(expected.snapshot.Nodes, map[string]bool{expected.record.NodeID: true})...) {
+			return errClusterConflict
+		}
+		message = "A surviving Engine renewed the cluster VIP and its WireGuard workload is ready. The returning Engine remains drained."
 	case expected.step == automaticOriginalReturned && next == automaticAwaitOriginal:
 		message = "The original Engine lost return readiness. Its automatic drain remains in place."
 	case (expected.step == automaticWithdrawingNode || expected.step == automaticDispatchWithdrawn || expected.step == automaticAwaitOriginal || expected.step == automaticOriginalReturned) && next == automaticOriginalMissing:
@@ -188,6 +198,13 @@ func (c *clusterController) commitAutomaticNodeStep(ctx context.Context, expecte
 		return err
 	}
 	details := map[string]any{"node_id": expected.record.NodeID, "node_uid": expected.record.NodeUID, "controller": c.holder, "attempt": expected.record.Attempt, "node_resource_version": revision, "host_action_dispatched": false}
+	if next == survivingEdgeVerified {
+		delete(details, "node_resource_version")
+		details["vip_owner"] = owner
+		details["elapsed_ms"] = elapsed.Milliseconds()
+		details["admission_id"] = expected.record.AdmissionID
+		details["host_repair_generation"] = expected.host.Request.Attempt
+	}
 	if err = insertClusterEvent(ctx, tx, id, "", expected.record.ClusterID, next, state, message, details, now); err != nil {
 		return err
 	}
@@ -252,7 +269,43 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		node := clusterControllerNode{ID: s.record.NodeID, Name: s.record.NodeName}
 		return runner.verifyMaintenanceArtifact(ctx, op, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout))
 	}
-	if s.step == originalAPIStorageVerified || s.step == originalRepairNeedsOperator || s.step == originalRepairReadbackRequired {
+	if s.step == originalAPIStorageVerified {
+		kube, responses := scopedRecoveryKubeReader(runner.kube)
+		machine, err := originalRecoveryMachine(ctx, c.store.db, s.record)
+		if err != nil {
+			return err
+		}
+		check = "verify_original_cohort_and_drain"
+		verify := func() error {
+			ready, err := observeReturningEngine(ctx, kube, s, machine)
+			if err != nil {
+				return err
+			}
+			if !ready || !responses.clean() {
+				return errClusterConflict
+			}
+			return nil
+		}
+		if err := verify(); err != nil {
+			return err
+		}
+		owners := activeRoleTransferOwners(s.snapshot.Nodes, map[string]bool{s.record.NodeID: true})
+		if len(owners) != 2 {
+			return errClusterConflict
+		}
+		check = "verify_surviving_vip_renewal_and_wireguard"
+		reader := &kubernetesClusterStepRunner{kube: kube, namespace: runner.namespace}
+		owner, err := reader.waitForVIPRoleTransfer(ctx, owners, false, reader.recoveryDeploymentReady)
+		if err != nil {
+			return err
+		}
+		check = "recheck_original_cohort_and_drain_after_edge"
+		if err := verify(); err != nil {
+			return err
+		}
+		return c.commitAutomaticNodeObservation(ctx, s, survivingEdgeVerified, "", owner, time.Since(started))
+	}
+	if s.step == survivingEdgeVerified || s.step == originalRepairNeedsOperator || s.step == originalRepairReadbackRequired {
 		return nil
 	}
 	kube, responses := scopedRecoveryKubeReader(runner.kube)
@@ -390,12 +443,12 @@ func settleSupersededAutomaticIncident(ctx context.Context, tx *sql.Tx, op clust
 	err := tx.QueryRowContext(ctx, `UPDATE engine.cluster_operations o SET state='succeeded', current_step='operator_recovery_completed',
         finished_at=$4,updated_at=$4,error_text=NULL FROM engine.cluster_state c
         WHERE c.id=1 AND c.active_operation_id=$1 AND o.id=$2 AND o.target_node_id=$3 AND o.kind='node_maintenance'
-        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8,$9,$10,$11,$12,$13)
+        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
         AND o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'=c.config_json::jsonb->>'current_admission_operation_id'
         AND o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'=c.cluster_id
         AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
           AND e.event_type=o.current_step AND (e.details_json::jsonb->'host_action_dispatched'='false'::jsonb OR e.details_json::jsonb->'terminal_execution_fenced'='true'::jsonb))
-        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep, originalAPIStorageVerified).Scan(&cluster)
+        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep, originalAPIStorageVerified, survivingEdgeVerified).Scan(&cluster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -443,4 +496,36 @@ func (c *clusterController) recordIsolationWait(ctx context.Context, s automatic
 		return err
 	}
 	return tx.Commit()
+}
+
+// Recovery reads the exact active Deployment. Never follow a redirect with the
+// controller credential or treat a partial/malformed native reply as readiness.
+func (r *kubernetesClusterStepRunner) recoveryDeploymentReady(ctx context.Context, node, app string) (bool, error) {
+	if !clusterControllerNodeRegex.MatchString(node) || app != "wireguard-tunnel" || r.namespace != "borealis" {
+		return false, errClusterConflict
+	}
+	name := nodeWorkloadDeploymentName(app, node)
+	var deployment clusterNativeObservationObject
+	var code int
+	if err := r.kube.clusterSSHPrivateJSONStatus(ctx, http.MethodGet, maintenanceAPIOwnerPrefix+"deployments/"+name, nil, &deployment, &code); err != nil {
+		if code >= 300 {
+			return false, recoveryProbeHTTPStatus(code)
+		}
+		return false, err
+	}
+	id, ok := clusterSSHStorageMetadata(deployment, "apps/v1", "Deployment", r.namespace)
+	meta := clusterSSHStorageMap(deployment, "metadata")
+	labels := clusterSSHStorageMap(meta, "labels")
+	if !ok || id.Name != name || labels["borealis.io/engine-node"] != node || labels["app.kubernetes.io/name"] != app ||
+		labels["borealis.io/node-workload"] != "true" || labels["borealis.io/update-candidate"] != "false" || labels["borealis.io/traffic-state"] != "active" {
+		return false, errClusterConflict
+	}
+	status := clusterSSHStorageMap(deployment, "status")
+	generation, _ := clusterSSHStorageInteger(meta["generation"])
+	observed, _ := clusterSSHStorageInteger(status["observedGeneration"])
+	replicas, _ := clusterSSHStorageInteger(clusterSSHStorageMap(deployment, "spec")["replicas"])
+	ready, _ := clusterSSHStorageInteger(status["readyReplicas"])
+	available, _ := clusterSSHStorageInteger(status["availableReplicas"])
+	updated, _ := clusterSSHStorageInteger(status["updatedReplicas"])
+	return generation > 0 && generation == observed && replicas == 1 && ready == 1 && available == 1 && updated == 1, nil
 }

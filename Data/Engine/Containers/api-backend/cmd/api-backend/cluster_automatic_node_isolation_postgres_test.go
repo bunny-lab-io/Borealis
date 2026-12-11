@@ -11,7 +11,7 @@ import (
 )
 
 func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
-	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host storage trial", "host replacement after startup", "host replacement after storage", "host takeover", "host foreign pod", "host ambiguous readback", "host three preflight failures", "host three unapplied", "host crash before publication", "host three unconfirmed deliveries", "host terminating job", "host power off after grant", "host power off during readback", "host power off after failed readbacks"} {
+	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host storage trial", "host replacement after startup", "host replacement after storage", "host surviving edge", "host takeover", "host foreign pod", "host ambiguous readback", "host three preflight failures", "host three unapplied", "host crash before publication", "host three unconfirmed deliveries", "host terminating job", "host power off after grant", "host power off during readback", "host power off after failed readbacks"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			r := f.reserve(t)
@@ -51,11 +51,50 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 			if mode == "same-name replacement" {
 				uid = newClusterUUID()
 			}
+			edgeOwner := activeRoleTransferOwners(s.Nodes, map[string]bool{r.NodeID: true})[0]
+			edgeReady, edgeRead := false, false
+			edgePath := maintenanceAPIOwnerPrefix + "deployments/" + nodeWorkloadDeploymentName("wireguard-tunnel", edgeOwner)
+			edgeUID := newClusterUUID()
+			denied, badEdge := "", ""
+			var edgeVersion int64
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				mu.Lock()
 				defer mu.Unlock()
 				if c.store.db.Stats().InUse != 0 {
 					t.Error("SQL connection held during Kubernetes request")
+				}
+				if mode == "host surviving edge" && req.Method == http.MethodGet {
+					if req.URL.Path == denied {
+						http.Error(w, "sensitive rejected object", http.StatusForbidden)
+						return
+					}
+					switch req.URL.Path {
+					case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
+						edgeVersion++
+						writeRoleTransferLease(w, edgeOwner, edgeVersion, time.Now().UTC())
+						return
+					case edgePath:
+						switch badEdge {
+						case "redirect":
+							http.Redirect(w, req, "/redirect", http.StatusTemporaryRedirect)
+							return
+						case "duplicate":
+							_, _ = w.Write([]byte(`{"kind":"Deployment","kind":"Deployment"}`))
+							return
+						}
+						edgeRead = true
+						ready := 0
+						if edgeReady {
+							ready = 1
+						}
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"apiVersion": "apps/v1", "kind": "Deployment",
+							"metadata": map[string]any{"name": nodeWorkloadDeploymentName("wireguard-tunnel", edgeOwner), "namespace": "borealis", "uid": edgeUID, "resourceVersion": "17", "generation": 1, "labels": map[string]any{"borealis.io/engine-node": edgeOwner, "app.kubernetes.io/name": "wireguard-tunnel", "borealis.io/node-workload": "true", "borealis.io/update-candidate": "false", "borealis.io/traffic-state": "active"}},
+							"spec":     map[string]any{"replicas": 1},
+							"status":   map[string]any{"observedGeneration": 1, "readyReplicas": ready, "availableReplicas": ready, "updatedReplicas": 1},
+						})
+						return
+					}
 				}
 				if hostTest && host.serve(t, w, req, r, mode) {
 					return
@@ -278,6 +317,65 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 						case "host replacement after storage":
 							exerciseReturningAPIStorage(t, f, r, runner)
 							exercisePoweredOffRepair(t, f, r, c, originalAPIStorageVerified)
+							return
+						case "host surviving edge":
+							exerciseReturningAPIStorage(t, f, r, runner)
+							for _, path := range []string{edgePath, "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip"} {
+								mu.Lock()
+								denied = path
+								mu.Unlock()
+								if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil || strings.Contains(err.Error(), "sensitive rejected object") {
+									t.Fatalf("rejected read was accepted or disclosed: %v", err)
+								}
+							}
+							var denials int
+							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(DISTINCT details_json::jsonb->>'check') FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='automatic_isolation_wait' AND details_json::jsonb->>'classification'='access_rejected' AND details_json::jsonb->>'http_status'='403'`, r.OperationID).Scan(&denials); err != nil || denials != 2 {
+								t.Fatal(denials, err)
+							}
+							mu.Lock()
+							denied = ""
+							mu.Unlock()
+							if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil {
+								t.Fatal("accepted unavailable surviving listener")
+							}
+							if step, active := state(); step != originalAPIStorageVerified || active != "" {
+								t.Fatal(step, active)
+							}
+							mu.Lock()
+							observed := edgeRead
+							edgeReady = true
+							mu.Unlock()
+							if !observed {
+								t.Fatal("did not observe WireGuard readiness")
+							}
+							for _, fault := range []string{"redirect", "duplicate"} {
+								mu.Lock()
+								badEdge = fault
+								mu.Unlock()
+								if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil {
+									t.Fatal("accepted invalid WireGuard response", fault)
+								}
+								if step, _ := state(); step != originalAPIStorageVerified {
+									t.Fatal(step)
+								}
+							}
+							mu.Lock()
+							badEdge = ""
+							followed := redirected
+							mu.Unlock()
+							if followed != 0 {
+								t.Fatal("followed WireGuard redirect")
+							}
+							for range 2 {
+								if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+									t.Fatal(err)
+								}
+							}
+							var count int
+							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'vip_owner'=$3 AND (details_json::jsonb->>'elapsed_ms')::bigint>0`, r.OperationID, survivingEdgeVerified, edgeOwner).Scan(&count); err != nil || count != 1 {
+								t.Fatal(count, err)
+							}
+							exercisePoweredOffRepair(t, f, r, c, survivingEdgeVerified)
 							return
 						case "host storage trial":
 							exerciseReturningAPIStorage(t, f, r, runner)

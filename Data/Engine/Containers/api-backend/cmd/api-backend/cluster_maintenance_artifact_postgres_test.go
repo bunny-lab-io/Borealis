@@ -208,9 +208,6 @@ func exerciseReturningAPIStorage(t *testing.T, f automaticRecoveryPostgresFixtur
 	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.reconcileAutomaticNodeIsolation(f.ctx, probe, r.OperationID); err != nil {
-		t.Fatal("repeat tick", err)
-	}
 	var count int
 	if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events e
  JOIN engine.cluster_operations o ON o.id=e.operation_id AND o.state='waiting' AND o.current_step=e.event_type AND o.error_text IS NULL

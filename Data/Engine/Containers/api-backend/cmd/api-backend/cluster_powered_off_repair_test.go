@@ -69,7 +69,7 @@ func exercisePoweredOffRepair(t *testing.T, f automaticRecoveryPostgresFixture, 
 	}
 	deny(remove(r.NodeID, power))
 	var count int
-	if err = store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'removal_operation'=$3 AND details_json::jsonb->'terminal_effect_known'=to_jsonb($4::boolean) AND details_json::jsonb->>'last_completed_step'=$5`, r.OperationID, poweredOffRepairStep, id, expectedStep == originalAPIStorageVerified || expectedStep == originalDrainPersisted, expectedStep).Scan(&count); err != nil || count != 1 {
+	if err = store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'removal_operation'=$3 AND details_json::jsonb->'terminal_effect_known'=to_jsonb($4::boolean) AND details_json::jsonb->>'last_completed_step'=$5`, r.OperationID, poweredOffRepairStep, id, textInSet(expectedStep, originalDrainPersisted, originalAPIStorageVerified, survivingEdgeVerified), expectedStep).Scan(&count); err != nil || count != 1 {
 		t.Fatal("missing startup outcome evidence", err, count)
 	}
 	if _, err = store.cancelClusterOperation(f.ctx, "fixture", id); err != nil {

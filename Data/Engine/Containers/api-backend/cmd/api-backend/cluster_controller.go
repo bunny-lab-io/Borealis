@@ -3252,20 +3252,22 @@ func (r *kubernetesClusterStepRunner) waitVIPAndWireGuardOwner(ctx context.Conte
 	if !clusterControllerNodeRegex.MatchString(nodeName) {
 		return errors.New("invalid VIP owner node")
 	}
-	return r.waitForVIPRoleTransfer(ctx, []string{nodeName}, true)
+	_, err := r.waitForVIPRoleTransfer(ctx, []string{nodeName}, true, r.nodeWorkloadReady)
+	return err
 }
 
 func (r *kubernetesClusterStepRunner) waitVIPAndWireGuardOwnersAwayFrom(ctx context.Context, target string, owners []string) error {
 	if !clusterControllerNodeRegex.MatchString(target) || len(owners) == 0 || textInSet(target, owners...) {
 		return errors.New("role transfer requires eligible surviving members distinct from the former owner")
 	}
-	return r.waitForVIPRoleTransfer(ctx, owners, false)
+	_, err := r.waitForVIPRoleTransfer(ctx, owners, false, r.nodeWorkloadReady)
+	return err
 }
 
-func (r *kubernetesClusterStepRunner) waitForVIPRoleTransfer(ctx context.Context, owners []string, activate bool) error {
+func (r *kubernetesClusterStepRunner) waitForVIPRoleTransfer(ctx context.Context, owners []string, activate bool, checkReady func(context.Context, string, string) (bool, error)) (string, error) {
 	for _, owner := range owners {
 		if !clusterControllerNodeRegex.MatchString(owner) {
-			return errors.New("invalid surviving VIP owner")
+			return "", errors.New("invalid surviving VIP owner")
 		}
 	}
 	ticker := time.NewTicker(time.Second)
@@ -3273,9 +3275,11 @@ func (r *kubernetesClusterStepRunner) waitForVIPRoleTransfer(ctx context.Context
 	var progress clusterbootstrap.VIPLeaseProgress
 	// Only a renewal witnessed on this controller's clock establishes a live
 	// holder. A new election or failed read starts a fresh observation.
+	var readErr error
 	observe := func() (owner, pending string) {
 		started := time.Now()
 		lease, err := r.kube.readClusterVIPLease(ctx)
+		readErr = err
 		if err != nil {
 			progress = clusterbootstrap.VIPLeaseProgress{}
 			return "", "VIP lease unreadable or invalid"
@@ -3299,26 +3303,37 @@ func (r *kubernetesClusterStepRunner) waitForVIPRoleTransfer(ctx context.Context
 			if activate {
 				// Directed transfer enables the selected owner's workload once.
 				if err := r.scaleNodeWorkloadWithReadiness(ctx, owner, "wireguard-tunnel", true, false); err != nil {
-					return err
+					return "", err
 				}
 				activate = false
 			}
-			ready, err := r.nodeWorkloadReady(ctx, owner, "wireguard-tunnel")
+			ready, err := checkReady(ctx, owner, "wireguard-tunnel")
 			if err != nil {
-				return err
+				var apiErr *kubernetesAPIError
+				if errors.As(err, &apiErr) {
+					return "", fmt.Errorf("%w: %w", originalRepairCheck("WireGuard Deployment read on the VIP holder"), recoveryProbeHTTPStatus(apiErr.StatusCode))
+				}
+				return "", fmt.Errorf("%w: %w", originalRepairCheck("WireGuard Deployment read on the VIP holder"), err)
 			}
 			lastCheck = "WireGuard workload unavailable on the VIP holder"
 			if ready {
 				// The workload read may span an election or expire our observation.
 				if after, _ := observe(); after == owner && ctx.Err() == nil {
-					return nil
+					return owner, nil
 				}
 				lastCheck = "VIP lease changed or expired during WireGuard readiness check"
 			}
 		}
+		var status recoveryProbeHTTPStatus
+		if errors.As(readErr, &status) && status >= 300 && status < 500 {
+			return "", fmt.Errorf("%w: %w", originalRepairCheck("VIP lease read"), status)
+		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("VIP and WireGuard transfer to %s pending: %s: %w", strings.Join(owners, ", "), lastCheck, ctx.Err())
+			if errors.As(readErr, &status) {
+				return "", fmt.Errorf("%w: %w: %w", originalRepairCheck("VIP lease read"), status, ctx.Err())
+			}
+			return "", fmt.Errorf("VIP and WireGuard transfer to %s pending: %w: %w", strings.Join(owners, ", "), originalRepairCheck(lastCheck), ctx.Err())
 		case <-ticker.C:
 		}
 	}
