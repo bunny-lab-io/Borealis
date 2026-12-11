@@ -7,6 +7,7 @@ import json
 import re
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -304,6 +305,61 @@ class WorkerAdmission:
             conn.execute("UPDATE activity_history SET metadata_json=?,status='Running',started_at=COALESCE(started_at,?),updated_at=? WHERE id=?", (_json(activity), now, now, job_id)).close()
             conn.commit()
             return AdmissionTicket(job_id, token)
+        finally:
+            conn.close()
+
+    @contextmanager
+    def shell_input(self, ticket: AdmissionTicket):
+        """Order a bounded input write against route withdrawal and terminal settlement."""
+        conn = self.db_factory()
+        try:
+            if getattr(conn, "_dialect", "") == "sqlite":
+                conn.execute("BEGIN IMMEDIATE").close()
+            if not self._serving_member(conn, self.node_name):
+                raise AdmissionError("worker_engine_unavailable")
+            row = self._route(conn, self.worker_guid, lock=True)
+            placement = self._placement(row)
+            ref = admission_ledger(row[3])["operations"].get(ticket.token)
+            if not ref or ref["job_id"] != ticket.job_id or ref["kind"] != "shell" or any(
+                ref[key] != placement[key] for key in ("site_id", "node_name", "pod_uid", "route_generation")
+            ):
+                raise AdmissionError("worker_placement_changed")
+            # Both a grant and terminal settlement must first lock this same route.
+            _, activity = self._activity(conn, ticket.job_id)
+            current = _binding(activity)
+            if (current["token"] != ticket.token or current["worker_guid"] != self.worker_guid
+                    or not current.get("grant_nonce") or "receipt_sha256" in current
+                    or any(current[key] != value for key, value in ref.items())):
+                raise AdmissionError("worker_shell_operation_unbound")
+            yield
+        finally:
+            conn.close()
+
+    def cancel_ungranted_shell(self, ticket: AdmissionTicket) -> None:
+        """Cancel a failed connection only if the Agent has never received a grant."""
+        conn = self.db_factory()
+        try:
+            self._begin(conn, self.node_name)
+            row = self._route(conn, self.worker_guid, lock=True)
+            ledger = admission_ledger(row[3])
+            ref = ledger["operations"].get(ticket.token)
+            if ref is None:
+                return
+            _, activity = self._activity(conn, ticket.job_id, lock=True)
+            current = _binding(activity)
+            if (current["job_id"] != ticket.job_id or current["kind"] != "shell" or current["token"] != ticket.token
+                    or current["worker_guid"] != self.worker_guid or current["site_id"] != self.site_id
+                    or current["pod_uid"] != self.pod_uid or current["node_name"] != self.node_name
+                    or any(current[key] != value for key, value in ref.items())):
+                raise AdmissionError("worker_receipt_unbound")
+            if "grant_nonce" in current or "receipt_sha256" in current:
+                return
+            now = int(time.time())
+            conn.execute("UPDATE activity_history SET status=?,stderr=?,finished_at=?,updated_at=? WHERE id=?",
+                         (normalize_activity_status("Failed"), "Shell connection closed before execution was granted.",
+                          now, now, ticket.job_id)).close()
+            self._release_charge(conn, self.worker_guid, row[3], ledger, ticket.token)
+            conn.commit()
         finally:
             conn.close()
 

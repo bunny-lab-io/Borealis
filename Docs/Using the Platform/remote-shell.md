@@ -63,10 +63,11 @@ Use `Disconnect` when finished.
 
     ### Runtime behavior
 
-    - In a cluster, the VIP owner manages the WireGuard peer. The API replica reads the shared tunnel record and checks whether the Agent is registered with its Site Worker. The Site Worker opens the connection to the Agent listener. A failed connection from a different API replica used to trigger an unnecessary Agent tunnel restart.
+    - In a cluster, the VIP owner manages the WireGuard peer. The API replica reads the shared tunnel record and checks whether the Agent is registered with its Site Worker. The Site Worker opens the connection using the Agent address recorded in its VPN lease and the configured shell port. Only the Engine sends the Agent its tunnel configuration. A failed connection from a different API replica used to trigger an unnecessary Agent tunnel restart.
     - WireGuard tunnel is persistent and shared across operators.
     - Remote shell uses agent TCP shell listener on port `47002` by default.
     - Engine and Agent log a shared shell `session_id` for cross-runtime correlation.
+    - A worker that loses its placement rejects further input on an open shell. A failed connection releases its activity slot if the Agent has received no execution grant. Once the Agent has received a grant, its terminal receipt settles the operation.
     - One active shell per browser/session owner is kept; superseded sessions close explicitly.
     - Tracked shell restart owns a separate operation from each shell. It joins the old listener generation, pending binds, superseded sessions and confirmed child exits before acknowledging a replacement listener. Concurrent restart requests reject before effects; uncertain exits remain charged. Every new shell still needs its own bound operation. Startup and supervisor recovery cannot enable unbound stdin before the first Agent socket connection.
     - Dispatch acknowledgement and TCP readiness are transport observations, not terminal receipts or proof that prior work stopped. Reconnect retries exact persisted completion; process-crash recovery cannot infer completion from listener absence or replay uncertain restart.

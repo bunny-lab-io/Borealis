@@ -115,6 +115,22 @@ def _set_placement(factory, owner, **changes):
         conn.execute("UPDATE job_scheduler_worker_routes SET metadata_json=? WHERE worker_guid=?", (json.dumps(metadata), owner.worker_guid)).close()
 
 
+@pytest.mark.parametrize("granted", (False, True))
+def test_failed_shell_connect_cancels_only_ungranted_work(tmp_path, granted):
+    factory = _factory(tmp_path / "admission.sqlite")
+    _initialize(factory)
+    owner = seed_worker(factory)
+    ticket = owner.admit(kind="shell", hostname="LAB-ONE", agent_guid=AGENT_GUID, route_generation=1)
+    grant = _preflight(ticket)
+    if granted:
+        assert owner.preflight(grant, agent_guid=AGENT_GUID)["status"] == "execute"
+    owner.cancel_ungranted_shell(ticket)
+    owner.cancel_ungranted_shell(ticket)
+    assert owner.preflight(grant, agent_guid=AGENT_GUID)["status"] == ("execute" if granted else "deny")
+    with factory() as conn:
+        assert conn.execute("SELECT claimed_count FROM job_scheduler_workers").fetchone()[0] == int(granted)
+
+
 def _check_engine_dispatch_fence(factory, owner):
     # The original grant can still settle after an Engine drain. No new grant
     # or operation on that worker may pass while its Engine is in maintenance.
@@ -537,6 +553,24 @@ def run_postgres_admission_checks():
             print("PASS PostgreSQL " + name, flush=True)
         def fixture(index):
             return seed_worker(factory, node=node, site=site_base+5+index, worker=str(uuid.uuid5(uuid.UUID(suffix),"fixture-"+str(index))))
+        shell_owner = fixture(8)
+        shell = shell_owner.admit(kind="shell", hostname="LAB-ONE", agent_guid=AGENT_GUID, route_generation=1)
+        assert shell_owner.preflight(_preflight(shell), agent_guid=AGENT_GUID)["status"] == "execute"
+        # A concurrent publisher cannot withdraw the route mid-write. Once it
+        # commits, the old connection can submit a receipt but no more input.
+        with shell_owner.shell_input(shell):
+            with factory() as competing:
+                with pytest.raises(dbapi.Error, match="could not obtain lock"):
+                    competing.execute("SELECT generation FROM job_scheduler_worker_routes WHERE worker_guid=? FOR UPDATE NOWAIT",
+                                      (shell_owner.worker_guid,)).close()
+                competing.rollback()
+        _set_placement(factory, shell_owner, pod_uid=str(uuid.uuid4()))
+        with pytest.raises(AdmissionError, match="placement_changed"):
+            with shell_owner.shell_input(shell):
+                pytest.fail("replaced worker accepted input")
+        shell_owner.cancel_ungranted_shell(shell)
+        assert shell_owner.complete(_receipt(shell), agent_guid=AGENT_GUID)["status"] == "committed"
+        done("bound_shell_input_orders_with_placement_withdrawal")
         _check_native_heartbeat(factory, fixture(8))
         done("native_heartbeat_rejects_replaced_and_retired_placement")
         # Existing canonical database initializer owns schema; fixture adds rows only.
@@ -966,7 +1000,7 @@ def run_postgres_admission_checks():
             conn.execute(f"DELETE FROM job_scheduler_workers WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).close()
             assert conn.execute(f"SELECT COUNT(*) FROM job_scheduler_worker_routes WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).fetchone()[0] == 0
             assert conn.execute(f"SELECT COUNT(*) FROM job_scheduler_workers WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).fetchone()[0] == 0
-    assert len(passed) == 20 and len(set(passed)) == 20
+    assert len(passed) == 21 and len(set(passed)) == 21
     print(json.dumps({"suite":"worker_admission_postgres","passed":len(passed),"failed":0,"skipped":0,"cases":passed}),flush=True)
 
 

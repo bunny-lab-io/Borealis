@@ -389,6 +389,7 @@ def main() -> None:
         site_id=site_id,
         host=remote_ops_bind_host,
         port=remote_ops_port,
+        shell_port=settings.wireguard_shell_port,
         guacamole_host=remote_ops_bind_host,
         guacamole_port=remote_desktop_port,
         internal_secret=settings.secret_key,

@@ -143,14 +143,6 @@ function shellSocketConfig(remoteOpsSession) {
   }
 }
 
-function shellTunnelPayload(data) {
-  const payload = { ...(data || {}) };
-  delete payload.remote_ops_session;
-  delete payload.agent_socket;
-  delete payload.status;
-  return payload;
-}
-
 export default function ReverseTunnelRemoteShell({ device }) {
   const [sessionState, setSessionState] = useState("idle");
   const [shellState, setShellState] = useState("idle");
@@ -447,9 +439,6 @@ export default function ReverseTunnelRemoteShell({ device }) {
         const detail = data?.detail ? `: ${data.detail}` : "";
         throw new Error(`${data?.error || `HTTP ${resp.status}`}${detail}`);
       }
-      if (data?.agent_socket === false) {
-        setStatusMessage("Agent socket is offline; attempting direct shell tunnel...");
-      }
       const resolvedAgentId = normalizeText(data?.agent_id) || requestedAgentId;
       activeAgentIdRef.current = resolvedAgentId;
       setTunnel(data);
@@ -459,7 +448,7 @@ export default function ReverseTunnelRemoteShell({ device }) {
         throw new Error("Site-worker shell session token was not returned.");
       }
       const socket = replaceShellSocket(remoteOpsSession);
-      setStatusMessage("Connecting to shell worker...");
+      setStatusMessage(data?.agent_socket === false ? "Connecting to Site Worker. Agent registration is pending." : "Connecting to shell worker...");
       const connected = await waitForSocketConnect(socket);
       if (connectAttemptRef.current !== connectAttempt) return;
       if (connected?.error) {
@@ -474,8 +463,6 @@ export default function ReverseTunnelRemoteShell({ device }) {
         {
           agent_id: resolvedAgentId,
           operation_token: remoteOpsSession.token,
-          shell_port: data?.shell_port,
-          tunnel: shellTunnelPayload(data),
         },
         35000
       );

@@ -426,6 +426,12 @@ class ShellSession:
                 pass
             self._notify_closed()
 
+    def bound_ticket(self):
+        from Data.Engine.services.job_scheduler.worker_admission import AdmissionError, AdmissionTicket
+        if not self._operation_bound.is_set() or self._operation_binding is None:
+            raise AdmissionError("worker_shell_operation_unbound")
+        return AdmissionTicket(self._operation_binding["job_id"], self._operation_binding["worker_operation"]["token"])
+
     def send(self, payload: str) -> Dict[str, Any]:
         if not self._operation_bound.is_set():
             raise RuntimeError("worker_shell_operation_unbound")

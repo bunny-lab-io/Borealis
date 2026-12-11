@@ -147,6 +147,7 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active")
         site_id=site_id,
         host="127.0.0.1",
         port=59001,
+        shell_port=47002,
         guacamole_host="127.0.0.1",
         guacamole_port=61001,
         internal_secret="unit-internal-secret",
@@ -1121,7 +1122,12 @@ def test_worker_shell_send_error_hides_runtime_diagnostics(tmp_path, monkeypatch
     client = runtime.socketio.test_client(runtime.app)
     def fail(_payload):
         raise RuntimeError(message)
-    session = types.SimpleNamespace(is_active=lambda: True,send=fail)
+    ticket = runtime.admission.admit(kind="shell", hostname=AGENT_HOSTNAME, agent_guid=AGENT_GUID, route_generation=1)
+    assert runtime.admission.preflight({"job_id": ticket.job_id, "status": "Running",
+        "context": {"worker_operation": ticket.wire()}, "worker_operation_preflight": {"version": 1, "nonce": "c"*32}},
+        agent_guid=AGENT_GUID)["status"] == "execute"
+    session = types.SimpleNamespace(agent_id=AGENT_ID, is_active=lambda: True, send=fail,
+                                    bound_ticket=lambda: ticket, close_with_reason=lambda _reason: None)
     sid = runtime.socketio.server.manager.sid_from_eio_sid(client.eio_sid,"/")
     runtime._shell_sessions[sid] = session
     assert client.emit("vpn_shell_send",{"data":"fixture"},callback=True) == {"error":expected}
@@ -1857,12 +1863,13 @@ def test_site_worker_shell_bridges_valid_session_to_agent_tcp(tmp_path: Path, mo
     assert client.is_connected()
 
     with _FakeShellServer() as server:
+        runtime.shell_port = server.port
         ack = client.emit(
             "vpn_shell_open",
             {
                 "agent_id": AGENT_ID,
                 "operation_token": operation_token,
-                "shell_port": server.port,
+                "shell_port": 1,  # Browser input cannot select the destination port.
                 "tunnel": {"agent_id": AGENT_ID, "virtual_ip": "127.0.0.1/32"},
             },
             callback=True,
@@ -1870,6 +1877,7 @@ def test_site_worker_shell_bridges_valid_session_to_agent_tcp(tmp_path: Path, mo
 
         assert ack["status"] == "ok"
         assert ack["session_id"]
+        assert all(m["name"] != "vpn_tunnel_start" for m in agent_client.get_received())
         assert server.wait_for_message("ping")["ping_id"]
         binding = server.wait_for_message("worker_operation_bind")
         assert _claim_count(runtime) == 1
@@ -1880,6 +1888,11 @@ def test_site_worker_shell_bridges_valid_session_to_agent_tcp(tmp_path: Path, mo
         stdin = server.wait_for_message("stdin")
         assert base64.b64decode(stdin["data"]).decode("utf-8") == "whoami\n"
 
+        with runtime.db_conn_factory() as conn:
+            conn.execute("UPDATE job_scheduler_worker_routes SET generation=generation+1 WHERE worker_guid=?",
+                         (runtime.worker_guid,)).close()
+        assert client.emit("vpn_shell_send", {"data": "late"}, callback=True) == {"error": "worker_placement_changed"}
+        assert runtime._shell_sessions == {}
         close_ack = client.emit("vpn_shell_close", {}, callback=True)
         assert close_ack["status"] == "ok"
         assert _claim_count(runtime) == 1
@@ -1915,6 +1928,7 @@ def test_worker_shell_restart_receipt_preserves_original_shell_custody(tmp_path,
 
     try:
         with _FakeShellServer() as server:
+            runtime.shell_port = server.port
             opened = browser.emit("vpn_shell_open", {"agent_id":AGENT_ID, "operation_token":_issue_shell_token(runtime), "shell_port":server.port, "tunnel":{"agent_id":AGENT_ID, "virtual_ip":"127.0.0.1/32"}}, callback=True)
             assert opened["status"] == "ok"
             old_shell = server.wait_for_message("worker_operation_bind")

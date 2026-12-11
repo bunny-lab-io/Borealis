@@ -41,7 +41,6 @@ from Data.Engine.services.remote_files.transfers import (
 from Data.Engine.services.WebSocket.vpn_shell import (
     _CONNECT_TIMEOUT_SECONDS,
     _CONNECT_WAIT_WINDOW_SECONDS,
-    _REEMIT_START_AFTER_SECONDS,
     _RETRY_DELAY_SECONDS,
     ShellSession,
     _configure_tcp_socket,
@@ -360,11 +359,13 @@ class SiteWorkerSocketRuntime:
         db_conn_factory: Callable[[], sqlite3.Connection],
         logger: logging.Logger,
         service_log: Callable[[str, str, Optional[str]], None],
+        shell_port: int,
         pod_uid: Optional[str] = None,
         node_name: Optional[str] = None,
     ) -> None:
         self.worker_guid = str(worker_guid or "")
         self.site_id = int(site_id or 0)
+        self.shell_port = shell_port
         self.host = str(host or "127.0.0.1")
         self.port = int(port or 0)
         self.guacamole_host = str(guacamole_host or self.host or "127.0.0.1")
@@ -1678,35 +1679,6 @@ class SiteWorkerSocketRuntime:
             return ""
         return str(row[0] or "").split("/")[0].strip()
 
-    def _shell_port(self, data: Any) -> int:
-        candidates = []
-        if isinstance(data, Mapping):
-            candidates.append(data.get("shell_port"))
-            tunnel = data.get("tunnel") if isinstance(data.get("tunnel"), Mapping) else {}
-            candidates.append(tunnel.get("shell_port"))
-        candidates.append(os.environ.get("BOREALIS_WIREGUARD_SHELL_PORT"))
-        for candidate in candidates:
-            try:
-                port = int(str(candidate or "").strip())
-            except Exception:
-                port = 0
-            if port > 0:
-                return port
-        return 47002
-
-    def _tunnel_payload(self, data: Any, *, agent_id: str, virtual_ip: str) -> Dict[str, Any]:
-        if not isinstance(data, Mapping) or not isinstance(data.get("tunnel"), Mapping):
-            return {}
-        payload = dict(data.get("tunnel") or {})
-        for key in ("remote_ops_session", "operation_token", "remote_op_token", "shell_port", "status", "agent_socket"):
-            payload.pop(key, None)
-        if str(payload.get("agent_id") or "").strip() != agent_id:
-            return {}
-        payload_virtual_ip = str(payload.get("virtual_ip") or "").split("/")[0].strip()
-        if payload_virtual_ip and payload_virtual_ip != virtual_ip:
-            return {}
-        return payload
-
     def _remove_shell_session(self, sid: str, session: ShellSession) -> None:
         with self._shell_lock:
             if self._shell_sessions.get(sid) is session:
@@ -1758,8 +1730,6 @@ class SiteWorkerSocketRuntime:
                     level="WARNING",
                 )
                 return {"error": "tunnel_down"}
-            port = self._shell_port(data)
-            tunnel_payload = self._tunnel_payload(data, agent_id=agent_id, virtual_ip=virtual_ip)
             agent = self.registry.snapshot().get(agent_id)
             if not agent or self._operation_versions.get(str(agent.get("sid") or "")) != 1:
                 return {"error":"worker_operation_capability_required"}
@@ -1773,7 +1743,12 @@ class SiteWorkerSocketRuntime:
                 return {"error":_worker_error_code(exc)}
             self._close_shell_session(request.sid, reason="superseded_open")
             self._close_agent_shell_session(agent_id, reason="superseded_agent_session")
-            session = self._open_shell_session(request.sid, agent_id, virtual_ip, port, tunnel_payload, ticket=ticket)
+            session = None
+            try:
+                session = self._open_shell_session(request.sid, agent_id, virtual_ip, self.shell_port, ticket=ticket)
+            finally:
+                if session is None:
+                    self.admission.cancel_ungranted_shell(ticket)
             if session is None:
                 return {"error": "shell_connect_failed"}
             return {"status": "ok", "session_id": getattr(session, "session_id", "")}
@@ -1789,9 +1764,14 @@ class SiteWorkerSocketRuntime:
                 self._close_shell_session(request.sid, reason="inactive_send")
                 return {"error": "shell_session_missing"}
             try:
-                session.send(str(payload))
-            except RuntimeError as exc:
-                return {"error":_worker_error_code(exc)}
+                with self.admission.shell_input(session.bound_ticket()):
+                    result = session.send(str(payload))
+                if result.get("send_failed"):
+                    self._close_shell_session(request.sid, reason="shell_write_failed")
+                    return {"error": "shell_write_failed"}
+            except (AdmissionError, sqlite3.Error, RuntimeError) as exc:
+                self._close_shell_session(request.sid, reason="shell_input_authority_lost")
+                return {"error": _worker_error_code(exc)}
             return {"status": "ok"}
 
         @self.socketio.on("vpn_shell_close")
@@ -1805,48 +1785,24 @@ class SiteWorkerSocketRuntime:
         # ended. New sessions remain unavailable until that custody exists.
         raise AdmissionError("worker_desktop_terminal_unavailable")
 
-    def _emit_shell_agent_start(self, agent_id: str, tunnel_payload: Mapping[str, Any], *, trigger_after: float) -> None:
-        if not tunnel_payload:
-            return
-        emitted = self.registry.emit(agent_id, "vpn_tunnel_start", dict(tunnel_payload))
-        self._log(
-            "vpn_shell_agent_start_emit agent_id={0} sid={1} trigger_elapsed={2} emitted={3}".format(
-                agent_id,
-                request.sid,
-                int(trigger_after),
-                str(bool(emitted)).lower(),
-            ),
-            level="INFO" if emitted else "WARNING",
-        )
-
     def _open_shell_session(
         self,
         sid: str,
         agent_id: str,
         virtual_ip: str,
         port: int,
-        tunnel_payload: Mapping[str, Any],
         *,
         ticket: Any = None,
     ) -> Optional[ShellSession]:
         if ticket is None:
             raise AdmissionError("worker_shell_operation_unbound")
         deadline = time.monotonic() + _CONNECT_WAIT_WINDOW_SECONDS
-        reemit_index = 0
         attempts = 0
         last_error: Optional[Exception] = None
-        started_at = time.monotonic()
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            elapsed = max(0.0, time.monotonic() - started_at)
-            while reemit_index < len(_REEMIT_START_AFTER_SECONDS):
-                trigger_after = _REEMIT_START_AFTER_SECONDS[reemit_index]
-                if elapsed + 0.001 < trigger_after:
-                    break
-                self._emit_shell_agent_start(agent_id, tunnel_payload, trigger_after=trigger_after)
-                reemit_index += 1
             attempts += 1
             try:
                 tcp = socket.create_connection((virtual_ip, int(port)), timeout=min(_CONNECT_TIMEOUT_SECONDS, max(0.5, remaining)))
