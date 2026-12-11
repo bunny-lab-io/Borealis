@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import io
 import json
 import logging
@@ -2426,3 +2427,47 @@ def test_worker_rdp_readiness_uncertainty_retains_charge(tmp_path, monkeypatch, 
     finally:
         agent.disconnect()
     assert _claim_count(runtime) == 1
+
+def test_recovery_probe_requires_registered_system_agent_and_current_site(tmp_path, monkeypatch):
+    runtime, token = _runtime(tmp_path)
+    agent = _registered_agent(runtime, token)
+    sid = runtime.registry.snapshot()[AGENT_ID]["sid"]
+    generation = runtime.admission.current_generation()
+    client = runtime.app.test_client()
+    path = "/remote-ops/recovery/agent-reachability"
+    packet = {"site_id": runtime.site_id, "worker_guid": runtime.worker_guid, "generation": generation,
+              "device_guid": AGENT_GUID, "challenge": "ab" * 32, "expires_at": int(time.time()) + 5}
+
+    def post(value, secret=None):
+        body = json.dumps(value).encode()
+        mac = hmac.digest(secret or runtime.internal_secret.encode(),
+                          b"borealis/recovery/worker-reachability/v1\x00" + body, "sha256").hex()
+        return client.post(path, data=body, content_type="application/json", headers={"X-Borealis-Recovery-Probe": mac})
+
+    calls = []
+    proof = {"signature": "fixture-signature", "public_key": "fixture-key"}
+
+    def respond(event, data, *, to, timeout):
+        assert event == "recovery_reachability" and to == sid and 0 < timeout <= 3
+        assert data == {"device_guid": AGENT_GUID, "challenge": packet["challenge"]}
+        calls.append(event)
+        return proof
+
+    monkeypatch.setattr(runtime.socketio, "call", respond)
+    assert post(packet, b"incorrect").status_code == 403
+    for changes in ({"site_id": runtime.site_id + 1}, {"worker_guid": "other"}, {"expires_at": 1}, {"extra": "x"}):
+        assert post({**packet, **changes}).status_code == 400
+    assert post({**packet, "generation": generation + 1}).status_code == 503
+    assert not calls
+    assert post(packet).get_json() == proof
+    assert len(calls) == 1
+
+    def disconnect(*args, **kwargs):
+        result = respond(*args, **kwargs)
+        agent.disconnect()
+        return result
+
+    monkeypatch.setattr(runtime.socketio, "call", disconnect)
+    assert post(packet).status_code == 503
+    assert post(packet).status_code == 503
+    assert len(calls) == 2

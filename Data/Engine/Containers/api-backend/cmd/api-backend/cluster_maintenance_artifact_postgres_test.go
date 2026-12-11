@@ -77,13 +77,15 @@ func TestMaintenanceArtifactPostgresRestore(t *testing.T) {
 
 type artifactFixtureFaults struct {
 	digest, revoke, interrupt, unready, wrongMachine, drainChanged atomic.Bool
+	agentFingerprint                                               string
+	wrongAgentKey                                                  atomic.Bool
 }
 
 func maintenanceArtifactServers(t *testing.T, f automaticRecoveryPostgresFixture, a clusterRecoveryArtifactAuthority) (*kubernetesClusterStepRunner, clusterControllerNode, *http.Client, *artifactFixtureFaults) {
 	t.Helper()
 	db, holder := f.c.controller.store.db, f.c.controller.holder
 	native := newMaintenanceArtifactNativeFixtureFor(a)
-	if a.Step == originalDrainPersisted {
+	if a.Step == originalDrainPersisted || a.Step == survivingEdgeVerified {
 		node := native.objects["/api/v1/nodes/"+a.Node.NodeName]
 		meta := clusterSSHStorageMap(node, "metadata")
 		labels := map[string]any{"borealis.io/application-state": "drained"}
@@ -126,6 +128,23 @@ func maintenanceArtifactServers(t *testing.T, f automaticRecoveryPostgresFixture
 	ep.local.PodName, ep.local.PodUID, ep.local.NodeName = cleanText(meta["name"]), cleanText(meta["uid"]), a.Node.NodeName
 	ep.authority = func(ctx context.Context, q clusterRecoveryArtifactRequest) (clusterRecoveryArtifactAuthority, error) {
 		return readRecoveryArtifactAuthority(ctx, db, q.Node.Controller, q.OperationID, q.Attempt, q.Node.NodeID)
+	}
+	fingerprint, sign := recoveryTestAgent(t)
+	fault.agentFingerprint = fingerprint
+	_, signOther := recoveryTestAgent(t)
+	ep.agent = func(ctx context.Context, q clusterRecoveryArtifactRequest) (*recoveryAgentProof, error) {
+		current, err := selectRecoveryAgent(ctx, db, q.Agent.GUID)
+		if err != nil || current == nil || *current != *q.Agent {
+			return nil, errClusterConflict
+		}
+		challenge, err := clusterSSHPreparationDigest(q)
+		if err != nil {
+			return nil, err
+		}
+		if fault.wrongAgentKey.Load() {
+			return signOther(challenge), nil
+		}
+		return sign(challenge), nil
 	}
 	ep.read = func() (string, error) {
 		if fault.digest.Load() {
@@ -214,5 +233,59 @@ func exerciseReturningAPIStorage(t *testing.T, f automaticRecoveryPostgresFixtur
  JOIN engine.cluster_nodes n ON n.id=o.target_node_id AND n.application_state='drained' AND n.drain_reason=$3
  WHERE e.operation_id=$1 AND e.event_type=$2 AND e.details_json::jsonb->>'node_uid'=$4 AND e.details_json::jsonb->>'volume_uid'=$5`, op.ID, originalAPIStorageVerified, automaticDrainReason(op.ID), r.NodeUID, ref.PVUID).Scan(&count); err != nil || count != 1 {
 		t.Fatal("expected one fenced return observation", count, err)
+	}
+}
+
+func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgresFixture, incident clusterAutomaticRecoveryRecord) {
+	t.Helper()
+	c := f.c.controller
+	db := c.store.db
+	a, err := readRecoveryArtifactAuthority(f.ctx, db, c.holder, incident.OperationID, incident.Attempt, incident.NodeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe, node, client, fault := maintenanceArtifactServers(t, f, a)
+	op := clusterControllerOperation{ID: incident.OperationID, Attempt: incident.Attempt, Kind: "node_maintenance", TargetNodeID: node.ID, CurrentStep: survivingEdgeVerified}
+	guid := strings.ToUpper(newClusterUUID())
+	var site int64
+	if err := db.QueryRowContext(f.ctx, `INSERT INTO engine.sites(name) VALUES($1) RETURNING id`, guid).Scan(&site); err != nil {
+		t.Fatal(err)
+	}
+	worker := schedulerK3sSiteWorkerGUID(site)
+	t.Cleanup(func() {
+		f.exec(t, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, worker)
+		f.exec(t, `DELETE FROM engine.device_sites WHERE device_hostname=$1`, guid)
+		f.exec(t, `DELETE FROM engine.devices WHERE guid=$1`, guid)
+		f.exec(t, `DELETE FROM engine.sites WHERE id=$1`, site)
+	})
+	f.exec(t, `INSERT INTO engine.devices(guid,hostname,status,last_seen,ssl_key_fingerprint) VALUES($1,$1,'active',$2,$3)`, guid, time.Now().Unix(), fault.agentFingerprint)
+	f.exec(t, `INSERT INTO engine.device_sites(device_hostname,site_id) VALUES($1,$2)`, guid, site)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
+		t.Fatal("online Agent without a worker treated as offline")
+	}
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "1")
+	snapshot := schedulerAdmissionSnapshot(site)
+	pod := siteWorkerPodNameForSite(site)
+	snapshot["name"], snapshot["node_name"] = pod, "admission-test-03"
+	placement := schedulerWorkerPlacement(snapshot)
+	placement["route_generation"] = 1
+	f.exec(t, `INSERT INTO engine.job_scheduler_worker_routes(worker_guid,site_id,container_name,route_name,route_path_prefix,route_file_path,upstream_scheme,upstream_host,upstream_port,status,generation,metadata_json,created_at,updated_at) VALUES($1,$2,$3,$3,'/fixture','','http','10.43.11.11',58432,'active',1,$4,1,1)`, worker, site, pod, marshalClusterJSON(map[string]any{schedulerWorkerPlacementKey: placement}))
+	fault.wrongAgentKey.Store(true)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
+		t.Fatal("accepted signature from an unrelated device")
+	}
+	fault.wrongAgentKey.Store(false)
+	for range 2 {
+		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var events int
+	if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'device_guid'=$3 AND details_json::jsonb->>'worker_guid'=$4`, op.ID, recoveryAgentPathEvent, guid, worker).Scan(&events); err != nil || events != 1 {
+		t.Fatalf("confirmed return evidence: count=%d err=%v", events, err)
+	}
+	var state string
+	if err := db.QueryRowContext(f.ctx, `SELECT application_state FROM engine.cluster_nodes WHERE id=$1`, node.ID).Scan(&state); err != nil || state != "drained" {
+		t.Fatalf("agent check changed placement: state=%q err=%v", state, err)
 	}
 }

@@ -71,9 +71,9 @@ func readRecoveryArtifactAuthority(ctx context.Context, db clusterAutomaticRecov
 	AND o.target_node_id=$4 AND o.attempt=$5 AND o.kind='node_maintenance'
 	AND ((o.id=c.active_operation_id AND o.state='running' AND o.payload_json::jsonb->>'action'='exit'
 	      AND o.current_step IN ('node:'||n.id||':minimum_ready_soak','node:'||n.id||':minimum_role_soak'))
-	     OR (c.active_operation_id IS NULL AND o.state='waiting' AND o.current_step=$6))
+	     OR (c.active_operation_id IS NULL AND o.state='waiting' AND o.current_step IN ($6,$7)))
 	AND l.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint`,
-		clusterControllerLeaseName, holder, operationID, nodeID, attempt, originalDrainPersisted).Scan(&revision, &s.ClusterID, &activeSize, &desiredSize, &step, &s.AdmissionID, &originPresent, &markerPresent, &marker, &origin, &status, &recorded, &roster)
+		clusterControllerLeaseName, holder, operationID, nodeID, attempt, originalDrainPersisted, survivingEdgeVerified).Scan(&revision, &s.ClusterID, &activeSize, &desiredSize, &step, &s.AdmissionID, &originPresent, &markerPresent, &marker, &origin, &status, &recorded, &roster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return authority, fmt.Errorf("shared-storage check requires the current restore and controller lease: %w", errClusterConflict)
 	}
@@ -83,7 +83,7 @@ func readRecoveryArtifactAuthority(ctx context.Context, db clusterAutomaticRecov
 		}
 		return authority, fmt.Errorf("could not read shared-storage restore authority: %w", errClusterUnavailable)
 	}
-	if step != originalDrainPersisted && !markerPresent && status == "" && recorded == "" && (!originPresent || (activeSize != 3 && s.AdmissionID == "")) {
+	if step != originalDrainPersisted && step != survivingEdgeVerified && !markerPresent && status == "" && recorded == "" && (!originPresent || (activeSize != 3 && s.AdmissionID == "")) {
 		return authority, errLegacyArtifactRestore
 	}
 	if !originPresent || !markerPresent || !vipScopeUUID(marker) || marker != s.AdmissionID || status != "required" ||
@@ -96,7 +96,7 @@ func readRecoveryArtifactAuthority(ctx context.Context, db clusterAutomaticRecov
 	}
 	authority.clusterRecoveryArtifactReference = reference
 	authority.AdmissionID, authority.Step = s.AdmissionID, step
-	if step == originalDrainPersisted {
+	if step == originalDrainPersisted || step == survivingEdgeVerified {
 		incident, err := readAutomaticMaintenance(ctx, db, holder, operationID)
 		if err != nil || incident.step != step || incident.snapshot.Revision != revision || incident.record.Attempt != attempt ||
 			incident.host.JobUID == "" || !textInSet(incident.host.Outcome, "joined_drained", "founding_native_drain") {
@@ -119,7 +119,8 @@ func readRecoveryArtifactAuthority(ctx context.Context, db clusterAutomaticRecov
 }
 
 func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Context, op clusterControllerOperation, node clusterControllerNode, client *http.Client) error {
-	automatic := op.CurrentStep == originalDrainPersisted
+	agentCheck := op.CurrentStep == survivingEdgeVerified
+	automatic := op.CurrentStep == originalDrainPersisted || agentCheck
 	if op.Kind != "node_maintenance" || (!automatic && cleanText(op.Payload["action"]) != "exit") {
 		return nil
 	}
@@ -127,6 +128,20 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 		return errClusterConflict
 	}
 	start := time.Now()
+	var agent *recoveryAgentTarget
+	if agentCheck {
+		verified, err := recoveryAgentEventExists(ctx, r.db, op, recoveryAgentPathEvent)
+		if err != nil || verified {
+			return err
+		}
+		agent, err = selectRecoveryAgent(ctx, r.db, "")
+		if err != nil {
+			return err
+		}
+		if agent == nil {
+			return r.deferOfflineAgentCheck(ctx, op)
+		}
+	}
 	authority, err := readRecoveryArtifactAuthority(ctx, r.db, r.controllerHolder, op.ID, op.Attempt, node.ID)
 	if !automatic && errors.Is(err, errLegacyArtifactRestore) {
 		return nil
@@ -173,8 +188,14 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 		Node: authority.Node, Pod: target.Pod, PodUID: target.PodUID, ArtifactID: authority.ArtifactID,
 		ExpiresAt: time.Now().Add(clusterControllerLeaseAcquireTimeout).Unix(),
 	}
+	if agent != nil {
+		request.Version, request.Agent = 2, agent
+	}
 	digest, err := readMaintenanceArtifactRPC(timeout, client, target, request, os.Getenv("BOREALIS_OPERATOR_SECRET"))
 	if err != nil {
+		if agentCheck {
+			return fmt.Errorf("%w: %w", originalRepairCheck("returning Engine did not confirm the assigned Agent challenge"), err)
+		}
 		return fmt.Errorf("%w after %d ms: %w", originalRepairCheck("returning API Pod failed the authenticated shared-storage read"), time.Since(start).Milliseconds(), err)
 	}
 	if digest != authority.ManifestSHA256 {
@@ -202,7 +223,19 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 	event, state, message := "maintenance_shared_storage_verified", "running", "Returning Engine read the expected file from its original shared volume."
 	now := time.Now().Unix()
 	details := map[string]any{"step": op.CurrentStep, "attempt": op.Attempt, "node_id": node.ID, "pod_uid": target.PodUID, "elapsed_ms": time.Since(start).Milliseconds()}
-	if automatic {
+	if agentCheck {
+		selected, err := selectRecoveryAgent(timeout, tx, agent.GUID)
+		if err != nil || selected == nil || *selected != *agent {
+			return originalRepairCheck("Agent assignment changed during the returning Engine check")
+		}
+		exists, err := recoveryAgentEventExists(timeout, tx, op, recoveryAgentPathEvent)
+		if err != nil || exists {
+			return err
+		}
+		event, state, message = recoveryAgentPathEvent, "waiting", "The returning Engine reached an enrolled Agent through its current Site Worker and verified a fresh signed response."
+		details["device_guid"], details["worker_guid"], details["route_generation"] = agent.GUID, agent.Worker, agent.Generation
+		details["node_uid"], details["controller"], details["request_id"] = authority.Node.NodeUID, r.controllerHolder, request.ID
+	} else if automatic {
 		event, state, message = originalAPIStorageVerified, "waiting", "The original Engine passed API startup, liveness and readiness checks and read the expected shared file. Placement and roles remain drained."
 		if _, err := tx.ExecContext(timeout, `UPDATE engine.cluster_operations SET current_step=$2,updated_at=$3,error_text=NULL WHERE id=$1`, op.ID, event, now); err != nil {
 			return err

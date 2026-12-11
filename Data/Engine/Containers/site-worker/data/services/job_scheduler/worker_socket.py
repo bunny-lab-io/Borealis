@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import importlib
 import importlib.util
 import copy
@@ -469,6 +470,47 @@ class SiteWorkerSocketRuntime:
         @self.app.route("/agents", methods=["GET"])
         def _agents():
             return jsonify({"agents": self.registry.snapshot(), "worker_guid": self.worker_guid, "site_id": self.site_id})
+
+        @self.app.post("/remote-ops/recovery/agent-reachability")
+        def _recovery_agent_reachability():
+            if not self.native_worker or not self.internal_secret or not request.is_json or not 0 < (request.content_length or 0) <= 1024:
+                return jsonify({"error": "invalid_probe"}), 400
+            body = request.get_data()
+            expected = hmac.digest(self.internal_secret.encode(), b"borealis/recovery/worker-reachability/v1\x00" + body, "sha256").hex()
+            token = request.headers.get("X-Borealis-Recovery-Probe", "")
+            if not re.fullmatch(r"[a-f0-9]{64}", token) or not hmac.compare_digest(expected, token):
+                return jsonify({"error": "invalid_probe"}), 403
+            probe = request.get_json(silent=True)
+            if not isinstance(probe, dict) or set(probe) != {"device_guid", "worker_guid", "site_id", "generation", "expires_at", "challenge"}:
+                return jsonify({"error": "invalid_probe"}), 400
+            guid, challenge = probe["device_guid"], probe["challenge"]
+            if (not isinstance(guid, str) or not re.fullmatch(r"[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}", guid)
+                    or not isinstance(challenge, str) or not re.fullmatch(r"[a-f0-9]{64}", challenge)
+                    or type(probe["site_id"]) is not int or probe["site_id"] != self.site_id or probe["worker_guid"] != self.worker_guid
+                    or type(probe["expires_at"]) is not int or not 0 < probe["expires_at"] - time.time() <= 30
+                    or type(probe["generation"]) is not int or probe["generation"] < 1):
+                return jsonify({"error": "invalid_probe"}), 400
+            def registered_sid():
+                if self.admission.current_generation() != probe["generation"]:
+                    return None
+                matches = [info["sid"] for info in self.registry.snapshot().values()
+                           if info["guid"] == guid and info["service_mode"] == "system"]
+                if len(matches) == 1:
+                    with self._registration_lock:
+                        if self._registered_generations.get(matches[0]) == probe["generation"]:
+                            return matches[0]
+                return None
+            try:
+                sid = registered_sid()
+                if sid:
+                    reply = self.socketio.call("recovery_reachability", {"device_guid": guid, "challenge": challenge},
+                                               to=sid, timeout=min(3, max(0, probe["expires_at"] - time.time())))
+                    if (registered_sid() == sid and time.time() < probe["expires_at"] and isinstance(reply, dict)
+                            and set(reply) == {"signature", "public_key"} and all(isinstance(v, str) and 0 < len(v) <= 128 for v in reply.values())):
+                        return jsonify(reply)
+            except Exception:
+                self.logger.debug("Recovery Agent check did not complete worker_guid=%s", self.worker_guid)
+            return jsonify({"error": "agent_path_unconfirmed"}), 503
 
         @self.app.route("/remote-ops/host-service/status", methods=["POST"])
         def _host_service_status():

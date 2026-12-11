@@ -263,8 +263,11 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	if s.step == originalDrainPersisted {
+	if s.step == originalDrainPersisted || s.step == survivingEdgeVerified {
 		check = "verify_returning_api_and_storage"
+		if s.step == survivingEdgeVerified {
+			check = "verify_returning_engine_agent_path"
+		}
 		op := clusterControllerOperation{ID: id, Kind: "node_maintenance", TargetNodeID: s.record.NodeID, Attempt: s.record.Attempt, CurrentStep: s.step}
 		node := clusterControllerNode{ID: s.record.NodeID, Name: s.record.NodeName}
 		return runner.verifyMaintenanceArtifact(ctx, op, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout))
@@ -317,7 +320,7 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		}
 		return c.commitAutomaticNodeObservation(ctx, s, survivingEdgeVerified, "", owner, time.Since(started))
 	}
-	if s.step == survivingEdgeVerified || s.step == originalRepairNeedsOperator || s.step == originalRepairReadbackRequired {
+	if s.step == originalRepairNeedsOperator || s.step == originalRepairReadbackRequired {
 		return nil
 	}
 	kube, responses := scopedRecoveryKubeReader(runner.kube)

@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"crypto/cipher"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,22 +29,25 @@ type clusterRecoveryArtifactRequest struct {
 	PodUID      string                              `json:"pod_uid"`
 	ArtifactID  string                              `json:"artifact_id"`
 	ExpiresAt   int64                               `json:"expires_at"`
+	Agent       *recoveryAgentTarget                `json:"agent,omitempty"`
 }
 
 func (q clusterRecoveryArtifactRequest) valid(now time.Time) bool {
 	// The ReplicaSet's generated Pod name is a DNS label of at most 63
 	// bytes. Rollout labels and the local Pod UID establish its serving role.
 	prefix := "node:" + q.Node.NodeID + ":"
-	return q.Version == 1 && vipScopeUUID(q.ID) && vipScopeUUID(q.AdmissionID) && vipScopeUUID(q.OperationID) &&
+	storage := q.Version == 1 && q.Agent == nil && (q.Step == prefix+"minimum_ready_soak" || q.Step == prefix+"minimum_role_soak" || q.Step == originalDrainPersisted)
+	device := q.Version == 2 && q.Step == survivingEdgeVerified && q.Agent != nil && q.Agent.valid()
+	return (storage || device) && vipScopeUUID(q.ID) && vipScopeUUID(q.AdmissionID) && vipScopeUUID(q.OperationID) &&
 		q.Attempt > 0 && q.Node.valid() && clusterControllerNodeRegex.MatchString(q.Pod) &&
-		(q.Step == prefix+"minimum_ready_soak" || q.Step == prefix+"minimum_role_soak" || q.Step == originalDrainPersisted) &&
 		vipScopeUUID(q.PodUID) && validRecoveryArtifactID(q.ArtifactID) && q.ExpiresAt > now.Unix() &&
 		q.ExpiresAt <= now.Add(clusterControllerLeaseAcquireTimeout).Unix()
 }
 
 type clusterRecoveryArtifactResponse struct {
-	RequestSHA256  string `json:"request_sha256"`
-	ManifestSHA256 string `json:"manifest_sha256"`
+	RequestSHA256  string              `json:"request_sha256"`
+	ManifestSHA256 string              `json:"manifest_sha256"`
+	AgentProof     *recoveryAgentProof `json:"agent_proof,omitempty"`
 }
 
 func recoveryArtifactCipher(secret, direction string) (cipher.AEAD, error) {
@@ -67,6 +72,9 @@ func decodeRecoveryArtifactResponse(secret string, q clusterRecoveryArtifactRequ
 	if err != nil || response.RequestSHA256 != digest || !validClusterSSHPreparationDigest(response.ManifestSHA256) {
 		return "", errClusterConflict
 	}
+	if (q.Agent != nil && !response.AgentProof.valid(q)) || (q.Agent == nil && response.AgentProof != nil) {
+		return "", errClusterConflict
+	}
 	return response.ManifestSHA256, nil
 }
 
@@ -75,6 +83,7 @@ type recoveryArtifactEndpoint struct {
 	local             clusterExistingIdentitySourceProcess
 	authority         func(context.Context, clusterRecoveryArtifactRequest) (clusterRecoveryArtifactAuthority, error)
 	read              func() (string, error)
+	agent             func(context.Context, clusterRecoveryArtifactRequest) (*recoveryAgentProof, error)
 	active            chan struct{}
 	seen              map[string]int64 // Protected by active, including during interrupted reads.
 }
@@ -99,6 +108,13 @@ func registerRecoveryArtifactRead(mux *http.ServeMux, auth *authService) {
 		},
 		authority: func(ctx context.Context, q clusterRecoveryArtifactRequest) (clusterRecoveryArtifactAuthority, error) {
 			return readRecoveryArtifactAuthority(ctx, store.db, q.Node.Controller, q.OperationID, q.Attempt, q.Node.NodeID)
+		},
+		agent: func(ctx context.Context, q clusterRecoveryArtifactRequest) (*recoveryAgentProof, error) {
+			current, err := selectRecoveryAgent(ctx, store.db, q.Agent.GUID)
+			if err != nil || current == nil || *current != *q.Agent || auth.verifier == nil {
+				return nil, errClusterConflict
+			}
+			return readAssignedAgent(ctx, auth.verifier.secret, newRecoveryPodHTTPClient(4*time.Second), q)
 		},
 		read: readMountedRecoveryArtifact, active: make(chan struct{}, 1), seen: make(map[string]int64),
 	}
@@ -189,6 +205,32 @@ func (e *recoveryArtifactEndpoint) reply(ctx context.Context, q clusterRecoveryA
 	if err != nil || !validClusterSSHPreparationDigest(manifest) || ctx.Err() != nil {
 		return fail("fixed_manifest_read")
 	}
+	var proof *recoveryAgentProof
+	if q.Agent != nil {
+		if e.agent == nil {
+			return fail("agent_probe_unavailable")
+		}
+		proof, err = e.agent(ctx, q)
+		if err != nil {
+			var status recoveryProbeHTTPStatus
+			var check originalRepairCheck
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				return fail("assigned_worker_deadline")
+			case errors.Is(err, context.Canceled):
+				return fail("assigned_worker_cancelled")
+			case errors.As(err, &status):
+				return fail("assigned_worker_http_" + strconv.Itoa(int(status)))
+			case errors.As(err, &check):
+				return fail(string(check))
+			default:
+				return fail("assigned_worker_identity_unconfirmed")
+			}
+		}
+		if !proof.valid(q) || ctx.Err() != nil {
+			return fail("assigned_agent_signature_unconfirmed")
+		}
+	}
 	after, err := e.authority(ctx, q)
 	if err != nil || before != after || ctx.Err() != nil {
 		return fail("restore_authority_after_read")
@@ -197,7 +239,7 @@ func (e *recoveryArtifactEndpoint) reply(ctx context.Context, q clusterRecoveryA
 	if err != nil {
 		return fail("request_digest")
 	}
-	wire, err := sealClusterSSHVIP(e.response, clusterRecoveryArtifactPath, clusterRecoveryArtifactResponse{requestDigest, manifest}, clusterRecoveryArtifactWireLimit)
+	wire, err := sealClusterSSHVIP(e.response, clusterRecoveryArtifactPath, clusterRecoveryArtifactResponse{RequestSHA256: requestDigest, ManifestSHA256: manifest, AgentProof: proof}, clusterRecoveryArtifactWireLimit)
 	if err != nil {
 		return fail("seal_response")
 	}

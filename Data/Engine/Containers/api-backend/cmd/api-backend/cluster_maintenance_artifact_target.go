@@ -75,7 +75,7 @@ func readMaintenanceArtifactTarget(ctx context.Context, get func(context.Context
 		return zero, err
 	}
 	nodeStatus := clusterSSHStorageMap(node, "status")
-	if a.Step == originalDrainPersisted {
+	if a.Step == originalDrainPersisted || a.Step == survivingEdgeVerified {
 		machine := clusterSSHStorageText(clusterSSHStorageMap(nodeStatus, "nodeInfo"), "machineID")
 		if a.Original.MachineBinding(machine) != a.Original.MachineDigest {
 			return zero, originalRepairCheck("returning Ubuntu installation differs from the original Engine")
