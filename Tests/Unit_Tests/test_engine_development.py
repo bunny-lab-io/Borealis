@@ -141,6 +141,8 @@ class DevelopmentSnapshotTests(unittest.TestCase):
             src.mkdir()
             git = dev.bootstrap.git
             git(src, "init", "--quiet", "--template=")
+            # Finish Git housekeeping before TemporaryDirectory removes these repositories.
+            git(src, "config", "maintenance.auto", "false")
             git(src, "config", "user.email", "fixture@example.invalid")
             git(src, "config", "user.name", "fixture")
             manifest = src / "Data/Engine/release-manifest.json"
@@ -150,7 +152,7 @@ class DevelopmentSnapshotTests(unittest.TestCase):
             git(src, "commit", "--quiet", "-m", "baseline")
             base = git(src, "rev-parse", "HEAD")
             recipient = root / "recipient"
-            git(root, "clone", "--quiet", "--no-local", src.as_uri(), str(recipient))
+            git(root, "clone", "--quiet", "--no-local", "-c", "maintenance.auto=false", src.as_uri(), str(recipient))
             git(recipient, "remote", "remove", "origin")
             (src / "fix").write_text("focused change")
             git(src, "add", ".")
