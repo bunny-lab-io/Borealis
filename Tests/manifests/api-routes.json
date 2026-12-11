@@ -1937,7 +1937,7 @@
   {
     "pattern": "POST /internal/cluster/recovery/artifact-read",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_automatic_recovery_artifact_rpc.go",
-    "line": 105,
+    "line": 121,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-member-restore-lease",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_automatic_recovery_artifact_rpc_test.go",
