@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import hashlib
+import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -15,6 +18,11 @@ if SPEC is None or SPEC.loader is None:
     raise RuntimeError("cluster workload reconciler module unavailable")
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+
+
+PUBLISHER_SPEC = importlib.util.spec_from_file_location("agent_publisher", MODULE_PATH.with_name("cluster_agent_publisher.py"))
+PUBLISHER = importlib.util.module_from_spec(PUBLISHER_SPEC)
+PUBLISHER_SPEC.loader.exec_module(PUBLISHER)
 
 
 class ClusterReleaseSchemaTests(unittest.TestCase):
@@ -58,6 +66,63 @@ def patched_generic_deployment(container_name: str, image: str, revision: str) -
 
 
 class ClusterWorkloadReconcilerTests(unittest.TestCase):
+    def test_only_founder_publishes_selected_agent_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config/agent_artifact.json"
+            config.parent.mkdir()
+            build = "a" * 64
+            archive = b"compiled installer fixture"
+            digest = hashlib.sha256(archive).hexdigest()
+            selected = {"artifact_id": "engine-" + build[:20], "build_id": build, "compiled_at": 123,
+                        "artifact_size": len(archive), "artifact_sha256": digest}
+            config.write_text(json.dumps({"source": "engine", "artifact": {**selected, "unrelated": "private"}}))
+            founding_config = root / "30-borealis-cluster.yaml"
+            node = "borealis-node-01"
+            pod = {"metadata": {"name": "api-pod"}, "spec": {"nodeName": node,
+                   "containers": [{"name": "api-backend", "volumeMounts": [{"name": "agent-artifacts", "mountPath": PUBLISHER.CACHE_DIR}]}],
+                   "volumes": [{"name": "agent-artifacts", "persistentVolumeClaim": {"claimName": "borealis-agent-artifacts"}}]},
+                   "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+            source = root / "cache/AgentUpdates" / (selected["artifact_id"] + ".zip")
+            source.parent.mkdir(parents=True)
+            source.write_bytes(archive)
+            shared = root / "shared"
+            shared.mkdir()
+            published = []
+
+            def kube(*args, stage, stream=None, data=None):
+                if args[0] == "get":
+                    return json.dumps({"items": [pod]}).encode()
+                if args[0] == "apply":
+                    published.append(json.loads(data))
+                    return b""
+                self.assertEqual(args[0], "exec")
+                cmd = list(args[args.index("--") + 1:])
+                cmd[cmd.index(PUBLISHER.CACHE_DIR)] = str(shared)
+                return subprocess.run(cmd, stdin=stream, capture_output=True, check=True).stdout
+
+            with mock.patch.object(PUBLISHER, "CONVERSION_CONFIG", founding_config), mock.patch.object(PUBLISHER, "kubectl", side_effect=kube) as calls:
+                PUBLISHER.publish_agent_target(root, node)
+                calls.assert_not_called()
+                founding_config.write_text("cluster-init: true\n")
+                PUBLISHER.publish_agent_target(root, node)
+                self.assertEqual(json.loads(published[-1]["data"]["agent_artifact.json"])["artifact"], selected)
+                self.assertEqual((shared / source.name).read_bytes(), archive)
+                calls.reset_mock()
+                PUBLISHER.publish_agent_target(root, node)
+                self.assertFalse(any("-i" in call.args for call in calls.call_args_list))
+                selected["artifact_sha256"] = "b" * 64
+                config.write_text(json.dumps({"source": "engine", "artifact": selected}))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    PUBLISHER.publish_agent_target(root, node)
+                self.assertEqual(len(published), 2)
+                self.assertEqual(list(shared.iterdir()), [shared / source.name])
+                self.assertEqual((shared / source.name).read_bytes(), archive)
+                selected["artifact_id"] = "different"
+                config.write_text(json.dumps({"source": "engine", "artifact": selected}))
+                with self.assertRaisesRegex(RuntimeError, "identity"):
+                    PUBLISHER.publish_agent_target(root, node)
+
     def test_route_daemonset_follows_a_fully_promoted_digest(self):
         image = "docker.io/borealis-engine/wireguard-tunnel@sha256:" + "a" * 64
         for case in ("converged", "mixed", "unchanged", "single member"):
@@ -216,6 +281,10 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 MODULE.reconcile_one("api-backend", "api-backend", "engine-2", "a" * 40, {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, candidate, network=b"local")
             manifest = json.loads(next(call.kwargs["stdin"] for call in kubectl.call_args_list if "apply" in call.args))
             pod = manifest["spec"]["template"]["spec"]
+            publisher = next(item["configMap"] for item in pod["volumes"] if item["name"] == "agent-publisher")
+            self.assertEqual(publisher["name"], "borealis-agent-publisher")
+            self.assertTrue(publisher["optional"])
+            self.assertTrue(next(m["readOnly"] for m in pod["containers"][0]["volumeMounts"] if m["name"] == "agent-publisher"))
             public = next(item["secret"] for item in pod["volumes"] if item["name"] == "local-edge-public")
             self.assertEqual(public["secretName"], "borealis-local-edge-serving")
             self.assertEqual({row["key"] for row in public["items"]}, {"ca.crt", "tls.crt"})

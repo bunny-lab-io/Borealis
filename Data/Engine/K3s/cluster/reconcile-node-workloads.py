@@ -76,6 +76,10 @@ def deployment_name(base: str, node: str) -> str:
     return f"{base}-{node[: max(1, 63 - len(base) - len(digest) - 2)]}-{digest}"
 
 
+AGENT_PUBLISHER = "borealis-agent-publisher"
+AGENT_PUBLISHER_DIR = "/run/borealis-agent-publisher"
+
+
 def ensure_aegis_trust_bundle() -> None:
     """Bootstrap independent public trust once; never overwrite rotation policy."""
     resource = f"configmap/{AEGIS_TRUST_CONFIGMAP}"
@@ -457,8 +461,12 @@ def reconcile_one(
         mount_shared_wireguard_keys(base, pod_spec, containers[0])
     if base == "api-backend":
         volumes = pod_spec.setdefault("volumes", [])
-        volumes[:] = [volume for volume in volumes if volume.get("name") not in {"agent-artifacts", "aegis-mtls"}]
+        volumes[:] = [volume for volume in volumes if volume.get("name") not in {"agent-artifacts", "aegis-mtls", "agent-publisher"}]
         volumes.append({"name": "agent-artifacts", "persistentVolumeClaim": {"claimName": "borealis-agent-artifacts"}})
+        volumes.append({"name": "agent-publisher", "configMap": {"name": AGENT_PUBLISHER, "optional": True,
+                        "items": [{"key": "agent_artifact.json", "path": "agent_artifact.json"}]}})
+        set_container_environment(containers[0], "BOREALIS_CLUSTER_AGENT_ARTIFACT_PATH",
+                                  AGENT_PUBLISHER_DIR + "/agent_artifact.json")
         volumes.append({"name": "aegis-mtls", "projected": {
             "defaultMode": 0o440,
             "sources": [
@@ -471,7 +479,8 @@ def reconcile_one(
             ],
         }})
         mounts = containers[0].setdefault("volumeMounts", [])
-        mounts[:] = [mount for mount in mounts if mount.get("name") not in {"agent-artifacts", "aegis-mtls"}]
+        mounts[:] = [mount for mount in mounts if mount.get("name") not in {"agent-artifacts", "aegis-mtls", "agent-publisher"}]
+        mounts.append({"name": "agent-publisher", "mountPath": AGENT_PUBLISHER_DIR, "readOnly": True})
         mounts.append({"name": "agent-artifacts", "mountPath": "/opt/Borealis/Engine/Services/api-backend/cache/AgentUpdates"})
         mounts.append({"name": "aegis-mtls", "mountPath": "/var/run/secrets/borealis-aegis-mtls", "readOnly": True})
         environment = containers[0].setdefault("env", [])
@@ -850,6 +859,9 @@ def main() -> int:
         verify_running_images(node, selected_bases, images)
     if args.reconcile_route_image and "wireguard-tunnel" in selected:
         reconcile_route_image(images["wireguard-tunnel"])
+    if "api-backend" in selected_bases and not args.candidate:
+        publisher = pathlib.Path(__file__).with_name("cluster_agent_publisher.py")
+        subprocess.run([sys.executable, str(publisher), node], check=True)
     print(json.dumps({"node": node, "revision": revision, "deployments": reconciled}, sort_keys=True))
     return 0
 

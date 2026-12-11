@@ -11040,6 +11040,11 @@ agent_redeploy_verify_api_cache_mount() {
   local config_path="${RUNTIME_ROOT}/Services/api-backend/config/agent_artifact.json"
   local artifact_path="$1"
   local build_id="$2"
+  if cluster_mode_enabled; then
+    local node="${BOREALIS_CLUSTER_NODE_NAME:-$(hostname -s | tr '[:upper:]' '[:lower:]')}"
+    python3 "${K3S_CLUSTER_ASSET_DIR}/cluster_agent_publisher.py" --required "${node}" >>"${BUILD_LOG}" 2>&1
+    return
+  fi
   k3s_kubectl -n "${K3S_NAMESPACE}" exec deployment/api-backend -c api-backend -- sh -c \
     'test -s "$1" && test -s "$2" && grep -Fq "$3" "$1"' \
     _ "${config_path}" "${artifact_path}" "${build_id}" >>"${BUILD_LOG}" 2>&1

@@ -14,7 +14,11 @@ import (
 const agentArtifactSourceEngine = "engine"
 
 func collectAgentArtifactSettings() map[string]any {
-	loaded := loadJSONSettingsFile(agentArtifactSettingsPath())
+	path := os.Getenv("BOREALIS_CLUSTER_AGENT_ARTIFACT_PATH")
+	if path == "" {
+		path = agentArtifactSettingsPath()
+	}
+	loaded := loadJSONSettingsFile(path)
 	artifact, _ := loaded["artifact"].(map[string]any)
 	if artifact == nil {
 		artifact = map[string]any{}
