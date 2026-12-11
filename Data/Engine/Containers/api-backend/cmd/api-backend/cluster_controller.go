@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -147,6 +148,7 @@ type clusterController struct {
 	lastRuntimeRoleObservation string
 	lastCustomResourceError    string
 	lastSharedArtifactError    string
+	lastIsolationError         string
 }
 
 type clusterControllerLeaseGuard struct {
@@ -455,7 +457,18 @@ func (c *clusterController) runOnce(ctx context.Context) error {
 	if runner, ok := c.runner.(*kubernetesClusterStepRunner); ok {
 		c.observeRuntimeRoles(runCtx, runner)
 		c.observeCustomResources(runCtx, runner)
-		c.observeSharedArtifactStorage(runCtx, runner)
+		if suspect := c.observeSharedArtifactStorage(runCtx, runner); suspect != "" {
+			err := c.recordAutomaticIsolation(runCtx, runner, suspect)
+			if err != nil && err.Error() != c.lastIsolationError {
+				log.Printf("cluster outage observation pending: %v", err)
+				c.lastIsolationError = err.Error()
+			}
+			if err == nil {
+				c.lastIsolationError = ""
+			}
+		} else {
+			c.lastIsolationError = ""
+		}
 		if recovered, recoveryErr := c.reconcileLostHMRNode(runCtx, runner); recoveryErr != nil || recovered {
 			return recoveryErr
 		}
@@ -608,7 +621,8 @@ func (c *clusterController) observeCustomResources(ctx context.Context, runner *
 	}
 }
 
-func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, runner *kubernetesClusterStepRunner) {
+func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, runner *kubernetesClusterStepRunner) string {
+	var suspect string
 	nodes, err := c.activeNodes(ctx)
 	if err == nil && len(nodes) == int(clusterSharedArtifactReplicaCount) {
 		for _, node := range nodes {
@@ -618,6 +632,7 @@ func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, ru
 				break
 			}
 			if !ready {
+				suspect = node.ID
 				err = fmt.Errorf("full shared artifact replica reconciliation paused while %s is unavailable", node.Name)
 				break
 			}
@@ -631,28 +646,29 @@ func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, ru
 			log.Printf("cluster shared artifact storage reconciliation recovered")
 			c.lastSharedArtifactError = ""
 		}
-		return
+		return suspect
 	}
 	message := err.Error()
 	if message != c.lastSharedArtifactError {
 		log.Printf("cluster shared artifact storage reconciliation pending: %v", err)
 		c.lastSharedArtifactError = message
 	}
+	return suspect
+}
+
+// xmin distinguishes an operator operation that started and finished during the
+// native reads even if the visible cluster state returned to its prior values.
+type clusterRuntimeRoleSnapshot struct {
+	revision, status, config, activeOperation, hmrState string
+	enabled                                             int
 }
 
 func (c *clusterController) reconcileRuntimeRoles(ctx context.Context, runner *kubernetesClusterStepRunner) error {
-	conn, err := c.store.db.Conn(ctx)
-	if err != nil {
+	var s clusterRuntimeRoleSnapshot
+	if err := c.store.db.QueryRowContext(ctx, `SELECT xmin::text,enabled,status,config_json,COALESCE(active_operation_id,''),hmr_state FROM engine.cluster_state WHERE id=1`).Scan(&s.revision, &s.enabled, &s.status, &s.config, &s.activeOperation, &s.hmrState); err != nil {
 		return err
 	}
-	var enabled int
-	var clusterStatus, configJSON, activeOperationID, hmrState string
-	if err := conn.QueryRowContext(ctx, `SELECT enabled,status,config_json,COALESCE(active_operation_id,''),hmr_state FROM engine.cluster_state WHERE id=1`).Scan(&enabled, &clusterStatus, &configJSON, &activeOperationID, &hmrState); err != nil {
-		conn.Close()
-		return err
-	}
-	conn.Close()
-	if enabled != 1 {
+	if s.enabled != 1 {
 		return nil
 	}
 	owners, err := runner.runtimeRoleOwners(ctx, c.store.db, c.now().UTC().Unix())
@@ -675,19 +691,58 @@ func (c *clusterController) reconcileRuntimeRoles(ctx context.Context, runner *k
 	if err != nil {
 		return err
 	}
-	conn, err = c.store.db.Conn(ctx)
+	if err := c.persistRuntimeRoles(ctx, s, nodes, kubernetesNodes, owners, databaseRuntime); err != nil {
+		return err
+	}
+	for _, node := range nodes {
+		if err := runner.reconcileNodeRuntime(ctx, node, kubernetesNodes[node.Name], c.now().UTC().Unix()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *clusterController) persistRuntimeRoles(ctx context.Context, s clusterRuntimeRoleSnapshot, nodes []clusterControllerNode, kubernetesNodes map[string]map[string]any, owners map[string]string, databaseRuntime map[string]any) error {
+	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+	if err := c.requireLeaseOwnership(ctx, tx); err != nil {
+		return err
+	}
+	if err := checkClusterAutomaticRecoveryLease(ctx, tx, c.holder); err != nil {
+		return err
+	}
+	var revision string
+	if err := tx.QueryRowContext(ctx, `SELECT xmin::text FROM engine.cluster_state WHERE id=1 FOR UPDATE`).Scan(&revision); err != nil {
+		return err
+	}
+	if revision != s.revision {
+		return fmt.Errorf("%w: cluster operation state changed during runtime observation", errClusterConflict)
+	}
+	currentNodes, err := readClusterActiveNodes(ctx, tx, true)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(currentNodes, nodes) {
+		return fmt.Errorf("%w: members changed during runtime observation", errClusterConflict)
 	}
 	runtimeDrainObserved := false
 	for index, node := range nodes {
 		if node.ApplicationState == "drained" && node.DrainReason == "k3s_restart_label_drift" {
 			runtimeDrainObserved = true
 		}
-		if updated, changed := clusterObservedDrainTransition(node, kubernetesNodes[node.Name], activeOperationID == "" && hmrState == "inactive"); changed {
-			if _, err := conn.ExecContext(ctx, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason=$1,updated_at=$2 WHERE id=$3 AND membership_state='Active' AND application_state='active'`, updated.DrainReason, c.now().UTC().Unix(), node.ID); err != nil {
-				conn.Close()
+		if updated, changed := clusterObservedDrainTransition(node, kubernetesNodes[node.Name], s.activeOperation == "" && s.hmrState == "inactive"); changed {
+			result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason=$1,updated_at=$2
+				WHERE id=$3 AND node_name=$4 AND membership_state='Active' AND application_state='active' AND COALESCE(drain_reason,'')=''`,
+				updated.DrainReason, c.now().UTC().Unix(), node.ID, node.Name)
+			if err != nil {
 				return err
+			}
+			count, err := result.RowsAffected()
+			if err != nil || count != 1 {
+				return fmt.Errorf("%w: member changed during drain observation", errClusterConflict)
 			}
 			node = updated
 			runtimeDrainObserved = true
@@ -701,34 +756,27 @@ func (c *clusterController) reconcileRuntimeRoles(ctx context.Context, runner *k
 		}
 		after := marshalClusterJSON(node.Roles)
 		if before != after {
-			if _, err := conn.ExecContext(ctx, `UPDATE engine.cluster_nodes SET roles_json=$1,updated_at=$2 WHERE id=$3`, after, c.now().UTC().Unix(), node.ID); err != nil {
-				conn.Close()
+			if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET roles_json=$1,updated_at=$2 WHERE id=$3`, after, c.now().UTC().Unix(), node.ID); err != nil {
 				return err
 			}
 		}
 		nodes[index] = node
 	}
-	config := parseClusterJSON(configJSON)
+	config := parseClusterJSON(s.config)
 	beforeDatabaseRuntime := marshalClusterJSON(mapStringAny(config["database_runtime"]))
-	nextStatus := clusterRuntimeDatabaseStatus(clusterStatus, databaseRuntime)
-	if runtimeDrainObserved {
+	nextStatus := clusterRuntimeDatabaseStatus(s.status, databaseRuntime)
+	if runtimeDrainObserved && s.activeOperation == "" && s.hmrState == "inactive" {
 		nextStatus = "Degraded Quorum"
 	}
-	if beforeDatabaseRuntime != marshalClusterJSON(databaseRuntime) || nextStatus != clusterStatus {
-		if _, err := conn.ExecContext(ctx, clusterRuntimeDatabaseUpdateSQL, nextStatus, marshalClusterJSON(databaseRuntime), c.now().UTC().Unix()); err != nil {
-			conn.Close()
+	if beforeDatabaseRuntime != marshalClusterJSON(databaseRuntime) || nextStatus != s.status {
+		if _, err := tx.ExecContext(ctx, clusterRuntimeDatabaseUpdateSQL, nextStatus, marshalClusterJSON(databaseRuntime), c.now().UTC().Unix()); err != nil {
 			return err
 		}
 	}
-	if err := conn.Close(); err != nil {
+	if err := checkClusterAutomaticRecoveryLease(ctx, tx, c.holder); err != nil {
 		return err
 	}
-	for _, node := range nodes {
-		if err := runner.reconcileNodeRuntime(ctx, node, kubernetesNodes[node.Name], c.now().UTC().Unix()); err != nil {
-			return err
-		}
-	}
-	return nil
+	return tx.Commit()
 }
 
 func clusterObservedDrainTransition(node clusterControllerNode, kubernetesNode map[string]any, steadyState bool) (clusterControllerNode, bool) {
@@ -1530,15 +1578,17 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 }
 
 func (c *clusterController) activeNodes(ctx context.Context) ([]clusterControllerNode, error) {
-	conn, err := c.store.db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	rows, err := conn.QueryContext(ctx, `
+	return readClusterActiveNodes(ctx, c.store.db, false)
+}
+
+func readClusterActiveNodes(ctx context.Context, db clusterAutomaticRecoveryReader, lock bool) ([]clusterControllerNode, error) {
+	query := `
 		SELECT id, node_name, application_state, COALESCE(release_tag,''), COALESCE(release_sha,''), COALESCE(drain_reason,''), roles_json, probe_health_json
-		  FROM engine.cluster_nodes WHERE membership_state='Active' ORDER BY node_name
-	`)
+		  FROM engine.cluster_nodes WHERE membership_state='Active' ORDER BY node_name`
+	if lock {
+		query += " FOR UPDATE"
+	}
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -25,9 +26,9 @@ func (b clusterAutomaticRecoveryNodeBinding) valid() bool {
 		strings.TrimSpace(b.Controller) == b.Controller && len(b.Controller) <= 1024
 }
 
-// Callable composition for the observation-only coordinator. There is no
-// production caller. Existing SQL authority reads bracket native GETs without
-// retaining a pool connection; the coordinator separately fences persistence.
+// Partial single-member observer. SQL authority reads bracket native GETs
+// without retaining a pool connection. Initial outage detection below reads
+// the whole admitted cohort.
 func (c *clusterAutomaticRecoveryCoordinator) nodeHealthObserver(binding clusterAutomaticRecoveryNodeBinding) clusterAutomaticRecoveryObserve {
 	return c.nativeHealthObserver(binding, func(ctx context.Context, kube *kubernetesAPIClient) (clusterAutomaticRecoveryHealth, error) {
 		return readClusterAutomaticRecoveryNodeHealth(ctx, kube.getClusterAutomaticRecoveryJSON, binding)
@@ -96,12 +97,12 @@ func (c *kubernetesAPIClient) getClusterAutomaticRecoveryJSON(ctx context.Contex
 	return c.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, out)
 }
 
-func readClusterAutomaticRecoveryNodeHealth(ctx context.Context, getJSON func(context.Context, string, any) error, binding clusterAutomaticRecoveryNodeBinding) (clusterAutomaticRecoveryHealth, error) {
-	fail := func() (clusterAutomaticRecoveryHealth, error) {
-		return clusterAutomaticRecoveryHealth{}, errClusterConflict
-	}
-	if !binding.valid() || getJSON == nil || ctx.Err() != nil {
-		return fail()
+// Two complete passes give the same observation contract for a single Node
+// and for the admitted three-member cohort. Each pass sees every member before
+// the next pass begins. Namespace identity brackets both.
+func readRecoveryReadiness(ctx context.Context, getJSON func(context.Context, string, any) error, members []clusterAutomaticRecoveryNodeBinding) ([]string, error) {
+	if len(members) == 0 || getJSON == nil || ctx.Err() != nil {
+		return nil, errClusterConflict
 	}
 	read := func(path, kind, name, uid string) (map[string]any, error) {
 		var object clusterNativeObservationObject
@@ -114,36 +115,96 @@ func readClusterAutomaticRecoveryNodeHealth(ctx context.Context, getJSON func(co
 		}
 		return object, nil
 	}
+	for _, b := range members {
+		if !b.valid() || b.ClusterID != members[0].ClusterID || b.KubeSystemUID != members[0].KubeSystemUID {
+			return nil, errClusterConflict
+		}
+	}
 	namespace := func() error {
-		_, err := read("/api/v1/namespaces/kube-system", "Namespace", "kube-system", binding.KubeSystemUID)
+		_, err := read("/api/v1/namespaces/kube-system", "Namespace", "kube-system", members[0].KubeSystemUID)
 		return err
 	}
-	readiness := func() (string, error) {
-		object, err := read("/api/v1/nodes/"+binding.NodeName, "Node", binding.NodeName, binding.NodeUID)
-		status := clusterSSHStorageMap(object, "status")
-		if err != nil || !validSourceConditions(status) {
-			return "", errClusterConflict
+	if err := namespace(); err != nil {
+		return nil, err
+	}
+	conditions := make([]string, len(members))
+	for pass := 0; pass < 2; pass++ {
+		for i, b := range members {
+			object, err := read("/api/v1/nodes/"+b.NodeName, "Node", b.NodeName, b.NodeUID)
+			status := clusterSSHStorageMap(object, "status")
+			if err != nil || !validSourceConditions(status) {
+				return nil, fmt.Errorf("cannot verify Node identity and readiness for %s: %w", b.NodeName, errClusterConflict)
+			}
+			ready := ""
+			for _, raw := range anySlice(status["conditions"]) {
+				condition, _ := raw.(map[string]any)
+				if condition["type"] == "Ready" {
+					ready = cleanText(condition["status"])
+					break
+				}
+			}
+			if ready == "" || (pass == 1 && ready != conditions[i]) {
+				return nil, fmt.Errorf("missing or changing Ready condition for %s: %w", b.NodeName, errClusterConflict)
+			}
+			conditions[i] = ready
 		}
-		for _, raw := range anySlice(status["conditions"]) {
-			condition, _ := raw.(map[string]any)
-			if condition["type"] == "Ready" {
-				return cleanText(condition["status"]), nil
+	}
+	if err := namespace(); err != nil {
+		return nil, err
+	}
+	return conditions, nil
+}
+
+func readClusterAutomaticRecoveryNodeHealth(ctx context.Context, getJSON func(context.Context, string, any) error, binding clusterAutomaticRecoveryNodeBinding) (clusterAutomaticRecoveryHealth, error) {
+	conditions, err := readRecoveryReadiness(ctx, getJSON, []clusterAutomaticRecoveryNodeBinding{binding})
+	if err != nil {
+		return clusterAutomaticRecoveryHealth{}, errClusterConflict
+	}
+	return clusterAutomaticRecoveryHealth{NodeName: binding.NodeName, NodeUID: binding.NodeUID, Node: conditions[0] == "True"}, nil
+}
+
+// The ordinary readiness poll only nominates a member. An outage record needs
+// the original three identities and explicit, consistent native conditions.
+func (c *clusterController) recordAutomaticIsolation(parent context.Context, runner *kubernetesClusterStepRunner, suspect string) error {
+	ctx, cancel := context.WithTimeout(parent, clusterControllerLeaseAcquireTimeout)
+	defer cancel()
+	if runner == nil || runner.kube == nil || runner.kube.httpClient == nil || c.holder == "" || runner.controllerHolder != c.holder {
+		return errClusterConflict
+	}
+	var pending bool
+	if err := c.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operations
+		WHERE kind='node_maintenance' AND state NOT IN ('cancelled','succeeded') AND payload_json::jsonb ? $1)`, clusterAutomaticRecoveryField).Scan(&pending); err != nil || pending {
+		return err
+	}
+	coordinator := newClusterAutomaticRecoveryCoordinator(c)
+	_, err := coordinator.reserve(ctx, suspect, func(ctx context.Context, node clusterControllerNode, members []clusterAutomaticRecoveryNodeBinding) (clusterAutomaticRecoveryHealth, error) {
+		kube, responses := scopedRecoveryKubeReader(runner.kube)
+		var target clusterAutomaticRecoveryHealth
+		var peers [2]string
+		n := 0
+		ready, err := readRecoveryReadiness(ctx, kube.getClusterAutomaticRecoveryJSON, members)
+		if err != nil {
+			return target, err
+		}
+		for i, binding := range members {
+			if binding.NodeID == node.ID {
+				if ready[i] == "True" {
+					return target, errClusterAutomaticRecoveryHealthy
+				}
+				target.NodeName, target.NodeUID = binding.NodeName, binding.NodeUID
+			} else {
+				if ready[i] != "True" || n >= len(peers) {
+					return target, fmt.Errorf("second admitted Engine unavailable: %w", errClusterConflict)
+				}
+				peers[n] = binding.NodeID
+				n++
 			}
 		}
-		return "", errClusterConflict
-	}
-	if namespace() != nil {
-		return fail()
-	}
-	first, err := readiness()
-	if err != nil {
-		return fail()
-	}
-	second, err := readiness()
-	if err != nil || second != first || namespace() != nil || ctx.Err() != nil {
-		return fail()
-	}
-	// Consistent False or Unknown can identify the admitted target during an
-	// outage. Neither is positive readiness or authority for an action.
-	return clusterAutomaticRecoveryHealth{NodeName: binding.NodeName, NodeUID: binding.NodeUID, Node: first == "True"}, nil
+		if n != 2 || target.NodeUID == "" || !responses.clean() {
+			return target, errClusterConflict
+		}
+		target.ReadyPeerIDs = peers
+		return target, nil
+	})
+	return err
 }

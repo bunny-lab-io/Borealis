@@ -445,3 +445,48 @@ func TestClusterAutomaticRecoveryPostgresWaitFenceAndContenders(t *testing.T) {
 		})
 	}
 }
+
+func TestClusterRuntimeDrainPostgresObservationFence(t *testing.T) {
+	for _, mode := range []string{"current", "operator entered", "operation finished", "operator drain", "member roles changed", "lost lease"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAutomaticRecoveryPostgresFixture(t)
+			c := f.c.controller
+			nodes, err := c.activeNodes(f.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := clusterRuntimeRoleSnapshot{status: "Healthy", hmrState: "inactive"}
+			if err := c.store.db.QueryRowContext(f.ctx, `SELECT xmin::text, config_json FROM engine.cluster_state WHERE id=1`).Scan(&s.revision, &s.config); err != nil {
+				t.Fatal(err)
+			}
+			switch mode {
+			case "operator entered":
+				f.exec(t, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, newClusterUUID())
+			case "operation finished":
+				f.exec(t, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, newClusterUUID())
+				f.exec(t, `UPDATE engine.cluster_state SET active_operation_id=NULL WHERE id=1`)
+			case "operator drain":
+				f.exec(t, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason='operator' WHERE id=$1`, f.nodeID)
+			case "member roles changed":
+				f.exec(t, `UPDATE engine.cluster_nodes SET roles_json='{"k3s_version":"new"}' WHERE id=$1`, f.nodeID)
+			case "lost lease":
+				f.exec(t, `UPDATE engine.cluster_application_leases SET holder='successor' WHERE name=$1`, clusterControllerLeaseName)
+			}
+			native := map[string]map[string]any{f.health.NodeName: {"metadata": map[string]any{"labels": map[string]any{"borealis.io/application-state": "drained"}}}}
+			err = c.persistRuntimeRoles(f.ctx, s, nodes, native, map[string]string{"edge_vip_owner": nodes[0].Name}, map[string]any{"healthy": true})
+			if (err == nil) != (mode == "current") {
+				t.Fatalf("observation result: %v", err)
+			}
+			var status, reason string
+			var written bool
+			if err := c.store.db.QueryRowContext(f.ctx, `SELECT c.status, COALESCE(n.drain_reason,''), EXISTS(SELECT 1 FROM engine.cluster_nodes WHERE roles_json::jsonb ? 'edge_vip_owner')
+				FROM engine.cluster_state c, engine.cluster_nodes n WHERE c.id=1 AND n.id=$1`, f.nodeID).Scan(&status, &reason, &written); err != nil {
+				t.Fatal(err)
+			}
+			wantReason := map[string]string{"operator drain": "operator", "current": "k3s_restart_label_drift"}[mode]
+			if reason != wantReason || written != (mode == "current") || (status == "Degraded Quorum") != (mode == "current") {
+				t.Fatalf("partial or stale observation: status=%q reason=%q roles=%t", status, reason, written)
+			}
+		})
+	}
+}

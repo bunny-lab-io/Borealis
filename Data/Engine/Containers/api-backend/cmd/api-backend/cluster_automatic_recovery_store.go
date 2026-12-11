@@ -15,6 +15,7 @@ type clusterAutomaticRecoveryReader interface {
 }
 
 type clusterAutomaticRecoverySnapshot struct {
+	Revision    string
 	ClusterID   string
 	AdmissionID string
 	Nodes       []clusterControllerNode
@@ -23,12 +24,12 @@ type clusterAutomaticRecoverySnapshot struct {
 func readClusterAutomaticRecoverySnapshot(ctx context.Context, db clusterAutomaticRecoveryReader, holder string) (clusterAutomaticRecoverySnapshot, int64, error) {
 	var s clusterAutomaticRecoverySnapshot
 	var now int64
-	err := db.QueryRowContext(ctx, `SELECT c.cluster_id,floor(extract(epoch FROM clock_timestamp()))::bigint,
+	err := db.QueryRowContext(ctx, `SELECT c.xmin::text,c.cluster_id,floor(extract(epoch FROM clock_timestamp()))::bigint,
  c.config_json::jsonb->>'current_admission_operation_id'
  FROM engine.cluster_state c JOIN engine.cluster_application_leases l ON l.name=$1
  WHERE c.id=1 AND c.enabled=1 AND c.active_size=3 AND c.desired_size=3 AND c.hmr_state='inactive'
  AND c.status IN ('Healthy','Degraded Quorum','Degraded Database') AND COALESCE(c.active_operation_id,'')=''
- AND l.holder=$2 AND l.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint`, clusterControllerLeaseName, holder).Scan(&s.ClusterID, &now, &s.AdmissionID)
+ AND l.holder=$2 AND l.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint`, clusterControllerLeaseName, holder).Scan(&s.Revision, &s.ClusterID, &now, &s.AdmissionID)
 	if err != nil || !vipScopeUUID(s.ClusterID) || !vipScopeUUID(s.AdmissionID) {
 		return s, 0, errClusterConflict
 	}
@@ -55,7 +56,7 @@ func readClusterAutomaticRecoverySnapshot(ctx context.Context, db clusterAutomat
 // Only the latest completed topology operation can identify this cohort. A
 // legacy or invitation-only admission without native identity evidence cannot
 // be backfilled by observing a Node after an incident.
-func readAutomaticRecoveryAdmittedNode(ctx context.Context, db clusterAutomaticRecoveryReader, s clusterAutomaticRecoverySnapshot, nodeID, holder string) (clusterAutomaticRecoveryNodeBinding, error) {
+func readAutomaticRecoveryAdmittedNodes(ctx context.Context, db clusterAutomaticRecoveryReader, s clusterAutomaticRecoverySnapshot, holder string) ([]clusterAutomaticRecoveryNodeBinding, error) {
 	var details, digest, originalHolder string
 	var attempt int64
 	err := db.QueryRowContext(ctx, `SELECT (SELECT CASE WHEN octet_length(e.details_json)<=16384 THEN e.details_json END FROM engine.cluster_operation_events e
@@ -65,27 +66,34 @@ func readAutomaticRecoveryAdmittedNode(ctx context.Context, db clusterAutomaticR
  AND o.current_step='complete' AND octet_length(o.payload_json)<=262144`, s.AdmissionID, s.ClusterID).Scan(&details, &attempt, &digest, &originalHolder)
 	var raw json.RawMessage
 	if err != nil || clusterBootstrapObject([]byte(details), map[string]any{"admitted_members": &raw}) != nil {
-		return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
+		return nil, errClusterConflict
 	}
 	receipt, err := parseClusterSSHAdmittedMembers(raw)
 	if err != nil || receipt.OperationID != s.AdmissionID || receipt.ClusterID != s.ClusterID || receipt.Attempt != attempt || receipt.Controller != originalHolder ||
 		receipt.PayloadSHA256 != digest || len(s.Nodes) != len(receipt.Members) {
-		return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
+		return nil, errClusterConflict
 	}
-	var target clusterSSHAdmittedMember
+	bindings := make([]clusterAutomaticRecoveryNodeBinding, 0, len(receipt.Members))
 	for _, member := range receipt.Members {
 		if clusterNodeByID(s.Nodes, member.NodeID).Name != member.NodeName {
-			return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
+			return nil, errClusterConflict
 		}
-		if member.NodeID == nodeID {
-			target = member
+		bindings = append(bindings, clusterAutomaticRecoveryNodeBinding{ClusterID: receipt.ClusterID, KubeSystemUID: receipt.KubeSystemUID, NodeID: member.NodeID, NodeName: member.NodeName, NodeUID: member.NodeUID, Controller: holder})
+	}
+	return bindings, nil
+}
+
+func readAutomaticRecoveryAdmittedNode(ctx context.Context, db clusterAutomaticRecoveryReader, s clusterAutomaticRecoverySnapshot, nodeID, holder string) (clusterAutomaticRecoveryNodeBinding, error) {
+	bindings, err := readAutomaticRecoveryAdmittedNodes(ctx, db, s, holder)
+	if err != nil {
+		return clusterAutomaticRecoveryNodeBinding{}, err
+	}
+	for _, b := range bindings {
+		if b.NodeID == nodeID {
+			return b, nil
 		}
 	}
-	if target.NodeID == "" {
-		return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
-	}
-	return clusterAutomaticRecoveryNodeBinding{ClusterID: receipt.ClusterID, KubeSystemUID: receipt.KubeSystemUID,
-		NodeID: target.NodeID, NodeName: target.NodeName, NodeUID: target.NodeUID, Controller: holder}, nil
+	return clusterAutomaticRecoveryNodeBinding{}, errClusterConflict
 }
 
 func lockClusterAutomaticRecovery(ctx context.Context, tx *sql.Tx, operationID string) error {
@@ -120,7 +128,7 @@ func checkClusterAutomaticRecoveryLease(ctx context.Context, tx *sql.Tx, holder 
 	return nil
 }
 
-func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeID string, observe clusterAutomaticRecoveryObserve) (clusterAutomaticRecoveryRecord, error) {
+func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeID string, observe func(context.Context, clusterControllerNode, []clusterAutomaticRecoveryNodeBinding) (clusterAutomaticRecoveryHealth, error)) (clusterAutomaticRecoveryRecord, error) {
 	fail := func() (clusterAutomaticRecoveryRecord, error) {
 		return clusterAutomaticRecoveryRecord{}, errClusterConflict
 	}
@@ -130,13 +138,23 @@ func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeI
 		return fail()
 	}
 	node := clusterNodeByID(snapshot.Nodes, nodeID)
-	member, err := readAutomaticRecoveryAdmittedNode(ctx, db, snapshot, nodeID, c.controller.holder)
+	members, err := readAutomaticRecoveryAdmittedNodes(ctx, db, snapshot, c.controller.holder)
 	if err != nil || node.ID == "" {
 		return fail()
 	}
+	var member clusterAutomaticRecoveryNodeBinding
+	for _, b := range members {
+		if b.NodeID == nodeID {
+			member = b
+			break
+		}
+	}
 	// The pool is free throughout observation. This boundary grants no host action.
-	health, err := observe(ctx, node)
-	if err != nil || health.NodeName != member.NodeName || health.NodeUID != member.NodeUID {
+	health, err := observe(ctx, node, members)
+	if err != nil {
+		return clusterAutomaticRecoveryRecord{}, err
+	}
+	if health.NodeName != member.NodeName || health.NodeUID != member.NodeUID {
 		return fail()
 	}
 	if health.healthy() {
@@ -152,6 +170,10 @@ func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeI
 	}
 	current, now, err := readClusterAutomaticRecoverySnapshot(ctx, tx, c.controller.holder)
 	if err != nil || !reflect.DeepEqual(snapshot, current) || now < detectedAt {
+		return fail()
+	}
+	confirmed, err := readAutomaticRecoveryAdmittedNodes(ctx, tx, current, c.controller.holder)
+	if err != nil || !reflect.DeepEqual(confirmed, members) {
 		return fail()
 	}
 	var pending int
@@ -173,7 +195,14 @@ func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeI
  VALUES($1,'node_maintenance','waiting',$2,$3,$4,$5,$6,$7,$7)`, r.OperationID, clusterAutomaticRecoveryStep, r.NodeID, r.OriginController, marshalClusterJSON(payload), r.Attempt, now); err != nil {
 		return fail()
 	}
-	if err := insertClusterEvent(ctx, tx, r.OperationID, "", r.ClusterID, "automatic_recovery_observation_started", "waiting", "Automatic recovery observation recorded; maintenance dispatch remains gated.", automaticRecoveryEventDetails(r), now); err != nil {
+	details := automaticRecoveryEventDetails(r)
+	message := "Automatic recovery observation recorded; maintenance dispatch remains gated."
+	if health.ReadyPeerIDs[0] != "" && health.ReadyPeerIDs[1] != "" {
+		details["ready_peer_ids"] = health.ReadyPeerIDs
+		details["node_uid"] = member.NodeUID
+		message = "Two original Engines reported Ready while this Engine was unavailable. The controller recorded the outage."
+	}
+	if err := insertClusterEvent(ctx, tx, r.OperationID, "", r.ClusterID, "automatic_recovery_observation_started", "waiting", message, details, now); err != nil {
 		return fail()
 	}
 	if checkClusterAutomaticRecoveryLease(ctx, tx, c.controller.holder) != nil || tx.Commit() != nil {

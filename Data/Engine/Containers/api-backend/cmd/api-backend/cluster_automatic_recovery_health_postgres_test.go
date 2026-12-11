@@ -249,3 +249,119 @@ func TestClusterAutomaticRecoveryPostgresNativeNodeAuthority(t *testing.T) {
 		})
 	}
 }
+
+func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
+	for _, mode := range []string{"isolated", "unknown", "recovered", "second unavailable", "flapping peer", "replaced suspect", "replaced peer", "lease changed", "operator intervened", "operator drain", "legacy admission"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAutomaticRecoveryPostgresFixture(t)
+			c := f.c.controller
+			s, _, err := readClusterAutomaticRecoverySnapshot(f.ctx, c.store.db, c.holder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			members, err := readAutomaticRecoveryAdmittedNodes(f.ctx, c.store.db, s, c.holder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var calls atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				call := calls.Add(1)
+				if r.Method != http.MethodGet || c.store.db.Stats().InUse != 0 {
+					t.Error("outage detection held SQL or attempted a mutation")
+				}
+				_, namespace, node := automaticRecoveryNativeFixture()
+				if r.URL.Path == "/api/v1/namespaces/kube-system" {
+					clusterSSHStorageMap(namespace, "metadata")["uid"] = members[0].KubeSystemUID
+					if call == 8 {
+						switch mode {
+						case "lease changed":
+							_, err := c.store.db.ExecContext(f.ctx, `UPDATE engine.cluster_application_leases SET holder='successor' WHERE name=$1`, clusterControllerLeaseName)
+							if err != nil {
+								t.Error(err)
+							}
+						case "operator intervened":
+							_, err := c.store.db.ExecContext(f.ctx, `UPDATE engine.cluster_state SET active_operation_id=NULL WHERE id=1`)
+							if err != nil {
+								t.Error(err)
+							}
+						}
+					}
+					_ = json.NewEncoder(w).Encode(namespace)
+					return
+				}
+				for _, b := range members {
+					if r.URL.Path != "/api/v1/nodes/"+b.NodeName {
+						continue
+					}
+					uid, ready := b.NodeUID, "True"
+					if b.NodeID == f.nodeID {
+						ready = "False"
+						switch mode {
+						case "unknown":
+							ready = "Unknown"
+						case "recovered":
+							ready = "True"
+						case "replaced suspect":
+							uid = newClusterUUID()
+						}
+					} else {
+						switch mode {
+						case "second unavailable":
+							ready = "Unknown"
+						case "flapping peer":
+							if call > 4 {
+								ready = "False"
+							}
+						case "replaced peer":
+							uid = newClusterUUID()
+						}
+					}
+					meta := clusterSSHStorageMap(node, "metadata")
+					meta["name"], meta["uid"] = b.NodeName, uid
+					node["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": ready}}}
+					_ = json.NewEncoder(w).Encode(node)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{controllerHolder: c.holder, kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}}
+			switch mode {
+			case "operator drain":
+				f.exec(t, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason='operator' WHERE id=$1`, f.nodeID)
+			case "legacy admission":
+				f.exec(t, `UPDATE engine.cluster_state SET config_json='{}' WHERE id=1`)
+			}
+			err = c.recordAutomaticIsolation(f.ctx, runner, f.nodeID)
+			want := mode == "isolated" || mode == "unknown"
+			if (err == nil) != want {
+				t.Fatalf("isolation result = %v", err)
+			}
+			var count int
+			if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='automatic_recovery_observation_started'`, s.ClusterID).Scan(&count); err != nil || (count == 1) != want {
+				t.Fatalf("incident count %d: %v", count, err)
+			}
+			if !want {
+				return
+			}
+			var operation, uid, raw string
+			if err := c.store.db.QueryRowContext(f.ctx, `SELECT operation_id,details_json::jsonb->>'node_uid',details_json::jsonb->>'ready_peer_ids'
+				FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='automatic_recovery_observation_started'`, s.ClusterID).Scan(&operation, &uid, &raw); err != nil {
+				t.Fatal(err)
+			}
+			var peers []string
+			if json.Unmarshal([]byte(raw), &peers) != nil || len(peers) != 2 || peers[0] == peers[1] || uid != f.health.NodeUID {
+				t.Fatalf("wrong identities in outage receipt: %s %s", uid, raw)
+			}
+			for _, id := range peers {
+				if id == f.nodeID || clusterNodeByID(s.Nodes, id).Name == "" {
+					t.Fatal("unexpected witness", id)
+				}
+			}
+			f.assertInert(t, operation)
+			if err := c.recordAutomaticIsolation(f.ctx, runner, f.nodeID); err != nil || calls.Load() != 8 {
+				t.Fatalf("duplicate outage observation: %v (%d calls)", err, calls.Load())
+			}
+		})
+	}
+}

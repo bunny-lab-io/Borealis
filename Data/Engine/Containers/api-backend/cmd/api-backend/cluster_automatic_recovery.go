@@ -48,14 +48,15 @@ type clusterAutomaticRecoveryRecord struct {
 // Every required surface must be positively observed by the future native
 // adapter. Zero values and observation errors cannot establish healthy time.
 type clusterAutomaticRecoveryHealth struct {
-	NodeName    string
-	NodeUID     string
-	Node        bool
-	Application bool
-	Database    bool
-	Storage     bool
-	Roles       bool
-	AgentPaths  bool
+	ReadyPeerIDs [2]string
+	NodeName     string
+	NodeUID      string
+	Node         bool
+	Application  bool
+	Database     bool
+	Storage      bool
+	Roles        bool
+	AgentPaths   bool
 }
 
 func (h clusterAutomaticRecoveryHealth) healthy() bool {
@@ -231,7 +232,13 @@ func (c *clusterAutomaticRecoveryCoordinator) Reserve(parent context.Context, no
 	ctx, cancel := context.WithTimeout(parent, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
 	ctx = context.WithValue(ctx, clusterAutomaticRecoveryObserverSessionKey{}, c.session)
-	record, err = c.reserve(ctx, nodeID, observe)
+	record, err = c.reserve(ctx, nodeID, func(ctx context.Context, node clusterControllerNode, _ []clusterAutomaticRecoveryNodeBinding) (clusterAutomaticRecoveryHealth, error) {
+		health, err := observe(ctx, node)
+		if err != nil {
+			return clusterAutomaticRecoveryHealth{}, errClusterConflict
+		}
+		return health, nil
+	})
 	completed = true
 	return record, err
 }

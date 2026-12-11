@@ -32,7 +32,9 @@
       "TestSchedulerPatchPolicyEnforcementPostgresPredecessor"
     ],
     [
+      "TestClusterAutomaticIsolationPostgresOriginalMajority",
       "TestClusterAutomaticRecoveryPostgresNativeNodeAuthority",
+      "TestClusterRuntimeDrainPostgresObservationFence",
       "TestClusterExistingIdentityPostgresConcurrentConfirmation",
       "TestClusterExistingIdentityPostgresCustodyAuthority",
       "TestClusterExistingIdentityPostgresRecoveryReservationDrift",
