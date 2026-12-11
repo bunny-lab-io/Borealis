@@ -14,7 +14,16 @@ import (
 
 type clusterSSHVIPLeaseRead func(context.Context) (clusterbootstrap.VIPLease, error)
 
-func (c *kubernetesAPIClient) readClusterVIPLease(parent context.Context) (clusterbootstrap.VIPLease, error) {
+// Preparation exposes one fixed error across the SSH trust boundary.
+func (c *kubernetesAPIClient) readClusterVIPLease(ctx context.Context) (clusterbootstrap.VIPLease, error) {
+	lease, err := c.readClusterVIPLeaseStatus(ctx)
+	if err != nil {
+		return clusterbootstrap.VIPLease{}, clusterbootstrap.ErrPreparationConfig
+	}
+	return lease, nil
+}
+
+func (c *kubernetesAPIClient) readClusterVIPLeaseStatus(parent context.Context) (clusterbootstrap.VIPLease, error) {
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
 	var raw json.RawMessage

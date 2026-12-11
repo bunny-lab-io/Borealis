@@ -3278,7 +3278,7 @@ func (r *kubernetesClusterStepRunner) waitForVIPRoleTransfer(ctx context.Context
 	var readErr error
 	observe := func() (owner, pending string) {
 		started := time.Now()
-		lease, err := r.kube.readClusterVIPLease(ctx)
+		lease, err := r.kube.readClusterVIPLeaseStatus(ctx)
 		readErr = err
 		if err != nil {
 			progress = clusterbootstrap.VIPLeaseProgress{}
