@@ -392,9 +392,18 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 self.assertEqual(environment["BOREALIS_CLUSTER_ACTION_IMAGE"], image)
                 self.assertEqual(environment["BOREALIS_CLUSTER_CONTROLLER_ELIGIBLE"], "false")
 
+    def test_site_worker_image_requires_the_immutable_worker_reference(self):
+        for ref in ("", "borealis-engine/site-worker:latest", "docker.io/other/site-worker@sha256:" + "a" * 64,
+                    "borealis-engine/api-backend:sha-" + "b" * 12, "borealis-engine/site-worker@sha256:bad"):
+            with self.subTest(ref=ref), self.assertRaisesRegex(RuntimeError, "site-worker"):
+                MODULE.staged_site_worker_image({"site-worker": ref})
+        dev = "borealis-engine/site-worker:sha-" + "a" * 12
+        self.assertEqual(MODULE.staged_site_worker_image({"site-worker": dev}), dev)
+
     def test_reconcile_refreshes_node_clone_from_generic_template(self) -> None:
         stale_image = "borealis-engine/site-worker:sha-" + "a" * 12
-        current_image = "borealis-engine/site-worker:sha-" + "b" * 12
+        template_image = "borealis-engine/site-worker:sha-" + "b" * 12
+        current_image = "docker.io/borealis-engine/site-worker@sha256:" + "e" * 64
 
         def deployment(image: str) -> dict:
             return {
@@ -431,7 +440,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 active["spec"]["selector"]["matchLabels"]["borealis.io/node-workload"] = "true"
                 return active
             if resource == "deployment/borealis-operator":
-                return deployment(current_image)
+                return deployment(template_image)
             return None
 
         def fake_kubectl(*args: str, stdin: str | None = None) -> str:
@@ -446,7 +455,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 "borealis-operator",
                 "engine-01",
                 "c" * 40,
-                {"borealis-operator": "borealis-engine/borealis-operator:sha-" + "d" * 12},
+                {"borealis-operator": "borealis-engine/borealis-operator:sha-" + "d" * 12, "site-worker": current_image},
                 False,
             )
 
@@ -591,7 +600,15 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         with mock.patch.object(MODULE, "load_json", side_effect=fake_load), mock.patch.object(
             MODULE, "kubectl", side_effect=fake_kubectl
         ):
-            MODULE.promote_one("borealis-operator", "engine-01", revision)
+            worker = "docker.io/borealis-engine/site-worker@sha256:" + "d" * 64
+            images = {"site-worker": worker}
+            with self.assertRaisesRegex(RuntimeError, "restage"):
+                MODULE.promote_one("borealis-operator", "engine-01", revision, images)
+            self.assertEqual(calls, [])
+            candidate["spec"]["template"]["spec"]["containers"][0]["env"] = [
+                {"name": "BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST", "value": worker}
+            ]
+            MODULE.promote_one("borealis-operator", "engine-01", revision, images)
 
         commands = [args for args, _stdin in calls]
         rollout = (
@@ -917,9 +934,9 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         ):
             with mock.patch.object(MODULE, "edge_network_mode", return_value=b"local"):
                 with self.assertRaisesRegex(RuntimeError, "restage"):
-                    MODULE.promote_one("traefik-edge", "engine-01", "a" * 40)
+                    MODULE.promote_one("traefik-edge", "engine-01", "a" * 40, {})
                 self.assertFalse(any("scale" in command for command in commands))
-            MODULE.promote_one("traefik-edge", "engine-01", "a" * 40)
+            MODULE.promote_one("traefik-edge", "engine-01", "a" * 40, {})
 
         active_name = "deployment/traefik-edge-engine-01"
         candidate_name = "deployment/traefik-edge-engine-01-candidate"
@@ -1000,7 +1017,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         with mock.patch.object(MODULE, "load_json", side_effect=fake_load), mock.patch.object(
             MODULE, "kubectl", side_effect=fake_kubectl
         ):
-            MODULE.promote_one("wireguard-tunnel", "engine-01", "a" * 40)
+            MODULE.promote_one("wireguard-tunnel", "engine-01", "a" * 40, {})
 
         manifest = json.loads(next(stdin for args, stdin in calls if args[:2] == ("apply", "--server-side")))
         probe = manifest["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]
@@ -1022,7 +1039,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         }
         with mock.patch.object(MODULE, "load_json", side_effect=[candidate, None]):
             with self.assertRaisesRegex(RuntimeError, "does not match requested revision"):
-                MODULE.promote_one("api-backend", "engine-01", "b" * 40)
+                MODULE.promote_one("api-backend", "engine-01", "b" * 40, {})
 
 
 if __name__ == "__main__":

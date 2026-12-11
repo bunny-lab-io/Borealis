@@ -17,6 +17,8 @@ Sites group devices for enrollment, operator visibility, targeting, onboarding, 
 
 Each site has its own enrollment code. Agent enrollment uses the selected Engine URL and site enrollment code. Internal-Only Engine enrollments also include Borealis local CA data so the Agent can validate the Engine FQDN without disabling TLS verification. Internal-Only enrollments also include an Engine IP fallback so agents without private DNS can enroll and reconnect while keeping the FQDN as the trusted HTTPS identity. Linux agents also use that fallback to start WireGuard when endpoint DNS fails. The copied install command uses the supplied public CA for the initial HTTPS download. On Windows the Internal-Only command uses `curl.exe`. If DNS lookup fails, the command retries at the fallback IP and verifies the same hostname. A failed download stops before the Agent runs.
 
+For an Internal-Only cluster, the Engine hostname must point to the cluster VIP from the device. A public DNS answer can send the installer to a different server even when the name lookup succeeds. Use an internal DNS record for the VIP, or a hosts-file entry on an individual test device, then retry the copied command.
+
 The install-link drawer uses current Engine-compiled Agent artifact only. Engine deploys rebuild that artifact from checked-out `Data/Agent` source on Engine host. Links use signed, non-enumerable Engine download URLs. Agent binaries are never fetched from GitHub.
 
 In a cluster, every serving Engine uses the original Engine’s published build to generate the Windows and Linux links. If the selected archive is missing or differs from the published build, the drawer shows the installer as unavailable.

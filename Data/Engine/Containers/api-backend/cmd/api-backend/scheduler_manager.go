@@ -159,6 +159,8 @@ func (m *goSchedulerManager) run(ctx context.Context) error {
 		return nil
 	}
 	log.Printf("Go job-scheduler manager starting")
+	replicateRoutes := parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false)
+	var nextRouteSync time.Time
 	for ctx.Err() == nil {
 		holder := firstText(strings.TrimSpace(os.Getenv("HOSTNAME")), "job-scheduler") + "/" + newClusterUUID()
 		confirmed := time.Now()
@@ -177,6 +179,14 @@ func (m *goSchedulerManager) run(ctx context.Context) error {
 			guard.Close()
 		} else if err != nil {
 			log.Printf("job-scheduler leadership unavailable: %v", err)
+		} else if replicateRoutes && !time.Now().Before(nextRouteSync) {
+			syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			err := m.syncStandbyWorkerRoutes(syncCtx)
+			cancel()
+			if err != nil && ctx.Err() == nil {
+				log.Printf("standby site-worker route sync failed: %v", err)
+			}
+			nextRouteSync = time.Now().Add(5 * time.Second)
 		}
 		select {
 		case <-ctx.Done():
@@ -2848,12 +2858,13 @@ func fileExists(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
+func schedulerRouteDirectory() string {
+	return envDefault("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", filepath.Join(envDefault("BOREALIS_PROJECT_ROOT", "/opt/Borealis"), "Engine", "Services", "traefik-edge", "config", "dynamic"))
+}
+
 func schedulerBuildRoute(workerGUID, containerName string, siteID int64, upstreamPort int64, metadata map[string]any) schedulerRoute {
 	segment := schedulerSafeSegment(workerGUID)
-	routeDir := strings.TrimSpace(os.Getenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR"))
-	if routeDir == "" {
-		routeDir = filepath.Join(envDefault("BOREALIS_PROJECT_ROOT", "/opt/Borealis"), "Engine", "Services", "traefik-edge", "config", "dynamic")
-	}
+	routeDir := schedulerRouteDirectory()
 	routeMetadata := copyMap(metadata)
 	lifecycleOwner := firstText(cleanText(routeMetadata["lifecycle_owner"]), "borealis-operator")
 	upstreamHost := firstText(cleanText(routeMetadata["upstream_host"]), "127.0.0.1")
@@ -2898,6 +2909,15 @@ func schedulerWorkerRouteMetadataForHost(workerGUID string, host string, remoteO
 	}
 }
 
+func schedulerRouteFileMatches(path, content string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(content)) {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	return err == nil && string(raw) == content
+}
+
 func schedulerWriteRouteFile(route schedulerRoute) error {
 	if route.UpstreamPort <= 0 || route.RouteFilePath == "" {
 		return nil
@@ -2906,11 +2926,26 @@ func schedulerWriteRouteFile(route schedulerRoute) error {
 		return err
 	}
 	content := schedulerRouteYAML(route)
-	tmp := filepath.Join(filepath.Dir(route.RouteFilePath), "."+filepath.Base(route.RouteFilePath)+".tmp")
-	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+	if schedulerRouteFileMatches(route.RouteFilePath, content) {
+		return nil
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(route.RouteFilePath), ".site-worker-route-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, route.RouteFilePath)
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), route.RouteFilePath)
 }
 
 func schedulerRouteYAML(route schedulerRoute) string {
@@ -3214,10 +3249,7 @@ func schedulerRemoveRouteFiles(paths []string) {
 }
 
 func schedulerRemoveOrphanRouteFiles(activePaths []string) {
-	routeDir := strings.TrimSpace(os.Getenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR"))
-	if routeDir == "" {
-		routeDir = filepath.Join(envDefault("BOREALIS_PROJECT_ROOT", "/opt/Borealis"), "Engine", "Services", "traefik-edge", "config", "dynamic")
-	}
+	routeDir := schedulerRouteDirectory()
 	active := map[string]struct{}{}
 	for _, rawPath := range activePaths {
 		path := strings.TrimSpace(rawPath)

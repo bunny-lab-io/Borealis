@@ -1,0 +1,107 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestStandbyWorkerRouteRejectsInvalidDestinations(t *testing.T) {
+	guid := schedulerK3sSiteWorkerGUID(1)
+	path := schedulerDefaultRouteRoot + "/" + guid
+	for _, host := range []string{"127.0.0.1", "169.254.169.254", "worker.example", "foo.borealis.svc.cluster.local", "site-worker-x/../../tmp"} {
+		if _, err := standbyWorkerRoute(guid, 1, path, "http", host, 60020, sql.NullString{}); err == nil {
+			t.Fatalf("accepted %q", host)
+		}
+	}
+	for _, host := range []string{"10.43.12.22", "site-worker-site-1.borealis.svc.cluster.local"} {
+		if _, err := standbyWorkerRoute(guid, 1, path, "http", host, 60020, sql.NullString{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := standbyWorkerRoute(guid, 1, "/api", "http", "10.43.0.2", 60020, sql.NullString{}); err == nil {
+		t.Fatal("accepted unrelated public prefix")
+	}
+	if _, err := standbyWorkerRoute(guid, 1, path, "http", "10.43.0.2", 60020, sql.NullString{Valid: true, String: `{"host":"localhost","port":61000,"scheme":"http","path_prefix":"/"}`}); err == nil {
+		t.Fatal("accepted alternate desktop destination")
+	}
+}
+
+func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	leader, edge := t.TempDir(), t.TempDir()
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", leader)
+	site := int64(8215911)
+	guid := schedulerK3sSiteWorkerGUID(site)
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid)
+	name := "site-worker-" + guid + ".yml"
+	meta := schedulerWorkerRouteMetadataForHost(guid, "10.43.21.4", 58432, 61012, "borealis-operator")
+	if err := m.upsertWorkerRoute(ctx, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(filepath.Join(leader, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", edge)
+	path := filepath.Join(edge, name)
+	other := filepath.Join(edge, "core.yml")
+	if err := os.WriteFile(other, []byte("core"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sync := func() {
+		t.Helper()
+		if err := m.syncStandbyWorkerRoutes(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sync()
+	check := func() {
+		t.Helper()
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != string(want) {
+			t.Fatalf("route differs from scheduler, read error %v", err)
+		}
+	}
+	check()
+	stamp := time.Unix(100, 0)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(stamp) {
+		t.Fatal("unchanged route was rewritten", err)
+	}
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET status='retired' WHERE worker_guid=$1`, guid); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollbackQuietly(lock)
+	if _, err := lock.ExecContext(ctx, "LOCK TABLE engine.job_scheduler_worker_routes IN ROW EXCLUSIVE MODE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.syncStandbyWorkerRoutes(ctx); err == nil {
+		t.Fatal("published during conflicting route transaction")
+	}
+	check()
+	rollbackQuietly(lock)
+	broken, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := m.syncStandbyWorkerRoutes(broken); err == nil {
+		t.Fatal("accepted interrupted snapshot")
+	}
+	check()
+	sync()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("retired route still present", err)
+	}
+	if got, err := os.ReadFile(other); err != nil || string(got) != "core" {
+		t.Fatal("unrelated file changed", err)
+	}
+}

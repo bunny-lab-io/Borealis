@@ -2470,6 +2470,9 @@ Before upgrading from a release without this ownership protocol, let active work
     - Engine manages explicit `docker.io`, `ghcr.io`, `quay.io`, and `registry.k8s.io` entries in K3s `registries.yaml`.
     - `embedded-registry: true` alone does not activate Spegel exchange.  Each source registry must be enabled on every node.
     - Joined nodes receive mirror configuration before K3s starts.
+    - During conversion, node reconciliation and candidate staging, the scheduler's desired Site Worker image and the application operator's worker allowlist both use the Site Worker reference from the staged image manifest. Promotion checks that the candidate selected that reference. This also applies before the first site has a running worker.
+    - The elected scheduler commits and retires Site Worker routes in PostgreSQL. Each serving standby scheduler renders those committed routes in its own Traefik directory. It checks again after five seconds, leaves unchanged files in place and ignores unrelated files. Before changing a route file it rereads the approved routes under a non-waiting shared table lock. An incomplete read or conflicting writer defers publication. Isolated update candidates do not run this loop.
+    - To qualify routing, check the same active worker startup path through each Engine and the VIP with the configured TLS hostname. Expect the worker’s JSON response. The WebUI can also return HTTP 200 at an unmatched path. Confirm the live Agent socket separately and repeat after the scheduler and VIP move to different Engines.
     - Borealis images are atomically staged under `/var/lib/rancher/k3s/agent/images` and imported by K3s.
     - K3s pins these archives and adds the containerd distribution-source labels required by Spegel.
     - Engine waits for both local image presence and the matching source label.  Direct `ctr images import` is not accepted because imported content can remain invisible to peers.

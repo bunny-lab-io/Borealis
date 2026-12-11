@@ -52,6 +52,9 @@ def kubectl(*args,stdin=None):
         assert obj['spec']['strategy']==({'type':'Recreate'} if host else {'type':'RollingUpdate','rollingUpdate':{'maxUnavailable':0,'maxSurge':1}})
         containers=obj['spec']['template']['spec']['containers']
         assert len(containers)==1 and containers[0]['resources']==original[base]
+        if base in ('job-scheduler','borealis-operator'):
+            name_key='BOREALIS_SITE_WORKER_IMAGE' if base=='job-scheduler' else 'BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST'
+            assert [v for v in containers[0]['env'] if v['name']==name_key]==[{'name':name_key,'value':worker}]
         assert not obj['spec']['template']['spec'].get('initContainers')
         active=state.get('deployment/'+m.deployment_name(base,node))
         staged=state.get('deployment/'+m.candidate_deployment_name(base,node))
@@ -104,6 +107,8 @@ def kubectl(*args,stdin=None):
     raise AssertionError(args)
 m.kubectl=kubectl
 images={service:'example.invalid/'+service+'@sha256:'+'a'*64 for service in m.DEPLOYMENT_SERVICES.values()}
+worker='docker.io/borealis-engine/site-worker@sha256:'+'d'*64
+images['site-worker']=worker
 for base,service in m.DEPLOYMENT_SERVICES.items():
     m.reconcile_one(base,service,node,'a'*40,images,False)
 for base,service in m.DEPLOYMENT_SERVICES.items():
@@ -115,7 +120,7 @@ for base in m.DEPLOYMENT_SERVICES:
     assert candidate['spec']['replicas']==(0 if base in m.HOST_PORT_DEPLOYMENTS else 1)
 events.clear()
 for base in m.DEPLOYMENT_SERVICES:
-    m.promote_one(base,node,'b'*40)
+    m.promote_one(base,node,'b'*40,images)
 assert all('deployment/'+m.candidate_deployment_name(base,node) not in state for base in m.DEPLOYMENT_SERVICES)
 print(json.dumps(maximum))`)
 	command.Env = []string{"PATH=" + os.Getenv("PATH"), "LC_ALL=C", "PYTHONDONTWRITEBYTECODE=1"}

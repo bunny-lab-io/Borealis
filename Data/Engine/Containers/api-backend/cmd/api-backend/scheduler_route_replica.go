@@ -1,0 +1,130 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// A serving standby may materialize committed routes in its own edge directory.
+// File names, router names and middleware are derived locally. Database paths
+// and arbitrary Traefik configuration are never used as filesystem inputs.
+func (m *goSchedulerManager) syncStandbyWorkerRoutes(ctx context.Context) error {
+	// Most passes are unchanged and need no write lock. Before changing a file,
+	// reread under a short shared table lock so a concurrent retirement, new
+	// route or address change cannot invalidate the decision during publication.
+	for _, publish := range []bool{false, true} {
+		tx, err := m.store.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		if publish {
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.job_scheduler_worker_routes IN SHARE MODE NOWAIT"); err != nil {
+				rollbackQuietly(tx)
+				return err
+			}
+		}
+		changed, err := reconcileStandbyRouteFiles(ctx, tx, publish)
+		rollbackQuietly(tx) // Both passes only read SQL.
+		if err != nil || !changed {
+			return err
+		}
+	}
+	return nil
+}
+
+func reconcileStandbyRouteFiles(ctx context.Context, tx *sql.Tx, publish bool) (bool, error) {
+	dir := schedulerRouteDirectory()
+	entries, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT worker_guid,site_id,route_path_prefix,upstream_scheme,upstream_host,upstream_port,
+		       metadata_json::jsonb->'remote_desktop_guacamole'
+		FROM engine.job_scheduler_worker_routes WHERE status='active'`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	wanted := make(map[string]schedulerRoute)
+	for rows.Next() {
+		var guid, path, scheme, host string
+		var site, port int64
+		var desktop sql.NullString
+		if err := rows.Scan(&guid, &site, &path, &scheme, &host, &port, &desktop); err != nil {
+			return false, err
+		}
+		route, err := standbyWorkerRoute(guid, site, path, scheme, host, port, desktop)
+		if err != nil {
+			return false, err
+		}
+		wanted[filepath.Base(route.RouteFilePath)] = route
+	}
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+	// An incomplete observation must never be interpreted as retirement.
+	for _, entry := range entries {
+		name := entry.Name()
+		guid := strings.TrimSuffix(strings.TrimPrefix(name, "site-worker-"), ".yml")
+		if _, keep := wanted[name]; keep || !entry.Type().IsRegular() || !clusterUUIDRE.MatchString(guid) || name != "site-worker-"+guid+".yml" {
+			continue
+		}
+		if !publish {
+			return true, nil
+		}
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, err
+		}
+	}
+	for _, route := range wanted {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if !publish {
+			if !schedulerRouteFileMatches(route.RouteFilePath, schedulerRouteYAML(route)) {
+				return true, nil
+			}
+		} else if err := schedulerWriteRouteFile(route); err != nil {
+			return false, err
+		}
+	}
+	return false, nil
+}
+
+func standbyWorkerRoute(guid string, site int64, path, scheme, host string, port int64, desktop sql.NullString) (schedulerRoute, error) {
+	invalid := errors.New("invalid committed site-worker route")
+	ip, err := netip.ParseAddr(host)
+	service, dns := strings.CutSuffix(host, ".borealis.svc.cluster.local")
+	validIP := err == nil && ip.Is4() && ip.IsGlobalUnicast() && !ip.IsLoopback()
+	validDNS := dns && strings.HasPrefix(service, "site-worker-") && borealisOperatorKubernetesObjectNameAllowed(service)
+	if !clusterUUIDRE.MatchString(guid) || site <= 0 || path != schedulerDefaultRouteRoot+"/"+guid ||
+		scheme != "http" || (!validIP && !validDNS) || port < 1 || port > 65535 {
+		return schedulerRoute{}, invalid
+	}
+	meta := map[string]any{"upstream_host": host}
+	if desktop.Valid && desktop.String != "null" {
+		var d struct {
+			Host       string `json:"host"`
+			Scheme     string `json:"scheme"`
+			PathPrefix string `json:"path_prefix"`
+			Port       int64  `json:"port"`
+		}
+		if json.Unmarshal([]byte(desktop.String), &d) != nil || d.Host != host || d.Scheme != scheme ||
+			d.PathPrefix != "/remote-desktop/vnc" || d.Port < 1 || d.Port > 65535 {
+			return schedulerRoute{}, fmt.Errorf("%w: desktop destination", invalid)
+		}
+		meta = schedulerWorkerRouteMetadataForHost(guid, host, port, d.Port, "borealis-operator")
+	}
+	return schedulerBuildRoute(guid, "", site, port, meta), nil
+}

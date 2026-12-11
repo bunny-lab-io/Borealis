@@ -28,6 +28,10 @@ DEPLOYMENT_SERVICES = {
     "webui-frontend": "webui-frontend",
     "wireguard-tunnel": "wireguard-tunnel",
 }
+SITE_WORKER_IMAGE_ENV = {
+    "job-scheduler": "BOREALIS_SITE_WORKER_IMAGE",
+    "borealis-operator": "BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST",
+}
 HOST_PORT_DEPLOYMENTS = {"traefik-edge", "wireguard-tunnel"}
 NODE_RE = re.compile(r"^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -318,6 +322,13 @@ def load_images(path: pathlib.Path) -> dict[str, str]:
     return images
 
 
+def staged_site_worker_image(images: dict[str, str]) -> str:
+    image = images.get("site-worker", "")
+    if not re.fullmatch(r"(?:docker\.io/)?borealis-engine/site-worker(?:@sha256:[0-9a-f]{64}|:sha-[0-9a-f]{12,64})", image):
+        raise RuntimeError("immutable site-worker image missing or invalid in staged manifest")
+    return image
+
+
 def required_node_affinity(node: str, existing: Any) -> dict[str, Any]:
     affinity = copy.deepcopy(existing) if isinstance(existing, dict) else {}
     node_affinity = affinity.setdefault("nodeAffinity", {})
@@ -432,7 +443,11 @@ def reconcile_one(
             set_container_environment(containers[0], "BOREALIS_ACME_EMAIL", "")
     if base == "webui-frontend" and candidate:
         enforce_webui_production_candidate(pod_spec, containers[0])
+    if base in SITE_WORKER_IMAGE_ENV:
+        # The standalone template can name a host-local build unavailable on joined nodes.
+        set_container_environment(containers[0], SITE_WORKER_IMAGE_ENV[base], staged_site_worker_image(images))
     if base == "job-scheduler":
+        set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
         set_container_environment(containers[0], "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "false" if candidate else "true")
     if base == "borealis-cluster-controller":
         # Older generic templates retain the previous stock CPU ceiling.
@@ -633,7 +648,7 @@ def refresh_generic_template_images(base: str, promoted_manifest: dict[str, Any]
         raise RuntimeError(f"generic deployment {base} patch did not converge")
 
 
-def promote_one(base: str, node: str, expected_revision: str, *, network: bytes | None = None) -> str:
+def promote_one(base: str, node: str, expected_revision: str, images: dict[str, str], *, network: bytes | None = None) -> str:
     active_name = deployment_name(base, node)
     candidate_name = candidate_deployment_name(base, node)
     candidate = load_json(f"deployment/{candidate_name}")
@@ -665,6 +680,13 @@ def promote_one(base: str, node: str, expected_revision: str, *, network: bytes 
     template_labels[CANDIDATE_LABEL] = "false"
     template_labels[TRAFFIC_LABEL] = "active"
     template["metadata"]["labels"] = template_labels
+    if base in SITE_WORKER_IMAGE_ENV:
+        containers = template["spec"].get("containers", [])
+        expected = {"name": SITE_WORKER_IMAGE_ENV[base], "value": staged_site_worker_image(images)}
+        env = containers[0].get("env", []) if containers else []
+        entries = [entry for entry in env if entry.get("name") == expected["name"]]
+        if entries != [expected]:
+            raise RuntimeError(f"restage {base} with the selected site-worker image before promotion")
     if base in ("api-backend", "traefik-edge") and (network or edge_network_mode()) == b"local":
         # A candidate staged by an older renderer could serve or distribute
         # a host-local identity. Reject it before changing the active workload.
@@ -682,6 +704,7 @@ def promote_one(base: str, node: str, expected_revision: str, *, network: bytes 
         containers = ((template.get("spec") or {}).get("containers") or [])
         if not containers:
             raise RuntimeError(f"candidate deployment {candidate_name} has no scheduler container")
+        set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
         set_container_environment(containers[0], "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "true")
     if base == "borealis-cluster-controller":
         containers = ((template.get("spec") or {}).get("containers") or [])
@@ -834,7 +857,7 @@ def main() -> int:
                     kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{base}", "--timeout=5m")
                     stopped_generic_host_workloads.append((base, replicas))
             if args.promote_candidate:
-                reconciled.append(promote_one(base, node, revision, network=network))
+                reconciled.append(promote_one(base, node, revision, images, network=network))
             else:
                 reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate, network=network))
     except Exception:
