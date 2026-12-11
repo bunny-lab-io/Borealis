@@ -153,7 +153,7 @@ class WorkerAdmission:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", ("borealis.worker-admission.v1/node/" + node,)).close()
 
     @staticmethod
-    def _require_serving_member(conn, node: str) -> None:
+    def _serving_member(conn, node: str) -> bool:
         # Share locks allow concurrent admissions. A drain that commits first
         # excludes this grant. A grant that commits first retains its ledger.
         lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR SHARE"
@@ -163,14 +163,13 @@ class WorkerAdmission:
         finally:
             cur.close()
         if cluster is None or cluster[0] == 0:
-            return
+            return True
         cur = conn.execute("SELECT membership_state,application_state FROM cluster_nodes WHERE node_name=?" + lock, (node,))
         try:
             member = cur.fetchone()
         finally:
             cur.close()
-        if cluster[0] != 1 or member is None or tuple(member) != ("Active", "active"):
-            raise AdmissionError("worker_engine_unavailable")
+        return cluster[0] == 1 and member is not None and tuple(member) == ("Active", "active")
 
     def _route(self, conn, worker: str, *, lock: bool = False):
         cur = conn.execute("SELECT site_id,generation,status,metadata_json FROM job_scheduler_worker_routes WHERE worker_guid=?" + (self._locking(conn) if lock else ""), (worker,))
@@ -239,7 +238,8 @@ class WorkerAdmission:
         conn = self.db_factory()
         try:
             self._begin(conn, before["node_name"])
-            self._require_serving_member(conn, before["node_name"])
+            if not self._serving_member(conn, before["node_name"]):
+                raise AdmissionError("worker_engine_unavailable")
             row = self._route(conn, self.worker_guid, lock=True)
             placement = self._placement(row)
             if placement != before:
@@ -318,17 +318,26 @@ class WorkerAdmission:
             conn = self.db_factory()
             try:
                 self._begin(conn, expected["node_name"])
-                self._require_serving_member(conn, expected["node_name"])
+                serving = self._serving_member(conn, expected["node_name"])
                 row = self._route(conn, expected["worker_guid"], lock=True)
                 _, activity = self._activity(conn, request["job_id"], lock=True)
                 current = _binding(activity)
                 if {key:value for key,value in current.items() if key != "grant_nonce"} != {key:value for key,value in expected.items() if key != "grant_nonce"}:
                     return ack
                 expected = current
-                ref = admission_ledger(row[3])["operations"].get(operation["token"])
+                ledger = admission_ledger(row[3])
+                ref = ledger["operations"].get(operation["token"])
                 if ref != {key:expected[key] for key in _REF_KEYS}:
                     return ack
                 issued = expected.get("grant_nonce")
+                if not serving:
+                    if issued is None:
+                        now = int(time.time())
+                        conn.execute("UPDATE activity_history SET status=?,stderr=?,finished_at=?,updated_at=? WHERE id=?",
+                                     (normalize_activity_status("Failed"), "Engine entered maintenance before execution was granted.", now, now, request["job_id"])).close()
+                        self._release_charge(conn, expected["worker_guid"], row[3], ledger, operation["token"])
+                        conn.commit()
+                    return ack
                 if issued is not None and issued != proof["nonce"]:
                     return ack
                 if issued is None:
@@ -342,6 +351,18 @@ class WorkerAdmission:
         except AdmissionError:
             pass
         return ack
+
+    @staticmethod
+    def _release_charge(conn, worker, metadata, ledger, token):
+        del ledger["operations"][token]
+        metadata["worker_admission"] = ledger
+        conn.execute("UPDATE job_scheduler_worker_routes SET metadata_json=? WHERE worker_guid=?", (_json(metadata), worker)).close()
+        cur = conn.execute("UPDATE job_scheduler_workers SET claimed_count=? WHERE worker_guid=? AND claimed_count=?", (len(ledger["operations"]), worker, len(ledger["operations"])+1))
+        try:
+            if cur.rowcount != 1:
+                raise AdmissionError("worker_admission_unaccounted")
+        finally:
+            cur.close()
 
     def complete(self, receipt: Mapping[str, Any], *, agent_guid: str, _local: bool = False, _terminal_guard: Callable | None = None) -> dict:
         if not isinstance(receipt, dict) or not _integer(receipt.get("job_id")) or receipt.get("status") not in _TERMINAL or not isinstance(receipt.get("context"), dict):
@@ -403,8 +424,6 @@ class WorkerAdmission:
             ref = ledger["operations"].get(operation["token"])
             if ref is None or any(current.get(key) != value for key, value in ref.items()):
                 raise AdmissionError("worker_receipt_unbound")
-            del ledger["operations"][operation["token"]]
-            metadata["worker_admission"] = ledger
             current["receipt_sha256"] = digest
             activity["worker_operation"] = current
             now = int(time.time())
@@ -412,13 +431,7 @@ class WorkerAdmission:
                 conn.execute("UPDATE activity_history SET metadata_json=?,status=?,finished_at=?,updated_at=? WHERE id=?", (_json(activity), normalize_activity_status(receipt["status"]), now, now, receipt["job_id"])).close()
             else:
                 conn.execute("UPDATE activity_history SET metadata_json=?,status=?,stdout=?,stderr=?,finished_at=?,updated_at=? WHERE id=?", (_json(activity), normalize_activity_status(receipt["status"]), receipt["stdout"], receipt["stderr"], now, now, receipt["job_id"])).close()
-            conn.execute("UPDATE job_scheduler_worker_routes SET metadata_json=? WHERE worker_guid=?", (_json(metadata), worker)).close()
-            cur = conn.execute("UPDATE job_scheduler_workers SET claimed_count=? WHERE worker_guid=? AND claimed_count=?", (len(ledger["operations"]), worker, len(ledger["operations"])+1))
-            try:
-                if cur.rowcount != 1:
-                    raise AdmissionError("worker_admission_unaccounted")
-            finally:
-                cur.close()
+            self._release_charge(conn, worker, metadata, ledger, operation["token"])
             conn.commit()
             return ack
         finally:

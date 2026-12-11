@@ -620,7 +620,11 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSONWithin(ctx context.Context, m
 	request.Header.Set("Authorization", "Bearer "+c.token)
 	request.Header.Set("Accept", "application/json")
 	if body != nil {
-		request.Header.Set("Content-Type", "application/json")
+		if method == http.MethodPatch {
+			request.Header.Set("Content-Type", "application/merge-patch+json")
+		} else {
+			request.Header.Set("Content-Type", "application/json")
+		}
 	}
 	response, err := client.Do(request)
 	if err != nil {
@@ -629,6 +633,11 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSONWithin(ctx context.Context, m
 	defer response.Body.Close()
 	if status != nil {
 		*status = response.StatusCode
+	}
+	if method == http.MethodGet && response.StatusCode == http.StatusNotFound {
+		if named, ok := out.(*automaticNamedNode); ok {
+			return named.readMissing(path, response.Body)
+		}
 	}
 	if method == http.MethodGet && response.StatusCode == http.StatusNotFound && clusterSSHPreparationLonghornNodePath(path) {
 		if ctx.Err() != nil {
@@ -642,7 +651,7 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSONWithin(ctx context.Context, m
 		}
 		return clusterSSHCNPGNotFound(path, response.Body)
 	}
-	if (method == http.MethodGet && response.StatusCode != http.StatusOK) || (method == http.MethodPost && response.StatusCode != http.StatusCreated) {
+	if ((method == http.MethodGet || method == http.MethodPatch) && response.StatusCode != http.StatusOK) || (method == http.MethodPost && response.StatusCode != http.StatusCreated) {
 		return clusterbootstrap.ErrPreparationConfig
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, (2<<20)+1))

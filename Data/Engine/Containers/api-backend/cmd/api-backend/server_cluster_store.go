@@ -662,6 +662,27 @@ func (s *postgresOperatorStore) createClusterOperation(ctx context.Context, acto
 		mutation.Payload["update_node_ids"] = pinnedOrder
 	}
 	operationID := newClusterUUID()
+	if mutation.Kind == "node_maintenance" || mutation.Kind == "node_remove" {
+		delete(mutation.Payload, "supersedes_automatic_incident")
+		target := ""
+		if mutation.Kind == "node_maintenance" && cleanText(mutation.Payload["action"]) == "exit" {
+			target = mutation.TargetNodeID
+		} else if mutation.Kind == "node_remove" {
+			ids := clusterRemovalNodeIDs(mutation.TargetNodeID, mutation.Payload)
+			if len(ids) == 1 {
+				target = ids[0]
+			}
+		}
+		if target != "" {
+			var reason string
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(drain_reason,'') FROM engine.cluster_nodes WHERE id=$1 AND membership_state='Active'`, target).Scan(&reason); err != nil {
+				return nil, err
+			}
+			if id, ok := strings.CutPrefix(reason, "automatic_recovery:"); ok && vipScopeUUID(id) {
+				mutation.Payload["supersedes_automatic_incident"] = id
+			}
+		}
+	}
 	now := time.Now().UTC().Unix()
 	payloadJSON := marshalClusterJSON(mutation.Payload)
 	if _, err := tx.ExecContext(ctx, `

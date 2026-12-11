@@ -1,0 +1,247 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
+	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newAutomaticRecoveryPostgresFixture(t)
+			r := f.reserve(t)
+			c := f.c.controller
+			s, _, err := readClusterAutomaticRecoverySnapshot(f.ctx, c.store.db, c.holder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			members, err := readAutomaticRecoveryAdmittedNodes(f.ctx, c.store.db, s, c.holder)
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.exec(t, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason=$2 WHERE id=$1`, r.NodeID, automaticDrainReason(r.OperationID))
+			f.exec(t, `UPDATE engine.cluster_operations SET current_step=$2 WHERE id=$1`, r.OperationID, automaticDispatchWithdrawn)
+			f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at)
+				VALUES($1,$2,$3,'waiting','test',json_build_object('admission_id',$4::text,'host_action_dispatched',false)::text,1)`, r.OperationID, r.ClusterID, automaticDispatchWithdrawn, r.AdmissionID)
+			var mu sync.Mutex
+			labels := map[string]any{"borealis.io/application-state": "active"}
+			annotations := map[string]any{}
+			uid, version := r.NodeUID, "123"
+			patches, redirected := 0, 0
+			missing := false
+			if mode == "different drain" {
+				annotations["borealis.io/drain-reason"] = "operator"
+			}
+			if mode == "same-name replacement" {
+				uid = newClusterUUID()
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if c.store.db.Stats().InUse != 0 {
+					t.Error("SQL connection held during Kubernetes request")
+				}
+				if req.URL.Path == "/redirect" {
+					redirected++
+					w.WriteHeader(500)
+					return
+				}
+				_, ns, n := automaticRecoveryNativeFixture()
+				clusterSSHStorageMap(ns, "metadata")["uid"] = r.KubeSystemUID
+				if req.URL.Path == "/api/v1/namespaces/kube-system" && req.Method == http.MethodGet {
+					_ = json.NewEncoder(w).Encode(ns)
+					return
+				}
+				for _, b := range members {
+					if req.URL.Path != "/api/v1/nodes/"+b.NodeName {
+						continue
+					}
+					meta := clusterSSHStorageMap(n, "metadata")
+					meta["name"], meta["uid"] = b.NodeName, b.NodeUID
+					ready := "True"
+					if b.NodeID == r.NodeID {
+						ready = "Unknown"
+						if missing {
+							w.WriteHeader(404)
+							if mode != "proxy 404" {
+								_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "Status", "reason": "NotFound", "status": "Failure", "code": 404, "details": map[string]any{"name": b.NodeName, "kind": "nodes"}})
+							}
+							return
+						}
+						if req.Method == http.MethodPatch {
+							patches++
+							if mode == "redirect" {
+								http.Redirect(w, req, "/redirect", 307)
+								return
+							}
+							var patch map[string]any
+							if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
+								t.Error(err)
+								w.WriteHeader(400)
+								return
+							}
+							m := nestedMap(patch, "metadata")
+							if req.Header.Get("Content-Type") != "application/merge-patch+json" || m["uid"] != uid || m["resourceVersion"] != version {
+								t.Error("patch lacked native preconditions")
+								w.WriteHeader(409)
+								return
+							}
+							for k, v := range nestedMap(m, "labels") {
+								labels[k] = v
+							}
+							for k, v := range nestedMap(m, "annotations") {
+								annotations[k] = v
+							}
+							version = "124"
+							if mode == "malformed receipt" {
+								_, _ = w.Write([]byte("{}{}"))
+								return
+							}
+							if mode == "lost response" || mode == "missing after lost response" {
+								w.WriteHeader(503)
+								return
+							}
+						}
+						meta["uid"], meta["resourceVersion"], meta["labels"], meta["annotations"] = uid, version, labels, annotations
+					} else if mode == "peer unavailable" {
+						ready = "False"
+					}
+					n["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": ready}}}
+					_ = json.NewEncoder(w).Encode(n)
+					return
+				}
+				http.NotFound(w, req)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{controllerHolder: c.holder, kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}}
+			if mode == "operator recovery" {
+				f.exec(t, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, newClusterUUID())
+			}
+			err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID)
+			state := func() (step, active string) {
+				t.Helper()
+				if err := c.store.db.QueryRowContext(f.ctx, `SELECT o.current_step,coalesce(c.active_operation_id,'') FROM engine.cluster_state c,engine.cluster_operations o WHERE c.id=1 AND o.id=$1`, r.OperationID).Scan(&step, &active); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			switch mode {
+			case "same-name replacement":
+				if err != nil {
+					t.Fatal(err)
+				}
+				step, active := state()
+				if step != automaticOriginalMissing || active != "" || patches != 0 {
+					t.Fatal(step, active, patches)
+				}
+				return
+			case "different drain", "peer unavailable", "operator recovery":
+				if err == nil {
+					t.Fatal("unsafe target acquired authority")
+				}
+				step, _ := state()
+				if step != automaticDispatchWithdrawn || patches != 0 {
+					t.Fatal(step, patches)
+				}
+				return
+			}
+			step, active := state()
+			if err != nil || active != r.OperationID || step != automaticWithdrawingNode || patches != 0 {
+				t.Fatal("reserve", err, active, step, patches)
+			}
+			if op, claimed, err := c.claimOperation(f.ctx); err != nil || claimed {
+				t.Fatal("generic runner claimed automatic repair", op, claimed, err)
+			}
+			if mode == "lease takeover" {
+				f.exec(t, `UPDATE engine.cluster_application_leases SET holder='new-controller',expires_at=$2 WHERE name=$1`, clusterControllerLeaseName, time.Now().Unix()+60)
+				if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil || patches != 0 {
+					t.Fatal("former controller wrote to Node", err, patches)
+				}
+				c = &clusterController{store: c.store, holder: "new-controller", now: time.Now}
+				runner.controllerHolder = c.holder
+			}
+			mu.Lock()
+			if mode == "replaced after reserve" {
+				uid = newClusterUUID()
+			}
+			missing = mode == "proxy 404"
+			mu.Unlock()
+			err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID)
+			if mode == "replaced after reserve" {
+				step, active = state()
+				if err != nil || step != automaticOriginalMissing || active != "" || patches != 0 {
+					t.Fatal(err, step, active, patches)
+				}
+				return
+			}
+			if mode == "redirect" || mode == "proxy 404" {
+				if mode == "redirect" {
+					if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil {
+						t.Fatal("unexpected redirect success")
+					}
+					var count int
+					if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='automatic_isolation_wait' AND details_json::jsonb->>'classification'='redirect_rejected' AND details_json::jsonb->>'native_write_may_have_occurred'='true'`, r.OperationID).Scan(&count); err != nil || count != 1 {
+						t.Fatal("missing or repeated redirect diagnosis", err, count)
+					}
+				}
+				step, active = state()
+				if err == nil || step != automaticWithdrawingNode || active != r.OperationID || redirected != 0 {
+					t.Fatal(err, step, active, redirected)
+				}
+				return
+			}
+			if mode == "lost response" || mode == "malformed receipt" || mode == "missing after lost response" {
+				if err == nil {
+					t.Fatal("lost response reported as confirmed")
+				}
+				step, active = state()
+				if step != automaticWithdrawingNode || active != r.OperationID {
+					t.Fatal("unconfirmed write released its reservation")
+				}
+				mu.Lock()
+				missing = mode == "missing after lost response"
+				mu.Unlock()
+				err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID)
+				if missing {
+					step, active = state()
+					if err != nil || step != automaticOriginalMissing || active != "" || patches != 1 {
+						t.Fatal(err, step, active, patches)
+					}
+					return
+				}
+			}
+			step, active = state()
+			if err != nil || step != automaticAwaitOriginal || active != "" || patches != 1 || labels["borealis.io/application-state"] != "drained" || annotations["borealis.io/drain-reason"] != automaticDrainReason(r.OperationID) {
+				t.Fatal("native withdrawal", err, step, active, patches, labels, annotations)
+			}
+			if mode == "manual recovery" {
+				queued, err := c.store.createClusterOperation(f.ctx, "admission-test", clusterMutation{Kind: "node_maintenance", TargetNodeID: r.NodeID, Payload: map[string]any{"action": "exit"}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				op, ok, err := c.claimOperation(f.ctx)
+				if err != nil || !ok || op.ID != queued["operation_id"] || op.Payload["supersedes_automatic_incident"] != r.OperationID {
+					t.Fatal("manual recovery receipt missing", err, ok)
+				}
+				// The exit_drain step already succeeded before the health soak.
+				f.exec(t, `UPDATE engine.cluster_nodes SET application_state='active',drain_reason=NULL WHERE id=$1`, r.NodeID)
+				if err = c.completeOperation(f.ctx, op, nil); err != nil {
+					t.Fatal(err)
+				}
+				pending, err := automaticRecoveryPending(f.ctx, c.store.db)
+				if err != nil || pending {
+					t.Fatal("completed exit still fences later outages", err, pending)
+				}
+			}
+			for key := range clusterRoleLabels(false) {
+				if labels[key] != "false" {
+					t.Fatal("role still eligible", key)
+				}
+			}
+		})
+	}
+}

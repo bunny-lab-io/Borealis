@@ -457,14 +457,18 @@ func (c *clusterController) runOnce(ctx context.Context) error {
 	if runner, ok := c.runner.(*kubernetesClusterStepRunner); ok {
 		c.observeRuntimeRoles(runCtx, runner)
 		c.observeCustomResources(runCtx, runner)
-		if suspect := c.observeSharedArtifactStorage(runCtx, runner); suspect != "" {
-			err := c.reconcileAutomaticIsolation(runCtx, runner, suspect)
-			if err != nil && err.Error() != c.lastIsolationError {
-				log.Printf("cluster outage observation pending: %v", err)
-				c.lastIsolationError = err.Error()
-			}
-			if err == nil {
-				c.lastIsolationError = ""
+		suspect, incident := c.observeSharedArtifactStorage(runCtx, runner)
+		var maintenanceErr error
+		switch {
+		case incident != "":
+			maintenanceErr = c.reconcileAutomaticNodeIsolation(runCtx, runner, incident)
+		default:
+			maintenanceErr = c.reconcileAutomaticIsolation(runCtx, runner, suspect)
+		}
+		if maintenanceErr != nil {
+			if message := maintenanceErr.Error(); message != c.lastIsolationError {
+				log.Printf("automatic Engine maintenance pending: %s", message)
+				c.lastIsolationError = message
 			}
 		} else {
 			c.lastIsolationError = ""
@@ -621,10 +625,14 @@ func (c *clusterController) observeCustomResources(ctx context.Context, runner *
 	}
 }
 
-func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, runner *kubernetesClusterStepRunner) string {
-	var suspect string
+func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, runner *kubernetesClusterStepRunner) (suspect, incident string) {
 	nodes, err := c.activeNodes(ctx)
 	if err == nil && len(nodes) == int(clusterSharedArtifactReplicaCount) {
+		for _, node := range nodes {
+			if id, ok := strings.CutPrefix(node.DrainReason, "automatic_recovery:"); ok && vipScopeUUID(id) && node.ApplicationState == "drained" {
+				incident = id
+			}
+		}
 		for _, node := range nodes {
 			ready, readyErr := runner.nodeReady(ctx, node.Name)
 			if readyErr != nil {
@@ -646,14 +654,14 @@ func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, ru
 			log.Printf("cluster shared artifact storage reconciliation recovered")
 			c.lastSharedArtifactError = ""
 		}
-		return suspect
+		return suspect, incident
 	}
 	message := err.Error()
 	if message != c.lastSharedArtifactError {
 		log.Printf("cluster shared artifact storage reconciliation pending: %v", err)
 		c.lastSharedArtifactError = message
 	}
-	return suspect
+	return suspect, incident
 }
 
 // xmin distinguishes an operator operation that started and finished during the
@@ -1497,6 +1505,7 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 		  JOIN engine.cluster_state c ON c.active_operation_id=o.id
 		 WHERE o.state IN ('queued','running','waiting')
 		   AND o.kind<>'ssh_identity_recovery'
+		   AND NOT(o.kind='node_maintenance' AND o.payload_json::jsonb ? 'automatic_recovery')
 		   AND (o.kind<>'ssh_onboarding' OR o.current_step<>'prepare_ssh_targets'
 		     OR o.payload_json::jsonb->'ssh_preparation'->>'version' IN ('1','2')
 		     OR (o.state='running' AND NOT (o.payload_json::jsonb ? 'ssh_preparation')
@@ -1820,6 +1829,9 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET application_state=$1,drain_reason=$2,updated_at=$3 WHERE id=$4`, state, nullClusterString(reason), now, operation.TargetNodeID)
 		if err == nil && state == "active" {
+			err = settleSupersededAutomaticIncident(ctx, tx, operation, operation.TargetNodeID, now)
+		}
+		if err == nil && state == "active" {
 			var drained int64
 			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM engine.cluster_nodes WHERE membership_state='Active' AND application_state<>'active'`).Scan(&drained); err == nil {
 				status := completedClusterRecoveryStatus(operation, clusterStatus, activeSize, desiredSize, drained == 0, parseClusterJSON(configJSON))
@@ -1836,6 +1848,9 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 			return err
 		}
 		for _, node := range removal.targets {
+			if err := settleSupersededAutomaticIncident(ctx, tx, operation, node.ID, now); err != nil {
+				return err
+			}
 			_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET membership_state='Removed',application_state='drained',drain_reason=$1,roles_json='{}',updated_at=$2 WHERE id=$3`, firstText(cleanText(operation.Payload["reason"]), "removed"), now, node.ID)
 			if err != nil {
 				break

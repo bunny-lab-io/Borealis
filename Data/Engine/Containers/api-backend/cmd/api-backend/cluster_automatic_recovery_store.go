@@ -142,14 +142,14 @@ func automaticRecoveryPending(ctx context.Context, db clusterAutomaticRecoveryRe
 			JOIN engine.cluster_operation_events admission ON admission.operation_id=o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'
 				AND admission.cluster_id=started.cluster_id AND admission.event_type='membership_admitted'
 			WHERE c.id=1 AND o.state IN ('waiting','failed') AND (o.current_step=$2 OR (
-				o.current_step=$3 AND EXISTS (SELECT 1 FROM engine.cluster_operation_events fence
-				WHERE fence.operation_id=o.id AND fence.cluster_id=started.cluster_id AND fence.event_type=$3
+				o.current_step IN ($3,$4,$5) AND EXISTS (SELECT 1 FROM engine.cluster_operation_events fence
+				WHERE fence.operation_id=o.id AND fence.cluster_id=started.cluster_id AND fence.event_type=o.current_step
 				AND fence.details_json::jsonb->'host_action_dispatched'='false'::jsonb)))
 			AND o.payload_json::jsonb#>>'{automatic_recovery,version}'='2'
 			AND started.cluster_id=o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'
 			AND started.details_json::jsonb->'runtime_dispatched'='false'::jsonb
 			AND (started.cluster_id<>c.cluster_id OR admission.operation_id<>c.config_json::jsonb->>'current_admission_operation_id')
-		))`, clusterAutomaticRecoveryField, clusterAutomaticRecoveryStep, automaticDispatchWithdrawn).Scan(&pending)
+		))`, clusterAutomaticRecoveryField, clusterAutomaticRecoveryStep, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing).Scan(&pending)
 	return pending, err
 }
 

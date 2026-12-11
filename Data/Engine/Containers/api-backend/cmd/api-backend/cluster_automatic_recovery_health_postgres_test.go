@@ -371,6 +371,15 @@ func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
 					t.Fatal(err)
 				}
 				if mode != "enter maintenance" {
+					if mode == "late return" {
+						if err := c.reconcileAutomaticIsolation(f.ctx, runner, ""); err != nil {
+							t.Fatal(err)
+						}
+						pending, err := automaticRecoveryPending(f.ctx, c.store.db)
+						if err != nil || pending {
+							t.Fatal("healthy original still blocks next outage", err, pending)
+						}
+					}
 					if step != clusterAutomaticRecoveryStep || app != "active" || reason != "" {
 						t.Fatalf("stale maintenance entry: %s %s %s", step, app, reason)
 					}

@@ -101,8 +101,16 @@ def _check_engine_dispatch_fence(factory, owner):
         before = _admission_snapshot(factory)
         with pytest.raises(AdmissionError, match="worker_engine_unavailable"):
             owner.admit(kind="quick_job_run", hostname="LAB-ONE", agent_guid=AGENT_GUID)
-        assert owner.preflight(_preflight(pending), agent_guid=AGENT_GUID)["status"] == "deny"
         assert _admission_snapshot(factory) == before
+        assert owner.preflight(_preflight(pending), agent_guid=AGENT_GUID)["status"] == "deny"
+        settled = _admission_snapshot(factory)
+        assert owner.preflight(_preflight(pending), agent_guid=AGENT_GUID)["status"] == "deny"
+        assert _admission_snapshot(factory) == settled
+        with factory() as conn:
+            status, message = conn.execute("SELECT status,stderr FROM activity_history WHERE id=?", (pending.job_id,)).fetchone()
+            assert status.lower() == "failed" and "before execution was granted" in message
+            operations = json.loads(conn.execute("SELECT metadata_json FROM job_scheduler_worker_routes WHERE worker_guid=?", (owner.worker_guid,)).fetchone()[0])["worker_admission"]["operations"]
+            assert pending.token not in operations and original.token in operations
         assert owner.complete(_receipt(original), agent_guid=AGENT_GUID)["status"] == "committed"
     finally:
         with factory() as conn:

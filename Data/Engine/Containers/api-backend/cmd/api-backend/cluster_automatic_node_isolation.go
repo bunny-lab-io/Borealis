@@ -1,0 +1,351 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"reflect"
+	"strings"
+	"time"
+)
+
+const (
+	automaticWithdrawingNode = "withdraw_automatic_node_eligibility"
+	automaticAwaitOriginal   = "await_original_engine"
+)
+
+const automaticOriginalMissing = "automatic_original_member_missing"
+
+// A generic proxy 404, an expired read, or an untyped response cannot prove
+// that outstanding UID-conditional writes can no longer affect the old Node.
+type automaticNamedNode struct {
+	clusterNativeObservationObject
+	missing bool
+}
+
+func (n *automaticNamedNode) readMissing(path string, body io.Reader) error {
+	name, ok := strings.CutPrefix(path, "/api/v1/nodes/")
+	raw, err := io.ReadAll(io.LimitReader(body, 4097))
+	if !ok || !clusterControllerNodeRegex.MatchString(name) || err != nil || len(raw) > 4096 {
+		return errClusterConflict
+	}
+	obj, _, err := clusterSSHStorageObject(raw)
+	details := clusterSSHStorageMap(obj, "details")
+	code, valid := clusterSSHStorageInteger(obj["code"])
+	if err != nil || !valid || code != 404 || obj["apiVersion"] != "v1" || obj["kind"] != "Status" || obj["status"] != "Failure" || obj["reason"] != "NotFound" ||
+		details["name"] != name || details["kind"] != "nodes" || (details["group"] != nil && details["group"] != "") {
+		return errClusterConflict
+	}
+	n.missing = true
+	return nil
+}
+
+type automaticMaintenanceState struct {
+	snapshot            clusterAutomaticRecoverySnapshot
+	record              clusterAutomaticRecoveryRecord
+	members             []clusterAutomaticRecoveryNodeBinding
+	step, state, active string
+}
+
+// This authority is valid only while the exact incident owns the SQL drain.
+// A wait leaves room for operator-approved recovery. A native write reserves
+// the normal operation slot before it is sent and retains it across restart.
+func readAutomaticMaintenance(ctx context.Context, db clusterAutomaticRecoveryReader, holder, id string) (automaticMaintenanceState, error) {
+	var s automaticMaintenanceState
+	var payload, target string
+	var attempt int64
+	err := db.QueryRowContext(ctx, `SELECT c.xmin::text,c.cluster_id,c.config_json::jsonb->>'current_admission_operation_id',coalesce(c.active_operation_id,''),
+		o.state,o.current_step,o.payload_json,o.target_node_id,o.attempt
+		FROM engine.cluster_state c JOIN engine.cluster_application_leases l ON l.name=$1 AND l.holder=$2
+		JOIN engine.cluster_operations o ON o.id=$3 AND o.kind='node_maintenance'
+		WHERE c.id=1 AND c.enabled=1 AND c.active_size=3 AND c.desired_size=3 AND c.hmr_state='inactive'
+		AND c.status IN ('Healthy','Degraded Quorum','Degraded Database') AND l.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint
+		AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
+			AND e.event_type=$4 AND e.details_json::jsonb->>'admission_id'=c.config_json::jsonb->>'current_admission_operation_id')`,
+		clusterControllerLeaseName, holder, id, automaticDispatchWithdrawn).Scan(&s.snapshot.Revision, &s.snapshot.ClusterID, &s.snapshot.AdmissionID, &s.active, &s.state, &s.step, &payload, &target, &attempt)
+	if err != nil {
+		return s, err
+	}
+	s.record, err = parseClusterAutomaticRecovery(parseClusterJSON(payload))
+	r := s.record
+	if err != nil || r.Version != 2 || r.OperationID != id || r.Attempt != attempt || r.ClusterID != s.snapshot.ClusterID || r.AdmissionID != s.snapshot.AdmissionID || r.NodeID != target {
+		return s, errClusterConflict
+	}
+	switch s.step {
+	case automaticDispatchWithdrawn, automaticAwaitOriginal:
+		if s.active != "" || s.state != "waiting" {
+			return s, errClusterConflict
+		}
+	case automaticWithdrawingNode:
+		if s.active != id || s.state != "running" {
+			return s, errClusterConflict
+		}
+	default:
+		return s, errClusterConflict
+	}
+	nodes, err := readClusterActiveNodes(ctx, db, false)
+	if err != nil || len(nodes) != 3 {
+		return s, errClusterConflict
+	}
+	for _, n := range nodes {
+		if n.ID == r.NodeID {
+			if n.Name != r.NodeName || n.ApplicationState != "drained" || n.DrainReason != automaticDrainReason(id) {
+				return s, errClusterConflict
+			}
+		} else if n.ApplicationState != "active" || n.DrainReason != "" {
+			return s, errClusterConflict
+		}
+		s.snapshot.Nodes = append(s.snapshot.Nodes, clusterControllerNode{ID: n.ID, Name: n.Name, ApplicationState: n.ApplicationState, DrainReason: n.DrainReason})
+	}
+	s.members, err = readAutomaticRecoveryAdmittedNodes(ctx, db, s.snapshot, holder)
+	if err != nil {
+		return s, err
+	}
+	for _, b := range s.members {
+		if b.NodeID == target && b.NodeUID == r.NodeUID && b.KubeSystemUID == r.KubeSystemUID {
+			return s, nil
+		}
+	}
+	return s, errClusterConflict
+}
+
+func (c *clusterController) commitAutomaticNodeStep(ctx context.Context, expected automaticMaintenanceState, next string, revision string) error {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	id := expected.record.OperationID
+	if err := lockClusterAutomaticRecovery(ctx, tx, id); err != nil {
+		return err
+	}
+	current, err := readAutomaticMaintenance(ctx, tx, c.holder, id)
+	if err != nil || !reflect.DeepEqual(current, expected) {
+		return fmt.Errorf("automatic repair ownership changed before %s: %w", next, errClusterConflict)
+	}
+	var active any
+	state := "waiting"
+	message := "Kubernetes confirmed the original Engine is ineligible for new placement and roles."
+	switch {
+	case expected.step == automaticDispatchWithdrawn && next == automaticWithdrawingNode:
+		state, active, message = "running", id, "The controller reserved withdrawal of Kubernetes eligibility on the original Engine."
+	case expected.step == automaticWithdrawingNode && next == automaticAwaitOriginal && revision != "":
+	case (expected.step == automaticWithdrawingNode || expected.step == automaticDispatchWithdrawn) && next == automaticOriginalMissing:
+		state, message = "failed", "The original Kubernetes Node is absent or has been replaced. Its workloads remain fenced. The cluster can accept a supported member replacement."
+	default:
+		return errClusterConflict
+	}
+	var now int64
+	if err := tx.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&now); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=$1,updated_at=$2 WHERE id=1`, active, now); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state=$2,current_step=$3,updated_at=$4::bigint,
+		error_text=CASE WHEN $2='failed' THEN 'original Node absent or replaced' ELSE NULL END,
+		finished_at=CASE WHEN $2='failed' THEN $4::bigint ELSE NULL END WHERE id=$1`, id, state, next, now); err != nil {
+		return err
+	}
+	details := map[string]any{"node_id": expected.record.NodeID, "node_uid": expected.record.NodeUID, "controller": c.holder, "attempt": expected.record.Attempt, "node_resource_version": revision, "host_action_dispatched": false}
+	if err = insertClusterEvent(ctx, tx, id, "", expected.record.ClusterID, next, state, message, details, now); err != nil {
+		return err
+	}
+	if err = checkClusterAutomaticRecoveryLease(ctx, tx, c.holder); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Context, runner *kubernetesClusterStepRunner, id string) (resultErr error) {
+	started := time.Now()
+	ctx, cancel := context.WithTimeout(parent, clusterControllerLeaseAcquireTimeout)
+	defer cancel()
+	if runner == nil || runner.kube == nil || runner.kube.httpClient == nil || runner.controllerHolder != c.holder {
+		return errClusterConflict
+	}
+	s, err := readAutomaticMaintenance(ctx, c.store.db, c.holder, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || s.step == automaticAwaitOriginal {
+		return err
+	}
+	check := "verify_original_ready_majority"
+	httpStatus := 0
+	defer func() {
+		if resultErr == nil {
+			return
+		}
+		class := "unconfirmed"
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			class = "deadline"
+		case errors.Is(ctx.Err(), context.Canceled):
+			class = "cancelled"
+		case httpStatus == http.StatusConflict:
+			class = "resource_version_conflict"
+		case httpStatus >= 300 && httpStatus < 400:
+			class = "redirect_rejected"
+		case httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden:
+			class = "access_rejected"
+		case httpStatus >= 400:
+			class = "api_rejected"
+		}
+		noteCtx, stop := context.WithTimeout(context.WithoutCancel(parent), time.Second)
+		defer stop()
+		if err := c.recordIsolationWait(noteCtx, s, check, class, httpStatus, time.Since(started)); err != nil {
+			resultErr = errors.Join(resultErr, err)
+		}
+	}()
+	kube, responses := scopedRecoveryKubeReader(runner.kube)
+	var peers []clusterAutomaticRecoveryNodeBinding
+	for _, b := range s.members {
+		if b.NodeID != s.record.NodeID {
+			peers = append(peers, b)
+		}
+	}
+	ready, err := readRecoveryReadiness(ctx, kube.getClusterAutomaticRecoveryJSON, peers)
+	if err != nil {
+		return err
+	}
+	if len(ready) != 2 || ready[0] != "True" || ready[1] != "True" {
+		return fmt.Errorf("two original Ready peers required: %w", errClusterConflict)
+	}
+	path := "/api/v1/nodes/" + s.record.NodeName
+	check = "verify_original_node_identity_and_drain"
+	var native automaticNamedNode
+	if err = kube.getClusterAutomaticRecoveryJSON(ctx, path, &native); err != nil || !responses.clean() || ctx.Err() != nil {
+		return errClusterConflict
+	}
+	meta := clusterSSHStorageMap(native.clusterNativeObservationObject, "metadata")
+	identity, ok := clusterSSHStorageMetadata(native.clusterNativeObservationObject, "v1", "Node", "")
+	if native.missing || (ok && identity.Name == s.record.NodeName && identity.UID != s.record.NodeUID) {
+		return c.commitAutomaticNodeStep(ctx, s, automaticOriginalMissing, identity.Revision)
+	}
+	if !ok || identity.Name != s.record.NodeName || identity.UID != s.record.NodeUID {
+		return fmt.Errorf("original Node identity unconfirmed: %w", errClusterConflict)
+	}
+	roles := clusterRoleLabels(false)
+	roles["borealis.io/application-state"] = "drained"
+	annotations := clusterSSHStorageMap(meta, "annotations")
+	if annotations["etcd.k3s.cattle.io/remove"] != nil || annotations["etcd.k3s.cattle.io/removed-node-name"] != nil {
+		return fmt.Errorf("native removal in progress: %w", errClusterConflict)
+	}
+	reason := automaticDrainReason(id)
+	matches := func(m map[string]any) bool {
+		labels, ann := clusterSSHStorageMap(m, "labels"), clusterSSHStorageMap(m, "annotations")
+		for k, v := range roles {
+			if labels[k] != v {
+				return false
+			}
+		}
+		return ann["borealis.io/drain-reason"] == reason
+	}
+	if !matches(meta) && (annotations["borealis.io/drain-reason"] != nil || clusterSSHStorageMap(meta, "labels")["borealis.io/application-state"] != "active") {
+		return fmt.Errorf("original Node already has a different maintenance state: %w", errClusterConflict)
+	}
+	if s.step == automaticDispatchWithdrawn {
+		return c.commitAutomaticNodeStep(ctx, s, automaticWithdrawingNode, identity.Revision)
+	}
+	if !matches(meta) {
+		check = "verify_current_withdrawal_authority"
+		current, err := readAutomaticMaintenance(ctx, c.store.db, c.holder, id)
+		if err != nil || !reflect.DeepEqual(current, s) {
+			return errClusterConflict
+		}
+		patch := map[string]any{"metadata": map[string]any{"uid": identity.UID, "resourceVersion": identity.Revision, "labels": roles,
+			"annotations": map[string]string{"borealis.io/drain-reason": reason}}}
+		var result clusterNativeObservationObject
+		check = "withdraw_node_eligibility"
+		if err := kube.clusterSSHPrivateJSONStatus(ctx, http.MethodPatch, path, patch, &result, &httpStatus); err != nil {
+			return fmt.Errorf("Node eligibility update awaiting confirmation: %w", maintenanceRestoreReportedError(err))
+		}
+		check = "verify_node_eligibility_receipt"
+		updated, ok := clusterSSHStorageMetadata(result, "v1", "Node", "")
+		if !ok || updated.UID != identity.UID || updated.Name != identity.Name || !matches(clusterSSHStorageMap(result, "metadata")) {
+			return fmt.Errorf("could not confirm Node eligibility on original member: %w", errClusterConflict)
+		}
+		check = "confirm_original_node_eligibility"
+		var confirmed clusterNativeObservationObject
+		if err := kube.getClusterAutomaticRecoveryJSON(ctx, path, &confirmed); err != nil || !responses.clean() || ctx.Err() != nil {
+			return fmt.Errorf("fresh eligibility observation unavailable: %w", errClusterConflict)
+		}
+		identity, ok = clusterSSHStorageMetadata(confirmed, "v1", "Node", "")
+		if !ok || identity.UID != updated.UID || identity.Name != updated.Name || !matches(clusterSSHStorageMap(confirmed, "metadata")) {
+			return fmt.Errorf("original Node eligibility changed before confirmation: %w", errClusterConflict)
+		}
+	}
+	check = "commit_confirmed_node_eligibility"
+	return c.commitAutomaticNodeStep(ctx, s, automaticAwaitOriginal, identity.Revision)
+}
+
+// The manual operation captured this drain under the cluster lock when it was
+// queued. Its verified completion is the receipt even if exit_drain has
+// already cleared the node row. Never retire an ambiguous native or host step.
+func settleSupersededAutomaticIncident(ctx context.Context, tx *sql.Tx, op clusterControllerOperation, target string, now int64) error {
+	id := cleanText(op.Payload["supersedes_automatic_incident"])
+	if !vipScopeUUID(id) {
+		return nil
+	}
+	var cluster string
+	err := tx.QueryRowContext(ctx, `UPDATE engine.cluster_operations o SET state='succeeded', current_step='operator_recovery_completed',
+        finished_at=$4,updated_at=$4,error_text=NULL FROM engine.cluster_state c
+        WHERE c.id=1 AND c.active_operation_id=$1 AND o.id=$2 AND o.target_node_id=$3 AND o.kind='node_maintenance'
+        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7)
+        AND o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'=c.config_json::jsonb->>'current_admission_operation_id'
+        AND o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'=c.cluster_id
+        AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
+          AND e.event_type=o.current_step AND e.details_json::jsonb->'host_action_dispatched'='false'::jsonb)
+        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing).Scan(&cluster)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return insertClusterEvent(ctx, tx, id, "", cluster, "operator_recovery_completed", "succeeded", "The approved recovery operation completed for this Engine.",
+		map[string]any{"operator_operation": op.ID, "node_id": target, "kind": op.Kind}, now)
+}
+
+// Keep one event per changed observation. Only fixed internal check and class
+// names and numerical response status enter durable evidence.
+func (c *clusterController) recordIsolationWait(ctx context.Context, s automaticMaintenanceState, check, class string, status int, elapsed time.Duration) error {
+	tx, err := c.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	id := s.record.OperationID
+	if err = lockClusterAutomaticRecovery(ctx, tx, id); err != nil {
+		return err
+	}
+	current, err := readAutomaticMaintenance(ctx, tx, c.holder, id)
+	if err != nil || !reflect.DeepEqual(current, s) {
+		return err
+	}
+	message := fmt.Sprintf("%s: %s (HTTP %d)", check, class, status)
+	var now int64
+	err = tx.QueryRowContext(ctx, `UPDATE engine.cluster_operations SET error_text=$2,updated_at=floor(extract(epoch FROM clock_timestamp()))::bigint
+        WHERE id=$1 AND error_text IS DISTINCT FROM $2 RETURNING updated_at`, id, message).Scan(&now)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = insertClusterEvent(ctx, tx, id, "", s.record.ClusterID, "automatic_isolation_wait", s.state,
+		"Automatic maintenance is waiting for confirmation.", map[string]any{
+			"step": s.step, "check": check, "classification": class, "http_status": status, "elapsed_ms": elapsed.Milliseconds(), "controller": c.holder,
+			"node_id": s.record.NodeID, "node_uid": s.record.NodeUID, "attempt": s.record.Attempt, "host_action_dispatched": false,
+			"native_write_may_have_occurred": s.step == automaticWithdrawingNode}, now); err != nil {
+		return err
+	}
+	if err = checkClusterAutomaticRecoveryLease(ctx, tx, c.holder); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
