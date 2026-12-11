@@ -151,6 +151,7 @@ describe("Cluster Management", () => {
     state.pageChrome = null;
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+    vi.useRealTimers();
   });
 
   it.each(["pair", "replacement"])("opens complete %s inspection from current cluster topology", async (mode) => {
@@ -677,6 +678,9 @@ describe("Cluster Management", () => {
   });
 
   it("renders node status, identity, database, role, probe, and action columns", async () => {
+    // Keep the fixture's snapshot in place while hovering the grid cell.
+    // Tooltip delays still run on the real clock.
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
     renderClusterManagement();
     fireEvent.click(screen.getByRole("tab", { name: "Nodes" }));
 
