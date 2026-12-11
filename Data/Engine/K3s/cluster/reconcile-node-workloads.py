@@ -156,22 +156,32 @@ def edge_network_mode() -> bytes:
     return mode
 
 
-def mount_local_serving_pair(pod: dict[str, Any]) -> None:
+def mount_local_tls(pod: dict[str, Any], service: str) -> None:
     container = pod["containers"][0]
-    name = "local-edge-serving"
-    path = "/run/borealis-local-serving"
+    if service == "api-backend":
+        name = "local-edge-public"
+        path = "/run/borealis-local-public"
+        keys = ("ca.crt", "tls.crt")
+        environment = {"BOREALIS_CLUSTER_LOCAL_TRUST_DIR": path}
+    elif service == "traefik-edge":
+        name = "local-edge-serving"
+        path = "/run/borealis-local-serving"
+        keys = ("tls.crt", "tls.key")
+        environment = {"BOREALIS_LOCAL_TLS_CERT_PATH": path + "/tls.crt",
+                       "BOREALIS_LOCAL_TLS_KEY_PATH": path + "/tls.key", "BOREALIS_CLUSTER_LOCAL_TLS": "1"}
+    else:
+        raise ValueError("unexpected Local TLS consumer")
     context = pod.setdefault("securityContext", {})
     context.setdefault("fsGroup", context.get("runAsGroup", 64646))
     volume = {"name": name, "secret": {"secretName": "borealis-local-edge-serving", "defaultMode": 0o440,
-              "items": [{"key": key, "path": key} for key in ("tls.crt", "tls.key")]}}
+              "items": [{"key": key, "path": key} for key in keys]}}
     mount = {"name": name, "mountPath": path, "readOnly": True}
     for rows, item in [(pod.setdefault("volumes", []), volume),
                        (container.setdefault("volumeMounts", []), mount)]:
         if item not in rows:
             rows[:] = [row for row in rows if row["name"] != name and row.get("mountPath") != path]
             rows.append(item)
-    for key, value in (("BOREALIS_LOCAL_TLS_CERT_PATH", path + "/tls.crt"),
-                       ("BOREALIS_LOCAL_TLS_KEY_PATH", path + "/tls.key"), ("BOREALIS_CLUSTER_LOCAL_TLS", "1")):
+    for key, value in environment.items():
         if {"name": key, "value": value} not in container.setdefault("env", []):
             set_container_environment(container, key, value)
 
@@ -341,7 +351,8 @@ def clean_metadata(
 
 
 def reconcile_one(
-    base: str, service: str, node: str, revision: str, images: dict[str, str], candidate: bool
+    base: str, service: str, node: str, revision: str, images: dict[str, str], candidate: bool,
+    *, network: bytes | None = None,
 ) -> str:
     active_name = deployment_name(base, node)
     name = candidate_deployment_name(base, node) if candidate else active_name
@@ -407,10 +418,10 @@ def reconcile_one(
     if base in {"api-backend", "borealis-cluster-controller"}:
         mount_cluster_scratch(pod_spec, containers[0])
         mount_development_catalog(pod_spec, containers[0], development_catalog_enabled())
-    if base == "traefik-edge":
-        if edge_network_mode() == b"local":
-            mount_local_serving_pair(pod_spec)
-        else:
+    if base in ("api-backend", "traefik-edge"):
+        if (network or edge_network_mode()) == b"local":
+            mount_local_tls(pod_spec, base)
+        elif base == "traefik-edge":
             pod_spec["serviceAccountName"] = "borealis-public-edge"
             pod_spec["automountServiceAccountToken"] = True
             set_container_environment(containers[0], "BOREALIS_CLUSTER_PUBLIC_TLS", "1")
@@ -613,7 +624,7 @@ def refresh_generic_template_images(base: str, promoted_manifest: dict[str, Any]
         raise RuntimeError(f"generic deployment {base} patch did not converge")
 
 
-def promote_one(base: str, node: str, expected_revision: str) -> str:
+def promote_one(base: str, node: str, expected_revision: str, *, network: bytes | None = None) -> str:
     active_name = deployment_name(base, node)
     candidate_name = candidate_deployment_name(base, node)
     candidate = load_json(f"deployment/{candidate_name}")
@@ -645,6 +656,13 @@ def promote_one(base: str, node: str, expected_revision: str) -> str:
     template_labels[CANDIDATE_LABEL] = "false"
     template_labels[TRAFFIC_LABEL] = "active"
     template["metadata"]["labels"] = template_labels
+    if base in ("api-backend", "traefik-edge") and (network or edge_network_mode()) == b"local":
+        # A candidate staged by an older renderer could serve or distribute
+        # a host-local identity. Reject it before changing the active workload.
+        desired = copy.deepcopy(template["spec"])
+        mount_local_tls(desired, base)
+        if desired != template["spec"]:
+            raise RuntimeError(f"restage the Local HTTPS candidate for {base} before promotion")
     if base == "api-backend":
         template["metadata"]["labels"]["borealis.io/aegis-peer"] = "true"
         containers = ((template.get("spec") or {}).get("containers") or [])
@@ -666,13 +684,6 @@ def promote_one(base: str, node: str, expected_revision: str) -> str:
         # run isolated candidate through readiness/min-ready soak, then stop it
         # before applying active target. Restore old active workload when
         # candidate fails before target manifest is committed.
-        if edge_network_mode() == b"local":
-            # An older staged candidate may still point at this host's private
-            # identity. Reject before scaling down the active edge.
-            desired = copy.deepcopy(template["spec"])
-            mount_local_serving_pair(desired)
-            if desired != template["spec"]:
-                raise RuntimeError("restage the Local HTTPS candidate before promotion")
         active_replicas = int(((active or {}).get("spec") or {}).get("replicas") or 0)
         if active_replicas > 0:
             kubectl("-n", NAMESPACE, "scale", f"deployment/{active_name}", "--replicas=0")
@@ -795,7 +806,8 @@ def main() -> int:
     initialize_edge = args.initialize and not args.candidate and not args.promote_candidate and "traefik-edge" in selected_bases
     tls_setup = [sys.executable, str(pathlib.Path(__file__).with_name("public-edge-tls.py"))]
     runtime = str(args.image_manifest.parent / "runtime.env")
-    local_edge = "traefik-edge" in selected_bases and edge_network_mode() == b"local"
+    network = edge_network_mode() if {"api-backend", "traefik-edge"}.intersection(selected_bases) else None
+    local_edge = network == b"local"
     if local_edge:
         installed_runtime = pathlib.Path(__file__).resolve().parents[4] / "Engine/Deploy/runtime.env"
         subprocess.run([*tls_setup, "check-local", str(installed_runtime)], check=True)
@@ -813,9 +825,9 @@ def main() -> int:
                     kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{base}", "--timeout=5m")
                     stopped_generic_host_workloads.append((base, replicas))
             if args.promote_candidate:
-                reconciled.append(promote_one(base, node, revision))
+                reconciled.append(promote_one(base, node, revision, network=network))
             else:
-                reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate))
+                reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate, network=network))
     except Exception:
         for base, replicas in reversed(stopped_generic_host_workloads):
             active_name = deployment_name(base, node)

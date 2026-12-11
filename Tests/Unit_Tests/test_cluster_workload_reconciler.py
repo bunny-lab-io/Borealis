@@ -160,7 +160,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         for candidate in (False, True):
             source = {"metadata": {}, "spec": {"template": {"metadata": {}, "spec": {"containers": [{"name": "api-backend", "startupProbe": {"periodSeconds": 2, "failureThreshold": 30}, "livenessProbe": {"initialDelaySeconds": 0}, "env": [{"name": name, "value": "copied-source"} for name in fields for _ in range(2)]}]}}}}
             with mock.patch.object(MODULE, "load_json", return_value=source), mock.patch.object(MODULE, "cluster_virtual_ip", return_value="192.168.3.248"), mock.patch.object(MODULE, "kubectl", return_value="") as kubectl:
-                MODULE.reconcile_one("api-backend", "api-backend", "engine-2", "a" * 40, {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, candidate)
+                MODULE.reconcile_one("api-backend", "api-backend", "engine-2", "a" * 40, {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, candidate, network=b"local")
             manifest = json.loads(next(call.kwargs["stdin"] for call in kubectl.call_args_list if "apply" in call.args))
             env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
             self.assertIn({"name": "BOREALIS_CLUSTER_SCRATCH_DIR", "value": "/var/tmp/borealis-cluster"}, env)
@@ -213,9 +213,12 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         for candidate in (False, True):
             source = {"metadata": {}, "spec": {"replicas": 1, "template": {"metadata": {}, "spec": {"containers": [{"name": "api", "startupProbe": {"periodSeconds": 2, "failureThreshold": 30}, "livenessProbe": {"initialDelaySeconds": 0}}]}}}}
             with mock.patch.object(MODULE, "load_json", return_value=source), mock.patch.object(MODULE, "cluster_virtual_ip", return_value="192.168.3.248"), mock.patch.object(MODULE, "kubectl", return_value="") as kubectl:
-                MODULE.reconcile_one("api-backend", "api-backend", "engine-2", "a" * 40, {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, candidate)
+                MODULE.reconcile_one("api-backend", "api-backend", "engine-2", "a" * 40, {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, candidate, network=b"local")
             manifest = json.loads(next(call.kwargs["stdin"] for call in kubectl.call_args_list if "apply" in call.args))
             pod = manifest["spec"]["template"]["spec"]
+            public = next(item["secret"] for item in pod["volumes"] if item["name"] == "local-edge-public")
+            self.assertEqual(public["secretName"], "borealis-local-edge-serving")
+            self.assertEqual({row["key"] for row in public["items"]}, {"ca.crt", "tls.crt"})
             volume = next(item for item in pod["volumes"] if item["name"] == "aegis-mtls")
             self.assertEqual(volume["projected"]["defaultMode"], 0o440)
             sources = volume["projected"]["sources"]
@@ -776,7 +779,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             self.assertEqual(env["BOREALIS_LOCAL_TLS_KEY_PATH"], "/run/borealis-local-serving/tls.key")
             self.assertNotEqual(local.get("serviceAccountName"), "borealis-public-edge")
             original = json.dumps(local)
-            MODULE.mount_local_serving_pair(local)
+            MODULE.mount_local_tls(local, "traefik-edge")
             self.assertEqual(json.dumps(local), original)
 
     def test_traefik_promotion_uses_bounded_host_port_handoff(self) -> None:

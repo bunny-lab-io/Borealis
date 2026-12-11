@@ -154,7 +154,7 @@ The K3s API uses the same Cluster Virtual IP on TCP `6443`.  Application and Wir
 
 Sign in at the usual Engine FQDN and verify live updates, remote desktop and a fresh Agent WireGuard handshake through the outer proxy.
 
-In Local mode, conversion keeps the HTTPS certificate and CA that devices already trust. Each Engine serves that identity when it takes over the VIP. Keep the original Engine’s CA signing key in its existing backup so it can renew the serving certificate.
+In Local mode, conversion keeps the HTTPS certificate and CA that devices already trust. Each Engine serves that identity when it takes over the VIP. New Agent installers receive the same CA whichever Engine answers. Keep the original Engine’s CA signing key in its existing backup so it can renew the serving certificate.
 
 Clustered Public mode requires internet reachability on TCP `80` for every configured public certificate name. Forward HTTP to the VIP or redirect it to HTTPS on the same hostname with the original path. Keep TCP `443` in TLS pass-through mode. Ordinary HTTP requests redirect to HTTPS. During renewal, only the exact active HTTP-01 token routes to cert-manager’s temporary ClusterIP solver. An authenticated application request always uses HTTPS.
 
@@ -1014,7 +1014,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     ### Local HTTPS continuity
 
-    Conversion checks the original serving certificate and key against the installed Agent CA and each configured name before changing the control plane. The native reconciler projects only `tls.crt` and `tls.key` from `borealis-local-edge-serving` into each active or staged Traefik Pod. Traefik watches the projected pair for renewal. When the original Engine renews its leaf under the pinned CA, reconciliation publishes the new pair. The Kubernetes resource version protects concurrent updates. The CA signing key stays on the original Engine.
+    Conversion checks the original serving certificate and key against the installed Agent CA and each configured name before changing the control plane. The native reconciler projects only `tls.crt` and `tls.key` from `borealis-local-edge-serving` into each active or staged Traefik Pod. The API receives a separate read-only projection containing only the public CA and serving certificate for Agent enrollment and the server overview. Traefik watches the serving pair for renewal. When the original Engine renews its leaf under the pinned CA, reconciliation publishes the new pair. The Kubernetes resource version protects concurrent updates. The CA signing key stays on the original Engine.
 
     On a cluster upgraded from a version that predates the shared Secret, reconcile the original Engine first. Its root-owned K3s conversion configuration identifies it as the original member. The reconciler seeds the pair automatically after checking it against the installed Agent CA. It also adopts a previous two-field repair. If the original conversion configuration is unavailable, the following recovery command explicitly seeds the identity on the verified original Engine.
 
