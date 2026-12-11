@@ -392,6 +392,209 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 self.assertEqual(environment["BOREALIS_CLUSTER_ACTION_IMAGE"], image)
                 self.assertEqual(environment["BOREALIS_CLUSTER_CONTROLLER_ELIGIBLE"], "false")
 
+    def test_worker_image_handoff_waits_for_every_original_member(self):
+        revision = "a" * 40
+        old = "borealis-engine/site-worker:sha-" + "b" * 12
+        target = "docker.io/borealis-engine/site-worker@sha256:" + "c" * 64
+        images = {"site-worker": target, **{
+            service: "borealis-engine/" + service + "@sha256:" + "a" * 64
+            for service in ("job-scheduler", "borealis-operator")}}
+        self.assertEqual(MODULE.worker_image_policy("job-scheduler", images, old), old)
+        self.assertEqual(MODULE.worker_image_policy("borealis-operator", images, old), f"{old},{target}")
+        for mode in ("ready", "old member", "absent member", "old terminating pod", "missing image",
+                     "unready operator", "interrupted handoff", "generic still eligible"):
+            with self.subTest(mode=mode):
+                deployments, pods, nodes, patched = [], [], [], []
+                for base in MODULE.SITE_WORKER_IMAGE_ENV:
+                    env = MODULE.SITE_WORKER_IMAGE_ENV[base]
+                    for n in ("", "a", "b", "c"):
+                        name = MODULE.deployment_name(base, n) if n else base
+                        labels = {"app.kubernetes.io/name": base, "borealis.io/engine-node": n,
+                                  MODULE.CANDIDATE_LABEL: "false"}
+                        meta = {"name": name, "labels": labels, "resourceVersion": "42",
+                                "annotations": {"borealis.io/revision": revision}}
+                        desired = MODULE.worker_image_policy(base, images, old)
+                        if mode == "interrupted handoff" and n == "a" and base == "job-scheduler":
+                            desired = target
+                        container = {"name": base, "image": images[base], "env": [{"name": env, "value": desired}]}
+                        if base == "job-scheduler" and not (mode == "missing image" and n == "c"):
+                            container["env"].append({"name": "BOREALIS_STAGED_SITE_WORKER_IMAGE", "value": target})
+                        spec = {"containers": [container], "nodeName": n}
+                        deployments.append({"metadata": meta, "spec": {
+                            "replicas": int(bool(n) or mode == "generic still eligible"),
+                            "template": {"spec": spec}}})
+                        if not n:
+                            continue
+                        status = {"containerStatuses": [{"name": base, "imageID": images[base], "ready": True}]}
+                        pods.append({"metadata": meta, "status": status, "spec": spec})
+                        if n == "c" and base == "borealis-operator":
+                            if mode == "unready operator":
+                                status["containerStatuses"][0]["ready"] = False
+                            if mode == "old member":
+                                meta["annotations"]["borealis.io/revision"] = "d" * 40
+                        if base == "job-scheduler":
+                            nodes.append({"metadata": {"name": n}, "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "images": [{"names": [target]}]}})
+                if mode == "absent member":
+                    nodes.pop()
+                if mode == "old terminating pod":
+                    pods.append({**pods[0], "metadata": {**pods[0]["metadata"], "deletionTimestamp": "now"}})
+
+                def kube(*args):
+                    if "patch" in args:
+                        self.assertEqual(json.loads(args[-1])["metadata"]["resourceVersion"], "42")
+                        patched.append(args[3])
+                        resource = args[3].removeprefix("deployment/")
+                        changed = next(x for x in deployments if x["metadata"]["name"] == resource)
+                        changed["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] = target
+                        return ""
+                    if "rollout" in args:
+                        self.assertEqual(args[4], patched[-1])
+                        return ""
+                    if "borealiscluster/borealis" in args:
+                        return json.dumps({"spec": {"activeSize": 3}})
+                    values = nodes if "nodes" in args else pods if "pods" in args else deployments
+                    return json.dumps({"items": values})
+
+                with mock.patch.object(MODULE, "kubectl", side_effect=kube):
+                    if mode in ("absent member", "old terminating pod", "missing image", "unready operator", "generic still eligible"):
+                        with self.assertRaises(MODULE.WorkerRolloutPending):
+                            MODULE.advance_worker_image(revision, images, old)
+                    else:
+                        MODULE.advance_worker_image(revision, images, old)
+                expected = [f"deployment/{base}{suffix}" for base in ("job-scheduler", "borealis-operator")
+                            for suffix in ("-a", "-b", "-c", "")]
+                self.assertEqual(patched, expected if mode == "ready" else
+                                 expected[1:] if mode == "interrupted handoff" else [])
+
+    def test_worker_image_checks_containerd_even_when_kubelet_truncates_its_image_list(self):
+        digest = "sha256:" + "a" * 64
+        repo = "docker.io/borealis-engine/site-worker"
+        ref = repo + "@" + digest
+        for reported, ok in ((digest, True), ("sha256:" + "c" * 64, False), ("", False)):
+            with mock.patch.object(MODULE.subprocess, "run", return_value=mock.Mock(stdout=f"{ref} manifest {reported}")):
+                if ok:
+                    MODULE.local_image_digest(ref)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        MODULE.local_image_digest(ref)
+
+    def test_worker_release_replays_the_normal_promotion_after_candidate_cleanup(self):
+        revision = "a" * 40
+        target = "docker.io/borealis-engine/site-worker@sha256:" + "e" * 64
+        old = "borealis-engine/site-worker:sha-" + "a" * 12
+        node = "engine-01"
+        roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
+        images = {role: "docker.io/borealis-engine/" + role + "@sha256:" + "c" * 64 for role in roles}
+        images["site-worker"] = target
+        deployments, pods = {}, []
+        for base in roles:
+            labels = {"app.kubernetes.io/name": base, "borealis.io/engine-node": node,
+                      "borealis.io/node-workload": "true", MODULE.CANDIDATE_LABEL: "false", MODULE.TRAFFIC_LABEL: "active"}
+            name = MODULE.deployment_name(base, node)
+            meta = {"name": name, "labels": labels, "annotations": {"borealis.io/revision": revision}}
+            env = MODULE.SITE_WORKER_IMAGE_ENV[base]
+            spec = {"nodeName": node, "containers": [{"name": base, "image": images[base],
+                    "env": [{"name": env, "value": MODULE.worker_image_policy(base, images, old)}]}]}
+            deployments["deployment/" + name] = {"metadata": meta, "spec": {
+                "replicas": 1, "template": {"metadata": {"labels": labels, "annotations": dict(meta["annotations"])}, "spec": spec}}}
+            meta["uid"] = "member-" + base
+            meta["annotations"][MODULE.PROMOTED_TEMPLATE] = MODULE.promoted_template_hash(deployments["deployment/" + name], base)
+            pods.append({"metadata": meta, "spec": spec, "status": {"phase": "Running",
+                         "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [
+                             {"name": base, "imageID": images[base], "ready": True, "state": {"running": {}}}]}})
+        calls = []
+        def kubectl(*args):
+            calls.append(args)
+            if "pods" in args:
+                return json.dumps({"items": pods})
+            if "deployments" in args:
+                return json.dumps({"items": list(deployments.values())})
+            if "get" in args and args[3] in {"deployment/" + r for r in roles}:
+                role = args[3].split("/")[1]
+                return patched_generic_deployment(role, images[role], revision)
+            return ""
+        argv = ["reconcile", "--node", node, "--revision", revision, "--promote-candidate",
+                "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
+        with mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
+                mock.patch.object(MODULE, "load_json", side_effect=deployments.get), \
+                mock.patch.object(MODULE, "kubectl", side_effect=kubectl), \
+                mock.patch.object(MODULE, "advance_worker_image", side_effect=[MODULE.WorkerRolloutPending("terminating"), None]) as advance, \
+                mock.patch.object(MODULE.time, "sleep") as sleep:
+            self.assertEqual(MODULE.main(), 0)
+            self.assertEqual(advance.call_args_list, [mock.call(revision, images, old)] * 2)
+            sleep.assert_called_once()
+            self.assertFalse(any("apply" in c or "scale" in c or "delete" in c for c in calls))
+            # Replay may change only the worker image selection, never role eligibility.
+            env = pods[0]["spec"]["containers"][0]["env"]
+            env.append({"name": "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "value": "true"})
+            with self.assertRaisesRegex(RuntimeError, "changed verified promotion"):
+                MODULE.main()
+            env.pop()
+            pods[0]["status"]["containerStatuses"][0]["imageID"] = images[roles[0]][:-1] + "b"
+            with self.assertRaisesRegex(RuntimeError, "pinned image"):
+                MODULE.main()
+
+    def test_admission_preserves_verified_source_selection_on_joining_host(self):
+        revision = "a" * 40
+        old = "borealis-engine/site-worker:sha-" + "b" * 12
+        target = "docker.io/borealis-engine/site-worker@sha256:" + "c" * 64
+        roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
+        argv = ["reconcile", "--node", "engine-02", "--revision", revision, "--admission",
+                "--candidate", "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
+        for missing in (False, True):
+            with self.subTest(missing=missing), mock.patch.object(MODULE.sys, "argv", argv), \
+                    mock.patch.object(MODULE, "load_images", return_value={"site-worker": target}), \
+                    mock.patch.object(MODULE, "current_worker_images", return_value=(old, old)), \
+                    mock.patch.object(MODULE, "local_image_digest", side_effect=[None, RuntimeError("missing")] if missing else [None, None]) as inspect, \
+                    mock.patch.object(MODULE, "reconcile_one") as render, \
+                    mock.patch.object(MODULE, "finish_worker_rollout") as finish:
+                render.side_effect = lambda base, *args, **kwargs: base
+                if missing:
+                    with self.assertRaisesRegex(RuntimeError, "missing"):
+                        MODULE.main()
+                    render.assert_not_called()
+                else:
+                    self.assertEqual(MODULE.main(), 0)
+                    self.assertEqual(render.call_count, len(roles))
+                    for call in render.call_args_list:
+                        self.assertEqual(call.args[4]["site-worker"], old)
+                        self.assertEqual(call.kwargs["incumbent"], old)
+                self.assertEqual(inspect.call_args_list, [mock.call(target), mock.call(old)])
+                finish.assert_not_called()
+
+    def test_conversion_uses_staged_worker_after_stopping_generic_roles(self):
+        revision = "a" * 40
+        images = {"site-worker": "borealis-engine/site-worker:sha-" + "b" * 12}
+        old = "borealis-engine/site-worker:sha-" + "c" * 12
+        roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
+        calls = []
+        def kubectl(*args):
+            calls.append(args)
+            if "deployments" in args:
+                return json.dumps({"items": [{"metadata": {"name": "job-scheduler", "labels": {
+                    "app.kubernetes.io/name": "job-scheduler"}}, "spec": {"replicas": 1, "template": {"spec": {
+                        "containers": [{"name": "job-scheduler", "env": [{"name": "BOREALIS_SITE_WORKER_IMAGE", "value": old}]}]}}}}]})
+            if "pods" in args:
+                return json.dumps({"items": []})
+            if "borealiscluster/borealis" in args:
+                return json.dumps({"spec": {"activeSize": 1}})
+            return json.dumps({"spec": {"replicas": 1}})
+        def reconcile(base, service, node, rev, selected, candidate, *, network, incumbent, previous):
+            self.assertEqual(previous, old)
+            self.assertEqual(incumbent, images["site-worker"])
+            self.assertEqual(sum("wait" in call for call in calls), 2)
+            return base
+        argv = ["reconcile", "--node", "engine-01", "--revision", revision, "--initialize",
+                "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
+        with mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
+                mock.patch.object(MODULE, "kubectl", side_effect=kubectl), \
+                mock.patch.object(MODULE, "reconcile_one", side_effect=reconcile), \
+                mock.patch.object(MODULE, "finish_worker_rollout") as finish:
+            self.assertEqual(MODULE.main(), 0)
+            finish.assert_called_once_with(revision, images, images["site-worker"])
+
     def test_site_worker_image_requires_the_immutable_worker_reference(self):
         for ref in ("", "borealis-engine/site-worker:latest", "docker.io/other/site-worker@sha256:" + "a" * 64,
                     "borealis-engine/api-backend:sha-" + "b" * 12, "borealis-engine/site-worker@sha256:bad"):

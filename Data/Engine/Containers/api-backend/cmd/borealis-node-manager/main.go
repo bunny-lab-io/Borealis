@@ -1696,6 +1696,9 @@ func (m *manager) promoteCandidate(ctx context.Context, targetSHA, snapshot stri
 	promote := func() error {
 		var err error
 		args := []string{reconciler, "--node", m.nodeName, "--revision", targetSHA, "--image-manifest", imageManifest, "--promote-candidate", "--reconcile-route-image"}
+		if ctx.Value(preparedAdmissionCheckKey{}) != nil {
+			args = append(args, "--admission")
+		}
 		if snapshot != "" || ctx.Value(preparedAdmissionCheckKey{}) != nil {
 			args = append(args, "--verify-running-images")
 		}

@@ -1590,7 +1590,13 @@ func summarizeBorealisSiteWorkerPod(pod map[string]any) map[string]any {
 	summary["deletion_timestamp"] = cleanText(metadata["deletionTimestamp"])
 	summary["worker_guid"] = workerGUID
 	summary["container_name"] = firstText(cleanText(metadata["name"]), "site-worker-"+workerGUID)
-	summary["configured_image"] = firstText(cleanText(annotations["borealis.io/image-ref"]), kubernetesPodContainerImage(spec, "site-worker"))
+	nativeImage := kubernetesPodContainerImage(spec, "site-worker")
+	launchImage := cleanText(annotations["borealis.io/image-ref"])
+	summary["configured_image"] = firstText(nativeImage, launchImage)
+	summary["operator_launch_image"] = ""
+	if nativeImage != "" && nativeImage == launchImage && labels["app.kubernetes.io/managed-by"] == "borealis-operator" {
+		summary["operator_launch_image"] = nativeImage
+	}
 	summary["resource_profile"] = cleanText(labels["borealis.io/resource-profile"])
 	summary["remote_ops_port"] = remoteOpsPort
 	summary["remote_desktop_port"] = remoteDesktopPort

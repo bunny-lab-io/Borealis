@@ -69,6 +69,8 @@ func TestSchedulerWorkerInventoryPreservesAgentRotation(t *testing.T) {
 }
 
 func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) {
+	t.Run("release handoff preserves only the admitted healthy worker", testSchedulerOldWorkerImage)
+
 	for _, mode := range []string{"initial inventory failure", "periodic inventory failure", "legacy retirement failure", "terminal retirement failure", "image retirement failure", "route retirement failure", "missing service retirement failure", "late retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "Service cleanup failure", "delayed Service cleanup recovery", "candidate", "unknown candidate", "terminating", "duplicate GUID", "confirmed absence", "completed rotation"} {
 		t.Run(mode, func(t *testing.T) {
 			m, ctx, insert := schedulerOwnershipFixture(t)
@@ -261,6 +263,54 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 		})
 	}
 	t.Run("accepted CREATE lost response", testSchedulerWorkerAcceptedCreateLostResponse)
+}
+
+func testSchedulerOldWorkerImage(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "1")
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", t.TempDir())
+	const old = "borealis-engine/site-worker:sha-111111111111"
+	const target = "borealis-engine/site-worker:sha-222222222222"
+	t.Setenv("BOREALIS_STAGED_SITE_WORKER_IMAGE", target)
+	t.Setenv("BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", old)
+	const site = 8192608
+	s := schedulerAdmissionSnapshot(site)
+	guid := cleanText(s["worker_guid"])
+	s["name"] = siteWorkerPodNameForSite(site)
+	s["ready"], s["kubernetes_phase"], s["configured_image"] = true, "Running", old
+	check := func(desired string, want bool) {
+		t.Helper()
+		got, err := m.reconcileWorkerImage(ctx, s, desired)
+		if err != nil || got != want {
+			t.Fatalf("image preservation = %v want %v err %v", got, want, err)
+		}
+	}
+	check(target, false)
+	metadata := schedulerWorkerRouteMetadataForHost(guid, "10.43.2.8", 60022, 61012, "borealis-operator")
+	metadata[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(s)
+	owner := schedulerTestOwner(t, m, ctx, "handoff/"+newClusterUUID())
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid)
+	if err := m.upsertWorkerRoute(owner, guid, siteWorkerPodNameForSite(site), site, 60022, metadata); err != nil {
+		t.Fatal(err)
+	}
+	check(target, true)
+	s["operator_launch_image"] = ""
+	check(target, false)
+	s["operator_launch_image"] = old
+	t.Setenv("BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", target)
+	check(target, true)
+	s["configured_image"] = "borealis-engine/site-worker:sha-333333333333"
+	check(target, false)
+	s["configured_image"] = old
+	s["ready"], s["kubernetes_phase"] = false, "Pending"
+	check(target, false)
+	s["ready"], s["kubernetes_phase"] = true, "Running"
+	s["uid"] = newClusterUUID()
+	check(target, false)
+	s["configured_image"] = target
+	s["ready"], s["kubernetes_phase"] = false, "Pending"
+	check(old, true)
 }
 
 func testSchedulerWorkerAcceptedCreateLostResponse(t *testing.T) {

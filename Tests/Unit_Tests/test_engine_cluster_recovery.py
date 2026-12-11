@@ -1730,7 +1730,7 @@ k3s_ctr() {
 }
 python3() {
   if [[ "$1" == "$TEST_DIRECTORY/reconcile-node-workloads.py" ]]; then
-    [[ "$*" == *"--image-manifest $IMAGE_MANIFEST --candidate" ]] && echo reconciled
+    [[ "$*" == *"--image-manifest $IMAGE_MANIFEST --admission --candidate" ]] && echo reconciled
   else
     command python3 "$@"
   fi

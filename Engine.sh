@@ -12532,6 +12532,7 @@ cluster_node_redeploy() {
     --revision "${CLUSTER_TARGET_REVISION}"
     --image-manifest "${IMAGE_MANIFEST}"
   )
+  [[ -z "${prepared_digest}" ]] || reconcile_args+=(--admission)
   case "${BOREALIS_CLUSTER_DEPLOYMENT_MODE:-active}" in
     active) ;;
     candidate) reconcile_args+=(--candidate) ;;

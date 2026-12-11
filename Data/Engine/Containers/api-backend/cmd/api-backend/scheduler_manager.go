@@ -1857,7 +1857,11 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			}
 			continue
 		}
-		if !schedulerSiteWorkerImageMatches(snapshot, desiredImage) {
+		imageOK, err := m.reconcileWorkerImage(ctx, snapshot, desiredImage)
+		if err != nil {
+			return err
+		}
+		if !imageOK {
 			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stale_image"); err != nil {
 				return fmt.Errorf("retire stale site-worker %s: %w", workerGUID, err)
 			} else {
@@ -3111,6 +3115,44 @@ func fnv32(value string) uint32 {
 		hash *= 16777619
 	}
 	return hash
+}
+
+// A rolling release can change launch policy while a worker is serving a site.
+// Only preserve an old-image Pod that is still Ready with its original placement.
+func (m *goSchedulerManager) reconcileWorkerImage(ctx context.Context, snapshot map[string]any, desired string) (bool, error) {
+	if schedulerSiteWorkerImageMatches(snapshot, desired) {
+		return true, nil
+	}
+	if !clusterWorkerRoutesEnabled() {
+		return false, nil
+	}
+	configured := cleanText(snapshot["configured_image"])
+	if !borealisOperatorImmutableImageRefPattern.MatchString(configured) {
+		return false, nil
+	}
+	// During handoff another updated scheduler can already launch the staged
+	// image. Its exact reference was set by the same immutable release.
+	if configured == os.Getenv("BOREALIS_STAGED_SITE_WORKER_IMAGE") {
+		return true, nil
+	}
+	placement := schedulerWorkerPlacement(snapshot)
+	attested, supported := snapshot["operator_launch_image"]
+	launchImage := cleanText(attested)
+	if !supported {
+		// Older operators do not report the native launch annotation.
+		launchImage = os.Getenv("BOREALIS_PREVIOUS_SITE_WORKER_IMAGE")
+	}
+	if configured != launchImage || placement == nil || !boolFromAny(snapshot["ready"]) || cleanText(snapshot["kubernetes_phase"]) != "Running" {
+		return false, nil
+	}
+	var admitted bool
+	err := m.store.db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM engine.job_scheduler_worker_routes
+		WHERE worker_guid=$1 AND site_id=$2 AND container_name=$3 AND status='active'
+		AND metadata_json::jsonb->'worker_placement' =
+			($4::jsonb || jsonb_build_object('route_generation', generation))
+		AND generation > 0)`, placement["worker_guid"], placement["site_id"], placement["pod_name"], mustJSON(placement)).Scan(&admitted)
+	return admitted, err
 }
 
 func schedulerSiteWorkerImageMatches(snapshot map[string]any, desiredImage string) bool {

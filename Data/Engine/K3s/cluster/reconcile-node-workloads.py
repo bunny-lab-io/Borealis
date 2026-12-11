@@ -14,6 +14,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from typing import Any
 
 
@@ -329,6 +330,206 @@ def staged_site_worker_image(images: dict[str, str]) -> str:
     return image
 
 
+def local_image_digest(image: str) -> str:
+    try:
+        result = subprocess.run(["k3s", "ctr", "-n", "k8s.io", "images", "list"],
+                                text=True, capture_output=True, timeout=30, check=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"could not read local containerd inventory for {image}: {exc}") from exc
+    ref = image.removeprefix("docker.io/")
+    digests = set()
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0].removeprefix("docker.io/") == ref:
+            digests.add(fields[2])
+    if len(digests) == 1:
+        digest = digests.pop()
+        expected = image.partition("@")[2]
+        if re.fullmatch(r"sha256:[a-f0-9]{64}", digest) and (not expected or digest == expected):
+            return digest
+    raise RuntimeError(f"local containerd does not have the verified image {image}")
+
+
+def worker_env(obj: dict, base: str, *, pod: bool = False) -> str:
+    spec = obj["spec"] if pod else obj["spec"]["template"]["spec"]
+    key = SITE_WORKER_IMAGE_ENV[base]
+    values = [entry.get("value") for c in spec["containers"] if c["name"] == base
+              for entry in c.get("env", []) if entry["name"] == key]
+    if len(values) != 1 or not isinstance(values[0], str):
+        raise RuntimeError(f"missing or ambiguous {key} on {obj['metadata']['name']}")
+    return values[0]
+
+
+def worker_roles(kind: str) -> list[dict]:
+    selector = "app.kubernetes.io/name in (borealis-operator,job-scheduler)"
+    return json.loads(kubectl("-n", NAMESPACE, "get", kind, "-l", selector, "-o", "json"))["items"]
+
+
+def current_worker_images(revision: str, images: dict, initialize: bool) -> tuple[str, str]:
+    target = staged_site_worker_image(images)
+    policies = set()
+    standalone = set()
+    operators = []
+    for kind in ("deployments", "pods"):
+        for role in worker_roles(kind):
+            meta = role["metadata"]
+            base = meta["labels"]["app.kubernetes.io/name"]
+            per_node = meta["labels"].get("borealis.io/node-workload") == "true"
+            if not per_node:
+                if kind == "deployments" and role["spec"].get("replicas", 1) == 0:
+                    continue
+                if initialize:
+                    # Conversion withdraws the standalone scheduler and operator
+                    # before their replacements can start selecting workers.
+                    if base == "job-scheduler":
+                        standalone.add(worker_env(role, base, pod=kind == "pods"))
+                    continue
+            value = worker_env(role, base, pod=kind == "pods")
+            if base == "job-scheduler":
+                policies.add(staged_site_worker_image({"site-worker": value}))
+            else:
+                operators.append((value.split(","), meta.get("annotations", {}).get("borealis.io/revision")))
+    if not policies and initialize:
+        cluster = json.loads(kubectl("-n", NAMESPACE, "get", "borealiscluster/borealis", "-o", "json"))
+        if cluster["spec"]["activeSize"] == 1 and len(standalone) <= 1:
+            previous = next(iter(standalone), target)
+            return target, staged_site_worker_image({"site-worker": previous})
+    previous = policies - {target}
+    if not policies or len(previous) > 1:
+        raise RuntimeError("serving scheduler images disagree on the incumbent Site Worker")
+    # During a retry the new schedulers can already select the target, while the
+    # operators deliberately retain permission to launch both release images.
+    if not previous:
+        previous = {ref for allowed, rev in operators if rev == revision and target in allowed
+                    for ref in allowed if ref != target}
+    if len(previous) > 1:
+        raise RuntimeError("serving operators disagree on the previous Site Worker")
+    incumbent = next(iter(previous), target)
+    staged_site_worker_image({"site-worker": incumbent})
+    if not operators or any(not policies.issubset(allowed) for allowed, _ in operators):
+        raise RuntimeError("a serving operator cannot launch the current scheduler selection")
+    return incumbent, incumbent
+
+
+def worker_image_policy(base: str, images: dict[str, str], incumbent: str | None) -> str:
+    target = staged_site_worker_image(images)
+    if incumbent is None or incumbent == target:
+        return target
+    staged_site_worker_image({"site-worker": incumbent})
+    return incumbent if base == "job-scheduler" else f"{incumbent},{target}"
+
+
+class WorkerRolloutPending(RuntimeError):
+    """A complete target cohort still has a transitional Kubernetes observation."""
+
+
+def advance_worker_image(revision: str, images: dict[str, str], incumbent: str) -> None:
+    target = staged_site_worker_image(images)
+    cluster = json.loads(kubectl("-n", NAMESPACE, "get", "borealiscluster/borealis", "-o", "json"))["spec"]
+    nodes = json.loads(kubectl("get", "nodes", "-l", "borealis.io/engine-node=true", "-o", "json"))["items"]
+    members = {n["metadata"]["name"] for n in nodes}
+    if len(members) != cluster["activeSize"] or len(members) not in (1, 3):
+        raise WorkerRolloutPending("expected Engine membership is incomplete")
+    if any(n["metadata"].get("deletionTimestamp") or not any(c["type"] == "Ready" and c["status"] == "True"
+           for c in n["status"].get("conditions", [])) for n in nodes):
+        raise WorkerRolloutPending("an Engine is not Ready")
+
+    expected = {(base, node) for base in SITE_WORKER_IMAGE_ENV for node in members}
+    deployments = {}
+    generic = {}
+    for obj in worker_roles("deployments"):
+        meta = obj["metadata"]
+        base = meta["labels"]["app.kubernetes.io/name"]
+        if meta["name"] == base:
+            if obj["spec"].get("replicas") != 0:
+                raise WorkerRolloutPending(f"generic {base} is still serving")
+            generic[base] = obj
+            continue
+        node = meta["labels"].get("borealis.io/engine-node", "")
+        key = (base, node)
+        if key not in expected or meta["name"] != deployment_name(base, node):
+            raise WorkerRolloutPending("worker role is outside the admitted membership")
+        if meta.get("annotations", {}).get("borealis.io/revision") != revision:
+            return  # The next member promotion will re-evaluate the entire cohort.
+        if meta.get("deletionTimestamp") or obj["spec"].get("replicas") != 1:
+            raise WorkerRolloutPending(f"{base} deployment on {node} is not serving")
+        deployments[key] = obj
+    if deployments.keys() != expected or generic.keys() != SITE_WORKER_IMAGE_ENV.keys():
+        raise WorkerRolloutPending("missing Site Worker role Deployment")
+
+    # Include terminating predecessors. An old process may still renew its lease.
+    observed = set()
+    for pod in worker_roles("pods"):
+        meta, status = pod["metadata"], pod.get("status", {})
+        base = meta["labels"]["app.kubernetes.io/name"]
+        node = pod["spec"].get("nodeName")
+        key = (base, node)
+        if (key not in expected or key in observed or meta.get("deletionTimestamp")
+                or meta["labels"].get("borealis.io/engine-node") != node
+                or meta["labels"].get(CANDIDATE_LABEL) != "false"
+                or meta.get("annotations", {}).get("borealis.io/revision") != revision):
+            raise WorkerRolloutPending(f"waiting for the current {base} Pod on {node}")
+        states = [c for c in status.get("containerStatuses", []) if c["name"] == base and c.get("ready")]
+        configured = [c for c in pod["spec"]["containers"] if c["name"] == base]
+        image = images[DEPLOYMENT_SERVICES[base]]
+        if len(states) != 1 or len(configured) != 1 or configured[0]["image"] != image:
+            raise WorkerRolloutPending(f"waiting for the current {base} Pod on {node}")
+        if "@sha256:" in image and states[0].get("imageID") != image:
+            raise WorkerRolloutPending(f"waiting for the current {base} Pod on {node}")
+        if base == "job-scheduler" and not any(e.get("name") == "BOREALIS_STAGED_SITE_WORKER_IMAGE" and
+                e.get("value") == target for e in configured[0].get("env", [])):
+            raise WorkerRolloutPending(f"{node} has not confirmed the staged Site Worker image")
+        deployed = worker_env(deployments[key], base)
+        running = worker_env(pod, base, pod=True)
+        if running != deployed or (base == "borealis-operator" and running not in (worker_image_policy(base, images, incumbent), target)):
+            raise WorkerRolloutPending(f"waiting for the current {base} Pod on {node}")
+        if base == "job-scheduler" and running not in (incumbent, target):
+            raise WorkerRolloutPending(f"waiting for the current {base} Pod on {node}")
+        observed.add(key)
+    if observed != expected:
+        raise WorkerRolloutPending("target Pods are incomplete")
+    # All serving operators now accept either reference. Restart only schedulers
+    # whose launch policy changed, and wait for each before updating another.
+    for base in ("job-scheduler", "borealis-operator"):
+        # Narrow the operators' old launch permission only after the last incumbent
+        # scheduler has finished terminating. Deployment rollout status alone can
+        # be green while its pre-rollout Pod is still shutting down.
+        if base == "borealis-operator":
+            schedulers = [p for p in worker_roles("pods")
+                          if p["metadata"]["labels"]["app.kubernetes.io/name"] == "job-scheduler"]
+            if (len(schedulers) != len(members)
+                    or any(p["metadata"].get("deletionTimestamp") or worker_env(p, "job-scheduler", pod=True) != target
+                           for p in schedulers)):
+                raise WorkerRolloutPending("waiting for all incumbent schedulers to stop")
+        for obj in [deployments[(base, n)] for n in sorted(members)] + [generic[base]]:
+            value = worker_env(obj, base)
+            if value == target:
+                continue
+            desired_before = worker_image_policy(base, images, incumbent)
+            if obj["spec"].get("replicas") and value != desired_before:
+                raise RuntimeError(f"{base} worker policy changed during handoff")
+            meta = obj["metadata"]
+            env = [{"name": SITE_WORKER_IMAGE_ENV[base], "value": target}]
+            patch = {"metadata": {"resourceVersion": meta["resourceVersion"]},
+                     "spec": {"template": {"spec": {"containers": [{"name": base, "env": env}]}}}}
+            resource = f"deployment/{meta['name']}"
+            kubectl("-n", NAMESPACE, "patch", resource, "--type=strategic", "-p", json.dumps(patch))
+            if obj["spec"].get("replicas"):
+                kubectl("-n", NAMESPACE, "rollout", "status", resource, "--timeout=5m")
+
+
+def finish_worker_rollout(revision: str, images: dict, incumbent: str) -> None:
+    deadline = time.monotonic() + 180
+    while True:
+        try:
+            advance_worker_image(revision, images, incumbent)
+            return
+        except WorkerRolloutPending as exc:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Site Worker rollout still pending: {exc}") from exc
+            time.sleep(3)
+
+
 def required_node_affinity(node: str, existing: Any) -> dict[str, Any]:
     affinity = copy.deepcopy(existing) if isinstance(existing, dict) else {}
     node_affinity = affinity.setdefault("nodeAffinity", {})
@@ -367,7 +568,7 @@ def clean_metadata(
 
 def reconcile_one(
     base: str, service: str, node: str, revision: str, images: dict[str, str], candidate: bool,
-    *, network: bytes | None = None,
+    *, network: bytes | None = None, incumbent: str | None = None, previous: str | None = None,
 ) -> str:
     active_name = deployment_name(base, node)
     name = candidate_deployment_name(base, node) if candidate else active_name
@@ -445,8 +646,10 @@ def reconcile_one(
         enforce_webui_production_candidate(pod_spec, containers[0])
     if base in SITE_WORKER_IMAGE_ENV:
         # The standalone template can name a host-local build unavailable on joined nodes.
-        set_container_environment(containers[0], SITE_WORKER_IMAGE_ENV[base], staged_site_worker_image(images))
+        set_container_environment(containers[0], SITE_WORKER_IMAGE_ENV[base], worker_image_policy(base, images, incumbent))
     if base == "job-scheduler":
+        set_container_environment(containers[0], "BOREALIS_STAGED_SITE_WORKER_IMAGE", staged_site_worker_image(images))
+        set_container_environment(containers[0], "BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", previous or incumbent or "")
         set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
         set_container_environment(containers[0], "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "false" if candidate else "true")
     if base == "borealis-cluster-controller":
@@ -648,13 +851,61 @@ def refresh_generic_template_images(base: str, promoted_manifest: dict[str, Any]
         raise RuntimeError(f"generic deployment {base} patch did not converge")
 
 
-def promote_one(base: str, node: str, expected_revision: str, images: dict[str, str], *, network: bytes | None = None) -> str:
+PROMOTED_TEMPLATE = "borealis.io/promoted-template-sha256"
+
+
+def promoted_template_hash(active: dict, base: str) -> str:
+    template = copy.deepcopy(active["spec"]["template"])
+    if base in SITE_WORKER_IMAGE_ENV:
+        for c in template["spec"]["containers"]:
+            if c["name"] == base:
+                c["env"] = [e for e in c.get("env", []) if e["name"] != SITE_WORKER_IMAGE_ENV[base]]
+    value = [active["metadata"]["uid"], active["metadata"]["annotations"]["borealis.io/revision"], template]
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def promote_one(base: str, node: str, expected_revision: str, images: dict[str, str], *, network: bytes | None = None, incumbent: str | None = None) -> str:
     active_name = deployment_name(base, node)
     candidate_name = candidate_deployment_name(base, node)
     candidate = load_json(f"deployment/{candidate_name}")
     active = load_json(f"deployment/{active_name}")
     if not candidate:
-        raise RuntimeError(f"candidate deployment missing for {base} on {node}")
+        # Candidates are removed after the active rollout and generic-template
+        # refresh. Replaying promotion must be able to finish a later cohort
+        # handoff without repeating a successful host-port replacement.
+        if (not active or kubectl("-n", NAMESPACE, "get", f"deployment/{candidate_name}", "--ignore-not-found",
+                                  "-o", "name").strip()):
+            raise RuntimeError(f"candidate deployment missing or unreadable for {base} on {node}")
+        meta = active["metadata"]
+        template = active["spec"]["template"]
+        labels = template["metadata"].get("labels", {})
+        if (meta.get("annotations", {}).get("borealis.io/revision") != expected_revision
+                or template["metadata"].get("annotations", {}).get("borealis.io/revision") != expected_revision
+                or labels.get("app.kubernetes.io/name") != base or labels.get("borealis.io/engine-node") != node
+                or labels.get(CANDIDATE_LABEL) != "false" or labels.get(TRAFFIC_LABEL) != "active"
+                or active["spec"].get("replicas") != 1 or meta.get("deletionTimestamp")):
+            raise RuntimeError(f"missing candidate without a promoted {base} on {node}")
+        if meta.get("annotations", {}).get(PROMOTED_TEMPLATE) != promoted_template_hash(active, base):
+            raise RuntimeError(f"missing or changed verified promotion for {active_name}")
+        kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{active_name}", "--timeout=5m")
+        service = DEPLOYMENT_SERVICES[base]
+        selected = images[service]
+        if "@sha256:" not in selected:
+            repository = selected.rsplit(":sha-", 1)[0]
+            selected = repository + "@" + local_image_digest(selected)
+            if not selected.startswith("docker.io/") and selected.startswith("borealis-engine/"):
+                selected = "docker.io/" + selected
+        verify_running_images(node, [base], {service: selected})
+        generic = json.loads(kubectl("-n", NAMESPACE, "get", f"deployment/{base}", "-o", "json"))
+        def role_images(obj):
+            return {c["name"]: c["image"] for c in obj["spec"]["template"]["spec"]["containers"]}
+
+        if (generic["spec"].get("replicas") != 0
+                or generic["metadata"].get("annotations", {}).get("borealis.io/revision") != expected_revision
+                or generic["spec"]["template"]["metadata"].get("annotations", {}).get("borealis.io/revision") != expected_revision
+                or role_images(generic) != role_images(active)):
+            raise RuntimeError(f"generic {base} differs from its promoted template")
+        return active_name
     revision = str(((candidate.get("metadata") or {}).get("annotations") or {}).get("borealis.io/revision") or "")
     if not SHA_RE.fullmatch(revision):
         raise RuntimeError(f"candidate deployment {candidate_name} lacks pinned revision")
@@ -682,7 +933,7 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
     template["metadata"]["labels"] = template_labels
     if base in SITE_WORKER_IMAGE_ENV:
         containers = template["spec"].get("containers", [])
-        expected = {"name": SITE_WORKER_IMAGE_ENV[base], "value": staged_site_worker_image(images)}
+        expected = {"name": SITE_WORKER_IMAGE_ENV[base], "value": worker_image_policy(base, images, incumbent)}
         env = containers[0].get("env", []) if containers else []
         entries = [entry for entry in env if entry.get("name") == expected["name"]]
         if entries != [expected]:
@@ -704,6 +955,8 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
         containers = ((template.get("spec") or {}).get("containers") or [])
         if not containers:
             raise RuntimeError(f"candidate deployment {candidate_name} has no scheduler container")
+        set_container_environment(containers[0], "BOREALIS_STAGED_SITE_WORKER_IMAGE", staged_site_worker_image(images))
+        set_container_environment(containers[0], "BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", incumbent or "")
         set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
         set_container_environment(containers[0], "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "true")
     if base == "borealis-cluster-controller":
@@ -745,10 +998,19 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
         if not containers:
             raise RuntimeError(f"candidate deployment {candidate_name} has no WireGuard container")
         enforce_wireguard_promotion_readiness(containers[0])
-    kubectl("apply", "--server-side", "--force-conflicts", "--field-manager=borealis-node-workloads", "-f", "-", stdin=json.dumps(manifest))
+    applied = kubectl("apply", "--server-side", "--force-conflicts", "--field-manager=borealis-node-workloads",
+                      "-f", "-", "-o", "json", stdin=json.dumps(manifest))
     if replicas > 0:
         kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{active_name}", "--timeout=10m")
     refresh_generic_template_images(base, manifest, revision)
+    if incumbent is not None:
+        active = json.loads(kubectl("-n", NAMESPACE, "get", f"deployment/{active_name}", "-o", "json"))
+        approved = json.loads(applied)
+        stamp = promoted_template_hash(approved, base)
+        if active["spec"]["template"] != approved["spec"]["template"] or promoted_template_hash(active, base) != stamp:
+            raise RuntimeError(f"{active_name} changed during promotion")
+        kubectl("-n", NAMESPACE, "annotate", f"deployment/{active_name}", f"{PROMOTED_TEMPLATE}={stamp}",
+                "--overwrite", "--resource-version=" + active["metadata"]["resourceVersion"])
     kubectl("-n", NAMESPACE, "delete", f"deployment/{candidate_name}", "--wait=true", "--timeout=5m")
     return active_name
 
@@ -818,6 +1080,7 @@ def main() -> int:
     parser.add_argument("--image-manifest", required=True, type=pathlib.Path)
     parser.add_argument("--initialize", action="store_true")
     parser.add_argument("--candidate", action="store_true")
+    parser.add_argument("--admission", action="store_true")
     parser.add_argument("--promote-candidate", action="store_true")
     parser.add_argument("--verify-running-images", action="store_true")
     parser.add_argument("--reconcile-route-image", action="store_true")
@@ -845,8 +1108,26 @@ def main() -> int:
         subprocess.run([*tls_setup, "check-local", str(installed_runtime)], check=True)
     elif initialize_edge:
         subprocess.run([*tls_setup, "prepare", runtime], check=True)
+    incumbent = previous = None
+    if set(selected_bases).intersection(SITE_WORKER_IMAGE_ENV):
+        local_image_digest(staged_site_worker_image(images))
+        incumbent, previous = current_worker_images(revision, images, args.initialize and set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases))
+    if args.admission and incumbent:
+        # Admission extends the current release. The original scheduler keeps
+        # selecting its existing immutable image while the new voters join.
+        local_image_digest(incumbent)
+        images["site-worker"] = incumbent
     stopped_generic_host_workloads: list[tuple[str, int]] = []
     try:
+        if args.initialize and set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases):
+            for base in SITE_WORKER_IMAGE_ENV:
+                generic = json.loads(kubectl("-n", NAMESPACE, "get", f"deployment/{base}", "-o", "json"))
+                replicas = generic["spec"].get("replicas", 1)
+                if replicas:
+                    kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")
+                    stopped_generic_host_workloads.append((base, replicas))
+                kubectl("-n", NAMESPACE, "wait", "--for=delete", "pod", "-l",
+                        f"app.kubernetes.io/name={base},!borealis.io/node-workload", "--timeout=2m")
         for base in selected_bases:
             service = DEPLOYMENT_SERVICES[base]
             if args.initialize and not args.candidate and not args.promote_candidate and base in HOST_PORT_DEPLOYMENTS:
@@ -857,9 +1138,9 @@ def main() -> int:
                     kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{base}", "--timeout=5m")
                     stopped_generic_host_workloads.append((base, replicas))
             if args.promote_candidate:
-                reconciled.append(promote_one(base, node, revision, images, network=network))
+                reconciled.append(promote_one(base, node, revision, images, network=network, incumbent=incumbent))
             else:
-                reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate, network=network))
+                reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate, network=network, incumbent=incumbent, previous=previous))
     except Exception:
         for base, replicas in reversed(stopped_generic_host_workloads):
             active_name = deployment_name(base, node)
@@ -880,6 +1161,8 @@ def main() -> int:
         subprocess.run([*tls_setup, "configure", runtime], check=True)
     if args.verify_running_images:
         verify_running_images(node, selected_bases, images)
+    if not args.candidate and not args.admission and incumbent and set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases):
+        finish_worker_rollout(revision, images, incumbent)
     if args.reconcile_route_image and "wireguard-tunnel" in selected:
         reconcile_route_image(images["wireguard-tunnel"])
     if "api-backend" in selected_bases and not args.candidate:
