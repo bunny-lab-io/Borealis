@@ -11,7 +11,7 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 )
 
-func exercisePoweredOffRepair(t *testing.T, f automaticRecoveryPostgresFixture, r clusterAutomaticRecoveryRecord, c *clusterController, afterReadbacks bool) {
+func exercisePoweredOffRepair(t *testing.T, f automaticRecoveryPostgresFixture, r clusterAutomaticRecoveryRecord, c *clusterController, expectedStep string) {
 	t.Helper()
 	store := c.store
 	remove := func(id, confirm string) clusterMutation {
@@ -34,7 +34,7 @@ func exercisePoweredOffRepair(t *testing.T, f automaticRecoveryPostgresFixture, 
 	f.exec(t, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,target_node_id,requested_by,payload_json,created_at,updated_at)
         VALUES($1,'node_remove','failed','preflight',$2,'fixture',$3,1,1)`, old, r.NodeID, marshalClusterJSON(remove(r.NodeID, "TARGET IS POWERED OFF").Payload))
 	const power = "TARGET IS POWERED OFF"
-	if !afterReadbacks {
+	if expectedStep == originalRepairStep {
 		f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at) VALUES($1,$2,'operation_queued','queued','fixture','{}',1)`, old, r.ClusterID)
 		deny(enter)
 	} else {
@@ -48,9 +48,9 @@ func exercisePoweredOffRepair(t *testing.T, f automaticRecoveryPostgresFixture, 
 	deny(remove(r.NodeID, power))
 	f.exec(t, `UPDATE engine.cluster_nodes SET membership_state='Active' WHERE id=$1`, peer)
 	previous, err := readAutomaticMaintenance(f.ctx, store.db, c.holder, r.OperationID)
-	expectedStep, expectedSlot := originalRepairStep, r.OperationID
-	if afterReadbacks {
-		expectedStep, expectedSlot = originalRepairReadbackRequired, ""
+	expectedSlot := ""
+	if expectedStep == originalRepairStep {
+		expectedSlot = r.OperationID
 	}
 	if err != nil || previous.step != expectedStep || previous.active != expectedSlot {
 		t.Fatal("rejected removal lost original authority", err)
@@ -69,8 +69,8 @@ func exercisePoweredOffRepair(t *testing.T, f automaticRecoveryPostgresFixture, 
 	}
 	deny(remove(r.NodeID, power))
 	var count int
-	if err = store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'removal_operation'=$3 AND details_json::jsonb->>'terminal_effect_known'='false'`, r.OperationID, poweredOffRepairStep, id).Scan(&count); err != nil || count != 1 {
-		t.Fatal("missing uncertainty evidence", err, count)
+	if err = store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'removal_operation'=$3 AND details_json::jsonb->'terminal_effect_known'=to_jsonb($4::boolean) AND details_json::jsonb->>'last_completed_step'=$5`, r.OperationID, poweredOffRepairStep, id, expectedStep == originalAPIStorageVerified || expectedStep == originalDrainPersisted, expectedStep).Scan(&count); err != nil || count != 1 {
+		t.Fatal("missing startup outcome evidence", err, count)
 	}
 	if _, err = store.cancelClusterOperation(f.ctx, "fixture", id); err != nil {
 		t.Fatal(err)

@@ -71,6 +71,15 @@ func readMaintenanceArtifactTarget(ctx context.Context, get func(context.Context
 		return zero, err
 	}
 	nodeStatus := clusterSSHStorageMap(node, "status")
+	if a.Step == originalDrainPersisted {
+		machine := clusterSSHStorageText(clusterSSHStorageMap(nodeStatus, "nodeInfo"), "machineID")
+		if a.Original.MachineBinding(machine) != a.Original.MachineDigest {
+			return zero, originalRepairCheck("returning Ubuntu installation differs from the original Engine")
+		}
+		if !automaticNodeWithdrawn(clusterSSHStorageMap(node, "metadata"), a.Original.Operation) {
+			return zero, originalRepairCheck("original Engine placement or drain changed after startup repair and requires inspection")
+		}
+	}
 	if !validSourceConditions(nodeStatus) || !sourceConditionTrue(nodeStatus, "Ready") {
 		return zero, fmt.Errorf("original node is not ready: %w", errClusterUnavailable)
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -383,5 +384,18 @@ func TestClusterAutomaticRecoveryApplicationHTTP(t *testing.T) {
 	b.API.PodUID = b.Scheduler.PodUID
 	if b.valid() || reflect.DeepEqual(b, want) {
 		t.Fatal("duplicate original identity accepted")
+	}
+}
+
+func TestClusterAutomaticRecoveryApplicationProbeDeadline(t *testing.T) {
+	parent, cancel := context.WithTimeout(context.Background(), clusterControllerLeaseAcquireTimeout)
+	defer cancel()
+	client := &http.Client{Transport: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+		<-r.Context().Done()
+		return nil, r.Context().Err()
+	})}
+	err := recoveryApplicationProbeHTTP(parent, client, "10.42.0.25", 5000, "/ready")
+	if !errors.Is(err, context.DeadlineExceeded) || parent.Err() != nil {
+		t.Fatalf("probe deadline=%v, parent=%v", err, parent.Err())
 	}
 }

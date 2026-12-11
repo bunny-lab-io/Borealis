@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -101,9 +102,19 @@ func newRecoveryPodHTTPClient(timeout time.Duration) *http.Client {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-func recoveryApplicationHTTP(ctx context.Context, client *http.Client, address string, port int, path string) (probeErr error) {
-	if client == nil || !recoveryApplicationIP(address) || port < 1 || port > 65535 || !textInSet(path, "/startup", "/live", "/ready") || ctx.Err() != nil {
+func recoveryApplicationHTTP(ctx context.Context, client *http.Client, address string, port int, path string) error {
+	if recoveryApplicationProbeHTTP(ctx, client, address, port, path) != nil {
 		return errClusterConflict
+	}
+	return nil
+}
+
+func recoveryApplicationProbeHTTP(ctx context.Context, client *http.Client, address string, port int, path string) (probeErr error) {
+	if client == nil || !recoveryApplicationIP(address) || port < 1 || port > 65535 || !textInSet(path, "/startup", "/live", "/ready") {
+		return errClusterConflict
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
@@ -113,19 +124,36 @@ func recoveryApplicationHTTP(ctx context.Context, client *http.Client, address s
 	}
 	response, err := client.Do(request)
 	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return context.DeadlineExceeded
+		}
 		return errClusterConflict
 	}
 	defer func() {
 		// Cleanup belongs to this observation. Neither a failed close nor
 		// cancellation while it joins can contribute healthy time.
-		if closeErr := response.Body.Close(); closeErr != nil || ctx.Err() != nil {
+		closeErr := response.Body.Close()
+		if ctx.Err() != nil {
+			probeErr = ctx.Err()
+		} else if errors.Is(closeErr, context.DeadlineExceeded) {
+			probeErr = context.DeadlineExceeded
+		} else if closeErr != nil {
 			probeErr = errClusterConflict
 		}
 	}()
-	if response.StatusCode != http.StatusOK || ctx.Err() != nil {
+	if response.StatusCode != http.StatusOK {
+		return recoveryProbeHTTPStatus(response.StatusCode)
+	}
+	if ctx.Err() != nil {
 		return errClusterConflict
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, 1025))
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
 	var result clusterNativeObservationObject
 	if err != nil || len(body) > 1024 || json.Unmarshal(body, &result) != nil || len(result) != 2 || result["ok"] != true ||
 		result["phase"] != map[string]string{"/startup": "started", "/live": "live", "/ready": "ready"}[path] || ctx.Err() != nil {

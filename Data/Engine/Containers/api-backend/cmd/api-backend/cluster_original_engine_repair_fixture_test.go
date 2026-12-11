@@ -308,7 +308,11 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 				}
 			}
 		}
-		exercisePoweredOffRepair(t, f, r, c, mode == "host power off after failed readbacks")
+		expectedStep := originalRepairStep
+		if mode == "host power off after failed readbacks" {
+			expectedStep = originalRepairReadbackRequired
+		}
+		exercisePoweredOffRepair(t, f, r, c, expectedStep)
 		return
 	}
 	mu.Lock()

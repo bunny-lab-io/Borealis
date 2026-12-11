@@ -24,15 +24,15 @@ func confirmedSingleEmergencyRemoval(m clusterMutation) bool {
 // The caller holds cluster_state FOR UPDATE. The node's physical fence and
 // cancellation of the old grant commit only if the removal is queued.
 func fencePoweredOffRepair(ctx context.Context, tx *sql.Tx, held, removal, target, actor string) error {
-	var raw, cluster, admission, name, id, nodeID string
+	var raw, cluster, admission, name, id, nodeID, step string
 	var attempt int64
-	err := tx.QueryRowContext(ctx, `SELECT o.payload_json,o.attempt,c.cluster_id,coalesce(c.config_json::jsonb->>'current_admission_operation_id',''),n.node_name,o.id,n.id
+	err := tx.QueryRowContext(ctx, `SELECT o.payload_json,o.attempt,c.cluster_id,coalesce(c.config_json::jsonb->>'current_admission_operation_id',''),n.node_name,o.id,n.id,o.current_step
         FROM engine.cluster_state c JOIN engine.cluster_nodes n ON n.membership_state='Active' AND n.application_state='drained'
         JOIN engine.cluster_operations o ON n.drain_reason=('automatic_recovery:'||o.id) AND n.id=o.target_node_id
         WHERE c.id=1 AND o.kind='node_maintenance' AND (
           ($1::text<>'' AND o.id=$1 AND c.active_operation_id=o.id AND o.current_step=$2 AND o.state='running') OR
-          ($1='' AND c.active_operation_id IS NULL AND o.current_step=$3 AND o.state='waiting'))
-        FOR UPDATE OF o,n`, held, originalRepairStep, originalRepairReadbackRequired).Scan(&raw, &attempt, &cluster, &admission, &name, &id, &nodeID)
+          ($1='' AND c.active_operation_id IS NULL AND o.current_step IN ($3,$4,$5) AND o.state='waiting'))
+        FOR UPDATE OF o,n`, held, originalRepairStep, originalRepairReadbackRequired, originalDrainPersisted, originalAPIStorageVerified).Scan(&raw, &attempt, &cluster, &admission, &name, &id, &nodeID, &step)
 	if errors.Is(err, sql.ErrNoRows) {
 		if held == "" {
 			return nil
@@ -62,7 +62,15 @@ func fencePoweredOffRepair(ctx context.Context, tx *sql.Tx, held, removal, targe
 	if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET drain_reason=$2,updated_at=$3 WHERE id=$1`, target, poweredOffRepairReason+id, now); err != nil {
 		return err
 	}
-	return insertClusterEvent(ctx, tx, id, "", cluster, poweredOffRepairStep, "cancelled", "The operator confirmed that the original Engine is powered off. Its last startup repair outcome is unknown.", map[string]any{"removal_operation": removal, "actor": actor, "node_id": target, "node_uid": record.NodeUID, "job": h.Request.Job, "job_uid": h.JobUID, "job_generation": h.Request.Attempt, "terminal_effect_known": false}, now)
+	message := "The operator confirmed that the original Engine is powered off. Its last startup repair outcome is unknown."
+	known := step == originalDrainPersisted || step == originalAPIStorageVerified
+	if known {
+		if !textInSet(h.Outcome, "joined_drained", "founding_native_drain") || h.JobUID == "" {
+			return errClusterConflict
+		}
+		message = "The operator confirmed that the original Engine is powered off. Its startup drain was previously verified."
+	}
+	return insertClusterEvent(ctx, tx, id, "", cluster, poweredOffRepairStep, "cancelled", message, map[string]any{"removal_operation": removal, "actor": actor, "node_id": target, "node_uid": record.NodeUID, "job": h.Request.Job, "job_uid": h.JobUID, "job_generation": h.Request.Attempt, "terminal_effect_known": known, "last_completed_step": step}, now)
 }
 
 // Preserve the original deletion identity through a cancelled or failed
@@ -72,9 +80,9 @@ func bindPoweredOffRepair(ctx context.Context, tx *sql.Tx, m clusterMutation, re
 	err := tx.QueryRowContext(ctx, `SELECT n.id,n.drain_reason,coalesce(o.payload_json::jsonb#>>'{original_host_repair,request}','')
         FROM engine.cluster_nodes n JOIN engine.cluster_operations o ON o.target_node_id=n.id AND o.kind='node_maintenance' AND (
             (n.drain_reason=$1::text||o.id AND o.current_step=$2 AND o.state='cancelled') OR
-            ($3 AND n.drain_reason='automatic_recovery:'||o.id AND o.current_step=$4 AND o.state='waiting'))
-        WHERE n.membership_state='Active' AND (starts_with(n.drain_reason,$1) OR o.current_step=$4)
-        FOR UPDATE OF n`, poweredOffRepairReason, poweredOffRepairStep, retry && m.Kind == "node_remove", originalRepairReadbackRequired).Scan(&target, &reason, &raw)
+            ($3 AND n.drain_reason='automatic_recovery:'||o.id AND o.current_step IN ($4,$5,$6) AND o.state='waiting'))
+        WHERE n.membership_state='Active' AND (starts_with(n.drain_reason,$1) OR o.current_step IN ($4,$5,$6))
+        FOR UPDATE OF n`, poweredOffRepairReason, poweredOffRepairStep, retry && m.Kind == "node_remove", originalRepairReadbackRequired, originalDrainPersisted, originalAPIStorageVerified).Scan(&target, &reason, &raw)
 	previous, pinned := m.Payload[poweredOffRepairKey]
 	if errors.Is(err, sql.ErrNoRows) {
 		if pinned {

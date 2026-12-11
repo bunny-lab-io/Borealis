@@ -35,7 +35,7 @@ func (q clusterRecoveryArtifactRequest) valid(now time.Time) bool {
 	prefix := "node:" + q.Node.NodeID + ":"
 	return q.Version == 1 && vipScopeUUID(q.ID) && vipScopeUUID(q.AdmissionID) && vipScopeUUID(q.OperationID) &&
 		q.Attempt > 0 && q.Node.valid() && clusterControllerNodeRegex.MatchString(q.Pod) &&
-		(q.Step == prefix+"minimum_ready_soak" || q.Step == prefix+"minimum_role_soak") &&
+		(q.Step == prefix+"minimum_ready_soak" || q.Step == prefix+"minimum_role_soak" || q.Step == originalDrainPersisted) &&
 		vipScopeUUID(q.PodUID) && validRecoveryArtifactID(q.ArtifactID) && q.ExpiresAt > now.Unix() &&
 		q.ExpiresAt <= now.Add(clusterControllerLeaseAcquireTimeout).Unix()
 }

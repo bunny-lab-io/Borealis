@@ -91,14 +91,14 @@ func readAutomaticMaintenance(ctx context.Context, db clusterAutomaticRecoveryRe
 	if s.host != (originalHostRepair{}) && !s.host.valid(r) {
 		return s, errClusterConflict
 	}
-	if (s.step == originalRepairStep || s.step == originalDrainPersisted) && s.host.Request.Operation != id {
+	if (s.step == originalRepairStep || s.step == originalDrainPersisted || s.step == originalAPIStorageVerified) && s.host.Request.Operation != id {
 		return s, errClusterConflict
 	}
 	if err != nil || r.Version != 2 || r.OperationID != id || r.Attempt != attempt || r.ClusterID != s.snapshot.ClusterID || r.AdmissionID != s.snapshot.AdmissionID || r.NodeID != target {
 		return s, errClusterConflict
 	}
 	switch s.step {
-	case automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired:
+	case automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalReturned, originalDrainPersisted, originalAPIStorageVerified, originalRepairNeedsOperator, originalRepairReadbackRequired:
 		if s.active != "" || s.state != "waiting" {
 			return s, errClusterConflict
 		}
@@ -221,13 +221,17 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		if errors.As(resultErr, &hostCheck) {
 			check = hostCheck.Error()
 		}
+		var probeStatus recoveryProbeHTTPStatus
+		if errors.As(resultErr, &probeStatus) {
+			httpStatus = int(probeStatus)
+		}
 		class := "unconfirmed"
 		switch {
-		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		case errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(resultErr, context.DeadlineExceeded):
 			class = "deadline"
-		case errors.Is(ctx.Err(), context.Canceled):
+		case errors.Is(ctx.Err(), context.Canceled) || errors.Is(resultErr, context.Canceled):
 			class = "cancelled"
-		case httpStatus == http.StatusConflict:
+		case httpStatus == http.StatusConflict && probeStatus == 0:
 			class = "resource_version_conflict"
 		case httpStatus >= 300 && httpStatus < 400:
 			class = "redirect_rejected"
@@ -242,10 +246,16 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	kube, responses := scopedRecoveryKubeReader(runner.kube)
-	if s.step == originalDrainPersisted || s.step == originalRepairNeedsOperator || s.step == originalRepairReadbackRequired {
+	if s.step == originalDrainPersisted {
+		check = "verify_returning_api_and_storage"
+		op := clusterControllerOperation{ID: id, Kind: "node_maintenance", TargetNodeID: s.record.NodeID, Attempt: s.record.Attempt, CurrentStep: s.step}
+		node := clusterControllerNode{ID: s.record.NodeID, Name: s.record.NodeName}
+		return runner.verifyMaintenanceArtifact(ctx, op, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout))
+	}
+	if s.step == originalAPIStorageVerified || s.step == originalRepairNeedsOperator || s.step == originalRepairReadbackRequired {
 		return nil
 	}
+	kube, responses := scopedRecoveryKubeReader(runner.kube)
 	if s.step == originalRepairStep {
 		check = originalRepairStep
 		return c.runOriginalRepair(ctx, kube, responses, s)
@@ -380,12 +390,12 @@ func settleSupersededAutomaticIncident(ctx context.Context, tx *sql.Tx, op clust
 	err := tx.QueryRowContext(ctx, `UPDATE engine.cluster_operations o SET state='succeeded', current_step='operator_recovery_completed',
         finished_at=$4,updated_at=$4,error_text=NULL FROM engine.cluster_state c
         WHERE c.id=1 AND c.active_operation_id=$1 AND o.id=$2 AND o.target_node_id=$3 AND o.kind='node_maintenance'
-        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8,$9,$10,$11,$12)
+        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8,$9,$10,$11,$12,$13)
         AND o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'=c.config_json::jsonb->>'current_admission_operation_id'
         AND o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'=c.cluster_id
         AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
           AND e.event_type=o.current_step AND (e.details_json::jsonb->'host_action_dispatched'='false'::jsonb OR e.details_json::jsonb->'terminal_execution_fenced'='true'::jsonb))
-        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep).Scan(&cluster)
+        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep, originalAPIStorageVerified).Scan(&cluster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
