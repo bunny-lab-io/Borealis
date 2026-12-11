@@ -147,7 +147,7 @@ func TestOperatorSiteWorkerLaunchPreservesUncertainCustody(t *testing.T) {
 }
 
 func TestOperatorSiteWorkerRetirementRetainsReplacementCustody(t *testing.T) {
-	for _, mode := range []string{"retired", "delayed retry", "candidate", "candidate false", "duplicate GUID", "duplicate site", "missing UID", "wrong namespace", "Pod UID replaced", "Pod still terminating", "Pod replaced after delete", "candidate after delete", "absence read failed", "Service UID replaced", "duplicate Service", "malformed inventory", "duplicate JSON", "partial inventory"} {
+	for _, mode := range []string{"retired", "delayed retry", "replacement before missing cleanup", "candidate", "candidate false", "duplicate GUID", "duplicate site", "missing UID", "wrong namespace", "Pod UID replaced", "Pod still terminating", "Pod replaced after delete", "candidate after delete", "absence read failed", "Service UID replaced", "duplicate Service", "malformed inventory", "duplicate JSON", "partial inventory"} {
 		t.Run(mode, func(t *testing.T) {
 			var mu sync.Mutex
 			pod := operatorWorkerPolicyObject("site-worker-old", "pod-uid", "worker-safe")
@@ -238,7 +238,14 @@ func TestOperatorSiteWorkerRetirementRetainsReplacementCustody(t *testing.T) {
 				writeJSON(w, http.StatusOK, map[string]any{"status": "Success"})
 			}))
 			defer server.Close()
-			_, _, err := borealisOperatorTestClient(server).retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{WorkerGUID: "worker-safe"})
+			req := borealisOperatorRetireSiteWorkerRequest{WorkerGUID: "worker-safe"}
+			if mode == "replacement before missing cleanup" {
+				req.Reason = "missing_pod_cleanup"
+			}
+			_, status, err := borealisOperatorTestClient(server).retireSiteWorker(context.Background(), req)
+			if mode == "replacement before missing cleanup" && (status != http.StatusConflict || deletes != 0) {
+				t.Fatalf("orphan cleanup changed replacement: status=%d deletes=%d", status, deletes)
+			}
 			if mode == "delayed retry" {
 				mu.Lock()
 				if err == nil || deletes != 1 || len(services) != 1 {

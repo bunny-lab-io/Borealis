@@ -649,6 +649,11 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
+	// The scheduler observed no Pod when it requested orphan Service cleanup.
+	// A Pod with the same stable GUID can be a new placement.
+	if req.Reason == "missing_pod_cleanup" && len(pods) != 0 {
+		return nil, http.StatusConflict, errors.New("Site Worker Pod is present during missing-Pod cleanup")
+	}
 	if len(pods) == 0 && len(services) == 0 {
 		return map[string]any{"ok": true, "missing": true, "worker_guid": workerGUID}, http.StatusOK, nil
 	}
