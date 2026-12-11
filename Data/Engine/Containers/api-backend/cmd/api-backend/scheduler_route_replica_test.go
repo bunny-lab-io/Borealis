@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,7 +40,11 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	guid := schedulerK3sSiteWorkerGUID(site)
 	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid)
 	name := "site-worker-" + guid + ".yml"
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "2")
 	meta := schedulerWorkerRouteMetadataForHost(guid, "10.43.21.4", 58432, 61012, "borealis-operator")
+	snapshot := schedulerAdmissionSnapshot(site)
+	snapshot["name"] = siteWorkerPodNameForSite(site)
+	meta[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(snapshot)
 	if err := m.upsertWorkerRoute(ctx, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +60,7 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	}
 	sync := func() {
 		t.Helper()
-		if err := m.syncStandbyWorkerRoutes(ctx); err != nil {
+		if err := m.syncClusterWorkerRoutes(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -86,14 +92,14 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	if _, err := lock.ExecContext(ctx, "LOCK TABLE engine.job_scheduler_worker_routes IN ROW EXCLUSIVE MODE"); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.syncStandbyWorkerRoutes(ctx); err == nil {
+	if err := m.syncClusterWorkerRoutes(ctx); err == nil {
 		t.Fatal("published during conflicting route transaction")
 	}
 	check()
 	rollbackQuietly(lock)
 	broken, cancel := context.WithCancel(ctx)
 	cancel()
-	if err := m.syncStandbyWorkerRoutes(broken); err == nil {
+	if err := m.syncClusterWorkerRoutes(broken); err == nil {
 		t.Fatal("accepted interrupted snapshot")
 	}
 	check()
@@ -101,7 +107,42 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("retired route still present", err)
 	}
+	// An older worker can reactivate SQL after retirement. The retired
+	// incarnation's observation cannot authorize the new generation.
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET status='active', generation=generation+1 WHERE worker_guid=$1`, guid); err != nil {
+		t.Fatal(err)
+	}
+	sync()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("heartbeat restored stale route", err)
+	}
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", leader)
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	if err := m.upsertWorkerRoute(ctx, guid, siteWorkerPodNameForSite(site), site, 58432, meta); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatalf("unowned update: %v", err)
+	}
+	owner := schedulerTestOwner(t, m, ctx, "scheduler-a/"+newClusterUUID())
+	if err := m.upsertWorkerRoute(owner, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", edge)
+	sync()
+	check()
 	if got, err := os.ReadFile(other); err != nil || string(got) != "core" {
 		t.Fatal("unrelated file changed", err)
+	}
+}
+
+func TestClusterWorkerRouteUsesSharedTLS(t *testing.T) {
+	t.Setenv("BOREALIS_ACME_EMAIL", "operator@example.test")
+	for _, tc := range []struct {
+		cluster  string
+		resolver bool
+	}{{"0", true}, {"1", false}} {
+		t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", tc.cluster)
+		lines := strings.Join(schedulerRouteTLSLines("engine.example.test"), "\n")
+		if strings.Contains(lines, "certResolver:") != tc.resolver {
+			t.Fatalf("cluster=%s TLS = %s", tc.cluster, lines)
+		}
 	}
 }

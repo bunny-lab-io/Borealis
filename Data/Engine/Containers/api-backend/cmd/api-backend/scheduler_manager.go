@@ -181,7 +181,7 @@ func (m *goSchedulerManager) run(ctx context.Context) error {
 			log.Printf("job-scheduler leadership unavailable: %v", err)
 		} else if replicateRoutes && !time.Now().Before(nextRouteSync) {
 			syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := m.syncStandbyWorkerRoutes(syncCtx)
+			err := m.syncClusterWorkerRoutes(syncCtx)
 			cancel()
 			if err != nil && ctx.Err() == nil {
 				log.Printf("standby site-worker route sync failed: %v", err)
@@ -1915,6 +1915,9 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 	if err := m.markMissingWorkersLost(ctx, live); err != nil {
 		return err
 	}
+	if parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false) {
+		return m.syncClusterWorkerRoutes(ctx)
+	}
 	return m.pruneOrphanSiteWorkerRouteFiles(ctx)
 }
 
@@ -1963,6 +1966,12 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 		return err
 	}
 	defer rollbackQuietly(tx)
+	clusterRoutes := parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false)
+	if clusterRoutes {
+		if _, err := requireSchedulerLeadership(ctx, tx); err != nil {
+			return err
+		}
+	}
 	// Lock the existing site cohort in one order before any same-site retirement.
 	locked, err := tx.QueryContext(ctx, `SELECT worker_guid FROM engine.job_scheduler_worker_routes WHERE site_id=$1 ORDER BY worker_guid FOR UPDATE`, siteID)
 	if err != nil {
@@ -2069,6 +2078,9 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 	}
 	if err := conn.Close(); err != nil {
 		return err
+	}
+	if clusterRoutes {
+		return m.syncClusterWorkerRoutes(ctx)
 	}
 	schedulerRemoveRouteFiles(retiredFiles)
 	return schedulerWriteRouteFile(route)
@@ -3045,7 +3057,7 @@ func schedulerPublicHostRule(primary string) string {
 
 func schedulerRouteTLSLines(hostname string) []string {
 	acmeEmail := strings.TrimSpace(os.Getenv("BOREALIS_ACME_EMAIL"))
-	if acmeEmail != "" && strings.TrimSpace(hostname) != "" && strings.TrimSpace(hostname) != "localhost" {
+	if !parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false) && acmeEmail != "" && strings.TrimSpace(hostname) != "" && strings.TrimSpace(hostname) != "localhost" {
 		return []string{"      tls:", "        certResolver: letsencrypt"}
 	}
 	return []string{"      tls: {}"}
