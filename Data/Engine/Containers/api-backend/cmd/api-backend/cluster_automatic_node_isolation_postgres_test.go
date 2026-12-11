@@ -11,7 +11,7 @@ import (
 )
 
 func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
-	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host takeover", "host foreign pod", "host ambiguous readback", "host three preflight failures", "host three unapplied", "host crash before publication", "host three unconfirmed deliveries", "host terminating job"} {
+	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host takeover", "host foreign pod", "host ambiguous readback", "host three preflight failures", "host three unapplied", "host crash before publication", "host three unconfirmed deliveries", "host terminating job", "host power off after grant", "host power off during readback", "host power off after failed readbacks"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			r := f.reserve(t)

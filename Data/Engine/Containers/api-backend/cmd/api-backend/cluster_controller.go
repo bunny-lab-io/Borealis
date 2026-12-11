@@ -2379,6 +2379,9 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			if plannedClusterRemoval(operation) {
 				return r.deleteNodeResourceWithFence(ctx, node.Name, &removalFence)
 			}
+			if _, fenced := operation.Payload[poweredOffRepairKey]; fenced {
+				return r.checkPoweredOffRepairNode(ctx, operation, node, true)
+			}
 			return r.deleteNodeResource(ctx, node.Name)
 		case "verify_member_removed":
 			return r.verifyMemberRemoved(ctx, operation, node.Name, nodes)
@@ -5059,6 +5062,15 @@ func (r *kubernetesClusterStepRunner) memberRemovalStateHealthy(ctx context.Cont
 		removedIDs[cleanText(rawID)] = true
 	}
 	for _, node := range nodes {
+		if _, fenced := operation.Payload[poweredOffRepairKey]; fenced && node.Name == targetName {
+			if err := r.checkPoweredOffRepairNode(ctx, operation, node, false); err != nil {
+				if errors.Is(err, errOriginalRepairNodeStillPresent) {
+					return false, nil
+				}
+				return false, err
+			}
+			continue
+		}
 		var payload map[string]any
 		err := r.kube.getJSON(ctx, "/api/v1/nodes/"+node.Name, &payload)
 		missing := err != nil && strings.Contains(err.Error(), "returned HTTP 404")

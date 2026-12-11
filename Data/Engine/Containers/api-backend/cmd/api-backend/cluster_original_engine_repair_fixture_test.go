@@ -281,6 +281,36 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 	if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil || h.grantWrites != 1 {
 		t.Fatal("duplicate grant after lost response", err, h.grantWrites)
 	}
+	if strings.HasPrefix(mode, "host power off") {
+		if mode != "host power off after grant" {
+			mu.Lock()
+			h.failed = true
+			mu.Unlock()
+			if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if mode == "host power off after failed readbacks" {
+			for i := 0; i < 3; i++ {
+				mu.Lock()
+				h.failed = false
+				mu.Unlock()
+				for j := 0; j < 2; j++ {
+					if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				mu.Lock()
+				h.failed = true
+				mu.Unlock()
+				if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		exercisePoweredOffRepair(t, f, r, c, mode == "host power off after failed readbacks")
+		return
+	}
 	mu.Lock()
 	h.complete = true
 	mu.Unlock()

@@ -545,7 +545,7 @@ Removal keeps the original target order through role changes, controller restart
 Emergency removal is a single-node recovery path for a host that is already unreachable.
 
 !!! danger "Externally Fence the Target First"
-Power the target off through external management before using emergency removal.  Borealis never contacts the target in this path.  The confirmation asserts that the host cannot run or rejoin.
+    Power the target off through external management before using emergency removal. Keep it powered off through replacement. If automatic startup repair was interrupted, the survivors can accept emergency removal of that same Engine. Cluster Events records the power-off confirmation and the last known repair step. A failed or cancelled removal keeps the Engine drained. Retry removal of the same Engine.
 
 In Cluster Management, confirm both required phrases:
 
