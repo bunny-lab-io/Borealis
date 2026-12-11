@@ -78,6 +78,9 @@ if cluster.version != 4 or not cluster.is_private or cluster == management.ip or
     raise SystemExit("Cluster Virtual IP must be unused private IPv4 on current node management subnet")
 PY
 
+# Capture the installed Local trust before changing the standalone control plane.
+python3 "${script_dir}/public-edge-tls.py" seed-local "${repo_root}/Engine/Deploy/runtime.env"
+
 cluster_config_dir="/etc/rancher/k3s/config.yaml.d"
 cluster_config="${cluster_config_dir}/30-borealis-cluster.yaml"
 install -d -m 0700 "${cluster_config_dir}"

@@ -154,6 +154,8 @@ The K3s API uses the same Cluster Virtual IP on TCP `6443`.  Application and Wir
 
 Sign in at the usual Engine FQDN and verify live updates, remote desktop and a fresh Agent WireGuard handshake through the outer proxy.
 
+In Local mode, conversion keeps the HTTPS certificate and CA that devices already trust. Each Engine serves that identity when it takes over the VIP. Keep the original Engine’s CA signing key in its existing backup so it can renew the serving certificate.
+
 Clustered Public mode requires internet reachability on TCP `80` for every configured public certificate name. Forward HTTP to the VIP or redirect it to HTTPS on the same hostname with the original path. Keep TCP `443` in TLS pass-through mode. Ordinary HTTP requests redirect to HTTPS. During renewal, only the exact active HTTP-01 token routes to cert-manager’s temporary ClusterIP solver. An authenticated application request always uses HTTPS.
 
 Conversion adopts the existing trusted public certificate. Cert-manager owns issuance and renewal, and Traefik watches the serving Secret on each eligible Engine. An interrupted order leaves the previous serving certificate available until expiry.
@@ -1009,6 +1011,16 @@ Before upgrading from a release without this ownership protocol, let active work
 ## Detailed Implementation Reference
 
 ??? example "Detailed Codex Breakdown"
+
+    ### Local HTTPS continuity
+
+    Conversion checks the original serving certificate and key against the installed Agent CA and each configured name before changing the control plane. The native reconciler projects only `tls.crt` and `tls.key` from `borealis-local-edge-serving` into each active or staged Traefik Pod. Traefik watches the projected pair for renewal. When the original Engine renews its leaf under the pinned CA, reconciliation publishes the new pair. The Kubernetes resource version protects concurrent updates. The CA signing key stays on the original Engine.
+
+    On a cluster upgraded from a version that predates the shared Secret, reconcile the original Engine first. Its root-owned K3s conversion configuration identifies it as the original member. The reconciler seeds the pair automatically after checking it against the installed Agent CA. It also adopts a previous two-field repair. If the original conversion configuration is unavailable, the following recovery command explicitly seeds the identity on the verified original Engine.
+
+    ```sh
+    sudo python3 /opt/Borealis/Data/Engine/K3s/cluster/public-edge-tls.py seed-local /opt/Borealis/Engine/Deploy/runtime.env
+    ```
 
     During published release conversion and managed release staging, the source Engine stages the same nine application archives as its joining hosts. It verifies the immutable GitHub tag, inventory, archive digests and native OCI proofs before selecting digest references in K3s. An unavailable or mismatched published image blocks staging. A read-only source identity rejection before the first native target action can settle through the existing cleanup journal. Once any native action begins, uncertain effects retain the existing reconciliation fence.
 

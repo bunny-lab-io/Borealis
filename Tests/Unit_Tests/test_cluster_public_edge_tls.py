@@ -2,6 +2,8 @@ import base64
 import importlib.util
 import json
 import os
+import signal
+import time
 from pathlib import Path
 import subprocess
 import tempfile
@@ -68,6 +70,125 @@ class ClusterPublicEdgeTLS(unittest.TestCase):
             with self.assertRaises(ValueError):
                 edge.seed(HOST)
             self.assertEqual(kubectl.call_count, 1)
+
+    def local_fixture(self):
+        runtime = self.root / "Engine/Deploy/runtime.env"
+        runtime.parent.mkdir(parents=True)
+        runtime.write_text(f"BOREALIS_ENGINE_NETWORK_MODE=local\nBOREALIS_PUBLIC_HOSTNAME={HOST}\n")
+        state = self.root / "Engine/Services/traefik-edge/state"
+        ca_path = state / "local-ca/borealis-local-ca.pem"
+        ca_path.parent.mkdir(parents=True)
+        ca_path.write_bytes((self.root / "ca.pem").read_bytes())
+        leaf = state / "local-certs/traefik-local-leaf.pem"
+        leaf.parent.mkdir()
+        leaf.write_bytes((self.root / "leaf.pem").read_bytes())
+        leaf.with_suffix(".key").write_bytes(self.key)
+        return runtime, ca_path, leaf
+
+    def test_local_conversion_legacy_adoption_and_issuer_renewal(self):
+        runtime, ca, leaf = self.local_fixture()
+        founder = self.root / "30-borealis-cluster.yaml"
+        founder.write_text("cluster-init: true\ntls-san:\n  - 192.0.2.2\n")
+        config = patch.object(edge, "CONVERSION_CONFIG", founder)
+        config.start()
+        self.addCleanup(config.stop)
+        anchor = base64.b64encode(base64.b64encode(ca.read_bytes()))
+        with patch.object(edge, "kubectl", side_effect=[b"", anchor, b""]) as kube:
+            edge.configure(runtime, "seed-local")
+            created = json.loads(kube.call_args.kwargs["data"])
+            self.assertEqual(kube.call_args.args, ("create", "-f", "-"))
+            self.assertEqual(set(created["data"]), {"tls.crt", "tls.key", "ca.crt"})
+            self.assertEqual(base64.b64decode(created["data"]["tls.key"]), self.key)
+        # Upgrading the original member also seeds an older, uninstrumented cluster.
+        with patch.object(edge, "kubectl", side_effect=[b"", anchor, b""]) as kube:
+            edge.sync_local(runtime, [HOST], conversion=False)
+            self.assertEqual(json.loads(kube.call_args.kwargs["data"]), created)
+        created["metadata"]["resourceVersion"] = "21"
+        legacy = json.loads(json.dumps(created))
+        del legacy["data"]["ca.crt"]
+        with patch.object(edge, "kubectl", side_effect=[json.dumps(legacy), anchor, b""]) as kube:
+            edge.sync_local(runtime, [HOST], conversion=False)
+            self.assertEqual(json.loads(kube.call_args.kwargs["data"]), created)
+        subprocess.run(["openssl", "x509", "-req", "-in", "req", "-CA", "ca.pem", "-CAkey", "ca.key",
+                        "-set_serial", "43", "-days", "3", "-extfile", "ext", "-out", str(leaf)],
+                       cwd=self.root, capture_output=True, check=True)
+        with patch.object(edge, "kubectl", side_effect=[json.dumps(created), b""]) as kube:
+            edge.sync_local(runtime, [HOST], conversion=False)
+            updated = json.loads(kube.call_args.kwargs["data"])
+            self.assertEqual(kube.call_args.args, ("replace", "-f", "-"))
+            self.assertEqual(updated["metadata"]["resourceVersion"], "21")
+            self.assertEqual(base64.b64decode(updated["data"]["tls.crt"]), leaf.read_bytes())
+        leaf.write_bytes((self.root / "leaf.pem").read_bytes())
+        with patch.object(edge, "kubectl", return_value=json.dumps(updated)) as kube:
+            edge.sync_local(runtime, [HOST], conversion=False)
+            self.assertEqual(kube.call_count, 1)
+        # A peer can use the original identity even with no local key.
+        founder.unlink()
+        leaf.with_suffix(".key").unlink()
+        with patch.object(edge, "kubectl", return_value=json.dumps(created)) as kube:
+            edge.sync_local(runtime, [HOST], conversion=False)
+            self.assertEqual(kube.call_count, 1)
+            with self.assertRaises(ValueError):
+                edge.sync_local(runtime, [HOST, "wrong.example.test"], conversion=False)
+            self.assertEqual(kube.call_count, 2)
+
+    def test_local_rejects_untrusted_bootstrap_and_signing_material(self):
+        runtime, ca, leaf = self.local_fixture()
+        anchor = base64.b64encode(base64.b64encode(ca.read_bytes()))
+        with patch.object(edge, "kubectl", return_value=b"") as kube, self.assertRaisesRegex(ValueError, "missing"):
+            edge.sync_local(runtime, [HOST], conversion=False)
+        self.assertEqual(kube.call_count, 1)
+        leaf.write_bytes(ca.read_bytes())
+        leaf.with_suffix(".key").write_bytes((self.root / "ca.key").read_bytes())
+        with patch.object(edge, "kubectl", side_effect=[b"", anchor]) as kube, self.assertRaises(ValueError):
+            edge.configure(runtime, "seed-local")
+        self.assertEqual(kube.call_count, 2)
+        ca.write_bytes(b"another Engine CA")
+        with patch.object(edge, "kubectl", side_effect=[b"", anchor]) as kube, self.assertRaisesRegex(ValueError, "original Local CA"):
+            edge.configure(runtime, "seed-local")
+        self.assertEqual(kube.call_count, 2)
+
+    def test_projected_rotation_updates_watched_config(self):
+        import yaml
+        mount = self.root / "serving"
+        mount.mkdir()
+        for version in ("..first", "..second"):
+            gen = mount / version
+            gen.mkdir()
+            (gen / "tls.crt").write_bytes(self.chain)
+            (gen / "tls.key").write_bytes(self.key)
+        (mount / "..data").symlink_to("..first")
+        for name in ("tls.crt", "tls.key"):
+            (mount / name).symlink_to("..data/" + name)
+        fake = self.root / "traefik"
+        fake.write_text("#!/bin/sh\nexec /bin/sleep 30\n")
+        fake.chmod(0o700)
+        sleep = self.root / "sleep"
+        sleep.write_text("#!/bin/sh\nexec /bin/sleep 0.05\n")
+        sleep.chmod(0o700)
+        env = dict(os.environ, PATH=str(self.root) + ":" + os.environ["PATH"],
+                   BOREALIS_PROJECT_ROOT=str(self.root), BOREALIS_CLUSTER_LOCAL_TLS="1",
+                   BOREALIS_LOCAL_TLS_CERT_PATH=str(mount / "tls.crt"),
+                   BOREALIS_LOCAL_TLS_KEY_PATH=str(mount / "tls.key"))
+        entrypoint = PATH.parents[2] / "Containers/traefik-edge/entrypoint.sh"
+        child = subprocess.Popen(["sh", str(entrypoint)], env=env, start_new_session=True)
+        config = self.root / "Engine/Services/traefik-edge/config/dynamic/cluster-local-tls.yml"
+        try:
+            for generation in ("..first", "..second"):
+                if generation == "..second":
+                    (mount / "..next").symlink_to(generation)
+                    os.replace(mount / "..next", mount / "..data")
+                deadline = time.monotonic() + 5
+                while not config.exists() or generation not in config.read_text():
+                    if child.poll() is not None or time.monotonic() > deadline:
+                        self.fail("Traefik configuration did not switch to the projected generation")
+                    time.sleep(0.02)
+                pair = yaml.safe_load(config.read_text())["tls"]["stores"]["default"]["defaultCertificate"]
+                self.assertEqual(pair, {"certFile": str(mount / generation / "tls.crt"),
+                                        "keyFile": str(mount / generation / "tls.key")})
+        finally:
+            os.killpg(child.pid, signal.SIGTERM)
+            child.wait(timeout=5)
 
     def test_cert_manager_rotation_and_staging_have_separate_custody(self):
         runtime = self.root / "runtime.env"

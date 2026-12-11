@@ -759,6 +759,26 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         )
         self.assertFalse(any(args[:3] == ("-n", "borealis", "rollout") for args, _ in calls))
 
+        for candidate in (True, False):
+            calls.clear()
+            with mock.patch.object(MODULE, "load_json", side_effect=lambda resource: source if resource.endswith("traefik-edge") else None), \
+                    mock.patch.object(MODULE, "edge_network_mode", return_value=b"local"), \
+                    mock.patch.object(MODULE, "kubectl", side_effect=fake_kubectl):
+                MODULE.reconcile_one("traefik-edge", "traefik-edge", "engine-01", "a" * 40,
+                                     {"traefik-edge": "borealis-engine/traefik-edge:sha-" + "b" * 12}, candidate)
+            local = json.loads(next(stdin for args, stdin in calls if args[0] == "apply"))["spec"]["template"]["spec"]
+            volume = next(item["secret"] for item in local["volumes"] if item["name"] == "local-edge-serving")
+            self.assertEqual(volume["defaultMode"], 0o440)
+            self.assertEqual(volume["secretName"], "borealis-local-edge-serving")
+            self.assertEqual([row["key"] for row in volume["items"]], ["tls.crt", "tls.key"])
+            self.assertTrue(local["containers"][0]["volumeMounts"][0]["readOnly"])
+            env = {row["name"]: row.get("value") for row in local["containers"][0]["env"]}
+            self.assertEqual(env["BOREALIS_LOCAL_TLS_KEY_PATH"], "/run/borealis-local-serving/tls.key")
+            self.assertNotEqual(local.get("serviceAccountName"), "borealis-public-edge")
+            original = json.dumps(local)
+            MODULE.mount_local_serving_pair(local)
+            self.assertEqual(json.dumps(local), original)
+
     def test_traefik_promotion_uses_bounded_host_port_handoff(self) -> None:
         selector = {
             "app.kubernetes.io/name": "traefik-edge-candidate",
@@ -810,6 +830,8 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
 
         def fake_kubectl(*args: str, stdin: str | None = None) -> str:
             commands.append(args)
+            if "secret/borealis-traefik-edge-runtime-env" in args:
+                return "cHVibGlj"
             if args[:3] == ("-n", "borealis", "patch"):
                 return patched_generic_deployment(
                     "traefik-edge",
@@ -821,6 +843,10 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         with mock.patch.object(MODULE, "load_json", side_effect=fake_load), mock.patch.object(
             MODULE, "kubectl", side_effect=fake_kubectl
         ):
+            with mock.patch.object(MODULE, "edge_network_mode", return_value=b"local"):
+                with self.assertRaisesRegex(RuntimeError, "restage"):
+                    MODULE.promote_one("traefik-edge", "engine-01", "a" * 40)
+                self.assertFalse(any("scale" in command for command in commands))
             MODULE.promote_one("traefik-edge", "engine-01", "a" * 40)
 
         active_name = "deployment/traefik-edge-engine-01"

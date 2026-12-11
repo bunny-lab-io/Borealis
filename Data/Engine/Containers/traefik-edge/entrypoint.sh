@@ -97,6 +97,32 @@ apply_dynamic_config_permissions() {
   chmod 0775 "${DYNAMIC_CONFIG_DIR}" 2>/dev/null || true
 }
 
+# Kubelet swaps ..data atomically. Point both TLS files at one generation
+# and update the watched configuration when that generation changes.
+refresh_local_store() {
+  generation="$(readlink "${serving_dir}/..data")" || return 1
+  case "${generation}" in
+    ""|.|..|*[!a-zA-Z0-9._-]*) return 1 ;;
+  esac
+  [ -s "${serving_dir}/${generation}/tls.crt" ] && [ -s "${serving_dir}/${generation}/tls.key" ] || return 1
+  [ "${last_generation}" != "${generation}" ] || return 0
+  tmp="$(mktemp "${DYNAMIC_CONFIG_DIR}/.local-store.XXXXXX")" || return 1
+  if cat > "${tmp}" <<EOF && mv -f "${tmp}" "${local_store}"
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: "${serving_dir}/${generation}/tls.crt"
+        keyFile: "${serving_dir}/${generation}/tls.key"
+EOF
+  then
+    last_generation="${generation}"
+  else
+    rm -f "${tmp}"
+    return 1
+  fi
+}
+
 mkdir -p "${CONFIG_DIR}" "${DYNAMIC_CONFIG_DIR}" "${LOG_DIR}" "${STATE_DIR}"
 apply_dynamic_config_permissions
 touch "${STATE_DIR}/acme.json"
@@ -189,7 +215,14 @@ accessLog:
   filePath: "${LOG_DIR}/traefik-access.log"
 EOF
 
-if [ "${DEPLOYMENT_PROFILE}" = "internal-only" ] && [ "${LOCAL_CA_ENABLED}" = "1" ]; then
+local_store="${DYNAMIC_CONFIG_DIR}/cluster-local-tls.yml"
+if [ "${BOREALIS_CLUSTER_LOCAL_TLS:-0}" = "1" ]; then
+  serving_dir="${LOCAL_TLS_CERT_PATH%/*}"
+  last_generation=""
+  refresh_local_store || { echo "Cannot load the projected Local serving pair." >&2; exit 1; }
+  TLS_BLOCK="      tls: {}"
+  TLS_STATIC_BLOCK=""
+elif [ "${DEPLOYMENT_PROFILE}" = "internal-only" ] && [ "${LOCAL_CA_ENABLED}" = "1" ]; then
   if [ ! -s "${LOCAL_TLS_CERT_PATH}" ] || [ ! -s "${LOCAL_TLS_KEY_PATH}" ]; then
     echo "Internal-Only profile requires local TLS certificate and key." >&2
     exit 1
@@ -287,6 +320,12 @@ http:
 EOF
 else
   rm -f "${DYNAMIC_CONFIG_DIR}/public-http01.yml"
+fi
+
+if [ "${BOREALIS_CLUSTER_LOCAL_TLS:-0}" = "1" ]; then
+  (while sleep 5; do refresh_local_store || echo "Failed to reload the Local serving pair." >&2; done) &
+else
+  rm -f "${local_store}"
 fi
 
 exec traefik --configFile="${CONFIG_DIR}/traefik.yml"
