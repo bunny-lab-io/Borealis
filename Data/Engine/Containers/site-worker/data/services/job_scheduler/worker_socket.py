@@ -380,6 +380,11 @@ class SiteWorkerSocketRuntime:
             pod_uid=pod_uid if pod_uid is not None else str(os.environ.get("BOREALIS_SITE_WORKER_POD_UID") or ""),
             node_name=node_name if node_name is not None else str(os.environ.get("BOREALIS_SITE_WORKER_NODE_NAME") or ""),
         )
+        self.native_worker = pod_uid is not None or node_name is not None or any(key in os.environ for key in (
+            "BOREALIS_SITE_WORKER_POD_UID", "BOREALIS_SITE_WORKER_NODE_NAME", "KUBERNETES_SERVICE_HOST",
+        ))
+        self._registration_lock = threading.RLock()
+        self._registered_generations: Dict[str, int] = {}
         self._operation_versions: Dict[str, int] = {}
         self._file_operation_versions: Dict[str, int] = {}
         self._file_custody: Dict[str, Dict[str, Any]] = {}
@@ -1542,17 +1547,28 @@ class SiteWorkerSocketRuntime:
                     disconnected = proxy.disconnect_participant(session_id, participant_id, reason=reason)
             return jsonify({"status": "ok", "disconnected": disconnected}), 200
 
+    def reconcile_agent_connections(self) -> None:
+        with self._registration_lock:
+            registered = dict(self._registered_generations)
+        if not registered:
+            return
+        try:
+            generation = self.admission.current_generation()
+        except (AdmissionError, sqlite3.Error):
+            generation = None
+        for sid, bound in registered.items():
+            if generation != bound:
+                self.socketio.server.disconnect(sid, namespace="/")
+
     def _register_socket_handlers(self) -> None:
         @self.socketio.on("connect_agent")
         def _connect_agent(data: Any) -> Dict[str, Any]:
             agent_id = ""
             service_mode = ""
-            hostname = ""
             helper_contexts = ()
             if isinstance(data, dict):
                 agent_id = str(data.get("agent_id") or "").strip()
                 service_mode = str(data.get("service_mode") or "").strip().lower()
-                hostname = str(data.get("hostname") or "").strip()
                 capabilities = data.get("capabilities") if isinstance(data.get("capabilities"), Mapping) else {}
                 helper_contexts = normalize_helper_contexts(data.get("helper_contexts") or capabilities.get("helper_contexts"))
             elif isinstance(data, str):
@@ -1582,7 +1598,25 @@ class SiteWorkerSocketRuntime:
                 )
                 return {"error": exc.code, "status_code": exc.status_code}
 
-            inferred_hostname = hostname or str(auth_context.get("hostname") or "") or infer_hostname_from_agent_id(agent_id)
+            ack = {"status": "ok", "worker_guid": self.worker_guid, "site_id": self.site_id}
+            if self.native_worker:
+                try:
+                    generation = self.admission.current_generation()
+                except (AdmissionError, sqlite3.Error) as exc:
+                    return {"error": _worker_error_code(exc), "status_code": 503}
+                if isinstance(data, dict) and "route_generation" in data and (
+                        type(data["route_generation"]) is not int or data["route_generation"] != generation):
+                    return {"error": "worker_placement_changed", "status_code": 409}
+                ack["route_generation"] = generation
+                # New Agents compare this reply with their authenticated Engine
+                # assignment before becoming eligible for queued operations.
+                if isinstance(data, dict) and "route_generation" in data and data.get("confirm_route") is not True:
+                    return ack
+                with self._registration_lock:
+                    previous = self._registered_generations.setdefault(request.sid, generation)
+                if previous != generation:
+                    return {"error": "worker_placement_changed", "status_code": 409}
+            inferred_hostname = str(auth_context.get("hostname") or "") or infer_hostname_from_agent_id(agent_id)
             self.registry.register(
                 agent_id,
                 request.sid,
@@ -1609,16 +1643,19 @@ class SiteWorkerSocketRuntime:
                     _remote_addr() or "-",
                 )
             )
-            self._drain_pending_host_service_events(inferred_hostname, service_mode)
-            return {"status": "ok", "worker_guid": self.worker_guid, "site_id": self.site_id}
+            self._drain_pending_host_service_events(inferred_hostname, service_mode, ack.get("route_generation"))
+            return ack
 
         @self.socketio.on("disconnect")
         def _disconnect() -> None:
+            with self._registration_lock:
+                self._registered_generations.pop(request.sid, None)
             self._operation_versions.pop(request.sid, None)
             self._file_operation_versions.pop(request.sid, None)
             agent_id = self.registry.unregister(request.sid)
             shell_closed = self._close_shell_session(request.sid, reason="operator_socket_disconnect")
             if agent_id:
+                self._close_agent_shell_session(agent_id, reason="agent_socket_disconnected")
                 self.logger.info(
                     "Site-worker Agent socket disconnected worker_guid=%s site_id=%s",
                     self.worker_guid,
@@ -2200,6 +2237,8 @@ class SiteWorkerSocketRuntime:
             "queued_at": now,
             "expires_at": expires_at,
         }
+        if self.native_worker:
+            entry["route_generation"] = self.admission.current_generation()
         key = (host_key, mode_key)
         with self._pending_host_event_lock:
             current = [
@@ -2219,7 +2258,7 @@ class SiteWorkerSocketRuntime:
         )
         return True
 
-    def _drain_pending_host_service_events(self, hostname: str, service_mode: str) -> None:
+    def _drain_pending_host_service_events(self, hostname: str, service_mode: str, generation: Optional[int]) -> None:
         host_key = normalize_host_key(hostname)
         mode_key = normalize_service_mode(service_mode)
         if not host_key or not mode_key:
@@ -2234,7 +2273,7 @@ class SiteWorkerSocketRuntime:
         delivered = 0
         expired = 0
         for entry in pending:
-            if int(entry.get("expires_at") or 0) < now:
+            if int(entry.get("expires_at") or 0) < now or entry.get("route_generation") != generation:
                 expired += 1
                 continue
             try:
@@ -2296,6 +2335,15 @@ class SiteWorkerSocketRuntime:
 
     def _prepare_host_operation(self, hostname: str, service_mode: str, event: str, payload: Any) -> Optional[dict]:
         if event in _PASSIVE_HOST_EVENTS:
+            if self.native_worker:
+                agent_id = self.registry.get_agent_id_for_host_mode(hostname, service_mode)
+                agent = self.registry.snapshot().get(agent_id)
+                if not agent:
+                    return None
+                generation = self.admission.current_generation()
+                with self._registration_lock:
+                    if self._registered_generations.get(agent["sid"]) != generation:
+                        raise AdmissionError("worker_placement_changed")
             return payload
         self._validate_host_operation(event, payload)
         agent_id = self.registry.get_agent_id_for_host_mode(hostname, service_mode)

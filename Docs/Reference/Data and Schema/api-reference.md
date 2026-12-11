@@ -71,7 +71,7 @@ Public `/api/*` routes validate path/query/body input before domain work where s
     ### Enrollment and Tokens
     - `POST /api/agent/enroll/request` (No Authentication) - submit enrollment request.
     - `POST /api/agent/enroll/poll` (No Authentication) - finalize approved enrollment, including recreating a previously purged GUID with a bumped token version after fresh approval.
-    - `POST /api/agent/token/refresh` (Refresh Token) - mint new access token; returns `401 device_purged` when a GUID is blocked by a purge barrier.
+    - `POST /api/agent/token/refresh` (Refresh Token) - mint new access token; returns `401 device_purged` when a GUID is blocked by a purge barrier. In clustered mode the response sets the boolean `remote_ops_route.require_worker_route_ack`. The Agent verifies the assigned worker, site and generation during socket registration. Cluster heartbeat responses include `worker_assignment` with these three values while a single current worker is published on an active member.
     - `GET /api/agent/install/download/{platform}?site_id=<id>&artifact=<artifact_id>&expires=<rfc3339>&download_signature=<signature>` (Signed URL, No Session) - download a cached Engine-served Agent binary for initial install. The signature is non-enumerable and bound to artifact ID, platform, site ID, visible expiration, active link nonce, and current site enrollment-code hash. Successful binary responses increment the active link counter.
 
     ### Devices and Inventory

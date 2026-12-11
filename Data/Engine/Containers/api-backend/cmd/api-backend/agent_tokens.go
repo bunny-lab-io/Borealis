@@ -389,9 +389,10 @@ func buildAgentRemoteOpsRoutePayload(r *http.Request, siteID *int64, route *agen
 			reason = "site_worker_unavailable"
 		}
 		return map[string]any{
-			"available": false,
-			"site_id":   siteValue,
-			"reason":    reason,
+			"available":                false,
+			"require_worker_route_ack": clusterWorkerRoutesEnabled(),
+			"site_id":                  siteValue,
+			"reason":                   reason,
 		}
 	}
 	routeSiteID := route.SiteID
@@ -404,14 +405,15 @@ func buildAgentRemoteOpsRoutePayload(r *http.Request, siteID *int64, route *agen
 		"socket_io": joinURL(workerBase, "/socket.io/"),
 	}
 	return map[string]any{
-		"available":         true,
-		"site_id":           routeSiteID,
-		"worker_guid":       strings.TrimSpace(route.WorkerGUID),
-		"route_generation":  route.Generation,
-		"route_path_prefix": strings.TrimSpace(route.RoutePathPrefix),
-		"base_url":          urls["base"],
-		"socket_url":        urls["socket_io"],
-		"urls":              urls,
+		"available":                true,
+		"require_worker_route_ack": clusterWorkerRoutesEnabled(),
+		"site_id":                  routeSiteID,
+		"worker_guid":              strings.TrimSpace(route.WorkerGUID),
+		"route_generation":         route.Generation,
+		"route_path_prefix":        strings.TrimSpace(route.RoutePathPrefix),
+		"base_url":                 urls["base"],
+		"socket_url":               urls["socket_io"],
+		"urls":                     urls,
 	}
 }
 

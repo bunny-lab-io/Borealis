@@ -1,6 +1,7 @@
 package agentruntime
 
 import (
+	"context"
 	"log"
 	"os"
 	"path/filepath"
@@ -421,8 +422,29 @@ func TestEngineSocketRoleSnapshot(t *testing.T) {
 	}
 }
 
+func TestClusterRegistrationMatchesEngineAssignment(t *testing.T) {
+	route := agentconfig.RemoteOpsSection{WorkerGUID: "worker", SiteID: 7, RouteGeneration: 3, RequireWorkerRouteAck: true}
+	for _, tc := range []struct {
+		worker           string
+		site, generation any
+		valid            bool
+	}{
+		{"worker", float64(7), float64(3), true},
+		{"previous", float64(7), float64(3), false},
+		{"worker", float64(8), float64(3), false},
+		{"worker", float64(7), float64(2), false},
+		{"worker", float64(7), nil, false},
+		{"worker", float64(7), "3", false},
+	} {
+		ack := []any{map[string]any{"status": "ok", "worker_guid": tc.worker, "site_id": tc.site, "route_generation": tc.generation}}
+		if err := validateSocketRegistrationAck(ack, route); (err == nil) != tc.valid {
+			t.Errorf("worker=%q site=%v generation=%v: %v", tc.worker, tc.site, tc.generation, err)
+		}
+	}
+}
+
 func TestValidateSocketRegistrationAck(t *testing.T) {
-	if err := validateSocketRegistrationAck([]any{map[string]any{"status": "ok"}}); err != nil {
+	if err := validateSocketRegistrationAck([]any{map[string]any{"status": "ok"}}, agentconfig.RemoteOpsSection{}); err != nil {
 		t.Fatalf("valid ack rejected: %v", err)
 	}
 	for _, tc := range []struct {
@@ -436,10 +458,39 @@ func TestValidateSocketRegistrationAck(t *testing.T) {
 		{name: "bad status", ack: []any{map[string]any{"status": "starting"}}, want: "status=starting"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateSocketRegistrationAck(tc.ack)
+			err := validateSocketRegistrationAck(tc.ack, agentconfig.RemoteOpsSection{})
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestWorkerRouteLeaseRejectsOldHeartbeatAndExpiresWithoutEngine(t *testing.T) {
+	a := &Agent{}
+	current := workerAssignment{7, "worker", 2}
+	previous := workerAssignment{7, "worker", 1}
+	start := time.Now()
+	ctx, release := a.watchWorkerRoute(context.Background(), current, start, time.Minute)
+	defer release()
+	a.observeWorkerAssignment(start.Add(-time.Second), &previous)
+	a.observeWorkerAssignment(start.Add(time.Millisecond), &current)
+	if ctx.Err() != nil {
+		t.Fatal("old heartbeat revoked current registration")
+	}
+	a.observeWorkerAssignment(start.Add(2*time.Millisecond), &previous)
+	if ctx.Err() == nil {
+		t.Fatal("fresh assignment change left old connection active")
+	}
+	replaced, clean := a.watchWorkerRoute(context.Background(), previous, time.Now(), 20*time.Millisecond)
+	defer clean()
+	release()
+	if replaced.Err() != nil {
+		t.Fatal("old cleanup cancelled successor")
+	}
+	select {
+	case <-replaced.Done():
+	case <-time.After(time.Second):
+		t.Fatal("missing heartbeats retained ownership")
 	}
 }

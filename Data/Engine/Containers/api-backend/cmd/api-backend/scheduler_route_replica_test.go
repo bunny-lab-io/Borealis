@@ -73,6 +73,17 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 		}
 	}
 	check()
+	checkAssignment := func(want bool) {
+		t.Helper()
+		assignment, err := heartbeatWorkerAssignment(ctx, m.store.db, site)
+		if err != nil || (assignment != nil) != want || (want && (assignment["worker_guid"] != guid || assignment["site_id"] != site)) {
+			t.Fatalf("heartbeat assignment %v want current=%v: %v", assignment, want, err)
+		}
+	}
+	checkAssignment(false)
+	removeNode := seedAdmissionPeer(t, m.store, ctx, "engine-one", "192.0.2.71")
+	t.Cleanup(removeNode)
+	checkAssignment(true)
 	stamp := time.Unix(100, 0)
 	if err := os.Chtimes(path, stamp, stamp); err != nil {
 		t.Fatal(err)
@@ -84,6 +95,7 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET status='retired' WHERE worker_guid=$1`, guid); err != nil {
 		t.Fatal(err)
 	}
+	checkAssignment(false)
 	lock, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +124,7 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET status='active', generation=generation+1 WHERE worker_guid=$1`, guid); err != nil {
 		t.Fatal(err)
 	}
+	checkAssignment(false)
 	sync()
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatal("heartbeat restored stale route", err)

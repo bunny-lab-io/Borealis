@@ -213,6 +213,21 @@ func TestRefreshToken(t *testing.T) {
 	}
 }
 
+func TestClusterWorkerConfirmationSurvivesRouteLossAndLegacyRefresh(t *testing.T) {
+	cfg := agentconfig.Default()
+	route := &remoteOpsRouteResponse{Available: true, BaseURL: "https://engine.example/_borealis/site-workers/worker", RequireWorkerRouteAck: true}
+	applyRemoteOpsRoute(&cfg, route)
+	applyRemoteOpsRoute(&cfg, nil)
+	if cfg.RemoteOps.Available || !cfg.RemoteOps.RequireWorkerRouteAck {
+		t.Fatal("lost assignment retained route or cleared cluster confirmation")
+	}
+	route.RequireWorkerRouteAck = false
+	applyRemoteOpsRoute(&cfg, route)
+	if !cfg.RemoteOps.RequireWorkerRouteAck {
+		t.Fatal("older replica removed cluster confirmation")
+	}
+}
+
 func TestRefreshTokenClearsUnavailableRemoteOpsRoute(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/agent/token/refresh" {

@@ -196,6 +196,12 @@ class WorkerAdmission:
             raise AdmissionError("worker_profile_unavailable")
         return placement
 
+    def current_generation(self) -> int:
+        with self.db_factory() as conn:
+            if not self._serving_member(conn, self.node_name):
+                raise AdmissionError("worker_engine_unavailable")
+            return self._placement(self._route(conn, self.worker_guid))["route_generation"]
+
     def owns_heartbeat(self, conn, container_name: str) -> bool:
         """Hold current placement through the caller's telemetry update."""
         self._begin(conn, self.node_name)

@@ -344,6 +344,29 @@ func TestTrackedShellRequiresBindingAndPreservesBinderGeneration(t *testing.T) {
 	}
 }
 
+func TestWorkerHandoffClosesOnlyPreviousShellConnections(t *testing.T) {
+	m, run := restartManager(t)
+	binder := func(context.Context, map[string]any) (func(error), error) { return nil, errors.New("fixture") }
+	accept := func() *shellSession {
+		conn, peer := net.Pipe()
+		t.Cleanup(func() { _ = peer.Close() })
+		session := newShellSession(conn, "fixture", "bash", "", nil, m.onSessionClosed, m.activateSession)
+		m.startSession(run, session)
+		return session
+	}
+	first := m.SetOperationBinder(binder)
+	old := accept()
+	second := m.SetOperationBinder(binder)
+	restartSignal(t, old.closed)
+	current := accept()
+	first()
+	if current.isClosed() {
+		t.Fatal("old registration cleanup closed current shell")
+	}
+	second()
+	restartSignal(t, current.closed)
+}
+
 func TestTrackedShellEOFWaitsForSubprocessJoin(t *testing.T) {
 	agentConn, engineConn := net.Pipe()
 	defer engineConn.Close()

@@ -1135,6 +1135,45 @@ def test_worker_shell_send_error_hides_runtime_diagnostics(tmp_path, monkeypatch
     client.disconnect()
 
 
+def test_agent_registration_moves_only_to_published_worker(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    runtime, token = _runtime(tmp_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    original = runtime.socketio.test_client(runtime.app, headers=headers)
+    packet = {"agent_id": AGENT_ID, "hostname": "unverified", "service_mode": "system",
+              "worker_operation_version": 1, "route_generation": 1}
+    prepare = original.emit("connect_agent", packet, callback=True)
+    assert prepare == {"status": "ok", "worker_guid": runtime.worker_guid, "site_id": runtime.site_id,
+                       "route_generation": 1}
+    assert not runtime.registry.is_registered(AGENT_ID)
+    assert original.emit("connect_agent", {**packet, "confirm_route": True}, callback=True) == prepare
+    assert runtime.registry.get_agent_id_for_host_mode(AGENT_HOSTNAME, "system") == AGENT_ID
+    assert not runtime.registry.is_host_mode_registered("unverified", "system")
+    replacement_uid = "33333333-3333-4333-8333-333333333333"
+    with runtime.db_conn_factory() as conn:
+        row = conn.execute("SELECT metadata_json FROM job_scheduler_worker_routes WHERE worker_guid=?",
+                           (runtime.worker_guid,)).fetchone()
+        metadata = json.loads(row[0])
+        metadata["worker_placement"].update(pod_uid=replacement_uid, route_generation=2)
+        conn.execute("UPDATE job_scheduler_worker_routes SET generation=2,metadata_json=? WHERE worker_guid=?",
+                     (json.dumps(metadata), runtime.worker_guid)).close()
+    with pytest.raises(AdmissionError, match="worker_placement_changed"):
+        runtime.emit_host_service_event(AGENT_HOSTNAME, "system", "vpn_tunnel_stop", {})
+    runtime.reconcile_agent_connections()
+    assert not original.is_connected()
+    assert not runtime.registry.is_registered(AGENT_ID)
+    new = runtime.socketio.test_client(runtime.app, headers=headers)
+    assert new.emit("connect_agent", {**packet, "route_generation": 2}, callback=True)["status_code"] == 503
+    runtime.admission.pod_uid = replacement_uid
+    assert new.emit("connect_agent", packet, callback=True)["status_code"] == 409
+    latest = {**packet, "route_generation": 2}
+    assert new.emit("connect_agent", latest, callback=True)["route_generation"] == 2
+    assert new.emit("connect_agent", {**latest, "confirm_route": True}, callback=True)["status"] == "ok"
+    assert runtime.registry.is_registered(AGENT_ID)
+    new.disconnect()
+
+
 def test_site_worker_socket_counts_unique_registered_devices(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     runtime, _token = _runtime(tmp_path)

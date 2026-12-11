@@ -401,10 +401,7 @@ def main() -> None:
     _attach_ansible_runner(socket_runtime, logger, db_factory)
     socket_runtime.start()
     # K3s publishes placement from observed Pod identity, even on a single Engine.
-    native_worker = any(key in os.environ for key in (
-        "BOREALIS_SITE_WORKER_POD_UID", "BOREALIS_SITE_WORKER_NODE_NAME", "KUBERNETES_SERVICE_HOST",
-    ))
-    if not native_worker:
+    if not socket_runtime.native_worker:
         conn = _connect_worker_db_with_retry(
             logger,
             db_factory,
@@ -444,6 +441,7 @@ def main() -> None:
     exit_reason = "shutdown"
     try:
         while True:
+            socket_runtime.reconcile_agent_connections()
             agent_device_count = connected_device_count()
             try:
                 conn = db_factory()
@@ -474,12 +472,12 @@ def main() -> None:
                     # Active ownership belongs to durable admission, not
                     # connected-device heartbeat or idle status.
                     claimed_count=None,
-                    native_owner=socket_runtime.admission if native_worker else None,
+                    native_owner=socket_runtime.admission if socket_runtime.native_worker else None,
                     container_name=container_name,
                 )
             finally:
                 conn.close()
-            if not native_worker and idle_since is not None and (_now_ts() - idle_since) >= idle_ttl:
+            if not socket_runtime.native_worker and idle_since is not None and (_now_ts() - idle_since) >= idle_ttl:
                 exit_reason = "idle_ttl"
                 logger.info(
                     "site worker idle ttl reached; exiting worker_guid=%s site_id=%s idle_seconds=%s",
@@ -504,7 +502,7 @@ def main() -> None:
             site_id,
             exit_reason,
         )
-        if not native_worker:
+        if not socket_runtime.native_worker:
             _stop_worker_quietly(
                 logger,
                 db_factory,

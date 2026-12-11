@@ -122,15 +122,16 @@ type TrustSection struct {
 }
 
 type RemoteOpsSection struct {
-	Available       bool   `json:"available"`
-	SiteID          int    `json:"site_id,omitempty"`
-	WorkerGUID      string `json:"worker_guid,omitempty"`
-	RouteGeneration int64  `json:"route_generation,omitempty"`
-	RoutePathPrefix string `json:"route_path_prefix,omitempty"`
-	BaseURL         string `json:"base_url,omitempty"`
-	SocketURL       string `json:"socket_url,omitempty"`
-	Reason          string `json:"reason,omitempty"`
-	UpdatedAt       int64  `json:"updated_at,omitempty"`
+	Available             bool   `json:"available"`
+	RequireWorkerRouteAck bool   `json:"require_worker_route_ack,omitempty"`
+	SiteID                int    `json:"site_id,omitempty"`
+	WorkerGUID            string `json:"worker_guid,omitempty"`
+	RouteGeneration       int64  `json:"route_generation,omitempty"`
+	RoutePathPrefix       string `json:"route_path_prefix,omitempty"`
+	BaseURL               string `json:"base_url,omitempty"`
+	SocketURL             string `json:"socket_url,omitempty"`
+	Reason                string `json:"reason,omitempty"`
+	UpdatedAt             int64  `json:"updated_at,omitempty"`
 }
 
 type DependencyStateSection struct {

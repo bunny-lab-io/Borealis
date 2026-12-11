@@ -439,15 +439,36 @@ func (m *Manager) SetOperationBinder(binder OperationBinder) func() {
 	m.requireOperation = true
 	m.operationGeneration++
 	generation := m.operationGeneration
-	m.operationBinder = binder
+	previous := m.replaceOperationBinderLocked(binder)
 	m.mu.Unlock()
+	for _, session := range previous {
+		session.close()
+	}
 	return func() {
 		m.mu.Lock()
-		if m.operationGeneration == generation {
-			m.operationBinder = nil
+		if m.operationGeneration != generation {
+			m.mu.Unlock()
+			return
 		}
+		previous := m.replaceOperationBinderLocked(nil)
 		m.mu.Unlock()
+		for _, session := range previous {
+			session.close()
+		}
 	}
+}
+
+// A session captures its binder when accepted. Close that TCP connection and
+// request process cleanup when its Site Worker connection loses ownership.
+func (m *Manager) replaceOperationBinderLocked(binder OperationBinder) []*shellSession {
+	m.operationBinder = binder
+	var previous []*shellSession
+	if m.run != nil {
+		for session := range m.run.sessions {
+			previous = append(previous, session)
+		}
+	}
+	return previous
 }
 
 func (m *Manager) handleConnection(run *shellGeneration, conn net.Conn) {
