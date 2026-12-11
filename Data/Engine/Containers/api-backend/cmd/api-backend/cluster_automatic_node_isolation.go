@@ -18,6 +18,7 @@ const (
 )
 
 const automaticOriginalMissing = "automatic_original_member_missing"
+const automaticOriginalReturned = "original_engine_return_observed"
 
 // A generic proxy 404, an expired read, or an untyped response cannot prove
 // that outstanding UID-conditional writes can no longer affect the old Node.
@@ -48,6 +49,7 @@ type automaticMaintenanceState struct {
 	record              clusterAutomaticRecoveryRecord
 	members             []clusterAutomaticRecoveryNodeBinding
 	step, state, active string
+	previousWithdrawal  bool
 }
 
 // This authority is valid only while the exact incident owns the SQL drain.
@@ -58,14 +60,16 @@ func readAutomaticMaintenance(ctx context.Context, db clusterAutomaticRecoveryRe
 	var payload, target string
 	var attempt int64
 	err := db.QueryRowContext(ctx, `SELECT c.xmin::text,c.cluster_id,c.config_json::jsonb->>'current_admission_operation_id',coalesce(c.active_operation_id,''),
-		o.state,o.current_step,o.payload_json,o.target_node_id,o.attempt
+		o.state,o.current_step,o.payload_json,o.target_node_id,o.attempt,
+        EXISTS (SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
+            AND e.event_type=$5 AND e.details_json::jsonb->>'node_uid'=o.payload_json::jsonb#>>'{automatic_recovery,node_uid}')
 		FROM engine.cluster_state c JOIN engine.cluster_application_leases l ON l.name=$1 AND l.holder=$2
 		JOIN engine.cluster_operations o ON o.id=$3 AND o.kind='node_maintenance'
 		WHERE c.id=1 AND c.enabled=1 AND c.active_size=3 AND c.desired_size=3 AND c.hmr_state='inactive'
 		AND c.status IN ('Healthy','Degraded Quorum','Degraded Database') AND l.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint
 		AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
 			AND e.event_type=$4 AND e.details_json::jsonb->>'admission_id'=c.config_json::jsonb->>'current_admission_operation_id')`,
-		clusterControllerLeaseName, holder, id, automaticDispatchWithdrawn).Scan(&s.snapshot.Revision, &s.snapshot.ClusterID, &s.snapshot.AdmissionID, &s.active, &s.state, &s.step, &payload, &target, &attempt)
+		clusterControllerLeaseName, holder, id, automaticDispatchWithdrawn, automaticAwaitOriginal).Scan(&s.snapshot.Revision, &s.snapshot.ClusterID, &s.snapshot.AdmissionID, &s.active, &s.state, &s.step, &payload, &target, &attempt, &s.previousWithdrawal)
 	if err != nil {
 		return s, err
 	}
@@ -75,7 +79,7 @@ func readAutomaticMaintenance(ctx context.Context, db clusterAutomaticRecoveryRe
 		return s, errClusterConflict
 	}
 	switch s.step {
-	case automaticDispatchWithdrawn, automaticAwaitOriginal:
+	case automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalReturned:
 		if s.active != "" || s.state != "waiting" {
 			return s, errClusterConflict
 		}
@@ -130,10 +134,14 @@ func (c *clusterController) commitAutomaticNodeStep(ctx context.Context, expecte
 	state := "waiting"
 	message := "Kubernetes confirmed the original Engine is ineligible for new placement and roles."
 	switch {
-	case expected.step == automaticDispatchWithdrawn && next == automaticWithdrawingNode:
+	case (expected.step == automaticDispatchWithdrawn || expected.step == automaticAwaitOriginal || expected.step == automaticOriginalReturned) && next == automaticWithdrawingNode:
 		state, active, message = "running", id, "The controller reserved withdrawal of Kubernetes eligibility on the original Engine."
 	case expected.step == automaticWithdrawingNode && next == automaticAwaitOriginal && revision != "":
-	case (expected.step == automaticWithdrawingNode || expected.step == automaticDispatchWithdrawn) && next == automaticOriginalMissing:
+	case expected.step == automaticAwaitOriginal && next == automaticOriginalReturned && revision != "":
+		message = "All three original Engines report Ready. The returning Ubuntu machine matches admission and remains drained."
+	case expected.step == automaticOriginalReturned && next == automaticAwaitOriginal:
+		message = "The original Engine lost return readiness. Its automatic drain remains in place."
+	case (expected.step == automaticWithdrawingNode || expected.step == automaticDispatchWithdrawn || expected.step == automaticAwaitOriginal || expected.step == automaticOriginalReturned) && next == automaticOriginalMissing:
 		state, message = "failed", "The original Kubernetes Node is absent or has been replaced. Its workloads remain fenced. The cluster can accept a supported member replacement."
 	default:
 		return errClusterConflict
@@ -171,7 +179,7 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	if err != nil || s.step == automaticAwaitOriginal {
+	if err != nil {
 		return err
 	}
 	check := "verify_original_ready_majority"
@@ -236,22 +244,56 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		return fmt.Errorf("native removal in progress: %w", errClusterConflict)
 	}
 	reason := automaticDrainReason(id)
-	matches := func(m map[string]any) bool {
-		labels, ann := clusterSSHStorageMap(m, "labels"), clusterSSHStorageMap(m, "annotations")
-		for k, v := range roles {
-			if labels[k] != v {
-				return false
+	if s.step == automaticAwaitOriginal || s.step == automaticOriginalReturned {
+		check = "verify_returned_machine_and_original_ready_cohort"
+		if !resourceConditionTrue(native.clusterNativeObservationObject, "Ready") {
+			if s.step == automaticOriginalReturned {
+				return c.commitAutomaticNodeStep(ctx, s, automaticAwaitOriginal, identity.Revision)
 			}
+			return nil
 		}
-		return ann["borealis.io/drain-reason"] == reason
+		machine, err := originalRecoveryMachine(ctx, c.store.db, s.record)
+		if err != nil {
+			return err
+		}
+		if clusterSSHStorageText(clusterSSHStorageMap(clusterSSHStorageMap(native.clusterNativeObservationObject, "status"), "nodeInfo"), "machineID") != machine {
+			return errors.New("returning Node differs from Ubuntu machine recorded at admission")
+		}
+		if !automaticNodeWithdrawn(meta, id) {
+			if annotations["borealis.io/drain-reason"] != nil && annotations["borealis.io/drain-reason"] != reason {
+				return errors.New("returning Node carries a different drain")
+			}
+			return c.commitAutomaticNodeStep(ctx, s, automaticWithdrawingNode, identity.Revision)
+		}
+		ready, err := observeReturningEngine(ctx, kube, s, machine)
+		if err != nil || !responses.clean() || ctx.Err() != nil {
+			return fmt.Errorf("cannot confirm original Engine return: %w", errClusterConflict)
+		}
+		if ready && s.step == automaticAwaitOriginal {
+			return c.commitAutomaticNodeStep(ctx, s, automaticOriginalReturned, identity.Revision)
+		}
+		if !ready && s.step == automaticOriginalReturned {
+			return c.commitAutomaticNodeStep(ctx, s, automaticAwaitOriginal, identity.Revision)
+		}
+		return nil
 	}
-	if !matches(meta) && (annotations["borealis.io/drain-reason"] != nil || clusterSSHStorageMap(meta, "labels")["borealis.io/application-state"] != "active") {
-		return fmt.Errorf("original Node already has a different maintenance state: %w", errClusterConflict)
+	if !automaticNodeWithdrawn(meta, id) && annotations["borealis.io/drain-reason"] != reason {
+		if annotations["borealis.io/drain-reason"] != nil {
+			return errors.New("original Node carries a different drain")
+		}
+		if s.previousWithdrawal {
+			machine, err := originalRecoveryMachine(ctx, c.store.db, s.record)
+			if err != nil || clusterSSHStorageText(clusterSSHStorageMap(clusterSSHStorageMap(native.clusterNativeObservationObject, "status"), "nodeInfo"), "machineID") != machine {
+				return errors.New("cannot reapply automatic drain to an unverified Ubuntu machine")
+			}
+		} else if clusterSSHStorageMap(meta, "labels")["borealis.io/application-state"] != "active" {
+			return errors.New("original Node already has a different maintenance state")
+		}
 	}
 	if s.step == automaticDispatchWithdrawn {
 		return c.commitAutomaticNodeStep(ctx, s, automaticWithdrawingNode, identity.Revision)
 	}
-	if !matches(meta) {
+	if !automaticNodeWithdrawn(meta, id) {
 		check = "verify_current_withdrawal_authority"
 		current, err := readAutomaticMaintenance(ctx, c.store.db, c.holder, id)
 		if err != nil || !reflect.DeepEqual(current, s) {
@@ -266,7 +308,7 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		}
 		check = "verify_node_eligibility_receipt"
 		updated, ok := clusterSSHStorageMetadata(result, "v1", "Node", "")
-		if !ok || updated.UID != identity.UID || updated.Name != identity.Name || !matches(clusterSSHStorageMap(result, "metadata")) {
+		if !ok || updated.UID != identity.UID || updated.Name != identity.Name || !automaticNodeWithdrawn(clusterSSHStorageMap(result, "metadata"), id) {
 			return fmt.Errorf("could not confirm Node eligibility on original member: %w", errClusterConflict)
 		}
 		check = "confirm_original_node_eligibility"
@@ -275,7 +317,7 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 			return fmt.Errorf("fresh eligibility observation unavailable: %w", errClusterConflict)
 		}
 		identity, ok = clusterSSHStorageMetadata(confirmed, "v1", "Node", "")
-		if !ok || identity.UID != updated.UID || identity.Name != updated.Name || !matches(clusterSSHStorageMap(confirmed, "metadata")) {
+		if !ok || identity.UID != updated.UID || identity.Name != updated.Name || !automaticNodeWithdrawn(clusterSSHStorageMap(confirmed, "metadata"), id) {
 			return fmt.Errorf("original Node eligibility changed before confirmation: %w", errClusterConflict)
 		}
 	}
@@ -295,12 +337,12 @@ func settleSupersededAutomaticIncident(ctx context.Context, tx *sql.Tx, op clust
 	err := tx.QueryRowContext(ctx, `UPDATE engine.cluster_operations o SET state='succeeded', current_step='operator_recovery_completed',
         finished_at=$4,updated_at=$4,error_text=NULL FROM engine.cluster_state c
         WHERE c.id=1 AND c.active_operation_id=$1 AND o.id=$2 AND o.target_node_id=$3 AND o.kind='node_maintenance'
-        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7)
+        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8)
         AND o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'=c.config_json::jsonb->>'current_admission_operation_id'
         AND o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'=c.cluster_id
         AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
           AND e.event_type=o.current_step AND e.details_json::jsonb->'host_action_dispatched'='false'::jsonb)
-        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing).Scan(&cluster)
+        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned).Scan(&cluster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

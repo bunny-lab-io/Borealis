@@ -203,6 +203,20 @@ func TestClusterSSHAdmittedMemberBootPostgres(t *testing.T) {
 	if err != nil || binding.NodeUID != joined.Prejoin.Receipt.Node.NodeUID || binding.KubeSystemUID != original.proof.Source.KubeSystemUID {
 		t.Fatal("recovery lost original admitted identity", binding, err)
 	}
+	// Read the real admission writer's JSON for the foundational Engine and both joined hosts.
+	origin := original.proof.Source.Members[0]
+	checkMachine := func(id, name, uid, want string) {
+		t.Helper()
+		got, err := originalRecoveryMachine(ctx, f.c.store.db, clusterAutomaticRecoveryRecord{AdmissionID: op.ID, ClusterID: snapshot.ClusterID, NodeID: id, NodeName: name, NodeUID: uid})
+		if err != nil || got != want {
+			t.Fatal("original machine proof did not survive paired admission", name, err)
+		}
+	}
+	checkMachine(origin.NodeID, origin.Name, origin.NodeUID, origin.MachineID)
+	for _, target := range original.receipt.Targets {
+		node := target.Prejoin.Receipt.Node
+		checkMachine(target.TargetID, node.Hostname, node.NodeUID, node.MachineID)
+	}
 	if f.c.activateAdmittedMemberBoot(ctx, op) == nil || len(seen) != 3 {
 		t.Fatal("terminal operation reauthorized activation")
 	}

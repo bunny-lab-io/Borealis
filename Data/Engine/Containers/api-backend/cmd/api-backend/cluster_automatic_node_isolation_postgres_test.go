@@ -10,7 +10,7 @@ import (
 )
 
 func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
-	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery"} {
+	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			r := f.reserve(t)
@@ -27,7 +27,16 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 			f.exec(t, `UPDATE engine.cluster_operations SET current_step=$2 WHERE id=$1`, r.OperationID, automaticDispatchWithdrawn)
 			f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at)
 				VALUES($1,$2,$3,'waiting','test',json_build_object('admission_id',$4::text,'host_action_dispatched',false)::text,1)`, r.OperationID, r.ClusterID, automaticDispatchWithdrawn, r.AdmissionID)
+			const machine = "a30b45008a83495b882f8bb05d41335c"
+			returns := mode == "original returns" || mode == "wrong Ubuntu machine" || mode == "original roles drift"
+			if returns {
+				admissionProof := map[string]any{"targets": []any{map[string]any{"target_id": r.NodeID, "prejoin": map[string]any{"receipt": map[string]any{"node": map[string]any{"hostname": r.NodeName, "node_uid": r.NodeUID, "machine_id": machine}}}}}}
+				f.exec(t, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{ssh_preparation}',$2::jsonb)::text WHERE id=$1`, f.admissionID, marshalClusterJSON(admissionProof))
+				f.exec(t, `UPDATE engine.cluster_operation_events e SET details_json=jsonb_set(e.details_json::jsonb,'{admitted_members,payload_sha256}',
+                    to_jsonb(encode(sha256(convert_to(o.payload_json,'UTF8')),'hex')))::text FROM engine.cluster_operations o WHERE e.operation_id=o.id AND o.id=$1 AND e.event_type='membership_admitted'`, f.admissionID)
+			}
 			var mu sync.Mutex
+			returned := false
 			labels := map[string]any{"borealis.io/application-state": "active"}
 			annotations := map[string]any{}
 			uid, version := r.NodeUID, "123"
@@ -65,6 +74,9 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 					ready := "True"
 					if b.NodeID == r.NodeID {
 						ready = "Unknown"
+						if returned {
+							ready = "True"
+						}
 						if missing {
 							w.WriteHeader(404)
 							if mode != "proxy 404" {
@@ -111,6 +123,13 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 						ready = "False"
 					}
 					n["status"] = map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": ready}}}
+					if b.NodeID == r.NodeID && returned {
+						value := machine
+						if mode == "wrong Ubuntu machine" {
+							value = "b30b45008a83495b882f8bb05d41335c"
+						}
+						n["status"].(map[string]any)["nodeInfo"] = map[string]any{"machineID": value, "bootID": "a-new-boot"}
+					}
 					_ = json.NewEncoder(w).Encode(n)
 					return
 				}
@@ -217,6 +236,43 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 			step, active = state()
 			if err != nil || step != automaticAwaitOriginal || active != "" || patches != 1 || labels["borealis.io/application-state"] != "drained" || annotations["borealis.io/drain-reason"] != automaticDrainReason(r.OperationID) {
 				t.Fatal("native withdrawal", err, step, active, patches, labels, annotations)
+			}
+			if returns {
+				mu.Lock()
+				returned = true
+				if mode == "original roles drift" {
+					labels["borealis.io/edge-eligible"] = "true"
+					delete(annotations, "borealis.io/drain-reason")
+				}
+				mu.Unlock()
+				err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID)
+				step, active := state()
+				switch mode {
+				case "wrong Ubuntu machine":
+					if err == nil || step != automaticAwaitOriginal || active != "" || patches != 1 {
+						t.Fatal("accepted other OS installation", err, step, active, patches)
+					}
+				case "original roles drift":
+					if err != nil || step != automaticWithdrawingNode || active != r.OperationID {
+						t.Fatal("did not reserve renewed withdrawal", err, step, active)
+					}
+					if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil || patches != 2 {
+						t.Fatal("did not restore original drain", err, patches)
+					}
+				default:
+					if err != nil || step != automaticOriginalReturned || active != "" || patches != 1 {
+						t.Fatal("original return", err, step, active, patches)
+					}
+					mu.Lock()
+					returned = false
+					mu.Unlock()
+					if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+						t.Fatal(err)
+					}
+					if step, _ := state(); step != automaticAwaitOriginal {
+						t.Fatal("return remained ready after a flap", step)
+					}
+				}
 			}
 			if mode == "manual recovery" {
 				queued, err := c.store.createClusterOperation(f.ctx, "admission-test", clusterMutation{Kind: "node_maintenance", TargetNodeID: r.NodeID, Payload: map[string]any{"action": "exit"}})
