@@ -635,6 +635,11 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSONWithin(ctx context.Context, m
 		*status = response.StatusCode
 	}
 	if method == http.MethodGet && response.StatusCode == http.StatusNotFound {
+		if named, ok := out.(*automaticMissingJob); ok {
+			missing, err := originalResourceMissing(path, "/apis/batch/v1/namespaces/borealis/jobs/", "jobs", "batch", response.Body)
+			named.missing = missing
+			return err
+		}
 		if named, ok := out.(*automaticNamedNode); ok {
 			return named.readMissing(path, response.Body)
 		}

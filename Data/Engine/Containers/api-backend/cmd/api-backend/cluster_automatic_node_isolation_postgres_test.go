@@ -4,13 +4,14 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
 func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
-	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift"} {
+	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host takeover", "host foreign pod", "host ambiguous readback", "host three preflight failures", "host three unapplied", "host crash before publication", "host terminating job"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			r := f.reserve(t)
@@ -28,7 +29,8 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 			f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at)
 				VALUES($1,$2,$3,'waiting','test',json_build_object('admission_id',$4::text,'host_action_dispatched',false)::text,1)`, r.OperationID, r.ClusterID, automaticDispatchWithdrawn, r.AdmissionID)
 			const machine = "a30b45008a83495b882f8bb05d41335c"
-			returns := mode == "original returns" || mode == "wrong Ubuntu machine" || mode == "original roles drift"
+			hostTest := strings.HasPrefix(mode, "host ")
+			returns := hostTest || mode == "original returns" || mode == "wrong Ubuntu machine" || mode == "original roles drift"
 			if returns {
 				admissionProof := map[string]any{"targets": []any{map[string]any{"target_id": r.NodeID, "prejoin": map[string]any{"receipt": map[string]any{"node": map[string]any{"hostname": r.NodeName, "node_uid": r.NodeUID, "machine_id": machine}}}}}}
 				f.exec(t, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{ssh_preparation}',$2::jsonb)::text WHERE id=$1`, f.admissionID, marshalClusterJSON(admissionProof))
@@ -41,6 +43,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 			annotations := map[string]any{}
 			uid, version := r.NodeUID, "123"
 			patches, redirected := 0, 0
+			host := originalRepairAPIFixture{crUID: newClusterUUID(), projectedStep: automaticOriginalReturned}
 			missing := false
 			if mode == "different drain" {
 				annotations["borealis.io/drain-reason"] = "operator"
@@ -53,6 +56,9 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 				defer mu.Unlock()
 				if c.store.db.Stats().InUse != 0 {
 					t.Error("SQL connection held during Kubernetes request")
+				}
+				if hostTest && host.serve(t, w, req, r, mode) {
+					return
 				}
 				if req.URL.Path == "/redirect" {
 					redirected++
@@ -136,7 +142,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 				http.NotFound(w, req)
 			}))
 			defer server.Close()
-			runner := &kubernetesClusterStepRunner{controllerHolder: c.holder, kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}}
+			runner := &kubernetesClusterStepRunner{namespace: "borealis", actionImage: "registry.example/borealis@sha256:" + strings.Repeat("a", 64), controllerHolder: c.holder, kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}}
 			if mode == "operator recovery" {
 				f.exec(t, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, newClusterUUID())
 			}
@@ -262,6 +268,10 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 				default:
 					if err != nil || step != automaticOriginalReturned || active != "" || patches != 1 {
 						t.Fatal("original return", err, step, active, patches)
+					}
+					if hostTest {
+						host.exercise(t, &mu, f, r, runner, annotations, state, mode)
+						return
 					}
 					mu.Lock()
 					returned = false

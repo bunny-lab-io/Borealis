@@ -51,52 +51,12 @@ func ensureMemberBootEnabled(ctx context.Context, req clusterbootstrap.AdmittedM
 			return errors.New("member removal fence present or unreadable")
 		}
 	}
-	var job struct {
-		Metadata struct {
-			Name, Namespace     string
-			Labels, Annotations map[string]string
-			DeletionTimestamp   *string
-		}
-		Spec struct {
-			ActiveDeadlineSeconds int64
-			Template              struct {
-				Spec struct {
-					NodeName, ServiceAccountName string
-					Containers                   []struct {
-						Name          string
-						Command, Args []string
-					}
-				}
-			}
-		}
-		Status struct {
-			Active, Failed, Succeeded int
-			StartTime                 time.Time
-			Conditions                []struct{ Type, Status string }
-		}
+	_, deadline, err := inspectActiveNodeJob(ctx, command, req.Namespace, req.Job, req.NodeName, req.OperationID, "node:"+req.NodeID+":activate_member_boot", req.Args())
+	if err != nil {
+		return err
 	}
-	// A socket request or a Node label alone cannot authorize activation on a
-	// merely prepared voter. Only the original controller creates this exact Job
-	// after the paired membership decision has committed.
-	raw, err := command(ctx, "", "k3s", "kubectl", "-n", req.Namespace, "get", "job", req.Job, "-o", "json")
-	if err != nil || json.Unmarshal([]byte(raw), &job) != nil || job.Metadata.Name != req.Job ||
-		job.Metadata.Namespace != req.Namespace || job.Metadata.DeletionTimestamp != nil || job.Metadata.Labels["app.kubernetes.io/name"] != "borealis-node-action" ||
-		job.Metadata.Labels["borealis.io/operation-id"] != req.OperationID || job.Metadata.Annotations["borealis.io/operation-step"] != "node:"+req.NodeID+":activate_member_boot" ||
-		job.Spec.Template.Spec.NodeName != req.NodeName || job.Spec.Template.Spec.ServiceAccountName != "borealis-cluster-controller" ||
-		len(job.Spec.Template.Spec.Containers) != 1 || job.Spec.Template.Spec.Containers[0].Name != "action" ||
-		!slices.Equal(job.Spec.Template.Spec.Containers[0].Command, []string{"/usr/local/bin/borealis-node-manager"}) ||
-		!slices.Equal(job.Spec.Template.Spec.Containers[0].Args, req.Args()) || job.Status.Succeeded != 0 || job.Status.Failed != 0 ||
-		job.Status.Active != 1 || job.Spec.ActiveDeadlineSeconds != 120 || job.Status.StartTime.IsZero() ||
-		!time.Now().Before(job.Status.StartTime.Add(120*time.Second)) {
-		return errors.New("boot activation Job identity or state differs from admitted request")
-	}
-	ctx, cancel := context.WithDeadline(ctx, job.Status.StartTime.Add(120*time.Second))
+	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	for _, cond := range job.Status.Conditions {
-		if cond.Status == "True" && (cond.Type == "FailureTarget" || cond.Type == "Failed" || cond.Type == "Complete" || cond.Type == "SuccessCriteriaMet") {
-			return errors.New("admitted boot action Job is already terminating")
-		}
-	}
 	uid, err := command(ctx, "", "k3s", "kubectl", "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}")
 	if err != nil || strings.TrimSpace(uid) != req.KubeSystemUID {
 		return errors.New("boot activation cluster UID differs from admitted cohort")
@@ -127,4 +87,49 @@ func ensureMemberBootEnabled(ctx context.Context, req clusterbootstrap.AdmittedM
 		return errors.New("admitted k3s.service boot activation remains unconfirmed")
 	}
 	return nil
+}
+
+func inspectActiveNodeJob(ctx context.Context, command memberRemovalRun, namespace, name, node, operation, step string, args []string) (string, time.Time, error) {
+	var job struct {
+		Metadata struct {
+			Name, Namespace, UID string
+			Labels, Annotations  map[string]string
+			DeletionTimestamp    *string
+		}
+		Spec struct {
+			ActiveDeadlineSeconds int64
+			Template              struct {
+				Spec struct {
+					NodeName, ServiceAccountName string
+					Containers                   []struct {
+						Name          string
+						Command, Args []string
+					}
+				}
+			}
+		}
+		Status struct {
+			Active, Failed, Succeeded int
+			StartTime                 time.Time
+			Conditions                []struct{ Type, Status string }
+		}
+	}
+	raw, err := command(ctx, "", "k3s", "kubectl", "-n", namespace, "get", "job", name, "-o", "json")
+	if err != nil || json.Unmarshal([]byte(raw), &job) != nil || job.Metadata.Name != name ||
+		job.Metadata.Namespace != namespace || job.Metadata.DeletionTimestamp != nil || job.Metadata.Labels["app.kubernetes.io/name"] != "borealis-node-action" ||
+		job.Metadata.Labels["borealis.io/operation-id"] != operation || job.Metadata.Annotations["borealis.io/operation-step"] != step ||
+		job.Spec.Template.Spec.NodeName != node || job.Spec.Template.Spec.ServiceAccountName != "borealis-cluster-controller" ||
+		len(job.Spec.Template.Spec.Containers) != 1 || job.Spec.Template.Spec.Containers[0].Name != "action" ||
+		!slices.Equal(job.Spec.Template.Spec.Containers[0].Command, []string{"/usr/local/bin/borealis-node-manager"}) ||
+		!slices.Equal(job.Spec.Template.Spec.Containers[0].Args, args) || job.Status.Succeeded != 0 || job.Status.Failed != 0 ||
+		job.Status.Active != 1 || job.Spec.ActiveDeadlineSeconds != 120 || job.Status.StartTime.IsZero() ||
+		!time.Now().Before(job.Status.StartTime.Add(120*time.Second)) {
+		return "", time.Time{}, errors.New("action Job identity or state differs from admitted request")
+	}
+	for _, cond := range job.Status.Conditions {
+		if cond.Status == "True" && (cond.Type == "FailureTarget" || cond.Type == "Failed" || cond.Type == "Complete" || cond.Type == "SuccessCriteriaMet") {
+			return "", time.Time{}, errors.New("action Job is already terminating")
+		}
+	}
+	return job.Metadata.UID, job.Status.StartTime.Add(120 * time.Second), nil
 }

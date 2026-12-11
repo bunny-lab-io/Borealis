@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -28,20 +29,24 @@ type automaticNamedNode struct {
 }
 
 func (n *automaticNamedNode) readMissing(path string, body io.Reader) error {
-	name, ok := strings.CutPrefix(path, "/api/v1/nodes/")
+	missing, err := originalResourceMissing(path, "/api/v1/nodes/", "nodes", "", body)
+	n.missing = missing
+	return err
+}
+func originalResourceMissing(path, prefix, kind, group string, body io.Reader) (bool, error) {
+	name, ok := strings.CutPrefix(path, prefix)
 	raw, err := io.ReadAll(io.LimitReader(body, 4097))
 	if !ok || !clusterControllerNodeRegex.MatchString(name) || err != nil || len(raw) > 4096 {
-		return errClusterConflict
+		return false, errClusterConflict
 	}
 	obj, _, err := clusterSSHStorageObject(raw)
 	details := clusterSSHStorageMap(obj, "details")
 	code, valid := clusterSSHStorageInteger(obj["code"])
 	if err != nil || !valid || code != 404 || obj["apiVersion"] != "v1" || obj["kind"] != "Status" || obj["status"] != "Failure" || obj["reason"] != "NotFound" ||
-		details["name"] != name || details["kind"] != "nodes" || (details["group"] != nil && details["group"] != "") {
-		return errClusterConflict
+		details["name"] != name || details["kind"] != kind || (details["group"] != group && !(group == "" && details["group"] == nil)) {
+		return false, errClusterConflict
 	}
-	n.missing = true
-	return nil
+	return true, nil
 }
 
 type automaticMaintenanceState struct {
@@ -50,6 +55,7 @@ type automaticMaintenanceState struct {
 	members             []clusterAutomaticRecoveryNodeBinding
 	step, state, active string
 	previousWithdrawal  bool
+	host                originalHostRepair
 }
 
 // This authority is valid only while the exact incident owns the SQL drain.
@@ -75,12 +81,35 @@ func readAutomaticMaintenance(ctx context.Context, db clusterAutomaticRecoveryRe
 	}
 	s.record, err = parseClusterAutomaticRecovery(parseClusterJSON(payload))
 	r := s.record
+	var stored struct {
+		Host originalHostRepair `json:"original_host_repair"`
+	}
+	if json.Unmarshal([]byte(payload), &stored) != nil {
+		return s, errClusterConflict
+	}
+	s.host = stored.Host
+	if s.host != (originalHostRepair{}) && !s.host.valid(r) {
+		return s, errClusterConflict
+	}
+	if (s.step == originalRepairStep || s.step == originalDrainPersisted) && s.host.Request.Operation != id {
+		return s, errClusterConflict
+	}
 	if err != nil || r.Version != 2 || r.OperationID != id || r.Attempt != attempt || r.ClusterID != s.snapshot.ClusterID || r.AdmissionID != s.snapshot.AdmissionID || r.NodeID != target {
 		return s, errClusterConflict
 	}
 	switch s.step {
-	case automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalReturned:
+	case automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired:
 		if s.active != "" || s.state != "waiting" {
+			return s, errClusterConflict
+		}
+	case originalRepairStep:
+		// A pending write-capable Job cannot run the host action without its
+		// fresh grant. Manual recovery may take the slot until that grant is reserved.
+		if s.host.Grant == "" && !s.host.Request.VerifyOnly {
+			if s.active != "" || s.state != "waiting" {
+				return s, errClusterConflict
+			}
+		} else if s.active != id || s.state != "running" {
 			return s, errClusterConflict
 		}
 	case automaticWithdrawingNode:
@@ -188,6 +217,10 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		if resultErr == nil {
 			return
 		}
+		var hostCheck originalRepairCheck
+		if errors.As(resultErr, &hostCheck) {
+			check = hostCheck.Error()
+		}
 		class := "unconfirmed"
 		switch {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -210,6 +243,13 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		}
 	}()
 	kube, responses := scopedRecoveryKubeReader(runner.kube)
+	if s.step == originalDrainPersisted || s.step == originalRepairNeedsOperator || s.step == originalRepairReadbackRequired {
+		return nil
+	}
+	if s.step == originalRepairStep {
+		check = originalRepairStep
+		return c.runOriginalRepair(ctx, kube, responses, s)
+	}
 	var peers []clusterAutomaticRecoveryNodeBinding
 	for _, b := range s.members {
 		if b.NodeID != s.record.NodeID {
@@ -271,6 +311,9 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		}
 		if ready && s.step == automaticAwaitOriginal {
 			return c.commitAutomaticNodeStep(ctx, s, automaticOriginalReturned, identity.Revision)
+		}
+		if ready && s.step == automaticOriginalReturned {
+			return c.startOriginalRepair(ctx, runner, kube, s, machine)
 		}
 		if !ready && s.step == automaticOriginalReturned {
 			return c.commitAutomaticNodeStep(ctx, s, automaticAwaitOriginal, identity.Revision)
@@ -337,12 +380,12 @@ func settleSupersededAutomaticIncident(ctx context.Context, tx *sql.Tx, op clust
 	err := tx.QueryRowContext(ctx, `UPDATE engine.cluster_operations o SET state='succeeded', current_step='operator_recovery_completed',
         finished_at=$4,updated_at=$4,error_text=NULL FROM engine.cluster_state c
         WHERE c.id=1 AND c.active_operation_id=$1 AND o.id=$2 AND o.target_node_id=$3 AND o.kind='node_maintenance'
-        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8)
+        AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8,$9,$10,$11,$12)
         AND o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'=c.config_json::jsonb->>'current_admission_operation_id'
         AND o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'=c.cluster_id
         AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
-          AND e.event_type=o.current_step AND e.details_json::jsonb->'host_action_dispatched'='false'::jsonb)
-        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned).Scan(&cluster)
+          AND e.event_type=o.current_step AND (e.details_json::jsonb->'host_action_dispatched'='false'::jsonb OR e.details_json::jsonb->'terminal_execution_fenced'='true'::jsonb))
+        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep).Scan(&cluster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -382,7 +425,7 @@ func (c *clusterController) recordIsolationWait(ctx context.Context, s automatic
 	if err = insertClusterEvent(ctx, tx, id, "", s.record.ClusterID, "automatic_isolation_wait", s.state,
 		"Automatic maintenance is waiting for confirmation.", map[string]any{
 			"step": s.step, "check": check, "classification": class, "http_status": status, "elapsed_ms": elapsed.Milliseconds(), "controller": c.holder,
-			"node_id": s.record.NodeID, "node_uid": s.record.NodeUID, "attempt": s.record.Attempt, "host_action_dispatched": false,
+			"node_id": s.record.NodeID, "node_uid": s.record.NodeUID, "attempt": s.record.Attempt, "host_action_dispatched": s.host.Grant != "" || s.host.Request.VerifyOnly,
 			"native_write_may_have_occurred": s.step == automaticWithdrawingNode}, now); err != nil {
 		return err
 	}

@@ -298,6 +298,7 @@ func client(args []string) {
 	removalNodeName := flags.String("node-name", "", "Expected target node name")
 	nodeUID := flags.String("node-uid", "", "Expected Kubernetes Node UID")
 	etcdMemberName := flags.String("etcd-member-name", "", "Expected K3s etcd member name")
+	repair := flags.String("original-engine", "", "Original Engine repair request")
 	admittedBoot := flags.String("admitted-boot", "", "Exact admitted-member boot activation request")
 	preparedAdmission := flags.String("prepared-admission", "", "Exact private prepared admission request")
 	_ = flags.Parse(args)
@@ -315,7 +316,7 @@ func client(args []string) {
 		"RunK3sProbeConformance":                true,
 		"CreateEtcdSnapshot":                    true,
 		clusterbootstrap.PreparedAdmissionVerb:  true,
-		clusterbootstrap.AdmittedMemberBootVerb: true,
+		clusterbootstrap.AdmittedMemberBootVerb: true, clusterbootstrap.OriginalEngineRepairVerb: true,
 	}
 	if !allowed[strings.TrimSpace(*verb)] {
 		fatalf("unsupported fixed verb %q", *verb)
@@ -355,6 +356,15 @@ func client(args []string) {
 			fatalf("invalid prepared admission request")
 		}
 		params["payload"] = *preparedAdmission
+	}
+	var repairTarget clusterbootstrap.OriginalEngineRepair
+	if *repair != "" || strings.TrimSpace(*verb) == clusterbootstrap.OriginalEngineRepairVerb {
+		var err error
+		repairTarget, err = clusterbootstrap.ParseOriginalEngineRepair(*repair)
+		if err != nil || strings.TrimSpace(*verb) != clusterbootstrap.OriginalEngineRepairVerb || len(params) != 0 || flags.NArg() != 0 {
+			fatalf("invalid original Engine repair request")
+		}
+		params["payload"] = *repair
 	}
 	var bootTarget clusterbootstrap.AdmittedMemberBoot
 	if *admittedBoot != "" || strings.TrimSpace(*verb) == clusterbootstrap.AdmittedMemberBootVerb {
@@ -418,6 +428,11 @@ func client(args []string) {
 	responseRaw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if response.StatusCode != http.StatusOK {
 		fatalf("node-manager action rejected HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseRaw)))
+	}
+	if strings.TrimSpace(*verb) == clusterbootstrap.OriginalEngineRepairVerb {
+		if err := recordOriginalRepairAck(responseRaw, repairTarget); err != nil {
+			fatalf("original Engine repair acknowledgement failed")
+		}
 	}
 	if strings.TrimSpace(*verb) == clusterbootstrap.AdmittedMemberBootVerb {
 		if err := validateMemberBootAcknowledgement(responseRaw, bootTarget); err != nil {
@@ -615,6 +630,8 @@ func nodeManagerActionTimeout(verb string) time.Duration {
 	switch strings.TrimSpace(verb) {
 	case "InspectSourceNetwork", "InspectVIPNetwork", "InspectIdentityConsumers", "InspectSourceMembership":
 		return 15 * time.Second
+	case clusterbootstrap.OriginalEngineRepairVerb:
+		return 120 * time.Second
 	case "EnrollCluster":
 		return 90 * time.Minute
 	case "StageRevisionImages", "RedeployRevision", "RedeployStagedRevision", "PromoteCandidate", clusterbootstrap.PreparedAdmissionVerb:
@@ -636,6 +653,15 @@ func (m *manager) execute(ctx context.Context, request actionRequest) (map[strin
 			return nil, errors.New("invalid immutable development identity")
 		}
 		snapshot = release
+	}
+	switch strings.TrimSpace(request.Verb) {
+	case "EnterApplicationDrain", "ExitApplicationDrain", "PrepareApplicationRestore":
+		// A late host write and an approved manual recovery share local ownership.
+		m.memberLifecycle.Lock()
+		defer m.memberLifecycle.Unlock()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 	}
 	switch strings.TrimSpace(request.Verb) {
 	case clusterbootstrap.PreparedAdmissionVerb:
@@ -689,6 +715,8 @@ func (m *manager) execute(ctx context.Context, request actionRequest) (map[strin
 		return m.promoteCandidate(ctx, requiredSHA(request.Params), snapshot)
 	case "RunSchemaPhase":
 		return m.runSchemaPhase(ctx, requiredSchemaPhase(request.Params), requiredSHA(request.Params), snapshot)
+	case clusterbootstrap.OriginalEngineRepairVerb:
+		return m.persistOriginalEngineDrain(ctx, request.Params)
 	case clusterbootstrap.AdmittedMemberBootVerb:
 		return m.activateMemberBoot(ctx, request.Params)
 	case "PrepareMemberRemoval":
@@ -1173,6 +1201,14 @@ func persistJoinedK3sRuntimeLabels(path, applicationState string) error {
 	if err != nil {
 		return err
 	}
+	updated, err := joinedK3sRuntimeLabels(raw, applicationState)
+	if err != nil {
+		return err
+	}
+	return replaceSecureConfig(path, updated)
+}
+
+func joinedK3sRuntimeLabels(raw []byte, applicationState string) ([]byte, error) {
 	eligible := strconv.FormatBool(applicationState == "active")
 	updates := map[string]string{
 		"borealis.io/application-state":         applicationState,
@@ -1197,17 +1233,18 @@ func persistJoinedK3sRuntimeLabels(path, applicationState string) error {
 	}
 	for key := range updates {
 		if key == "borealis.io/control-plane-eligible" && seen[key] == 0 {
+			var err error
 			lines, err = insertJoinedK3sNodeLabel(lines, key, updates[key])
 			if err != nil {
-				return err
+				return nil, err
 			}
 			continue
 		}
 		if seen[key] != 1 {
-			return fmt.Errorf("joined K3s config must contain exactly one %s label", key)
+			return nil, fmt.Errorf("joined K3s config must contain exactly one %s label", key)
 		}
 	}
-	return replaceSecureConfig(path, []byte(strings.Join(lines, "\n")))
+	return []byte(strings.Join(lines, "\n")), nil
 }
 
 func insertJoinedK3sNodeLabel(lines []string, key, value string) ([]string, error) {
