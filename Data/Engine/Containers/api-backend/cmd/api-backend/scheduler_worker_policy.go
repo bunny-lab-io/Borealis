@@ -9,6 +9,8 @@ import (
 
 var errSchedulerWorkerInventory = errors.New("site-worker inventory is ambiguous or Agent rotation is incomplete")
 
+var errSchedulerWorkerTerminating = errors.New("waiting for Site Worker termination before cleanup or replacement")
+
 // Engine.sh deliberately overlaps two Pods with the same site/GUID while the
 // scheduler is paused. Its failure trap can resume the scheduler before cleanup
 // finishes. Never choose a winner or retire by shared GUID in that state. A
@@ -16,14 +18,27 @@ var errSchedulerWorkerInventory = errors.New("site-worker inventory is ambiguous
 func validateSchedulerWorkerInventory(snapshots []map[string]any) error {
 	sites := make(map[int64]bool, len(snapshots))
 	guids := make(map[string]bool, len(snapshots))
+	stopping := false
 	for _, snapshot := range snapshots {
 		guid, site := cleanText(snapshot["worker_guid"]), coerceInt64(snapshot["site_id"])
 		labels, labelsKnown := snapshot["labels"].(map[string]any)
 		_, candidate := labels["borealis.io/redeploy-agent-candidate"]
-		if guid == "" || site <= 0 || sites[site] || guids[guid] || !labelsKnown || labels == nil || candidate || cleanText(snapshot["deletion_timestamp"]) != "" {
+		if guid == "" || site <= 0 || sites[site] || guids[guid] || !labelsKnown || labels == nil || candidate {
 			return errSchedulerWorkerInventory
 		}
 		sites[site], guids[guid] = true, true
+		if cleanText(snapshot["deletion_timestamp"]) != "" {
+			// Only a uniquely identified operator Pod can be isolated to its
+			// site. Other ambiguous records still block the entire inventory.
+			if guid != schedulerK3sSiteWorkerGUID(site) || !vipScopeUUID(cleanText(snapshot["uid"])) ||
+				!schedulerPlacementName(cleanText(snapshot["node_name"])) || !schedulerPlacementName(cleanText(snapshot["name"])) {
+				return errSchedulerWorkerInventory
+			}
+			stopping = true
+		}
+	}
+	if stopping {
+		return errSchedulerWorkerTerminating
 	}
 	return nil
 }

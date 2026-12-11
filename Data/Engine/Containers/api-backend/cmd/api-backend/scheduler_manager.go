@@ -1797,8 +1797,10 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 	if err != nil {
 		return err
 	}
-	if err := validateSchedulerWorkerInventory(snapshots); err != nil {
-		return err
+	inventoryErr := validateSchedulerWorkerInventory(snapshots)
+	onlyRefresh := errors.Is(inventoryErr, errSchedulerWorkerTerminating)
+	if inventoryErr != nil && !onlyRefresh {
+		return inventoryErr
 	}
 	desiredImage := schedulerDesiredSiteWorkerImage()
 	sort.SliceStable(snapshots, func(i, j int) bool {
@@ -1834,6 +1836,12 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		}
 		containerName := firstText(cleanText(snapshot["container_name"]), cleanText(snapshot["name"]), "site-worker-"+workerGUID)
 		expectedWorkerGUID := schedulerK3sSiteWorkerGUID(siteID)
+		serviceHost, clusterIPMigrationReason := schedulerK3sSiteWorkerServiceHost(snapshot)
+		if onlyRefresh && (cleanText(snapshot["deletion_timestamp"]) != "" || workerGUID != expectedWorkerGUID ||
+			!boolFromAny(snapshot["ready"]) || cleanText(snapshot["kubernetes_phase"]) != "Running" ||
+			serviceHost == "" || clusterIPMigrationReason != "") {
+			continue
+		}
 		if expectedWorkerGUID != "" && workerGUID != expectedWorkerGUID {
 			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stable_site_worker_guid_migration"); err != nil {
 				return fmt.Errorf("retire legacy site-worker %s: %w", workerGUID, err)
@@ -1862,6 +1870,9 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			return err
 		}
 		if !imageOK {
+			if onlyRefresh {
+				continue
+			}
 			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stale_image"); err != nil {
 				return fmt.Errorf("retire stale site-worker %s: %w", workerGUID, err)
 			} else {
@@ -1872,7 +1883,6 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			}
 			continue
 		}
-		serviceHost, clusterIPMigrationReason := schedulerK3sSiteWorkerServiceHost(snapshot)
 		if clusterIPMigrationReason == "cluster_ip_route_migration" {
 			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "cluster_ip_route_migration"); err != nil {
 				return fmt.Errorf("retire host-loopback site-worker %s: %w", workerGUID, err)
@@ -1921,6 +1931,11 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		if err := m.updateWorkerDockerState(ctx, workerGUID, cleanText(snapshot["kubernetes_phase"]), coerceInt64Ptr(snapshot["exit_code"])); err != nil {
 			return err
 		}
+	}
+	// Keep the existing site and execution reservations until a fresh list
+	// proves the old Pod is absent. No broad cleanup or launch on this pass.
+	if onlyRefresh {
+		return inventoryErr
 	}
 	if err := m.retireMissingSchedulerWorkers(ctx, client, live, liveSites); err != nil {
 		return err

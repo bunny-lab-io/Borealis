@@ -71,7 +71,7 @@ func TestSchedulerWorkerInventoryPreservesAgentRotation(t *testing.T) {
 func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) {
 	t.Run("release handoff preserves only the admitted healthy worker", testSchedulerOldWorkerImage)
 
-	for _, mode := range []string{"initial inventory failure", "periodic inventory failure", "legacy retirement failure", "terminal retirement failure", "image retirement failure", "route retirement failure", "missing service retirement failure", "late retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "Service cleanup failure", "delayed Service cleanup recovery", "candidate", "unknown candidate", "terminating", "duplicate GUID", "confirmed absence", "completed rotation"} {
+	for _, mode := range []string{"initial inventory failure", "periodic inventory failure", "legacy retirement failure", "terminal retirement failure", "image retirement failure", "route retirement failure", "missing service retirement failure", "late retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "Service cleanup failure", "delayed Service cleanup recovery", "candidate", "unknown candidate", "terminating", "unrelated site terminating", "duplicate GUID", "confirmed absence", "completed rotation"} {
 		t.Run(mode, func(t *testing.T) {
 			m, ctx, insert := schedulerOwnershipFixture(t)
 			t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", t.TempDir())
@@ -167,6 +167,9 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 						worker["labels"] = map[string]any{"borealis.io/redeploy-agent-candidate": "true"}
 					case "unknown candidate":
 						worker["labels"] = map[string]any{"borealis.io/redeploy-agent-candidate": false}
+					case "unrelated site terminating":
+						worker["uid"], worker["node_name"] = newClusterUUID(), "engine-02"
+						fallthrough
 					case "terminating":
 						worker["deletion_timestamp"] = "2026-11-02T12:00:00Z"
 					case "completed rotation":
@@ -176,7 +179,7 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 					if strings.Contains(mode, "Service cleanup") {
 						workers = []map[string]any{}
 					}
-					if mode == "late retirement failure" {
+					if mode == "late retirement failure" || mode == "unrelated site terminating" {
 						workers = append(workers, schedulerWorkerPolicySnapshot(previousSite, previousGUID))
 					}
 					if mode == "duplicate GUID" {
@@ -242,6 +245,12 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 					}
 					if _, err := os.Stat(file); err != nil {
 						t.Fatal("original route file removed under uncertainty", err)
+					}
+				}
+				if mode == "unrelated site terminating" {
+					var name string
+					if err := m.store.db.QueryRowContext(ctx, `SELECT container_name FROM engine.job_scheduler_workers WHERE worker_guid=$1`, previousGUID).Scan(&name); err != nil || name != "site-worker-"+previousGUID {
+						t.Fatal("unaffected worker was not reconciled", name, err)
 					}
 				}
 				if mode == "delayed Service cleanup recovery" {
