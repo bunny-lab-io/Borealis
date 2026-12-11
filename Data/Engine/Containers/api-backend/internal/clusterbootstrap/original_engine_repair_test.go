@@ -44,4 +44,21 @@ func TestOriginalEngineRepairBindsModeJobMachineAndGeneration(t *testing.T) {
 	if !proof.Valid(probe) || proof.Valid(r) {
 		t.Fatal("readback was not bound to exact request")
 	}
+	failure := OriginalRepairResult{Request: r, JobUID: id, Startup: "startup_attempt_unconfirmed", Check: "startup_file_replace"}
+	if !failure.Valid(r) {
+		t.Fatal("rejected verified failure check")
+	}
+	failure.Request = probe
+	if failure.Valid(probe) {
+		t.Fatal("readback claimed a write attempt")
+	}
+	failure.Request = r
+	failure.Check = "unexpected process output"
+	if failure.Valid(r) {
+		t.Fatal("accepted unbounded failure detail")
+	}
+	failure.Startup = "joined_drained"
+	if failure.Valid(r) {
+		t.Fatal("accepted contradictory success and failure evidence")
+	}
 }

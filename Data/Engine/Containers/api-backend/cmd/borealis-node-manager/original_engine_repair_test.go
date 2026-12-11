@@ -114,7 +114,11 @@ func TestOriginalEngineRepairRequiresLocalMachineActiveJobAndFreshGrant(t *testi
 			defer cancel()
 			result, err := runOriginalEngineRepair(ctx, req, command, local, fence, fence+".conf", config)
 			actual, _ := os.ReadFile(config)
-			if mode == "founding" {
+			if mode == "missing startup file" {
+				if err != nil || result["startup"] != "startup_attempt_unconfirmed" || result["check"] != "startup_file_missing" || len(actual) != 0 {
+					t.Fatal("failure lost actual host receipt", result, err)
+				}
+			} else if mode == "founding" {
 				if err != nil || result["startup"] != "founding_native_drain" || len(actual) != 0 {
 					t.Fatal("incorrect founding receipt", result, err)
 				}

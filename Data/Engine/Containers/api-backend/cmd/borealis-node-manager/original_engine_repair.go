@@ -183,6 +183,10 @@ func runOriginalEngineRepair(ctx context.Context, req clusterbootstrap.OriginalE
 				}
 				outcome, err := originalStartupDrain(config, true)
 				if err != nil {
+					var check originalStartupCheck
+					if errors.As(err, &check) {
+						return map[string]any{"request": req, "job_uid": uid, "startup": "startup_attempt_unconfirmed", "check": string(check)}, nil
+					}
 					return nil, err
 				}
 				return map[string]any{"request": req, "job_uid": uid, "startup": outcome}, nil
@@ -234,6 +238,9 @@ func recordOriginalRepairAck(raw []byte, req clusterbootstrap.OriginalEngineRepa
 	return err
 }
 
+type originalStartupCheck string
+
+func (check originalStartupCheck) Error() string { return string(check) }
 func originalStartupDrain(path string, apply bool) (string, error) {
 	_, absent := os.Lstat(path)
 	if errors.Is(absent, os.ErrNotExist) {
@@ -242,43 +249,43 @@ func originalStartupDrain(path string, apply bool) (string, error) {
 
 		raw, e := readBootstrapPublicFile(filepath.Join(filepath.Dir(path), "30-borealis-cluster.yaml"), 4096)
 		if e != nil || !bytes.Contains(append([]byte{'\n'}, raw...), []byte("\ncluster-init: true\n")) {
-			return "", errors.New("original K3s startup configuration is missing")
+			return "", originalStartupCheck("startup_file_missing")
 		}
 		return "founding_native_drain", nil
 	}
 	before, err := readBootstrapPublicFile(path, 1<<20)
 	if err != nil {
-		return "", errors.New("original joined-server configuration is unreadable")
+		return "", originalStartupCheck("startup_file_unreadable")
 	}
 	desired, err := joinedK3sRuntimeLabels(before, "drained")
 	if err != nil {
-		return "", errors.New("original startup label layout differs")
+		return "", originalStartupCheck("startup_label_layout")
 	}
 	if !canonicalDrainLabels(desired) {
-		return "", errors.New("five eligibility labels must belong to the original node-label list")
+		return "", originalStartupCheck("startup_label_layout")
 	}
 	if !bytes.Equal(before, desired) {
 		if !apply {
 			return "joined_needs_drain", nil
 		}
 		if err = replaceSecureConfig(path, desired); err != nil {
-			return "", errors.New("original startup drain persistence is unconfirmed")
+			return "", originalStartupCheck("startup_file_replace")
 		}
 	}
 	// Retain durable proof across power loss between rename and Job completion.
 	{
 		dir, err := os.Open(filepath.Dir(path))
 		if err != nil {
-			return "", err
+			return "", originalStartupCheck("startup_directory_sync")
 		}
 		defer dir.Close()
 		if err = dir.Sync(); err != nil {
-			return "", err
+			return "", originalStartupCheck("startup_directory_sync")
 		}
 	}
 	after, err := readBootstrapPublicFile(path, 1<<20)
 	if err != nil || !bytes.Equal(after, desired) {
-		return "", errors.New("original startup drain readback differs")
+		return "", originalStartupCheck("startup_readback")
 	}
 	return "joined_drained", nil
 }

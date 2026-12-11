@@ -71,19 +71,27 @@ func (h *originalRepairAPIFixture) serve(t *testing.T, w http.ResponseWriter, re
 		if h.complete {
 			h.job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
 		}
-		if h.failed {
+		if h.failed && mode == "host three unapplied" && !h.request.VerifyOnly {
+			h.job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
+		} else if h.failed {
 			h.job["status"] = map[string]any{"failed": 1, "conditions": []any{map[string]any{"type": "Failed", "status": "True"}}}
 		}
 		write(h.job)
 		return true
 	case req.URL.Path == "/api/v1/namespaces/borealis/pods":
 		outcome := "joined_drained"
-		if mode == "host three unapplied" && h.request.VerifyOnly {
+		if (mode == "host three unapplied" || mode == "host three unconfirmed deliveries") && h.request.VerifyOnly {
 			outcome = "joined_needs_drain"
 		}
-		receipt, _ := json.Marshal(clusterbootstrap.OriginalRepairResult{Request: h.request, JobUID: h.jobUID, Startup: outcome})
+		check := ""
+		attemptedFailure := mode == "host three unapplied" && h.failed && !h.request.VerifyOnly
+		if attemptedFailure {
+			outcome = "startup_attempt_unconfirmed"
+			check = "startup_file_replace"
+		}
+		receipt, _ := json.Marshal(clusterbootstrap.OriginalRepairResult{Request: h.request, JobUID: h.jobUID, Startup: outcome, Check: check})
 		pod := sshJoinSourcePod(t, h.job, h.podUID, string(receipt))
-		if !h.complete {
+		if !h.complete && !attemptedFailure {
 			pod["status"] = map[string]any{"phase": "Running", "containerStatuses": []any{map[string]any{"name": "action", "restartCount": 0, "state": map[string]any{"running": map[string]any{}}}}}
 		}
 		if mode == "host foreign pod" {
@@ -115,13 +123,14 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 	if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
 		t.Fatal("bind Job", err)
 	}
-	if mode == "host three preflight failures" || mode == "host three unapplied" || mode == "host ambiguous readback" || mode == "host crash before publication" {
+	lostDelivery := mode == "host crash before publication" || mode == "host three unconfirmed deliveries"
+	if mode == "host three preflight failures" || mode == "host three unapplied" || mode == "host ambiguous readback" || lostDelivery {
 		for cycle := 0; cycle < 3; cycle++ {
 			if mode != "host three preflight failures" {
 				mu.Lock()
 				annotations[clusterbootstrap.RepairChallengeAnnotation] = h.request.Challenge(h.jobUID, strings.Repeat("a", 64))
 				mu.Unlock()
-				if mode == "host crash before publication" {
+				if lostDelivery {
 					before, err := readAutomaticMaintenance(f.ctx, c.store.db, c.holder, r.OperationID)
 					if err != nil {
 						t.Fatal(err)
@@ -203,6 +212,42 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 			}
 		}
 		step, active = state()
+		saved, err := readAutomaticMaintenance(f.ctx, c.store.db, c.holder, r.OperationID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mode == "host three unconfirmed deliveries" {
+			var delay int64
+			if err = c.store.db.QueryRowContext(f.ctx, `SELECT $1::bigint-floor(extract(epoch FROM clock_timestamp()))::bigint`, saved.host.RetryAfter).Scan(&delay); err != nil {
+				t.Fatal(err)
+			}
+			if step != automaticAwaitOriginal || active != "" || h.grantWrites != 0 || h.submissions != 6 || saved.host.Unapplied != 3 || saved.host.ConfirmedHostAttempts != 0 || delay < 290 || delay > 300 {
+				t.Fatal("undelivered grants consumed repair attempts or bypassed backoff", step, active, h.grantWrites, h.submissions, saved.host.ConfirmedHostAttempts, delay)
+			}
+			for i := 0; i < 3; i++ {
+				if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if step, active = state(); step != automaticOriginalReturned || active != "" || h.submissions != 6 {
+				t.Fatal("retry before backoff", step, active, h.submissions)
+			}
+			// Advance only the incident's persisted retry deadline.
+			f.exec(t, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{original_host_repair,retry_after}','1')::text WHERE id=$1`, r.OperationID)
+			mu.Lock()
+			h.projectedStep = automaticOriginalReturned
+			mu.Unlock()
+			if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+				t.Fatal(err)
+			}
+			if step, active = state(); step != originalRepairStep || active != "" {
+				t.Fatal("repair did not resume after delay", step, active)
+			}
+			return
+		}
+		if mode == "host three unapplied" && (saved.host.ConfirmedHostAttempts != 3 || saved.host.LastCheck != "startup_file_replace") {
+			t.Fatal("missing verified host attempts", saved.host.ConfirmedHostAttempts, saved.host.LastCheck)
+		}
 		if step != originalRepairNeedsOperator || active != "" {
 			t.Fatal("unbounded retries", step, active)
 		}

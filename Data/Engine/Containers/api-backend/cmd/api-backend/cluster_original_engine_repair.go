@@ -18,10 +18,13 @@ const originalRepairNeedsOperator = "original_repair_requires_attention"
 const originalRepairReadbackRequired = "original_repair_readback_required"
 
 type originalHostRepair struct {
-	PreflightFailures int    `json:"preflight_failures,omitempty"`
-	ReadbackFailures  int    `json:"readback_failures,omitempty"`
-	Unapplied         int    `json:"confirmed_unapplied,omitempty"`
-	Outcome           string `json:"startup_outcome,omitempty"`
+	ConfirmedHostAttempts int    `json:"confirmed_host_attempts,omitempty"`
+	RetryAfter            int64  `json:"retry_after,omitempty"`
+	LastCheck             string `json:"last_host_check,omitempty"`
+	PreflightFailures     int    `json:"preflight_failures,omitempty"`
+	ReadbackFailures      int    `json:"readback_failures,omitempty"`
+	Unapplied             int    `json:"confirmed_unapplied,omitempty"`
+	Outcome               string `json:"startup_outcome,omitempty"`
 
 	Request clusterbootstrap.OriginalEngineRepair `json:"request"`
 	Image   string                                `json:"image"`
@@ -36,7 +39,7 @@ func (h originalHostRepair) valid(r clusterAutomaticRecoveryRecord) bool {
 	return err == nil && borealisOperatorImmutableImageRefPattern.MatchString(h.Image) && req.Operation == r.OperationID &&
 		req.Admission == r.AdmissionID && req.Cluster == r.ClusterID && req.Node == r.NodeName && req.NodeUID == r.NodeUID && req.NodeID == r.NodeID && req.KubeSystemUID == r.KubeSystemUID &&
 		req.Job == clusterActionJobName(req.Operation, fmt.Sprintf("%s:%d", originalRepairStep, req.Attempt)) &&
-		h.Issued >= 0 && h.Issued <= req.Attempt && (h.JobUID == "" || vipScopeUUID(h.JobUID)) && (h.Grant == "" || (h.Issued > 0 && req.ValidChallenge(h.Grant, h.JobUID)))
+		h.ConfirmedHostAttempts >= 0 && int64(h.ConfirmedHostAttempts) <= h.Issued && h.Issued >= 0 && h.Issued <= req.Attempt && (h.JobUID == "" || vipScopeUUID(h.JobUID)) && (h.Grant == "" || (h.Issued > 0 && req.ValidChallenge(h.Grant, h.JobUID)))
 }
 
 func repairOperationPath(operation string) string {
@@ -94,7 +97,7 @@ func (c *clusterController) saveOriginalRepair(ctx context.Context, s automaticM
 		return err
 	}
 	if err = insertClusterEvent(ctx, tx, s.record.OperationID, "", s.record.ClusterID, event, state, message, map[string]any{
-		"node_id": s.record.NodeID, "node_uid": s.record.NodeUID, "controller": c.holder, "job_generation": h.Request.Attempt, "preflight_failures": h.PreflightFailures, "readback_failures": h.ReadbackFailures, "confirmed_unapplied": h.Unapplied,
+		"node_id": s.record.NodeID, "node_uid": s.record.NodeUID, "controller": c.holder, "job_generation": h.Request.Attempt, "confirmed_host_attempts": h.ConfirmedHostAttempts, "last_host_check": h.LastCheck, "retry_after": h.RetryAfter, "preflight_failures": h.PreflightFailures, "readback_failures": h.ReadbackFailures, "confirmed_unapplied": h.Unapplied,
 		"terminal_execution_fenced": step == originalDrainPersisted || step == originalRepairNeedsOperator || step == originalRepairReadbackRequired, "host_grants_reserved": h.Issued, "startup_outcome": h.Outcome, "terminal_effect_known": step == originalDrainPersisted || step == originalRepairNeedsOperator || (step == automaticAwaitOriginal && (h.Grant == "" || h.Outcome == "joined_needs_drain")), "job": h.Request.Job, "job_uid": h.JobUID, "host_action_dispatched": h.Grant != "" || h.Request.VerifyOnly}, now); err != nil {
 		return err
 	}
@@ -105,6 +108,15 @@ func (c *clusterController) saveOriginalRepair(ctx context.Context, s automaticM
 }
 
 func (c *clusterController) startOriginalRepair(ctx context.Context, r *kubernetesClusterStepRunner, k *kubernetesAPIClient, s automaticMaintenanceState, machine string) error {
+	if s.host.RetryAfter > 0 {
+		var ready bool
+		if err := c.store.db.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint >= $1`, s.host.RetryAfter).Scan(&ready); err != nil {
+			return err
+		}
+		if !ready {
+			return nil
+		}
+	}
 	if r.namespace != "borealis" || !borealisOperatorImmutableImageRefPattern.MatchString(r.actionImage) {
 		return originalRepairCheck("original Engine repair requires the installed immutable action image")
 	}
@@ -118,6 +130,7 @@ func (c *clusterController) startOriginalRepair(ctx context.Context, r *kubernet
 	req.Job = clusterActionJobName(req.Operation, fmt.Sprintf("%s:%d", originalRepairStep, req.Attempt))
 	h := s.host
 	h.Request, h.Image, h.JobUID, h.Grant, h.Outcome = req, r.actionImage, "", "", ""
+	h.RetryAfter = 0
 	return c.saveOriginalRepair(ctx, s, h, originalRepairStep, originalRepairStep, "The elected controller reserved repair of the original Ubuntu Engine.")
 }
 
@@ -187,14 +200,27 @@ func (c *clusterController) runOriginalRepair(ctx context.Context, k *kubernetes
 				if len(msg) > 4096 || json.Unmarshal([]byte(msg), &receipt) != nil || !receipt.Valid(req) || receipt.JobUID != h.JobUID || (!req.VerifyOnly && h.Grant == "") {
 					return c.settleFailedOriginalJob(ctx, s, h)
 				}
+				if !req.VerifyOnly {
+					h.ConfirmedHostAttempts++
+					h.LastCheck = receipt.Check
+				}
 				h.Outcome = receipt.Startup
+				if receipt.Startup == "startup_attempt_unconfirmed" {
+					return c.settleFailedOriginalJob(ctx, s, h)
+				}
+
 				h.ReadbackFailures = 0
 				if receipt.Startup == "joined_needs_drain" {
 					h.Unapplied++
-					if h.Unapplied >= 3 {
+					if h.ConfirmedHostAttempts >= 3 {
 						return c.saveOriginalRepair(ctx, s, h, originalRepairNeedsOperator, originalRepairNeedsOperator, "Three repair attempts ended without the required startup drain. Inspect the original Engine or use fenced replacement.")
 					}
-					return c.saveOriginalRepair(ctx, s, h, automaticAwaitOriginal, automaticAwaitOriginal, "The original host verified that the previous repair left its startup configuration unchanged. A fresh repair can retry.")
+					if h.Unapplied >= 3 {
+						if err = c.store.db.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint+300`).Scan(&h.RetryAfter); err != nil {
+							return err
+						}
+					}
+					return c.saveOriginalRepair(ctx, s, h, automaticAwaitOriginal, automaticAwaitOriginal, "The host readback found that startup still needs repair. A fresh readiness check can retry.")
 				}
 				return c.saveOriginalRepair(ctx, s, h, originalDrainPersisted, originalDrainPersisted, "The original host confirmed its startup configuration and native drain. Workloads and roles remain fenced.")
 			}

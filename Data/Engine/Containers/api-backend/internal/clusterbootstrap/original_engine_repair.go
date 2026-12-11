@@ -78,9 +78,19 @@ type OriginalRepairResult struct {
 	Request OriginalEngineRepair `json:"request"`
 	JobUID  string               `json:"job_uid"`
 	Startup string               `json:"startup"`
+	Check   string               `json:"check,omitempty"`
 }
 
 func (a OriginalRepairResult) Valid(req OriginalEngineRepair) bool {
-	return a.Request == req && nonzeroPreparationUUID(a.JobUID) &&
-		(a.Startup == "joined_drained" || a.Startup == "founding_native_drain" || (req.VerifyOnly && a.Startup == "joined_needs_drain"))
+	if a.Request != req || !nonzeroPreparationUUID(a.JobUID) {
+		return false
+	}
+	if !req.VerifyOnly && a.Startup == "startup_attempt_unconfirmed" {
+		switch a.Check {
+		case "startup_file_missing", "startup_file_unreadable", "startup_label_layout", "startup_file_replace", "startup_directory_sync", "startup_readback":
+			return true
+		}
+		return false
+	}
+	return a.Check == "" && (a.Startup == "joined_drained" || a.Startup == "founding_native_drain" || (req.VerifyOnly && a.Startup == "joined_needs_drain"))
 }
