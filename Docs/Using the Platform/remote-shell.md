@@ -21,6 +21,8 @@ Use `Disconnect` when finished.
 
 - `Connection Established` means browser, Engine bridge, WireGuard path, and agent shell listener are connected.
 - `Agent Onboarding Underway` means the SYSTEM agent socket is not ready yet. Wait for onboarding to finish, then retry.
+- If the Site Worker is temporarily unreachable, Borealis tries the connection up to three times. If it still fails, check the worker on the Sites page.
+- If the Site Worker connects but cannot open the Agent shell over WireGuard, check the tunnel and the Agent listener. In a cluster, check which Engine hosts the worker and which owns the VIP.
 - Quiet shell sessions stay connected through keepalive pings even when no visible output is flowing.
 
 ## When To Use Other Tools
@@ -67,3 +69,8 @@ Use `Disconnect` when finished.
     - One active shell per browser/session owner is kept; superseded sessions close explicitly.
     - Tracked shell restart owns a separate operation from each shell. It joins the old listener generation, pending binds, superseded sessions and confirmed child exits before acknowledging a replacement listener. Concurrent restart requests reject before effects; uncertain exits remain charged. Every new shell still needs its own bound operation. Startup and supervisor recovery cannot enable unbound stdin before the first Agent socket connection.
     - Dispatch acknowledgement and TCP readiness are transport observations, not terminal receipts or proof that prior work stopped. Reconnect retries exact persisted completion; process-crash recovery cannot infer completion from listener absence or replay uncertain restart.
+
+    ### Cluster troubleshooting
+
+    - Check the worker route through the VIP, then establish the tunnel through the normal shared API. Record the VIP owner, Site Worker host and Agent handshake separately. To verify the complete path, open a shell on the designated test device and compare its hostname with inventory.
+    - When the worker and VIP are on different Engines, trace a single connection from the worker Pod to the assigned Agent virtual IP and shell port. Compare TCP SYNs on the worker bridge, both Engine LAN interfaces and the VIP owner's WireGuard interface. On RC8, Flannel translated the Pod source to the worker Engine address. The VIP owner received the retransmissions and its forwarding policy dropped them before WireGuard egress. The same Agent completed its WireGuard handshake.
