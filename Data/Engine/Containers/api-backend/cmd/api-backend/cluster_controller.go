@@ -993,6 +993,7 @@ func (c *clusterController) reconcileLostHMRNode(ctx context.Context, runner *ku
 		return true, err
 	}
 	recovery := clusterControllerOperation{ID: newClusterUUID(), Kind: "hmr_recover", TargetNodeID: roleNode.ID}
+	var restoredOwners []string
 	for _, node := range standby {
 		if err := runner.patchNodeLabels(ctx, node.Name, map[string]string{
 			"borealis.io/application-state": "drained",
@@ -1022,6 +1023,7 @@ func (c *clusterController) reconcileLostHMRNode(ctx context.Context, runner *ku
 		if err := runner.nodeActionJob(ctx, recovery, clusterControllerStep{Name: step.Name + ":activate", NodeID: node.ID}, node, "ExitApplicationDrain"); err != nil {
 			return true, err
 		}
+		restoredOwners = append(restoredOwners, node.Name)
 	}
 	target := clusterNodeByID(nodes, targetID)
 	if target.ID == "" {
@@ -1048,7 +1050,7 @@ func (c *clusterController) reconcileLostHMRNode(ctx context.Context, runner *ku
 			return true, err
 		}
 	}
-	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, targetName); err != nil {
+	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, targetName, restoredOwners); err != nil {
 		return true, err
 	}
 	now := c.now().UTC().Unix()
@@ -2160,9 +2162,14 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			return err
 		}
 		// PostgreSQL is deliberately pinned to the first restored standby, but
-		// kube-vip may elect either eligible non-target node for each VIP.
-		// HMR exit only needs production roles to leave the target safely.
-		return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name)
+		// kube-vip may elect any standby restored by the preceding steps.
+		var restoredOwners []string
+		for _, node := range nodes {
+			if node.ID != targetID {
+				restoredOwners = append(restoredOwners, node.Name)
+			}
+		}
+		return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name, restoredOwners)
 	}
 	if step.Name == "hmr_fence_target_roles" {
 		target := clusterNodeByID(nodes, step.NodeID)
@@ -3075,59 +3082,67 @@ func (r *kubernetesClusterStepRunner) cnpgPodsOnNodes(ctx context.Context, nodeN
 	return occupied, nil
 }
 
-func (r *kubernetesClusterStepRunner) transferRolesAway(ctx context.Context, target clusterControllerNode, nodes []clusterControllerNode, keepHealthyPrimary bool) error {
-	var replacement clusterControllerNode
+func activeRoleTransferOwners(nodes []clusterControllerNode, excluded map[string]bool) []string {
+	var owners []string
 	for _, node := range nodes {
-		if node.ID != target.ID && node.ApplicationState == "active" {
-			replacement = node
-			break
+		if !excluded[node.ID] && node.ApplicationState == "active" {
+			owners = append(owners, node.Name)
 		}
 	}
-	if replacement.ID == "" {
-		// One-node maintenance/update has an acknowledged outage and no transfer target.
+	return owners
+}
+
+func (r *kubernetesClusterStepRunner) transferRolesAway(ctx context.Context, target clusterControllerNode, nodes []clusterControllerNode, keepHealthyPrimary bool) error {
+	if len(nodes) == 1 && nodes[0].ID == target.ID {
+		// One-node maintenance/update has an acknowledged outage.
 		return r.setNodeRoleEligibility(ctx, target.Name, false)
 	}
+	owners := activeRoleTransferOwners(nodes, map[string]bool{target.ID: true})
+	if len(owners) == 0 {
+		return errors.New("role transfer has no active surviving member")
+	}
 	if keepHealthyPrimary {
-		if err := r.maintainPostgresPrimaryAwayFrom(ctx, target.Name, replacement.Name, nodes); err != nil {
+		if err := r.maintainPostgresPrimaryAwayFrom(ctx, target.Name, owners[0], nodes); err != nil {
 			return err
 		}
-	} else if err := r.ensurePostgresPrimaryOnNode(ctx, replacement.Name); err != nil {
+	} else if err := r.ensurePostgresPrimaryOnNode(ctx, owners[0]); err != nil {
 		return err
 	}
-	if err := r.setNodeRoleEligibility(ctx, replacement.Name, true); err != nil {
+	if err := r.setNodeRoleEligibility(ctx, owners[0], true); err != nil {
 		return err
 	}
 	if err := r.setNodeRoleEligibility(ctx, target.Name, false); err != nil {
 		return err
 	}
-	return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name)
+	return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name, owners)
 }
 
 func (r *kubernetesClusterStepRunner) transferRemovalRolesAway(ctx context.Context, operation clusterControllerOperation, target clusterControllerNode, nodes []clusterControllerNode) error {
-	removing := map[string]bool{}
-	for _, rawID := range anySlice(operation.Payload["removal_node_ids"]) {
-		removing[cleanText(rawID)] = true
-	}
-	var replacement clusterControllerNode
-	for _, node := range nodes {
-		if !removing[node.ID] && node.ApplicationState == "active" {
-			replacement = node
-			break
-		}
-	}
-	if replacement.ID == "" {
-		return errors.New("paired removal has no active surviving role target")
-	}
-	if err := r.ensurePostgresPrimaryOnNode(ctx, replacement.Name); err != nil {
+	targets, err := clusterRemovalNodes(operation, nodes)
+	if err != nil {
 		return err
 	}
-	if err := r.setNodeRoleEligibility(ctx, replacement.Name, true); err != nil {
+	removing := make(map[string]bool, len(targets))
+	for _, member := range targets {
+		removing[member.ID] = true
+	}
+	if !removing[target.ID] {
+		return errors.New("role transfer target is outside the removal operation")
+	}
+	owners := activeRoleTransferOwners(nodes, removing)
+	if len(owners) == 0 {
+		return errors.New("paired removal has no active surviving role target")
+	}
+	if err := r.ensurePostgresPrimaryOnNode(ctx, owners[0]); err != nil {
+		return err
+	}
+	if err := r.setNodeRoleEligibility(ctx, owners[0], true); err != nil {
 		return err
 	}
 	if err := r.setNodeRoleEligibility(ctx, target.Name, false); err != nil {
 		return err
 	}
-	return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name)
+	return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name, owners)
 }
 
 func clusterRoleLabels(eligible bool) map[string]string {
@@ -3169,42 +3184,73 @@ func (r *kubernetesClusterStepRunner) waitVIPAndWireGuardOwner(ctx context.Conte
 	if !clusterControllerNodeRegex.MatchString(nodeName) {
 		return errors.New("invalid VIP owner node")
 	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		clusterOwner, ownerErr := r.kubernetesLeaseOwner(ctx, "borealis-cluster-vip")
-		if ownerErr == nil && clusterOwner == nodeName {
-			return r.scaleNodeWorkload(ctx, nodeName, "wireguard-tunnel", true)
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("Cluster Virtual IP and WireGuard ownership did not move to %s: %w", nodeName, ctx.Err())
-		case <-ticker.C:
-		}
-	}
+	return r.waitForVIPRoleTransfer(ctx, []string{nodeName}, true)
 }
 
-func (r *kubernetesClusterStepRunner) waitVIPAndWireGuardOwnersAwayFrom(ctx context.Context, targetNodeName string, eligibleOwners ...string) error {
-	if !clusterControllerNodeRegex.MatchString(targetNodeName) {
-		return errors.New("invalid former VIP owner node")
+func (r *kubernetesClusterStepRunner) waitVIPAndWireGuardOwnersAwayFrom(ctx context.Context, target string, owners []string) error {
+	if !clusterControllerNodeRegex.MatchString(target) || len(owners) == 0 || textInSet(target, owners...) {
+		return errors.New("role transfer requires eligible surviving members distinct from the former owner")
+	}
+	return r.waitForVIPRoleTransfer(ctx, owners, false)
+}
+
+func (r *kubernetesClusterStepRunner) waitForVIPRoleTransfer(ctx context.Context, owners []string, activate bool) error {
+	for _, owner := range owners {
+		if !clusterControllerNodeRegex.MatchString(owner) {
+			return errors.New("invalid surviving VIP owner")
+		}
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var progress clusterbootstrap.VIPLeaseProgress
+	// Only a renewal witnessed on this controller's clock establishes a live
+	// holder. A new election or failed read starts a fresh observation.
+	observe := func() (owner, pending string) {
+		started := time.Now()
+		lease, err := r.kube.readClusterVIPLease(ctx)
+		if err != nil {
+			progress = clusterbootstrap.VIPLeaseProgress{}
+			return "", "VIP lease unreadable or invalid"
+		}
+		if !textInSet(lease.Holder, owners...) {
+			progress = clusterbootstrap.VIPLeaseProgress{}
+			return "", "VIP lease holder outside eligible members"
+		}
+		renewed, _, err := progress.Observe(lease, started, time.Now())
+		if err != nil {
+			progress = clusterbootstrap.VIPLeaseProgress{}
+		}
+		if !renewed {
+			return "", "awaiting renewal by an eligible VIP holder"
+		}
+		return lease.Holder, ""
+	}
 	for {
-		clusterOwner, ownerErr := r.kubernetesLeaseOwner(ctx, "borealis-cluster-vip")
-		if ownerErr == nil && clusterOwner != targetNodeName && clusterControllerNodeRegex.MatchString(clusterOwner) &&
-			(len(eligibleOwners) == 0 || textInSet(clusterOwner, eligibleOwners...)) {
-			ready, readyErr := r.nodeWorkloadReady(ctx, clusterOwner, "wireguard-tunnel")
-			if readyErr != nil {
-				return readyErr
+		owner, lastCheck := observe()
+		if owner != "" {
+			if activate {
+				// Directed transfer enables the selected owner's workload once.
+				if err := r.scaleNodeWorkloadWithReadiness(ctx, owner, "wireguard-tunnel", true, false); err != nil {
+					return err
+				}
+				activate = false
 			}
+			ready, err := r.nodeWorkloadReady(ctx, owner, "wireguard-tunnel")
+			if err != nil {
+				return err
+			}
+			lastCheck = "WireGuard workload unavailable on the VIP holder"
 			if ready {
-				return nil
+				// The workload read may span an election or expire our observation.
+				if after, _ := observe(); after == owner && ctx.Err() == nil {
+					return nil
+				}
+				lastCheck = "VIP lease changed or expired during WireGuard readiness check"
 			}
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("Cluster Virtual IP and WireGuard ownership did not move away from %s: %w", targetNodeName, ctx.Err())
+			return fmt.Errorf("VIP and WireGuard transfer to %s pending: %s: %w", strings.Join(owners, ", "), lastCheck, ctx.Err())
 		case <-ticker.C:
 		}
 	}

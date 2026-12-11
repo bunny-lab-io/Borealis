@@ -37,7 +37,8 @@ func TestClusterMaintenanceRestorePostgresRoleWithdrawal(t *testing.T) {
 	receipt := ""
 	vipOwner := "admission-test-01"
 	loseAck := false
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var leaseVersion int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		if c.store.db.Stats().InUse != 0 {
@@ -71,7 +72,8 @@ func TestClusterMaintenanceRestorePostgresRoleWithdrawal(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": node.Name, "uid": uid, "resourceVersion": strconv.Itoa(rv),
 				"labels": labels, "annotations": map[string]string{maintenanceRoleReceipt: receipt}}})
 		case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
-			_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]string{"holderIdentity": vipOwner}})
+			leaseVersion++
+			writeRoleTransferLease(w, vipOwner, leaseVersion, time.Now().UTC())
 		case "/apis/apps/v1/namespaces/borealis/deployments":
 			fmt.Fprint(w, `{"items":[{"metadata":{"name":"wireguard-tunnel-admission-test-01","generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"availableReplicas":1,"readyReplicas":1,"updatedReplicas":1}}]}`)
 		default:

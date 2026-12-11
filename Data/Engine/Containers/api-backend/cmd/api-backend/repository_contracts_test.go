@@ -291,7 +291,7 @@ func TestHMRLostTargetRecoveryFencesRejoinedTargetBeforeCommit(t *testing.T) {
 		`"EnterApplicationDrain"`,
 		"runner.setNodeRoleEligibility(ctx, targetName, false)",
 		"runner.waitNodeEndpointsWithdrawn(ctx, targetName)",
-		"runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, targetName)",
+		"runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, targetName, restoredOwners)",
 		"conn.BeginTx",
 	)
 }

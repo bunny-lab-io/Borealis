@@ -185,16 +185,8 @@ func (c *clusterController) withdrawFailedMaintenanceRestore(parent context.Cont
 		return fmt.Errorf("maintenance role withdrawal pending: %w", maintenanceRestoreReportedError(err))
 	}
 	if len(nodes) > 1 {
-		var eligible []string
-		for _, peer := range nodes {
-			if peer.ID != target.ID && peer.ApplicationState == "active" {
-				eligible = append(eligible, peer.Name)
-			}
-		}
-		if len(eligible) == 0 {
-			return errors.New("maintenance role withdrawal has no eligible surviving member")
-		}
-		if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name, eligible...); err != nil {
+		eligible := activeRoleTransferOwners(nodes, map[string]bool{target.ID: true})
+		if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name, eligible); err != nil {
 			return fmt.Errorf("maintenance role withdrawal awaiting surviving owner: %w", maintenanceRestoreReportedError(err))
 		}
 	}

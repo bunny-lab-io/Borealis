@@ -119,7 +119,7 @@ func newClusterSSHVIPBroker(store *postgresOperatorStore, runner *kubernetesClus
 			}
 		})
 		log.Printf("cluster SSH VIP observation entered operation=%s target=%s attempt=%d generation=%d", lease.OperationID, lease.TargetID, lease.OperationAttempt, lease.Generation)
-		err := withClusterSSHVIPOwner(ctx, v.observationTimeout(), authority, v.Sources, runner.newSSHSourceVIPRead(authority), runner.kube.readClusterSSHVIPLease, consume)
+		err := withClusterSSHVIPOwner(ctx, v.observationTimeout(), authority, v.Sources, runner.newSSHSourceVIPRead(authority), runner.kube.readClusterVIPLease, consume)
 		line := fmt.Sprintf("VIP observation status=completed elapsed_ms=%d", time.Since(started).Milliseconds())
 		if err != nil {
 			line = fmt.Sprintf("VIP observation status=failed check=scope_completion elapsed_ms=%d", time.Since(started).Milliseconds())

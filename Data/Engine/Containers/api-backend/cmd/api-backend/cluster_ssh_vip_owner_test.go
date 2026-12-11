@@ -326,7 +326,7 @@ func TestClusterSSHVIPLeaseFixedHTTPBoundary(t *testing.T) {
 				client.baseURL = strings.Replace(server.URL, "https:", "http:", 1)
 			}
 			start := time.Now()
-			got, err := client.readClusterSSHVIPLease(context.Background())
+			got, err := client.readClusterVIPLease(context.Background())
 			if mode == "success" {
 				if err != nil || got != lease {
 					t.Fatal("lease projection", err)
@@ -447,7 +447,7 @@ func TestClusterSSHVIPOwnerThroughFreshTLSJobs(t *testing.T) {
 		}
 		return checks.Authority(ctx)
 	}
-	if err := withClusterSSHVIPOwner(context.Background(), clusterSSHVIPScopeTimeout, authority, networks, runner.newSSHSourceVIPRead(authority), kube.readClusterSSHVIPLease, consume); err != nil || posts.Load() != 6 || consumed.Load() != 1 {
+	if err := withClusterSSHVIPOwner(context.Background(), clusterSSHVIPScopeTimeout, authority, networks, runner.newSSHSourceVIPRead(authority), kube.readClusterVIPLease, consume); err != nil || posts.Load() != 6 || consumed.Load() != 1 {
 		t.Fatal("TLS Job scope failed", err, posts.Load())
 	}
 }

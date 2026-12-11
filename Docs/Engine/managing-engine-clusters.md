@@ -2476,9 +2476,9 @@ Before upgrading from a release without this ownership protocol, let active work
     - It persists observed etcd, Cluster Virtual IP, PostgreSQL, scheduler, and WireGuard owners into node-runtime roles.
     - An update request pins a non-leader-first node ID sequence from these observations.  Later role movement cannot change the remaining sequence.
     - Transfer-away fencing requires the Cluster Virtual IP lease to leave the target and keeps the WireGuard controller scaled without requiring previous-release standby readiness.
-    - The controller then accepts an actual eligible owner only after the WireGuard workload becomes Ready.
+    - The controller waits for an eligible member to renew the VIP lease, checks WireGuard readiness on that member, then rereads the lease to confirm the same election still holds. A stale lease, a holder outside the surviving roster or a holder scheduled for paired removal keeps the transfer pending.
     - New HMR entry is disabled before runtime role movement; existing exit/recovery retains its role and fencing checks.
-    - HMR exit pins PostgreSQL to the first restored standby but accepts any healthy non-target Cluster Virtual IP owner after target fencing.
+    - HMR exit pins PostgreSQL to the first restored standby but accepts either restored standby as the Cluster Virtual IP owner after target fencing.
     - Drain withdrawal waits only on node-scoped traffic Services scaled or removed by application drain: API/Aegis, scheduler, guacd, Traefik, WebUI, and site workers.
     - Resident operator and database endpoints remain available for control-plane and storage safety and cannot block rolling progress.
     - Isolated candidate Pod endpoints remain available for candidate inspection and Aegis-key delivery but do not count as active traffic during withdrawal.

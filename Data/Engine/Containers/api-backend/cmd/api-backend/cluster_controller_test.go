@@ -3393,17 +3393,26 @@ func TestWaitNodeEndpointsWithdrawnIgnoresResidentInfrastructureEndpoints(t *tes
 	}
 }
 
+func writeRoleTransferLease(w http.ResponseWriter, holder string, version int64, renewed time.Time) {
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+		"metadata": map[string]any{"namespace": "kube-system", "name": "borealis-cluster-vip", "uid": "e055f61a-4f92-48d6-b2e5-0e1fdaf21354", "resourceVersion": fmt.Sprint(version)},
+		"spec":     map[string]any{"holderIdentity": holder, "leaseDurationSeconds": 10, "acquireTime": "2000-01-01T00:00:00Z", "renewTime": renewed.Format(time.RFC3339Nano), "leaseTransitions": 1},
+	})
+}
+
 func TestVIPRoleTransferWaitsForClusterLeaseAndWireGuardReadiness(t *testing.T) {
 	clusterOwner := "engine-1"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var sequence atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
-			_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"holderIdentity": clusterOwner}})
+			writeRoleTransferLease(w, clusterOwner, sequence.Add(1), time.Now().UTC())
 		case "/apis/apps/v1/namespaces/borealis/deployments":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": "wireguard-tunnel-engine-2"}}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": "wireguard-tunnel-engine-2", "generation": 1}, "spec": map[string]any{"replicas": 1}, "status": map[string]any{"observedGeneration": 1, "availableReplicas": 1, "readyReplicas": 1, "updatedReplicas": 1}}}})
 		case "/apis/apps/v1/namespaces/borealis/deployments/wireguard-tunnel-engine-2":
 			if r.Method == http.MethodPatch {
-				_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "wireguard-tunnel-engine-2"}})
+				_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "wireguard-tunnel-engine-2", "generation": 1}, "spec": map[string]any{"replicas": 1}, "status": map[string]any{"observedGeneration": 1, "availableReplicas": 1, "readyReplicas": 1, "updatedReplicas": 1}})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -3426,7 +3435,7 @@ func TestVIPRoleTransferWaitsForClusterLeaseAndWireGuardReadiness(t *testing.T) 
 		t.Fatal("VIP role transfer accepted stale Cluster Virtual IP owner")
 	}
 	clusterOwner = "engine-2"
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	if err := runner.waitVIPAndWireGuardOwner(ctx, "engine-2"); err != nil {
 		t.Fatalf("Cluster Virtual IP and WireGuard ownership did not converge: %v", err)
@@ -3435,10 +3444,11 @@ func TestVIPRoleTransferWaitsForClusterLeaseAndWireGuardReadiness(t *testing.T) 
 
 func TestHMRExitRoleTransferAwayAcceptsHealthyEligibleOwner(t *testing.T) {
 	readyReplicas := int64(1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var sequence atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
-			_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"holderIdentity": "engine-3"}})
+			writeRoleTransferLease(w, "engine-3", sequence.Add(1), time.Now().UTC())
 		case "/apis/apps/v1/namespaces/borealis/deployments":
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
 				"metadata": map[string]any{"name": "wireguard-tunnel-engine-3", "generation": int64(2)},
@@ -3454,16 +3464,104 @@ func TestHMRExitRoleTransferAwayAcceptsHealthyEligibleOwner(t *testing.T) {
 	}))
 	defer server.Close()
 	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, "engine-1"); err != nil {
+	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, "engine-1", []string{"engine-2", "engine-3"}); err != nil {
 		t.Fatalf("HMR exit rejected healthy non-target VIP/WireGuard owners: %v", err)
 	}
 	readyReplicas = 0
-	unreadyCtx, unreadyCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	unreadyCtx, unreadyCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer unreadyCancel()
-	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(unreadyCtx, "engine-1"); err == nil {
+	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(unreadyCtx, "engine-1", []string{"engine-2", "engine-3"}); err == nil {
 		t.Fatal("HMR exit accepted unready non-target VIP/WireGuard owners")
+	}
+}
+
+func TestRoleTransferRequiresRenewalAcrossWireGuardReadiness(t *testing.T) {
+	for _, mode := range []string{"frozen", "metadata-only", "other-owner-during-readiness"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			var reads, workloadChecks atomic.Int64
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
+					n := reads.Add(1)
+					holder := "engine-2"
+					renewed := time.Date(2000, 1, 1, 0, 0, 2, 0, time.UTC)
+					switch mode {
+					case "frozen":
+						n = 1
+					case "other-owner-during-readiness":
+						renewed = renewed.Add(time.Duration(n) * time.Second)
+						if workloadChecks.Load() > 0 {
+							holder = "engine-3"
+						}
+					}
+					writeRoleTransferLease(w, holder, n, renewed)
+				case "/apis/apps/v1/namespaces/borealis/deployments":
+					workloadChecks.Add(1)
+					fmt.Fprint(w, `{"items":[{"metadata":{"generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"availableReplicas":1,"readyReplicas":1,"updatedReplicas":1}}]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
+			ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
+			defer cancel()
+			err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, "engine-1", []string{"engine-2", "engine-3"})
+			if !errors.Is(err, context.DeadlineExceeded) || reads.Load() < 2 {
+				t.Fatalf("did not wait for renewed ownership: %v, lease reads %d", err, reads.Load())
+			}
+			if (workloadChecks.Load() > 0) != (mode == "other-owner-during-readiness") {
+				t.Fatalf("unexpected WireGuard readiness checks: %d", workloadChecks.Load())
+			}
+		})
+	}
+}
+
+func TestPairedRemovalCannotHandVIPToOtherDepartingMember(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("legacy_%t", legacy), func(t *testing.T) {
+			t.Parallel()
+			nodes := []clusterControllerNode{
+				{ID: "a", Name: "engine-a", ApplicationState: "active"},
+				{ID: "b", Name: "engine-b", ApplicationState: "active"},
+				{ID: "c", Name: "engine-c", ApplicationState: "active"},
+			}
+			op := clusterControllerOperation{Kind: "node_remove", TargetNodeID: "a", Payload: map[string]any{"removal_node_ids": []any{"a", "b"}}}
+			if legacy {
+				op.Payload = map[string]any{"paired_node_id": "b"}
+			}
+			var leaseReads atomic.Int64
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/clusters/borealis-postgres"):
+					fmt.Fprint(w, `{"status":{"currentPrimary":"postgres-1"}}`)
+				case strings.HasSuffix(r.URL.Path, "/pods"):
+					if r.URL.Query().Get("fieldSelector") != "spec.nodeName=engine-c" {
+						t.Error("selected a departing member for PostgreSQL")
+					}
+					fmt.Fprint(w, `{"items":[{"metadata":{"name":"postgres-1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`)
+				case r.Method == http.MethodPatch:
+					fmt.Fprint(w, "{}")
+				case strings.HasSuffix(r.URL.Path, "/deployments"):
+					fmt.Fprint(w, `{"items":[{"metadata":{"name":"wireguard-tunnel","generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"availableReplicas":1,"readyReplicas":1,"updatedReplicas":1}}]}`)
+				case strings.HasSuffix(r.URL.Path, "/leases/borealis-cluster-vip"):
+					writeRoleTransferLease(w, "engine-b", leaseReads.Add(1), time.Now().UTC())
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
+			ctx, cancel := context.WithTimeout(context.Background(), 1600*time.Millisecond)
+			defer cancel()
+			err := runner.transferRemovalRolesAway(ctx, op, nodes[0], nodes)
+			if !errors.Is(err, context.DeadlineExceeded) || leaseReads.Load() < 2 || !strings.Contains(err.Error(), "outside eligible members") {
+				t.Fatalf("other departing member held the VIP: reads=%d err=%v", leaseReads.Load(), err)
+			}
+		})
 	}
 }
 

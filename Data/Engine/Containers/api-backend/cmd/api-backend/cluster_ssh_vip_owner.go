@@ -14,7 +14,7 @@ import (
 
 type clusterSSHVIPLeaseRead func(context.Context) (clusterbootstrap.VIPLease, error)
 
-func (c *kubernetesAPIClient) readClusterSSHVIPLease(parent context.Context) (clusterbootstrap.VIPLease, error) {
+func (c *kubernetesAPIClient) readClusterVIPLease(parent context.Context) (clusterbootstrap.VIPLease, error) {
 	ctx, cancel := context.WithTimeout(parent, time.Second)
 	defer cancel()
 	var raw json.RawMessage
