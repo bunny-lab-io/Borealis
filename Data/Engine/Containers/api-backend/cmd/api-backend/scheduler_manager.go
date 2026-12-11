@@ -159,7 +159,7 @@ func (m *goSchedulerManager) run(ctx context.Context) error {
 		return nil
 	}
 	log.Printf("Go job-scheduler manager starting")
-	replicateRoutes := parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false)
+	replicateRoutes := clusterWorkerRoutesEnabled()
 	var nextRouteSync time.Time
 	for ctx.Err() == nil {
 		holder := firstText(strings.TrimSpace(os.Getenv("HOSTNAME")), "job-scheduler") + "/" + newClusterUUID()
@@ -206,6 +206,7 @@ func (m *goSchedulerManager) runLeader(ctx context.Context) error {
 	}
 	nextTick := int64(0)
 	nextReconcile := int64(0)
+	var nextRouteSync time.Time
 	reconcileInterval := int64(envInt("BOREALIS_SITE_WORKER_RECONCILE_SECONDS", 30, 10, 3600))
 	historySeconds := schedulerWorkerHistorySeconds()
 	ticker := time.NewTicker(2 * time.Second)
@@ -239,6 +240,14 @@ func (m *goSchedulerManager) runLeader(ctx context.Context) error {
 		workersObserved, workerErr = m.reconcileSiteWorkerLifecycle(ctx, refreshWorkers, workersObserved, historySeconds)
 		if workerErr != nil {
 			log.Printf("site-worker lifecycle unavailable: %v", workerErr)
+		}
+		if clusterWorkerRoutesEnabled() && !time.Now().Before(nextRouteSync) {
+			syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			if err := m.syncClusterWorkerRoutes(syncCtx); err != nil && ctx.Err() == nil {
+				log.Printf("site-worker route sync failed: %v", err)
+			}
+			cancel()
+			nextRouteSync = time.Now().Add(5 * time.Second)
 		}
 		if err := m.processServiceAction(ctx); err != nil {
 			log.Printf("failed to process service action queue: %v", err)
@@ -1578,18 +1587,18 @@ func (m *goSchedulerManager) expireStaleLeases(ctx context.Context) error {
 }
 
 func (m *goSchedulerManager) markLostWorkers(ctx context.Context) error {
-	conn, err := m.store.db.Conn(ctx)
-	if err != nil {
-		return errors.Join(errOperatorStoreDown, err)
-	}
-	defer conn.Close()
-	now := time.Now().Unix()
-	staleBefore := now - int64(envInt("BOREALIS_SITE_WORKER_LOST_SECONDS", 180, 30, 3600))
-	routeFiles, err := schedulerRouteFilesForStaleWorkers(ctx, conn, staleBefore)
+	tx, err := m.beginWorkerRouteMutation(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, `
+	defer rollbackQuietly(tx)
+	now := time.Now().Unix()
+	staleBefore := now - int64(envInt("BOREALIS_SITE_WORKER_LOST_SECONDS", 180, 30, 3600))
+	routeFiles, err := schedulerRouteFilesForStaleWorkers(ctx, tx, staleBefore)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
 		UPDATE engine.job_scheduler_workers
 		   SET status=$1, stopped_at=COALESCE(stopped_at, $2), updated_at=$3
 		 WHERE site_id > 0
@@ -1599,18 +1608,18 @@ func (m *goSchedulerManager) markLostWorkers(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE engine.job_scheduler_worker_routes
-		   SET status=$1, retired_at=COALESCE(retired_at, $2), updated_at=$3
+		   SET status=$1, generation=generation+1, retired_at=COALESCE(retired_at, $2), updated_at=$3
 		 WHERE status=$4
 		   AND worker_guid IN (
 		       SELECT worker_guid FROM engine.job_scheduler_workers WHERE status=$5
 		   )
 	`, schedulerRouteStatusLost, now, now, schedulerRouteStatusActive, schedulerWorkerStatusLost)
-	if err == nil {
-		schedulerRemoveRouteFiles(routeFiles)
+	if err != nil {
+		return err
 	}
-	return err
+	return finishWorkerRouteRetirement(tx, routeFiles)
 }
 
 func (m *goSchedulerManager) pruneWorkerHistory(ctx context.Context, retentionSeconds int) error {
@@ -1915,8 +1924,8 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 	if err := m.markMissingWorkersLost(ctx, live); err != nil {
 		return err
 	}
-	if parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false) {
-		return m.syncClusterWorkerRoutes(ctx)
+	if clusterWorkerRoutesEnabled() {
+		return nil
 	}
 	return m.pruneOrphanSiteWorkerRouteFiles(ctx)
 }
@@ -1966,7 +1975,7 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 		return err
 	}
 	defer rollbackQuietly(tx)
-	clusterRoutes := parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false)
+	clusterRoutes := clusterWorkerRoutesEnabled()
 	if clusterRoutes {
 		if _, err := requireSchedulerLeadership(ctx, tx); err != nil {
 			return err
@@ -2080,24 +2089,24 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 		return err
 	}
 	if clusterRoutes {
-		return m.syncClusterWorkerRoutes(ctx)
+		return nil
 	}
 	schedulerRemoveRouteFiles(retiredFiles)
 	return schedulerWriteRouteFile(route)
 }
 
 func (m *goSchedulerManager) stopWorker(ctx context.Context, workerGUID, status string) error {
-	conn, err := m.store.db.Conn(ctx)
-	if err != nil {
-		return errors.Join(errOperatorStoreDown, err)
-	}
-	defer conn.Close()
-	now := time.Now().Unix()
-	routeFiles, err := schedulerRouteFilesForWorkers(ctx, conn, []string{workerGUID})
+	tx, err := m.beginWorkerRouteMutation(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, `
+	defer rollbackQuietly(tx)
+	now := time.Now().Unix()
+	routeFiles, err := schedulerRouteFilesForWorkers(ctx, tx, []string{workerGUID})
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
 		UPDATE engine.job_scheduler_workers
 		   SET status=$1, stopped_at=COALESCE(stopped_at, $2), updated_at=$3
 		 WHERE worker_guid=$4
@@ -2105,17 +2114,16 @@ func (m *goSchedulerManager) stopWorker(ctx context.Context, workerGUID, status 
 	if err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE engine.job_scheduler_worker_routes
-		   SET status=$1, retired_at=COALESCE(retired_at, $2), updated_at=$3
+		   SET status=$1, generation=generation+1, retired_at=COALESCE(retired_at, $2), updated_at=$3
 		 WHERE worker_guid=$4
 		   AND status=$5
 	`, schedulerRouteStatusLost, now, now, workerGUID, schedulerRouteStatusActive)
 	if err != nil {
 		return err
 	}
-	schedulerRemoveRouteFiles(routeFiles)
-	return nil
+	return finishWorkerRouteRetirement(tx, routeFiles)
 }
 
 func (m *goSchedulerManager) updateWorkerDockerState(ctx context.Context, workerGUID, dockerState string, exitCode *int64) error {
@@ -2133,19 +2141,19 @@ func (m *goSchedulerManager) updateWorkerDockerState(ctx context.Context, worker
 }
 
 func (m *goSchedulerManager) markMissingWorkersLost(ctx context.Context, live []string) error {
-	conn, err := m.store.db.Conn(ctx)
+	tx, err := m.beginWorkerRouteMutation(ctx)
 	if err != nil {
-		return errors.Join(errOperatorStoreDown, err)
+		return err
 	}
-	defer conn.Close()
+	defer rollbackQuietly(tx)
 	now := time.Now().Unix()
 	routeFiles := []string{}
 	if len(live) == 0 {
-		routeFiles, err = schedulerRouteFilesForMissingWorkers(ctx, conn, nil)
+		routeFiles, err = schedulerRouteFilesForMissingWorkers(ctx, tx, nil)
 		if err != nil {
 			return err
 		}
-		_, err = conn.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 			UPDATE engine.job_scheduler_workers
 			   SET status=$1, stopped_at=COALESCE(stopped_at, $2), updated_at=$3
 			 WHERE site_id > 0
@@ -2154,9 +2162,9 @@ func (m *goSchedulerManager) markMissingWorkersLost(ctx context.Context, live []
 		if err != nil {
 			return err
 		}
-		_, err = conn.ExecContext(ctx, `
+		_, err = tx.ExecContext(ctx, `
 			UPDATE engine.job_scheduler_worker_routes
-			   SET status=$1, retired_at=COALESCE(retired_at, $2), updated_at=$3
+			   SET status=$1, generation=generation+1, retired_at=COALESCE(retired_at, $2), updated_at=$3
 			 WHERE status=$4
 			   AND worker_guid IN (
 			       SELECT worker_guid FROM engine.job_scheduler_workers WHERE site_id > 0 AND status=$5
@@ -2165,14 +2173,13 @@ func (m *goSchedulerManager) markMissingWorkersLost(ctx context.Context, live []
 		if err != nil {
 			return err
 		}
-		schedulerRemoveRouteFiles(routeFiles)
-		return nil
+		return finishWorkerRouteRetirement(tx, routeFiles)
 	}
-	routeFiles, err = schedulerRouteFilesForMissingWorkers(ctx, conn, live)
+	routeFiles, err = schedulerRouteFilesForMissingWorkers(ctx, tx, live)
 	if err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE engine.job_scheduler_workers
 		   SET status=$1, stopped_at=COALESCE(stopped_at, $2), updated_at=$3
 		 WHERE site_id > 0
@@ -2182,9 +2189,9 @@ func (m *goSchedulerManager) markMissingWorkersLost(ctx context.Context, live []
 	if err != nil {
 		return err
 	}
-	_, err = conn.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		UPDATE engine.job_scheduler_worker_routes
-		   SET status=$1, retired_at=COALESCE(retired_at, $2), updated_at=$3
+		   SET status=$1, generation=generation+1, retired_at=COALESCE(retired_at, $2), updated_at=$3
 		 WHERE status=$4
 		   AND worker_guid IN (
 		       SELECT worker_guid FROM engine.job_scheduler_workers
@@ -2194,8 +2201,7 @@ func (m *goSchedulerManager) markMissingWorkersLost(ctx context.Context, live []
 	if err != nil {
 		return err
 	}
-	schedulerRemoveRouteFiles(routeFiles)
-	return nil
+	return finishWorkerRouteRetirement(tx, routeFiles)
 }
 
 func (m *goSchedulerManager) expireRunningScheduledRuns(ctx context.Context, now int64) error {
@@ -3057,7 +3063,7 @@ func schedulerPublicHostRule(primary string) string {
 
 func schedulerRouteTLSLines(hostname string) []string {
 	acmeEmail := strings.TrimSpace(os.Getenv("BOREALIS_ACME_EMAIL"))
-	if !parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false) && acmeEmail != "" && strings.TrimSpace(hostname) != "" && strings.TrimSpace(hostname) != "localhost" {
+	if !clusterWorkerRoutesEnabled() && acmeEmail != "" && strings.TrimSpace(hostname) != "" && strings.TrimSpace(hostname) != "localhost" {
 		return []string{"      tls:", "        certResolver: letsencrypt"}
 	}
 	return []string{"      tls: {}"}
@@ -3116,7 +3122,7 @@ func schedulerSiteWorkerImageMatches(snapshot map[string]any, desiredImage strin
 	return image != "" && image == desiredImage
 }
 
-func schedulerRouteFilesForWorkers(ctx context.Context, conn *sql.Conn, workerGUIDs []string) ([]string, error) {
+func schedulerRouteFilesForWorkers(ctx context.Context, conn *sql.Tx, workerGUIDs []string) ([]string, error) {
 	if len(workerGUIDs) == 0 {
 		return nil, nil
 	}
@@ -3125,6 +3131,7 @@ func schedulerRouteFilesForWorkers(ctx context.Context, conn *sql.Conn, workerGU
 		  FROM engine.job_scheduler_worker_routes
 		 WHERE status=$1
 		   AND worker_guid = ANY($2)
+	 ORDER BY worker_guid FOR UPDATE
 	`, schedulerRouteStatusActive, pq.Array(workerGUIDs))
 	if err != nil {
 		return nil, err
@@ -3132,7 +3139,7 @@ func schedulerRouteFilesForWorkers(ctx context.Context, conn *sql.Conn, workerGU
 	return schedulerCollectRouteFilePaths(rows)
 }
 
-func schedulerRouteFilesForMissingWorkers(ctx context.Context, conn *sql.Conn, live []string) ([]string, error) {
+func schedulerRouteFilesForMissingWorkers(ctx context.Context, conn *sql.Tx, live []string) ([]string, error) {
 	var rows *sql.Rows
 	var err error
 	if len(live) == 0 {
@@ -3146,6 +3153,7 @@ func schedulerRouteFilesForMissingWorkers(ctx context.Context, conn *sql.Conn, l
 			        WHERE site_id > 0
 			          AND status IN ($2,$3,$4)
 			   )
+		 ORDER BY worker_guid FOR UPDATE
 		`, schedulerRouteStatusActive, schedulerWorkerStatusStarting, schedulerWorkerStatusRunning, schedulerWorkerStatusIdle)
 	} else {
 		rows, err = conn.QueryContext(ctx, `
@@ -3159,6 +3167,7 @@ func schedulerRouteFilesForMissingWorkers(ctx context.Context, conn *sql.Conn, l
 			          AND status IN ($2,$3,$4)
 			          AND NOT (worker_guid = ANY($5))
 			   )
+		 ORDER BY worker_guid FOR UPDATE
 		`, schedulerRouteStatusActive, schedulerWorkerStatusStarting, schedulerWorkerStatusRunning, schedulerWorkerStatusIdle, pq.Array(live))
 	}
 	if err != nil {
@@ -3167,7 +3176,7 @@ func schedulerRouteFilesForMissingWorkers(ctx context.Context, conn *sql.Conn, l
 	return schedulerCollectRouteFilePaths(rows)
 }
 
-func schedulerRouteFilesForStaleWorkers(ctx context.Context, conn *sql.Conn, staleBefore int64) ([]string, error) {
+func schedulerRouteFilesForStaleWorkers(ctx context.Context, conn *sql.Tx, staleBefore int64) ([]string, error) {
 	rows, err := conn.QueryContext(ctx, `
 		SELECT route_file_path
 		  FROM engine.job_scheduler_worker_routes
@@ -3179,6 +3188,7 @@ func schedulerRouteFilesForStaleWorkers(ctx context.Context, conn *sql.Conn, sta
 		          AND status IN ($2,$3,$4)
 		          AND last_seen_at < $5
 		   )
+	 ORDER BY worker_guid FOR UPDATE
 	`, schedulerRouteStatusActive, schedulerWorkerStatusStarting, schedulerWorkerStatusRunning, schedulerWorkerStatusIdle, staleBefore)
 	if err != nil {
 		return nil, err

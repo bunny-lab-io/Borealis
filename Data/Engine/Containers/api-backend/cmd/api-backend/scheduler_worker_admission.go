@@ -238,12 +238,7 @@ func schedulerMergeAdmissionMetadata(previous string, incoming map[string]any, g
 }
 
 func (m *goSchedulerManager) pruneWorkerAdmissionHistory(ctx context.Context, retentionSeconds int) error {
-	conn, err := m.store.db.Conn(ctx)
-	if err != nil {
-		return errors.Join(errOperatorStoreDown, err)
-	}
-	defer conn.Close()
-	tx, err := conn.BeginTx(ctx, nil)
+	tx, err := m.beginWorkerRouteMutation(ctx)
 	if err != nil {
 		return err
 	}
@@ -295,12 +290,5 @@ func (m *goSchedulerManager) pruneWorkerAdmissionHistory(ctx context.Context, re
 		AND claimed_count=0 AND NOT EXISTS (SELECT 1 FROM engine.job_scheduler_worker_routes r WHERE r.worker_guid=w.worker_guid)`, schedulerWorkerStatusStopped, schedulerWorkerStatusLost, cutoff); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if err := conn.Close(); err != nil {
-		return err
-	}
-	schedulerRemoveRouteFiles(files)
-	return nil
+	return finishWorkerRouteRetirement(tx, files)
 }

@@ -121,6 +121,16 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	if err := m.upsertWorkerRoute(ctx, guid, siteWorkerPodNameForSite(site), site, 58432, meta); !errors.Is(err, errSchedulerOwnershipLost) {
 		t.Fatalf("unowned update: %v", err)
 	}
+	for _, retire := range []func() error{
+		func() error { return m.stopWorker(ctx, guid, schedulerWorkerStatusLost) },
+		func() error { return m.markLostWorkers(ctx) },
+		func() error { return m.markMissingWorkersLost(ctx, nil) },
+		func() error { return m.pruneWorkerAdmissionHistory(ctx, 1) },
+	} {
+		if err := retire(); !errors.Is(err, errSchedulerOwnershipLost) {
+			t.Fatalf("unowned retirement: %v", err)
+		}
+	}
 	owner := schedulerTestOwner(t, m, ctx, "scheduler-a/"+newClusterUUID())
 	if err := m.upsertWorkerRoute(owner, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
 		t.Fatal(err)

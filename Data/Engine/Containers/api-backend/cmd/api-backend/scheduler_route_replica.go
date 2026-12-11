@@ -12,6 +12,34 @@ import (
 	"strings"
 )
 
+func clusterWorkerRoutesEnabled() bool {
+	return parseBoolEnvDefault("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", false)
+}
+
+func (m *goSchedulerManager) beginWorkerRouteMutation(ctx context.Context) (*sql.Tx, error) {
+	tx, err := m.store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	if clusterWorkerRoutesEnabled() {
+		if _, err := requireSchedulerLeadership(ctx, tx); err != nil {
+			rollbackQuietly(tx)
+			return nil, err
+		}
+	}
+	return tx, nil
+}
+
+func finishWorkerRouteRetirement(tx *sql.Tx, files []string) error {
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if !clusterWorkerRoutesEnabled() {
+		schedulerRemoveRouteFiles(files)
+	}
+	return nil
+}
+
 // A serving standby may materialize committed routes in its own edge directory.
 // File names, router names and middleware are derived locally. Database paths
 // and arbitrary Traefik configuration are never used as filesystem inputs.
