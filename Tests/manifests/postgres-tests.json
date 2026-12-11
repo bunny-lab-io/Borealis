@@ -1,6 +1,7 @@
 {
   "shards": [
     [
+      "TestAgentSoftwareInventoryPostgresAtomicReplacement",
       "TestClusterSSHPreparationRecoverySourceStagePostgresCustody"
     ],
     [

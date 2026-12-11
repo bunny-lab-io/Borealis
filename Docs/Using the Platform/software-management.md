@@ -43,6 +43,8 @@ These hotload immediately in the Engine. Commit file-backed rules later when the
 
 ??? example "Detailed Codex Breakdown"
 
+    A software report replaces the device snapshot and the searchable package rows in one PostgreSQL transaction. A status or service report that omits software preserves the last package inventory.
+
     ### API endpoints
 
     - `POST /api/device/software/<hostname>/refresh` - request fresh software inventory.
