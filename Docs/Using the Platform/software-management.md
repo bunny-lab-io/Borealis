@@ -14,7 +14,7 @@ Software Management helps operators audit installed applications, refresh softwa
 - Use filters and sorting to find package name, version, source, publisher, or installation metadata.
 - Device-level `Installed Software` shows `Install Date` when endpoint inventory includes that metadata. Some dates are exact, and some are estimated from endpoint timestamps when installer metadata is missing.
 
-On Linux, Installed Software lists native packages from dpkg, RPM or pacman. On Arch Linux and CachyOS, the Agent reads package names and versions with `pacman -Q`.
+On Linux, Installed Software lists native packages from dpkg, RPM or pacman. On Arch Linux and CachyOS, the Agent reads package names and versions with `pacman -Q`. Select **pacman** in Software Audit's source filter to see those packages across devices.
 
 ## Refresh Inventory
 
