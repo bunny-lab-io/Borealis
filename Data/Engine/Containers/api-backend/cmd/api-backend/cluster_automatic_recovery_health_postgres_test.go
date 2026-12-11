@@ -251,10 +251,28 @@ func TestClusterAutomaticRecoveryPostgresNativeNodeAuthority(t *testing.T) {
 }
 
 func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
-	for _, mode := range []string{"isolated", "unknown", "recovered", "second unavailable", "flapping peer", "replaced suspect", "replaced peer", "lease changed", "operator intervened", "operator drain", "legacy admission"} {
+	for _, mode := range []string{"isolated", "new admission", "uncertain old checkpoint", "unknown", "recovered", "second unavailable", "flapping peer", "replaced suspect", "replaced peer", "lease changed", "operator intervened", "operator drain", "legacy admission"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			c := f.c.controller
+			previous := ""
+			if mode == "new admission" || mode == "uncertain old checkpoint" {
+				previous = f.reserve(t).OperationID
+				newID := newClusterUUID()
+				f.exec(t, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,requested_by,payload_json,attempt,created_at,updated_at)
+					SELECT $2,kind,state,current_step,requested_by,payload_json,attempt,created_at,updated_at FROM engine.cluster_operations WHERE id=$1`, f.admissionID, newID)
+				f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at)
+					SELECT $2,cluster_id,event_type,state,message,jsonb_set(details_json::jsonb,'{admitted_members,operation_id}',to_jsonb($2::text))::text,created_at
+					FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='membership_admitted'`, f.admissionID, newID)
+				f.exec(t, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{current_admission_operation_id}',to_jsonb($1::text))::text WHERE id=1`, newID)
+				t.Cleanup(func() {
+					f.exec(t, `DELETE FROM engine.cluster_operation_events WHERE operation_id=$1`, newID)
+					f.exec(t, `DELETE FROM engine.cluster_operations WHERE id=$1`, newID)
+				})
+				if mode == "uncertain old checkpoint" {
+					f.exec(t, `UPDATE engine.cluster_operations SET current_step='withdraw_failed_restore_roles' WHERE id=$1`, previous)
+				}
+			}
 			s, _, err := readClusterAutomaticRecoverySnapshot(f.ctx, c.store.db, c.holder)
 			if err != nil {
 				t.Fatal(err)
@@ -333,12 +351,22 @@ func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
 				f.exec(t, `UPDATE engine.cluster_state SET config_json='{}' WHERE id=1`)
 			}
 			err = c.recordAutomaticIsolation(f.ctx, runner, f.nodeID)
-			want := mode == "isolated" || mode == "unknown"
+			if mode == "uncertain old checkpoint" {
+				if err != nil || calls.Load() != 0 {
+					t.Fatalf("uncertain checkpoint failed to fence detection: %v, calls=%d", err, calls.Load())
+				}
+				return
+			}
+			want := mode == "isolated" || mode == "unknown" || mode == "new admission"
 			if (err == nil) != want {
 				t.Fatalf("isolation result = %v", err)
 			}
+			wantCount := 0
+			if want {
+				wantCount = 1
+			}
 			var count int
-			if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='automatic_recovery_observation_started'`, s.ClusterID).Scan(&count); err != nil || (count == 1) != want {
+			if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='automatic_recovery_observation_started' AND operation_id<>$2`, s.ClusterID, previous).Scan(&count); err != nil || count != wantCount {
 				t.Fatalf("incident count %d: %v", count, err)
 			}
 			if !want {
@@ -346,7 +374,7 @@ func TestClusterAutomaticIsolationPostgresOriginalMajority(t *testing.T) {
 			}
 			var operation, uid, raw string
 			if err := c.store.db.QueryRowContext(f.ctx, `SELECT operation_id,details_json::jsonb->>'node_uid',details_json::jsonb->>'ready_peer_ids'
-				FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='automatic_recovery_observation_started'`, s.ClusterID).Scan(&operation, &uid, &raw); err != nil {
+				FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='automatic_recovery_observation_started' AND operation_id<>$2`, s.ClusterID, previous).Scan(&operation, &uid, &raw); err != nil {
 				t.Fatal(err)
 			}
 			var peers []string

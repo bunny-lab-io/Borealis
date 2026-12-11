@@ -171,9 +171,7 @@ func (c *clusterController) recordAutomaticIsolation(parent context.Context, run
 	if runner == nil || runner.kube == nil || runner.kube.httpClient == nil || c.holder == "" || runner.controllerHolder != c.holder {
 		return errClusterConflict
 	}
-	var pending bool
-	if err := c.store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operations
-		WHERE kind='node_maintenance' AND state NOT IN ('cancelled','succeeded') AND payload_json::jsonb ? $1)`, clusterAutomaticRecoveryField).Scan(&pending); err != nil || pending {
+	if pending, err := automaticRecoveryPending(ctx, c.store.db); err != nil || pending {
 		return err
 	}
 	coordinator := newClusterAutomaticRecoveryCoordinator(c)

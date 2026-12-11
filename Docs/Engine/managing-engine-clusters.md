@@ -657,6 +657,8 @@ Node drain and restore boundaries update durable node state together with Kubern
 
 Maintenance admits one drained application node at a time.  Restore the existing drained node before draining another.
 
+On a three-Engine cluster that retained the original member identities at admission, **Cluster Events** records an outage when two original Engines report Ready and the third repeatedly reports unavailable. The waiting observation identifies the affected Engine. Host repair and return are separate steps. After a member replacement, a past observation stays in history and the new group can record its own outage.
+
 On clusters that recorded their original shared storage during conversion and admission, the returning Engine must read the expected file from that storage before it can take roles or finish leaving maintenance. If the check fails, the operation shows the failed step. Keep the member drained, restore access to its original volume, then retry the maintenance operation. Earlier clusters keep their existing operator restore procedure.
 
 Before maintenance drain starts, the controller keeps a healthy synchronized PostgreSQL primary on an active peer, or transfers the primary if the target owns it. It moves scheduler, Cluster Virtual IP and WireGuard ownership away from the target and verifies that the Cluster Virtual IP lease names an eligible non-target node.  The drained node remains ineligible for Cluster Virtual IP ownership until verified maintenance exit restores role eligibility.

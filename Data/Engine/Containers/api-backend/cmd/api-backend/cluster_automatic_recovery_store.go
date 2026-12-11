@@ -128,6 +128,28 @@ func checkClusterAutomaticRecoveryLease(ctx context.Context, tx *sql.Tx, holder 
 	return nil
 }
 
+// Retain earlier incidents for history. Only an observation recorded against
+// a different admitted cohort is obsolete. An unbound record or a checkpoint
+// that could have dispatched work still blocks a second automatic operation.
+func automaticRecoveryPending(ctx context.Context, db clusterAutomaticRecoveryReader) (bool, error) {
+	var pending bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM engine.cluster_operations o
+		WHERE o.kind='node_maintenance' AND o.state NOT IN ('cancelled','succeeded')
+		AND o.payload_json::jsonb ? $1 AND NOT EXISTS(
+			SELECT 1 FROM engine.cluster_state c
+			JOIN engine.cluster_operation_events started ON started.operation_id=o.id AND started.event_type='automatic_recovery_observation_started'
+			JOIN engine.cluster_operation_events admission ON admission.operation_id=o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'
+				AND admission.cluster_id=started.cluster_id AND admission.event_type='membership_admitted'
+			WHERE c.id=1 AND o.current_step=$2 AND o.state IN ('waiting','failed')
+			AND o.payload_json::jsonb#>>'{automatic_recovery,version}'='2'
+			AND started.cluster_id=o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'
+			AND started.details_json::jsonb->'runtime_dispatched'='false'::jsonb
+			AND (started.cluster_id<>c.cluster_id OR admission.operation_id<>c.config_json::jsonb->>'current_admission_operation_id')
+		))`, clusterAutomaticRecoveryField, clusterAutomaticRecoveryStep).Scan(&pending)
+	return pending, err
+}
+
 func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeID string, observe func(context.Context, clusterControllerNode, []clusterAutomaticRecoveryNodeBinding) (clusterAutomaticRecoveryHealth, error)) (clusterAutomaticRecoveryRecord, error) {
 	fail := func() (clusterAutomaticRecoveryRecord, error) {
 		return clusterAutomaticRecoveryRecord{}, errClusterConflict
@@ -176,9 +198,7 @@ func (c *clusterAutomaticRecoveryCoordinator) reserve(ctx context.Context, nodeI
 	if err != nil || !reflect.DeepEqual(confirmed, members) {
 		return fail()
 	}
-	var pending int
-	if tx.QueryRowContext(ctx, `SELECT count(*) FROM engine.cluster_operations
- WHERE kind='node_maintenance' AND state NOT IN ('cancelled','succeeded') AND payload_json::jsonb ? $1`, clusterAutomaticRecoveryField).Scan(&pending) != nil || pending != 0 {
+	if pending, err := automaticRecoveryPending(ctx, tx); err != nil || pending {
 		return fail()
 	}
 	r := clusterAutomaticRecoveryRecord{
