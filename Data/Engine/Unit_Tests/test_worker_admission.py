@@ -54,6 +54,35 @@ def seed_worker(factory, *, rank=0, node="engine-1", site=1, worker=None, pod_ui
     return WorkerAdmission(factory, worker_guid=worker, site_id=site, pod_uid=pod_uid, node_name=node)
 
 
+def _check_native_heartbeat(factory, original):
+    name = "site-" + original.worker_guid
+    def beat(owner):
+        with factory() as conn:
+            return heartbeat_worker(conn, worker_guid=owner.worker_guid, native_owner=owner,
+                                    container_name=name, status="idle", lanes=["agent_sockets"])
+
+    assert beat(original)
+    successor = WorkerAdmission(factory, worker_guid=original.worker_guid, site_id=original.site_id,
+                                node_name=original.node_name, pod_uid=str(uuid.uuid4()))
+    _set_placement(factory, original, pod_uid=successor.pod_uid)
+    before = _admission_snapshot(factory)
+    assert not beat(original)
+    assert _admission_snapshot(factory) == before
+    assert beat(successor)
+    with factory() as conn:
+        conn.execute("UPDATE job_scheduler_worker_routes SET status='retired' WHERE worker_guid=?",
+                     (original.worker_guid,)).close()
+    retired = _admission_snapshot(factory)
+    assert not beat(successor)
+    assert _admission_snapshot(factory) == retired
+
+
+def test_native_heartbeat_cannot_revive_or_update_a_replacement(tmp_path):
+    factory = _factory(tmp_path / "admission.sqlite")
+    _initialize(factory)
+    _check_native_heartbeat(factory, seed_worker(factory))
+
+
 def _admit(owner):
     ticket = owner.admit(kind="quick_job_run", hostname="LAB-ONE", agent_guid=AGENT_GUID)
     assert owner.preflight(_preflight(ticket), agent_guid=AGENT_GUID)["status"] == "execute"
@@ -116,6 +145,49 @@ def _check_engine_dispatch_fence(factory, owner):
         with factory() as conn:
             conn.execute("DELETE FROM cluster_nodes WHERE node_name=?", (owner.node_name,)).close()
             conn.execute("DELETE FROM cluster_state WHERE id=1").close()
+
+
+@pytest.mark.parametrize("generation", [None, True, 0, 2, "1"])
+def test_shell_admission_requires_signed_current_generation(tmp_path, generation):
+    factory = _factory(tmp_path / "admission.sqlite")
+    _initialize(factory)
+    owner = seed_worker(factory)
+    before = _admission_snapshot(factory)
+    with pytest.raises(AdmissionError, match="worker_placement_changed"):
+        owner.admit(kind="shell", hostname="LAB-ONE", agent_guid=AGENT_GUID, route_generation=generation)
+    assert _admission_snapshot(factory) == before
+
+
+@pytest.mark.parametrize("change", ["pod", "generation", "pod_and_generation"])
+def test_worker_replacement_fences_delayed_grants_and_replays(tmp_path, change):
+    factory = _factory(tmp_path / "admission.sqlite")
+    _initialize(factory)
+    old = seed_worker(factory)
+    granted = old.admit(kind="quick_job_run", hostname="LAB-ONE", agent_guid=AGENT_GUID)
+    replay = _preflight(granted)
+    assert old.preflight(replay, agent_guid=AGENT_GUID)["status"] == "execute"
+    pending = old.admit(kind="quick_job_run", hostname="LAB-ONE", agent_guid=AGENT_GUID)
+
+    uid = old.pod_uid if change == "generation" else str(uuid.uuid4())
+    with factory() as conn:
+        generation, raw = conn.execute("SELECT generation,metadata_json FROM job_scheduler_worker_routes WHERE worker_guid=?", (old.worker_guid,)).fetchone()
+        if change != "pod":
+            generation += 1
+        metadata = json.loads(raw)
+        metadata["worker_placement"].update(pod_uid=uid, route_generation=generation)
+        conn.execute("UPDATE job_scheduler_worker_routes SET generation=?,metadata_json=? WHERE worker_guid=?",
+                     (generation, json.dumps(metadata), old.worker_guid)).close()
+
+    new = WorkerAdmission(factory, worker_guid=old.worker_guid, site_id=old.site_id, pod_uid=uid, node_name=old.node_name)
+    for receiver in (old, new):
+        assert receiver.preflight(_preflight(pending), agent_guid=AGENT_GUID)["status"] == "deny"
+        assert receiver.preflight(replay, agent_guid=AGENT_GUID)["status"] == "deny"
+    with factory() as conn:
+        status, detail = conn.execute("SELECT status,stderr FROM activity_history WHERE id=?", (pending.job_id,)).fetchone()
+        assert status.lower() == "failed" and "placement changed" in detail
+        assert conn.execute("SELECT claimed_count FROM job_scheduler_workers WHERE worker_guid=?", (old.worker_guid,)).fetchone()[0] == 1
+    assert new.complete(_receipt(granted), agent_guid=AGENT_GUID)["status"] == "committed"
+    _admit(new)
 
 
 def test_durable_engine_drain_fences_new_work_and_allows_settlement(tmp_path):
@@ -465,6 +537,8 @@ def run_postgres_admission_checks():
             print("PASS PostgreSQL " + name, flush=True)
         def fixture(index):
             return seed_worker(factory, node=node, site=site_base+5+index, worker=str(uuid.uuid5(uuid.UUID(suffix),"fixture-"+str(index))))
+        _check_native_heartbeat(factory, fixture(8))
+        done("native_heartbeat_rejects_replaced_and_retired_placement")
         # Existing canonical database initializer owns schema; fixture adds rows only.
         workers = [seed_worker(factory, node=node, site=site_base+i, worker=str(uuid.uuid5(uuid.UUID(suffix),"cap-"+str(i)))) for i in range(5)]
         barrier = threading.Barrier(5)
@@ -860,8 +934,10 @@ def run_postgres_admission_checks():
         owner.db_factory = factory
         with factory() as conn:
             assert conn.execute("SELECT claimed_count FROM job_scheduler_workers WHERE worker_guid=?",(owner.worker_guid,)).fetchone()[0] == 1
-        assert owner.preflight(_preflight(ticket),agent_guid=AGENT_GUID)["status"] == "execute"
-        owner.complete(_receipt(ticket),agent_guid=AGENT_GUID)
+        assert owner.preflight(_preflight(ticket),agent_guid=AGENT_GUID)["status"] == "deny"
+        with factory() as conn:
+            assert conn.execute("SELECT claimed_count FROM job_scheduler_workers WHERE worker_guid=?", (owner.worker_guid,)).fetchone()[0] == 0
+            assert conn.execute("SELECT status FROM activity_history WHERE id=?", (ticket.job_id,)).fetchone()[0].lower() == "failed"
         done("missing_route_publication_admit_stop_has_no_lock_inversion")
         with factory() as conn:
             assert conn.execute("SELECT COUNT(*) FROM cluster_state WHERE id=1").fetchone()[0] == 0
@@ -890,7 +966,7 @@ def run_postgres_admission_checks():
             conn.execute(f"DELETE FROM job_scheduler_workers WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).close()
             assert conn.execute(f"SELECT COUNT(*) FROM job_scheduler_worker_routes WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).fetchone()[0] == 0
             assert conn.execute(f"SELECT COUNT(*) FROM job_scheduler_workers WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).fetchone()[0] == 0
-    assert len(passed) == 19 and len(set(passed)) == 19
+    assert len(passed) == 20 and len(set(passed)) == 20
     print(json.dumps({"suite":"worker_admission_postgres","passed":len(passed),"failed":0,"skipped":0,"cases":passed}),flush=True)
 
 

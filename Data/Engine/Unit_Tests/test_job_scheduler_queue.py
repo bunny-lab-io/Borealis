@@ -211,6 +211,7 @@ def test_site_worker_heartbeat_retries_transient_db_deadlock(monkeypatch) -> Non
         calls.append(kwargs)
         if len(calls) == 1:
             raise sqlite3.Error("deadlock detected")
+        return True
 
     monkeypatch.setattr(site_worker, "heartbeat_worker", fake_heartbeat)
 

@@ -11,7 +11,7 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from Data.Engine.db import dbapi as sqlite3
-from .worker_admission import admission_allows_prune, preserve_admission_metadata
+from .worker_admission import WorkerAdmission, admission_allows_prune, preserve_admission_metadata
 
 WORK_STATUS_QUEUED = "queued"
 WORK_STATUS_RUNNING = "running"
@@ -1564,15 +1564,21 @@ def heartbeat_worker(
     idle_since: Optional[int] = None,
     claimed_count: Optional[int] = None,
     container_name: Optional[str] = None,
+    native_owner: Optional[WorkerAdmission] = None,
 ) -> bool:
     ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized_guid = str(worker_guid or "").strip()
     expected_container = str(container_name or "").strip()
-    _lock_worker_routes(conn, [normalized_guid])
+    if native_owner is not None:
+        if native_owner.worker_guid != normalized_guid or not native_owner.owns_heartbeat(conn, expected_container):
+            return False
+    else:
+        _lock_worker_routes(conn, [normalized_guid])
     cur = conn.cursor()
     deferred_route_files: list = []
-    if expected_container:
+    legacy_route_recovery = expected_container and native_owner is None
+    if legacy_route_recovery:
         # Route recovery precedes the worker lock. Roll back this helper's
         # changes if a native replacement wins the container comparison.
         cur.execute("SAVEPOINT worker_heartbeat_route")
@@ -1616,8 +1622,13 @@ def heartbeat_worker(
     if expected_container:
         sql += " AND container_name=?"
         params.append(expected_container)
+    if native_owner is not None:
+        sql += " AND site_id=?"
+        params.append(native_owner.site_id)
     cur.execute(sql, tuple(params))
-    if expected_container:
+    if native_owner is not None:
+        return cur.rowcount == 1
+    if legacy_route_recovery:
         if int(getattr(cur, "rowcount", 0) or 0) <= 0:
             cur.execute("ROLLBACK TO SAVEPOINT worker_heartbeat_route")
             cur.execute("RELEASE SAVEPOINT worker_heartbeat_route")

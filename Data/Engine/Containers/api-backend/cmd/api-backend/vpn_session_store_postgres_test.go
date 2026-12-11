@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"sync"
@@ -95,6 +97,18 @@ func TestVPNSessionStorePostgresReplicaConvergence(t *testing.T) {
 	}
 
 	tunnelID := cleanText(left.payload["tunnel_id"])
+	t.Run("shared API prepares shell without confirming the worker path", func(t *testing.T) {
+		t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "192.168.3.10")
+		connector := goRemoteShellTunnelConnector{service: second}
+		payload, status, failure := connector.connectTunnel(ctx, httptest.NewRequest(http.MethodPost, "https://engine.example.test/api/shell/establish", nil), agentID, "ci-admin")
+		if status != http.StatusOK || failure != nil || cleanText(payload["tunnel_id"]) != tunnelID {
+			t.Fatalf("shared API failed to prepare existing tunnel, status=%d", status)
+		}
+		session, err := first.loadPersistentSession(ctx, agentID)
+		if err != nil || session == nil || !session.LastTransportConfirmedAt.IsZero() {
+			t.Fatal("preparing the shell incorrectly confirmed the worker to Agent path")
+		}
+	})
 	ready := second.recordAgentReady(ctx, agentID, tunnelID, []int{22, 5900}, "ci_ready", "running", cleanText(left.payload["virtual_ip"]))
 	if ready == nil {
 		t.Fatal("second replica could not record readiness")

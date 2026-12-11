@@ -1764,7 +1764,11 @@ class SiteWorkerSocketRuntime:
             if not agent or self._operation_versions.get(str(agent.get("sid") or "")) != 1:
                 return {"error":"worker_operation_capability_required"}
             try:
-                ticket = self.admission.admit(kind="shell", hostname=str(agent.get("hostname") or ""), agent_guid=str(agent.get("guid") or "").upper())
+                guid = str(agent.get("guid") or "").upper()
+                if not guid or guid != str(claims.get("device_guid") or "").upper():
+                    return {"error": "device_mismatch"}
+                ticket = self.admission.admit(kind="shell", hostname=str(agent.get("hostname") or ""),
+                                              agent_guid=guid, route_generation=claims.get("route_generation"))
             except AdmissionError as exc:
                 return {"error":_worker_error_code(exc)}
             self._close_shell_session(request.sid, reason="superseded_open")

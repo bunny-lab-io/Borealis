@@ -63,6 +63,7 @@ Use `Disconnect` when finished.
 
     ### Runtime behavior
 
+    - In a cluster, the VIP owner manages the WireGuard peer. The API replica reads the shared tunnel record and checks whether the Agent is registered with its Site Worker. The Site Worker opens the connection to the Agent listener. A failed connection from a different API replica used to trigger an unnecessary Agent tunnel restart.
     - WireGuard tunnel is persistent and shared across operators.
     - Remote shell uses agent TCP shell listener on port `47002` by default.
     - Engine and Agent log a shared shell `session_id` for cross-runtime correlation.

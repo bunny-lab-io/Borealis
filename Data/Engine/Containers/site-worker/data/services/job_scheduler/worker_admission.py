@@ -195,6 +195,15 @@ class WorkerAdmission:
             raise AdmissionError("worker_profile_unavailable")
         return placement
 
+    def owns_heartbeat(self, conn, container_name: str) -> bool:
+        """Hold current placement through the caller's telemetry update."""
+        self._begin(conn, self.node_name)
+        try:
+            placement = self._placement(self._route(conn, self.worker_guid, lock=True))
+        except AdmissionError:
+            return False
+        return placement["pod_name"] == container_name
+
     def _census_placement(self, worker: str, row) -> dict | None:
         site, generation, status, metadata = row
         if status != "active":
@@ -226,7 +235,7 @@ class WorkerAdmission:
             raise AdmissionError("worker_activity_missing")
         return str(row[0] or ""), _object(row[1] or "{}")
 
-    def admit(self, *, kind: str, hostname: str, agent_guid: str = "", job_id: Any = None) -> AdmissionTicket:
+    def admit(self, *, kind: str, hostname: str, agent_guid: str = "", job_id: Any = None, route_generation: Any = None) -> AdmissionTicket:
         if not isinstance(kind, str) or not _KIND.fullmatch(kind) or not isinstance(hostname, str) or not hostname or len(hostname) > 255 or (agent_guid and not _AGENT_UUID.fullmatch(agent_guid)) or (job_id is not None and not _integer(job_id)):
             raise AdmissionError("worker_operation_invalid")
         conn = self.db_factory()
@@ -242,6 +251,8 @@ class WorkerAdmission:
                 raise AdmissionError("worker_engine_unavailable")
             row = self._route(conn, self.worker_guid, lock=True)
             placement = self._placement(row)
+            if kind == "shell" and (not _integer(route_generation) or route_generation != placement["route_generation"]):
+                raise AdmissionError("worker_placement_changed")
             if placement != before:
                 raise AdmissionError("worker_placement_changed")
             metadata = row[3]
@@ -330,11 +341,27 @@ class WorkerAdmission:
                 if ref != {key:expected[key] for key in _REF_KEYS}:
                     return ack
                 issued = expected.get("grant_nonce")
+                withdrawal = ""
                 if not serving:
+                    withdrawal = "Engine entered maintenance before execution was granted."
+                elif row[2] in {"retired", "lost"}:
+                    withdrawal = "Site Worker route was withdrawn before execution was granted."
+                else:
+                    placement = self._census_placement(expected["worker_guid"], row)
+                    if placement is None:
+                        return ack
+                    if any(placement[key] != expected[key] for key in
+                           ("worker_guid", "site_id", "node_name", "pod_uid", "route_generation")):
+                        withdrawal = "Site Worker placement changed before execution was granted."
+                    elif self.worker_guid != expected["worker_guid"] or self.site_id != expected["site_id"] or self.node_name != expected["node_name"] or self.pod_uid != expected["pod_uid"]:
+                        return ack
+                if withdrawal:
+                    # The locked activity proves whether execution was ever granted.
+                    # Previously granted work remains charged until its exact receipt.
                     if issued is None:
                         now = int(time.time())
                         conn.execute("UPDATE activity_history SET status=?,stderr=?,finished_at=?,updated_at=? WHERE id=?",
-                                     (normalize_activity_status("Failed"), "Engine entered maintenance before execution was granted.", now, now, request["job_id"])).close()
+                                     (normalize_activity_status("Failed"), withdrawal, now, now, request["job_id"])).close()
                         self._release_charge(conn, expected["worker_guid"], row[3], ledger, operation["token"])
                         conn.commit()
                     return ack

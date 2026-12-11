@@ -54,6 +54,7 @@ from .queue import (
     stop_worker,
 )
 from .security import INTERNAL_TOKEN_HEADER, internal_token
+from .worker_admission import WorkerAdmission
 from .worker_socket import SiteWorkerSocketRuntime
 
 LANE_AGENT_SOCKETS = "agent_sockets"
@@ -191,13 +192,14 @@ def _commit_worker_heartbeat(
     idle_since: Optional[int],
     claimed_count: Optional[int],
     container_name: str = "",
+    native_owner: Optional[WorkerAdmission] = None,
     max_attempts: int = 3,
     sleep_fn=time.sleep,
 ) -> bool:
     attempt = 1
     while True:
         try:
-            heartbeat_worker(
+            accepted = heartbeat_worker(
                 conn,
                 worker_guid=worker_guid,
                 status=status,
@@ -206,9 +208,10 @@ def _commit_worker_heartbeat(
                 idle_since=idle_since,
                 claimed_count=claimed_count,
                 container_name=container_name,
+                native_owner=native_owner,
             )
             conn.commit()
-            return True
+            return accepted
         except Exception as exc:
             _rollback_quietly(conn)
             if not _is_transient_heartbeat_db_error(exc):
@@ -396,31 +399,36 @@ def main() -> None:
     )
     _attach_ansible_runner(socket_runtime, logger, db_factory)
     socket_runtime.start()
-    conn = _connect_worker_db_with_retry(
-        logger,
-        db_factory,
-        worker_guid=worker_guid,
-        purpose="register",
-    )
-    try:
-        register_worker(
-            conn,
+    # K3s publishes placement from observed Pod identity, even on a single Engine.
+    native_worker = any(key in os.environ for key in (
+        "BOREALIS_SITE_WORKER_POD_UID", "BOREALIS_SITE_WORKER_NODE_NAME", "KUBERNETES_SERVICE_HOST",
+    ))
+    if not native_worker:
+        conn = _connect_worker_db_with_retry(
+            logger,
+            db_factory,
             worker_guid=worker_guid,
-            container_name=container_name,
-            site_id=site_id,
-            status=WORKER_STATUS_RUNNING,
-            upstream_host=remote_ops_host,
-            upstream_port=remote_ops_port,
-            route_metadata=_remote_ops_route_metadata(
-                worker_guid=worker_guid,
-                host=remote_ops_host,
-                port=remote_ops_port,
-                remote_desktop_port=remote_desktop_port,
-            ),
+            purpose="register",
         )
-        conn.commit()
-    finally:
-        conn.close()
+        try:
+            register_worker(
+                conn,
+                worker_guid=worker_guid,
+                container_name=container_name,
+                site_id=site_id,
+                status=WORKER_STATUS_RUNNING,
+                upstream_host=remote_ops_host,
+                upstream_port=remote_ops_port,
+                route_metadata=_remote_ops_route_metadata(
+                    worker_guid=worker_guid,
+                    host=remote_ops_host,
+                    port=remote_ops_port,
+                    remote_desktop_port=remote_desktop_port,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     idle_since = None
 
     def connected_device_count() -> int:
@@ -465,11 +473,12 @@ def main() -> None:
                     # Active ownership belongs to durable admission, not
                     # connected-device heartbeat or idle status.
                     claimed_count=None,
+                    native_owner=socket_runtime.admission if native_worker else None,
                     container_name=container_name,
                 )
             finally:
                 conn.close()
-            if idle_since is not None and (_now_ts() - idle_since) >= idle_ttl:
+            if not native_worker and idle_since is not None and (_now_ts() - idle_since) >= idle_ttl:
                 exit_reason = "idle_ttl"
                 logger.info(
                     "site worker idle ttl reached; exiting worker_guid=%s site_id=%s idle_seconds=%s",
@@ -494,12 +503,13 @@ def main() -> None:
             site_id,
             exit_reason,
         )
-        _stop_worker_quietly(
-            logger,
-            db_factory,
-            worker_guid=worker_guid,
-            container_name=container_name,
-        )
+        if not native_worker:
+            _stop_worker_quietly(
+                logger,
+                db_factory,
+                worker_guid=worker_guid,
+                container_name=container_name,
+            )
 
 
 if __name__ == "__main__":
