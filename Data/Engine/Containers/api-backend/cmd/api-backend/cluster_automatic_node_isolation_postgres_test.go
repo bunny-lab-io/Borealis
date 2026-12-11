@@ -64,6 +64,14 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 					t.Error("SQL connection held during Kubernetes request")
 				}
 				if mode == "host surviving edge" && req.Method == http.MethodGet {
+					role, roleNode := "wireguard-tunnel", edgeOwner
+					matchPath := edgePath
+					for _, app := range []string{"traefik-edge", "wireguard-tunnel", "job-scheduler"} {
+						p := maintenanceAPIOwnerPrefix + "deployments/" + nodeWorkloadDeploymentName(app, r.NodeName)
+						if req.URL.Path == p {
+							role, roleNode, matchPath = app, r.NodeName, p
+						}
+					}
 					if req.URL.Path == denied {
 						http.Error(w, "sensitive rejected object", http.StatusForbidden)
 						return
@@ -73,7 +81,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 						edgeVersion++
 						writeRoleTransferLease(w, edgeOwner, edgeVersion, time.Now().UTC())
 						return
-					case edgePath:
+					case matchPath:
 						switch badEdge {
 						case "redirect":
 							http.Redirect(w, req, "/redirect", http.StatusTemporaryRedirect)
@@ -87,10 +95,17 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 						if edgeReady {
 							ready = 1
 						}
+						pin := roleNode
+						if badEdge == "wrong returning scheduler" && role == "job-scheduler" {
+							pin = edgeOwner
+						}
+						labels := map[string]any{"borealis.io/engine-node": roleNode, "app.kubernetes.io/name": role, "borealis.io/node-workload": "true", "borealis.io/update-candidate": "false", "borealis.io/traffic-state": "active"}
+						pinTerm := map[string]any{"matchExpressions": []any{map[string]any{"key": "kubernetes.io/hostname", "operator": "In", "values": []string{pin}}}}
+						affinity := map[string]any{"nodeAffinity": map[string]any{"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{"nodeSelectorTerms": []any{pinTerm}}}}
 						_ = json.NewEncoder(w).Encode(map[string]any{
 							"apiVersion": "apps/v1", "kind": "Deployment",
-							"metadata": map[string]any{"name": nodeWorkloadDeploymentName("wireguard-tunnel", edgeOwner), "namespace": "borealis", "uid": edgeUID, "resourceVersion": "17", "generation": 1, "labels": map[string]any{"borealis.io/engine-node": edgeOwner, "app.kubernetes.io/name": "wireguard-tunnel", "borealis.io/node-workload": "true", "borealis.io/update-candidate": "false", "borealis.io/traffic-state": "active"}},
-							"spec":     map[string]any{"replicas": 1},
+							"metadata": map[string]any{"name": nodeWorkloadDeploymentName(role, roleNode), "namespace": "borealis", "uid": edgeUID, "resourceVersion": "17", "generation": 1, "labels": labels},
+							"spec":     map[string]any{"replicas": 1, "template": map[string]any{"spec": map[string]any{"affinity": affinity}}},
 							"status":   map[string]any{"observedGeneration": 1, "readyReplicas": ready, "availableReplicas": ready, "updatedReplicas": 1},
 						})
 						return
@@ -348,7 +363,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 							if !observed {
 								t.Fatal("did not observe WireGuard readiness")
 							}
-							for _, fault := range []string{"redirect", "duplicate"} {
+							for _, fault := range []string{"redirect", "duplicate", "wrong returning scheduler"} {
 								mu.Lock()
 								badEdge = fault
 								mu.Unlock()

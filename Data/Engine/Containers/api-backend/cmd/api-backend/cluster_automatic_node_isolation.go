@@ -177,7 +177,7 @@ func (c *clusterController) commitAutomaticNodeObservation(ctx context.Context, 
 		if !textInSet(owner, activeRoleTransferOwners(expected.snapshot.Nodes, map[string]bool{expected.record.NodeID: true})...) {
 			return errClusterConflict
 		}
-		message = "A surviving Engine renewed the cluster VIP and its WireGuard workload is ready. The returning Engine remains drained."
+		message = "A surviving Engine renewed the cluster VIP and its WireGuard workload is ready. The returning Engine’s scheduler, HTTPS proxy and WireGuard workloads are ready. It remains drained."
 	case expected.step == automaticOriginalReturned && next == automaticAwaitOriginal:
 		message = "The original Engine lost return readiness. Its automatic drain remains in place."
 	case (expected.step == automaticWithdrawingNode || expected.step == automaticDispatchWithdrawn || expected.step == automaticAwaitOriginal || expected.step == automaticOriginalReturned) && next == automaticOriginalMissing:
@@ -298,6 +298,18 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		owner, err := reader.waitForVIPRoleTransfer(ctx, owners, false, reader.recoveryDeploymentReady)
 		if err != nil {
 			return err
+		}
+		// Startup repair retains the normal pinned workloads. Check them on
+		// the returning Engine while user work and leadership are still fenced.
+		for _, role := range []string{"job-scheduler", "traefik-edge", "wireguard-tunnel"} {
+			check = "verify_returning_" + role
+			ready, err := reader.recoveryDeploymentReady(ctx, s.record.NodeName, role)
+			if err != nil {
+				return err
+			}
+			if !ready {
+				return originalRepairCheck(check)
+			}
 		}
 		check = "recheck_original_cohort_and_drain_after_edge"
 		if err := verify(); err != nil {
@@ -501,7 +513,7 @@ func (c *clusterController) recordIsolationWait(ctx context.Context, s automatic
 // Recovery reads the exact active Deployment. Never follow a redirect with the
 // controller credential or treat a partial/malformed native reply as readiness.
 func (r *kubernetesClusterStepRunner) recoveryDeploymentReady(ctx context.Context, node, app string) (bool, error) {
-	if !clusterControllerNodeRegex.MatchString(node) || app != "wireguard-tunnel" || r.namespace != "borealis" {
+	if !clusterControllerNodeRegex.MatchString(node) || !textInSet(app, "wireguard-tunnel", "job-scheduler", "traefik-edge") || r.namespace != "borealis" {
 		return false, errClusterConflict
 	}
 	name := nodeWorkloadDeploymentName(app, node)
@@ -520,10 +532,30 @@ func (r *kubernetesClusterStepRunner) recoveryDeploymentReady(ctx context.Contex
 		labels["borealis.io/node-workload"] != "true" || labels["borealis.io/update-candidate"] != "false" || labels["borealis.io/traffic-state"] != "active" {
 		return false, errClusterConflict
 	}
+	spec := clusterSSHStorageMap(deployment, "spec")
+	template := clusterSSHStorageMap(clusterSSHStorageMap(spec, "template"), "spec")
+	affinity := clusterSSHStorageMap(clusterSSHStorageMap(template, "affinity"), "nodeAffinity")
+	required := clusterSSHStorageMap(affinity, "requiredDuringSchedulingIgnoredDuringExecution")
+	// reconcile-node-workloads.py uses exactly one required hostname term.
+	terms := anySlice(required["nodeSelectorTerms"])
+	if len(terms) != 1 {
+		return false, errClusterConflict
+	}
+	term, _ := terms[0].(map[string]any)
+	pinned := false
+	for _, item := range anySlice(term["matchExpressions"]) {
+		expr, _ := item.(map[string]any)
+		if expr["key"] == "kubernetes.io/hostname" && expr["operator"] == "In" && clusterSSHStorageStrings(expr["values"], node) {
+			pinned = true
+		}
+	}
+	if !pinned || (template["nodeName"] != nil && template["nodeName"] != node) {
+		return false, errClusterConflict
+	}
 	status := clusterSSHStorageMap(deployment, "status")
 	generation, _ := clusterSSHStorageInteger(meta["generation"])
 	observed, _ := clusterSSHStorageInteger(status["observedGeneration"])
-	replicas, _ := clusterSSHStorageInteger(clusterSSHStorageMap(deployment, "spec")["replicas"])
+	replicas, _ := clusterSSHStorageInteger(spec["replicas"])
 	ready, _ := clusterSSHStorageInteger(status["readyReplicas"])
 	available, _ := clusterSSHStorageInteger(status["availableReplicas"])
 	updated, _ := clusterSSHStorageInteger(status["updatedReplicas"])
