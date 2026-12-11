@@ -1,6 +1,10 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -330,4 +334,101 @@ func containsCommandSuffix(calls [][]string, expected []string) bool {
 		}
 	}
 	return false
+}
+
+func TestClusterWireGuardUsesOwnerListener(t *testing.T) {
+	t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "192.168.3.10")
+	w := testWireGuardRuntime(t)
+	// No API-side creation is possible underneath an ordinary file.
+	w.configRoot = filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(w.configRoot, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		out         string
+		code        int
+		ready, fail bool
+	}{
+		{"standby", 0, false, false}, {"interface: " + w.interfaceName + "\n  public key: fixture", 0, true, false},
+		{"standby", 1, false, true}, {"", 0, false, true},
+	} {
+		socket := filepath.Join(t.TempDir(), "wg.sock")
+		l, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BOREALIS_WIREGUARD_CONTROL_SOCKET", socket)
+		handled := make(chan error, 1)
+		go func() {
+			c, err := l.Accept()
+			if err != nil {
+				handled <- err
+				return
+			}
+			defer c.Close()
+			var request map[string]any
+			if err = json.NewDecoder(c).Decode(&request); err == nil && request["command"] != "status" {
+				err = fmt.Errorf("unexpected command %v", request["command"])
+			}
+			if err == nil {
+				err = json.NewEncoder(c).Encode(map[string]any{"returncode": tc.code, "stdout": tc.out})
+			}
+			handled <- err
+		}()
+		ready, err := w.peerListenerReadyLocked()
+		l.Close()
+		if h := <-handled; h != nil {
+			t.Fatal(h)
+		}
+		if ready != tc.ready || (err != nil) != tc.fail {
+			t.Errorf("status %q exit %d: ready=%v err=%v", tc.out, tc.code, ready, err)
+		}
+	}
+}
+
+func TestClusterWireGuardRejectsVolatileSession(t *testing.T) {
+	t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "192.168.3.10")
+	service := &vpnTunnelService{}
+	if _, err := service.connect(context.Background(), vpnConnectRequest{AgentID: "endpoint"}); err == nil {
+		t.Fatal("accepted cluster tunnel without a shared session store")
+	}
+}
+
+func TestWireGuardReconciliationRetriesUnknownInventoryAndFailedRemoval(t *testing.T) {
+	w := testWireGuardRuntime(t)
+	keys, err := generateWireGuardKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.managedPeers["old"] = map[string]any{"public_key": keys.Public}
+	mode := "list failure"
+	removes := 0
+	w.commandRunner = func(a []string) (int, string, string) {
+		if len(a) == 4 && a[1] == "show" && a[3] == "peers" {
+			if mode == "list failure" {
+				return 1, "", "read failed"
+			}
+			return 0, keys.Public, ""
+		}
+		if len(a) == 6 && a[5] == "remove" {
+			removes++
+			if mode == "remove failure" {
+				return 1, "", "failed"
+			}
+		}
+		return 0, "", ""
+	}
+	for _, step := range []string{"list failure", "remove failure", "success"} {
+		mode = step
+		err := w.reconcilePeers(nil)
+		if (err != nil) != (step != "success") {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if _, ok := w.managedPeers["old"]; ok != (step != "success") {
+			t.Fatalf("lost removal state at %s", step)
+		}
+	}
+	if removes != 2 {
+		t.Fatalf("expected failed removal followed by retry, got %d", removes)
+	}
 }

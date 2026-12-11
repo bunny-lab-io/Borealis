@@ -579,15 +579,19 @@ func (s *vpnTunnelService) connectPersistent(ctx context.Context, request vpnCon
 		}
 		session.Token = s.issueToken(agentID, session.TunnelID, session.ExpiresAt)
 		s.cachePersistentSession(session)
-		if err := s.upsertListenerPeer(session); err != nil {
-			_, _ = s.mutatePersistentSession(ctx, agentID, func(current *vpnSession) bool {
-				if current.TunnelID != session.TunnelID {
-					return false
-				}
-				current.State = "failed"
-				return true
-			})
-			return nil, err
+		// The API can serve on any Engine. Once committed, the elected edge
+		// reconciles the peer even if the API handling this request goes away.
+		if !clusterWireGuardEnabled() {
+			if err := s.upsertListenerPeer(session); err != nil {
+				_, _ = s.mutatePersistentSession(ctx, agentID, func(current *vpnSession) bool {
+					if current.TunnelID != session.TunnelID {
+						return false
+					}
+					current.State = "failed"
+					return true
+				})
+				return nil, err
+			}
 		}
 		payload := session.payload(true)
 		s.emitStart(ctx, payload, true)
@@ -634,8 +638,8 @@ func (s *vpnTunnelService) sharedSessions(ctx context.Context) []*vpnSession {
 	return sessions
 }
 
-func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, agentIDs []string) error {
-	if len(agentIDs) == 0 {
+func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, tunnelIDs []string) error {
+	if len(tunnelIDs) == 0 {
 		return nil
 	}
 	now := time.Now().UTC()
@@ -651,8 +655,8 @@ func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, agen
 	defer conn.Close()
 	_, err = conn.ExecContext(ctx, `UPDATE engine.device_vpn_sessions
 		SET last_transport_confirmed_at=$2,generation=generation+1,updated_at=$2
-		WHERE state='active' AND agent_id=ANY($1)
-		  AND (last_transport_confirmed_at IS NULL OR last_transport_confirmed_at<$3)`, pq.Array(agentIDs), now.Format(time.RFC3339Nano), cutoff)
+		WHERE state='active' AND tunnel_id=ANY($1)
+		  AND (last_transport_confirmed_at IS NULL OR last_transport_confirmed_at<$3)`, pq.Array(tunnelIDs), now.Format(time.RFC3339Nano), cutoff)
 	return err
 }
 

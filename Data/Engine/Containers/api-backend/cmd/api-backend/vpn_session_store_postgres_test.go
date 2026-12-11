@@ -124,7 +124,14 @@ func TestVPNSessionStorePostgresReplicaConvergence(t *testing.T) {
 		t.Fatalf("stale replica update did not conflict: %v", err)
 	}
 
-	if err := first.confirmPersistentPeerHealth(ctx, []string{agentID}); err != nil {
+	if err := first.confirmPersistentPeerHealth(ctx, []string{"old-" + leftCopy.TunnelID}); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := second.loadPersistentSession(ctx, agentID)
+	if err != nil || !stale.LastTransportConfirmedAt.IsZero() {
+		t.Fatal("stale tunnel marked current session healthy", err)
+	}
+	if err := first.confirmPersistentPeerHealth(ctx, []string{leftCopy.TunnelID}); err != nil {
 		t.Fatal(err)
 	}
 	confirmed, err := second.loadPersistentSession(ctx, agentID)
