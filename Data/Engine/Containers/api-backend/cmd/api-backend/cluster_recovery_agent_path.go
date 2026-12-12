@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/hmac"
-	"crypto/sha256"
 	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
@@ -105,10 +103,10 @@ func (p *recoveryAgentProof) valid(q clusterRecoveryArtifactRequest) bool {
 	return err == nil && ed25519.Verify(key, append([]byte("borealis/recovery/agent-reachability/v1\x00"), challenge...), sig)
 }
 
-// The only destination is this site's generated Kubernetes Service. The MAC
+// The only destination is this site's generated Kubernetes Service. The signature
 // authenticates one expiring read and cannot authenticate normal worker calls.
-func readAssignedAgent(ctx context.Context, secret []byte, client *http.Client, q clusterRecoveryArtifactRequest) (*recoveryAgentProof, error) {
-	if len(secret) == 0 || client == nil || !q.valid(time.Now()) || q.Agent == nil {
+func readAssignedAgent(ctx context.Context, signer ed25519.PrivateKey, client *http.Client, q clusterRecoveryArtifactRequest) (*recoveryAgentProof, error) {
+	if len(signer) != ed25519.PrivateKeySize || client == nil || !q.valid(time.Now()) || q.Agent == nil {
 		return nil, errClusterConflict
 	}
 	t := q.Agent
@@ -125,11 +123,9 @@ func readAssignedAgent(ctx context.Context, secret []byte, client *http.Client, 
 	if err != nil {
 		return nil, errClusterConflict
 	}
-	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte("borealis/recovery/worker-reachability/v1\x00"))
-	mac.Write(body)
+	signature := ed25519.Sign(signer, append([]byte("borealis/recovery/worker-reachability/v2\x00"), body...))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Borealis-Recovery-Probe", hex.EncodeToString(mac.Sum(nil)))
+	req.Header.Set("X-Borealis-Recovery-Probe", hex.EncodeToString(signature))
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {

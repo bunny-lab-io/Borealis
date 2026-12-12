@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -49,7 +47,10 @@ func TestRecoveryArtifactRPCAgentProof(t *testing.T) {
 		v.Step = q.Step
 		return v, err
 	}
-	workerSecret := []byte("fixture-worker-secret")
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
 		host := siteWorkerServiceDNSName(siteWorkerServiceNameForSite(3, "", q.Agent.Worker), "borealis") + ":54321"
 		if req.URL.Host != host || req.URL.Path != "/remote-ops/recovery/agent-reachability" || req.Method != "POST" || req.Header.Get(internalTokenHeader) != "" {
@@ -59,11 +60,9 @@ func TestRecoveryArtifactRPCAgentProof(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		mac := hmac.New(sha256.New, workerSecret)
-		mac.Write([]byte("borealis/recovery/worker-reachability/v1\x00"))
-		mac.Write(body)
-		if req.Header.Get("X-Borealis-Recovery-Probe") != hex.EncodeToString(mac.Sum(nil)) {
-			t.Fatal("worker MAC mismatch")
+		signature, err := hex.DecodeString(req.Header.Get("X-Borealis-Recovery-Probe"))
+		if err != nil || !ed25519.Verify(public, append([]byte("borealis/recovery/worker-reachability/v2\x00"), body...), signature) {
+			t.Fatal("worker probe signature mismatch")
 		}
 		var packet map[string]any
 		digest, err := clusterSSHPreparationDigest(q)
@@ -77,7 +76,7 @@ func TestRecoveryArtifactRPCAgentProof(t *testing.T) {
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(bytes.NewReader(reply))}, nil
 	})}
 	ep.agent = func(ctx context.Context, req clusterRecoveryArtifactRequest) (*recoveryAgentProof, error) {
-		return readAssignedAgent(ctx, workerSecret, client, req)
+		return readAssignedAgent(ctx, private, client, req)
 	}
 	wire, err := encodeRecoveryArtifactRequest(secret, q, time.Now())
 	if err != nil {

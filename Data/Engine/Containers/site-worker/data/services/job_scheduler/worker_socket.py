@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import importlib
 import importlib.util
 import ipaddress
@@ -402,7 +401,7 @@ class SiteWorkerSocketRuntime:
         self.logger = logger
         self.service_log = service_log
         self.app = Flask(f"borealis_site_worker_{self.worker_guid}")
-        self.app.secret_key = str(os.environ.get("BOREALIS_ENGINE_SECRET") or "site-worker")
+        self.app.secret_key = os.urandom(32)
         self.socketio = SocketIO(
             self.app,
             cors_allowed_origins="*",
@@ -481,12 +480,11 @@ class SiteWorkerSocketRuntime:
 
         @self.app.post("/remote-ops/recovery/agent-reachability")
         def _recovery_agent_reachability():
-            if not self.native_worker or not self.internal_secret or not request.is_json or not 0 < (request.content_length or 0) <= 1024:
+            if not self.native_worker or not request.is_json or not 0 < (request.content_length or 0) <= 1024:
                 return jsonify({"error": "invalid_probe"}), 400
             body = request.get_data()
-            expected = hmac.digest(self.internal_secret.encode(), b"borealis/recovery/worker-reachability/v1\x00" + body, "sha256").hex()
             token = request.headers.get("X-Borealis-Recovery-Probe", "")
-            if not re.fullmatch(r"[a-f0-9]{64}", token) or not hmac.compare_digest(expected, token):
+            if not self.jwt_service.verify_recovery_probe(body, token):
                 return jsonify({"error": "invalid_probe"}), 403
             probe = request.get_json(silent=True)
             if not isinstance(probe, dict) or set(probe) != {"device_guid", "worker_guid", "site_id", "generation", "expires_at", "challenge"}:

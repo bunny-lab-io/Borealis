@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hmac
 import io
 import json
 import logging
@@ -134,7 +133,7 @@ def _seed_device(conn, *, guid: str, hostname: str, site_id: int, fingerprint: s
     conn.commit()
 
 
-def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active") -> tuple[SiteWorkerSocketRuntime, str]:
+def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active", signer=None) -> tuple[SiteWorkerSocketRuntime, str]:
     db_path = tmp_path / "worker-socket.sqlite3"
     fingerprint = "fingerprint-1"
     conn = sqlite3.connect(str(db_path))
@@ -145,7 +144,7 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active")
     factory = _db_factory(db_path)
     _initialize(factory)
     owner = seed_worker(factory, site=site_id, worker="22222222-2222-4222-8222-222222222222")
-    signer = Ed25519PrivateKey.generate()
+    signer = signer or Ed25519PrivateKey.generate()
     (Path(os.environ["BOREALIS_ENGINE_SECRET_PATH"]).parent / "worker-jwt.pub").write_bytes(signer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     issued = int(time.time())
     token = jwt.encode({"sub": "device:" + AGENT_GUID.upper(), "guid": AGENT_GUID.upper(),
@@ -2518,7 +2517,9 @@ def test_worker_rdp_readiness_uncertainty_retains_charge(tmp_path, monkeypatch, 
     assert _claim_count(runtime) == 1
 
 def test_recovery_probe_requires_registered_system_agent_and_current_site(tmp_path, monkeypatch):
-    runtime, token = _runtime(tmp_path)
+    signer = Ed25519PrivateKey.generate()
+    runtime, token = _runtime(tmp_path, signer=signer)
+    runtime.internal_secret = ""
     agent = _registered_agent(runtime, token)
     sid = runtime.registry.snapshot()[AGENT_ID]["sid"]
     generation = runtime.admission.current_generation()
@@ -2527,11 +2528,10 @@ def test_recovery_probe_requires_registered_system_agent_and_current_site(tmp_pa
     packet = {"site_id": runtime.site_id, "worker_guid": runtime.worker_guid, "generation": generation,
               "device_guid": AGENT_GUID, "challenge": "ab" * 32, "expires_at": int(time.time()) + 5}
 
-    def post(value, secret=None):
+    def post(value, key=signer):
         body = json.dumps(value).encode()
-        mac = hmac.digest(secret or runtime.internal_secret.encode(),
-                          b"borealis/recovery/worker-reachability/v1\x00" + body, "sha256").hex()
-        return client.post(path, data=body, content_type="application/json", headers={"X-Borealis-Recovery-Probe": mac})
+        signature = key.sign(b"borealis/recovery/worker-reachability/v2\x00" + body).hex()
+        return client.post(path, data=body, content_type="application/json", headers={"X-Borealis-Recovery-Probe": signature})
 
     calls = []
     proof = {"signature": "fixture-signature", "public_key": "fixture-key"}
@@ -2543,7 +2543,7 @@ def test_recovery_probe_requires_registered_system_agent_and_current_site(tmp_pa
         return proof
 
     monkeypatch.setattr(runtime.socketio, "call", respond)
-    assert post(packet, b"incorrect").status_code == 403
+    assert post(packet, Ed25519PrivateKey.generate()).status_code == 403
     for changes in ({"site_id": runtime.site_id + 1}, {"worker_guid": "other"}, {"expires_at": 1}, {"extra": "x"}):
         assert post({**packet, **changes}).status_code == 400
     assert post({**packet, "generation": generation + 1}).status_code == 503

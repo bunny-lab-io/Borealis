@@ -88,7 +88,7 @@ type recoveryArtifactEndpoint struct {
 	seen              map[string]int64 // Protected by active, including during interrupted reads.
 }
 
-func registerRecoveryArtifactRead(mux *http.ServeMux, auth *authService) {
+func registerRecoveryArtifactRead(mux *http.ServeMux, auth *authService, signer *agentJWTSigner) {
 	if auth == nil || os.Getenv("BOREALIS_API_BACKGROUND_LOOPS") != "1" {
 		return
 	}
@@ -111,10 +111,10 @@ func registerRecoveryArtifactRead(mux *http.ServeMux, auth *authService) {
 		},
 		agent: func(ctx context.Context, q clusterRecoveryArtifactRequest) (*recoveryAgentProof, error) {
 			current, err := selectRecoveryAgent(ctx, store.db, q.Agent.GUID)
-			if err != nil || current == nil || *current != *q.Agent || auth.verifier == nil {
+			if err != nil || current == nil || *current != *q.Agent || signer == nil {
 				return nil, errClusterConflict
 			}
-			return readAssignedAgent(ctx, auth.verifier.secret, newRecoveryPodHTTPClient(4*time.Second), q)
+			return readAssignedAgent(ctx, signer.privateKey, newRecoveryPodHTTPClient(4*time.Second), q)
 		},
 		read: readMountedRecoveryArtifact, active: make(chan struct{}, 1), seen: make(map[string]int64),
 	}

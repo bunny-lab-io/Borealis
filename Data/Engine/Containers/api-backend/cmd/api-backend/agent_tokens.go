@@ -86,6 +86,7 @@ func registerAgentTokenRoutes(mux *http.ServeMux, auth *authService, broadcaster
 	if err := publishWorkerJWTVerifier(filepath.Dir(engineSecretPath), signer); err != nil {
 		return fmt.Errorf("cannot publish Site Worker verification key: %w", err)
 	}
+	registerRecoveryArtifactRead(mux, auth, signer)
 	scriptSigner, _ := loadOrCreateScriptSigner()
 	verifier := &dpopVerifier{seenJTI: map[string]time.Time{}}
 	mux.HandleFunc("POST "+agentTokenRefreshRoutePath, agentTokenRefreshHandler(auth, signer, verifier))
