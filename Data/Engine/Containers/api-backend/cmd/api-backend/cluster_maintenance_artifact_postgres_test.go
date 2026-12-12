@@ -246,6 +246,20 @@ func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgre
 	}
 	probe, node, client, fault := maintenanceArtifactServers(t, f, a)
 	op := clusterControllerOperation{ID: incident.OperationID, Attempt: incident.Attempt, Kind: "node_maintenance", TargetNodeID: node.ID, CurrentStep: survivingEdgeVerified}
+	fault.digest.Store(true)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
+		t.Fatal("offline roster hid incorrect shared-storage contents")
+	}
+	fault.digest.Store(false)
+	for range 2 {
+		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var deferred int
+	if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'volume_uid'=$3 AND details_json::jsonb->>'pod_uid' IS NOT NULL`, op.ID, recoveryAgentsOfflineEvent, a.PVUID).Scan(&deferred); err != nil || deferred != 1 {
+		t.Fatal("all-offline deferral must retain one verified storage read", deferred, err)
+	}
 	guid := strings.ToUpper(newClusterUUID())
 	var site int64
 	if err := db.QueryRowContext(f.ctx, `INSERT INTO engine.sites(name) VALUES($1) RETURNING id`, guid).Scan(&site); err != nil {

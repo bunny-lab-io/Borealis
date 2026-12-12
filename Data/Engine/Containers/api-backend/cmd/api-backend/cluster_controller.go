@@ -5160,7 +5160,15 @@ func (r *kubernetesClusterStepRunner) verifyReadyEndpointsForNode(ctx context.Co
 		for _, endpointRaw := range anySlice(slice["endpoints"]) {
 			endpoint, _ := endpointRaw.(map[string]any)
 			conditions := mapStringAny(endpoint["conditions"])
-			if conditions["ready"] != false && (nodeName == "" || cleanText(endpoint["nodeName"]) == nodeName) {
+			if nodeName != "" {
+				// A returning member needs affirmative readiness from a serving endpoint.
+				if cleanText(endpoint["nodeName"]) != nodeName || conditions["ready"] != true ||
+					(conditions["terminating"] != nil && conditions["terminating"] != false) ||
+					(conditions["serving"] != nil && conditions["serving"] != true) {
+					continue
+				}
+			}
+			if conditions["ready"] != false {
 				ready++
 			}
 		}

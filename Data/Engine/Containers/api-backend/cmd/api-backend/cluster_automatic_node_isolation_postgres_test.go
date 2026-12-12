@@ -392,20 +392,12 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 							if followed != 0 {
 								t.Fatal("followed WireGuard redirect")
 							}
-							for range 2 {
-								if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
-									t.Fatal(err)
-								}
+							if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+								t.Fatal(err)
 							}
 							var count int
 							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'vip_owner'=$3 AND (details_json::jsonb->>'elapsed_ms')::bigint>0`, r.OperationID, survivingEdgeVerified, edgeOwner).Scan(&count); err != nil || count != 1 {
 								t.Fatal(count, err)
-							}
-							if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
-								t.Fatal(err)
-							}
-							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2`, r.OperationID, recoveryAgentsOfflineEvent).Scan(&count); err != nil || count != 1 {
-								t.Fatal("all-offline deferral", count, err)
 							}
 							exerciseReturningAgentAfterOffline(t, f, r)
 							exercisePoweredOffRepair(t, f, r, c, survivingEdgeVerified)

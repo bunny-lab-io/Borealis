@@ -139,7 +139,10 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 			return err
 		}
 		if agent == nil {
-			return r.deferOfflineAgentCheck(ctx, op)
+			deferred, err := recoveryAgentEventExists(ctx, r.db, op, recoveryAgentsOfflineEvent)
+			if err != nil || deferred {
+				return err
+			}
 		}
 	}
 	authority, err := readRecoveryArtifactAuthority(ctx, r.db, r.controllerHolder, op.ID, op.Attempt, node.ID)
@@ -190,10 +193,12 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 	}
 	if agent != nil {
 		request.Version, request.Agent = 2, agent
+	} else if agentCheck {
+		request.Version = 3
 	}
 	digest, err := readMaintenanceArtifactRPC(timeout, client, target, request, os.Getenv("BOREALIS_OPERATOR_SECRET"))
 	if err != nil {
-		if agentCheck {
+		if agent != nil {
 			return fmt.Errorf("%w: %w", originalRepairCheck("returning Engine did not confirm the assigned Agent challenge"), err)
 		}
 		return fmt.Errorf("%w after %d ms: %w", originalRepairCheck("returning API Pod failed the authenticated shared-storage read"), time.Since(start).Milliseconds(), err)
@@ -223,7 +228,7 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 	event, state, message := "maintenance_shared_storage_verified", "running", "Returning Engine read the expected file from its original shared volume."
 	now := time.Now().Unix()
 	details := map[string]any{"step": op.CurrentStep, "attempt": op.Attempt, "node_id": node.ID, "pod_uid": target.PodUID, "elapsed_ms": time.Since(start).Milliseconds()}
-	if agentCheck {
+	if agent != nil {
 		selected, err := selectRecoveryAgent(timeout, tx, agent.GUID)
 		if err != nil || selected == nil || *selected != *agent {
 			return originalRepairCheck("Agent assignment changed during the returning Engine check")
@@ -235,6 +240,20 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 		event, state, message = recoveryAgentPathEvent, "waiting", "The returning Engine reached an enrolled Agent through its current Site Worker and verified a fresh signed response."
 		details["device_guid"], details["worker_guid"], details["route_generation"] = agent.GUID, agent.Worker, agent.Generation
 		details["node_uid"], details["controller"], details["request_id"] = authority.Node.NodeUID, r.controllerHolder, request.ID
+	} else if agentCheck {
+		selected, err := selectRecoveryAgent(timeout, tx, "")
+		if err != nil {
+			return err
+		}
+		if selected != nil {
+			return originalRepairCheck("an Agent returned during the shared-storage check")
+		}
+		exists, err := recoveryAgentEventExists(timeout, tx, op, recoveryAgentsOfflineEvent)
+		if err != nil || exists {
+			return err
+		}
+		event, state, message = recoveryAgentsOfflineEvent, "waiting", "The returning Engine passed its API and shared-storage checks. Device traffic will be checked when an Agent returns."
+		details["node_uid"], details["volume_uid"], details["controller"] = authority.Node.NodeUID, authority.PVUID, r.controllerHolder
 	} else if automatic {
 		event, state, message = originalAPIStorageVerified, "waiting", "The original Engine passed API startup, liveness and readiness checks and read the expected shared file. Placement and roles remain drained."
 		if _, err := tx.ExecContext(timeout, `UPDATE engine.cluster_operations SET current_step=$2,updated_at=$3,error_text=NULL WHERE id=$1`, op.ID, event, now); err != nil {

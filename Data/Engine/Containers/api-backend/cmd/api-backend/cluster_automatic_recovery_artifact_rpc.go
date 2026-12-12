@@ -38,7 +38,8 @@ func (q clusterRecoveryArtifactRequest) valid(now time.Time) bool {
 	prefix := "node:" + q.Node.NodeID + ":"
 	storage := q.Version == 1 && q.Agent == nil && (q.Step == prefix+"minimum_ready_soak" || q.Step == prefix+"minimum_role_soak" || q.Step == originalDrainPersisted)
 	device := q.Version == 2 && q.Step == survivingEdgeVerified && q.Agent != nil && q.Agent.valid()
-	return (storage || device) && vipScopeUUID(q.ID) && vipScopeUUID(q.AdmissionID) && vipScopeUUID(q.OperationID) &&
+	offline := q.Version == 3 && q.Step == survivingEdgeVerified && q.Agent == nil
+	return (storage || device || offline) && vipScopeUUID(q.ID) && vipScopeUUID(q.AdmissionID) && vipScopeUUID(q.OperationID) &&
 		q.Attempt > 0 && q.Node.valid() && clusterControllerNodeRegex.MatchString(q.Pod) &&
 		vipScopeUUID(q.PodUID) && validRecoveryArtifactID(q.ArtifactID) && q.ExpiresAt > now.Unix() &&
 		q.ExpiresAt <= now.Add(clusterControllerLeaseAcquireTimeout).Unix()

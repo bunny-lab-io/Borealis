@@ -3329,7 +3329,12 @@ func TestHMRNodeHealthRequiresReadyNodeScopedEndpoint(t *testing.T) {
 		case "/api/v1/nodes/engine-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}})
 		case "/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"endpoints": []any{map[string]any{"nodeName": "engine-1", "conditions": map[string]any{"ready": true}}}}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"endpoints": []any{
+				map[string]any{"nodeName": "engine-1", "conditions": map[string]any{"ready": true}},
+				map[string]any{"nodeName": "engine-2", "conditions": map[string]any{"ready": true, "terminating": true}},
+				map[string]any{"nodeName": "engine-2", "conditions": map[string]any{"ready": true, "serving": false}},
+				map[string]any{"nodeName": "engine-2", "conditions": map[string]any{}},
+			}}}})
 		default:
 			http.NotFound(w, r)
 		}

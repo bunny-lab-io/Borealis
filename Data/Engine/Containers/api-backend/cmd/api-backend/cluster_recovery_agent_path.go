@@ -158,41 +158,7 @@ func readAssignedAgent(ctx context.Context, signer ed25519.PrivateKey, client *h
 func recoveryAgentEventExists(ctx context.Context, db clusterAutomaticRecoveryReader, op clusterControllerOperation, event string) (bool, error) {
 	var exists bool
 	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2
-        AND details_json::jsonb->>'attempt'=$3 AND details_json::jsonb->>'node_id'=$4)`, op.ID, event, strconv.FormatInt(op.Attempt, 10), op.TargetNodeID).Scan(&exists)
+        AND details_json::jsonb->>'attempt'=$3 AND details_json::jsonb->>'node_id'=$4
+        AND ($2<>$5 OR (details_json::jsonb->>'volume_uid' IS NOT NULL AND details_json::jsonb->>'pod_uid' IS NOT NULL)))`, op.ID, event, strconv.FormatInt(op.Attempt, 10), op.TargetNodeID, recoveryAgentsOfflineEvent).Scan(&exists)
 	return exists, err
-}
-
-func (r *kubernetesClusterStepRunner) deferOfflineAgentCheck(ctx context.Context, op clusterControllerOperation) error {
-	exists, err := recoveryAgentEventExists(ctx, r.db, op, recoveryAgentsOfflineEvent)
-	if err != nil || exists {
-		return err
-	}
-	tx, err := r.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err = lockClusterAutomaticRecovery(ctx, tx, op.ID); err != nil {
-		return err
-	}
-	current, err := readAutomaticMaintenance(ctx, tx, r.controllerHolder, op.ID)
-	if err != nil || current.step != survivingEdgeVerified || current.record.NodeID != op.TargetNodeID || current.record.Attempt != op.Attempt {
-		return errClusterConflict
-	}
-	selected, err := selectRecoveryAgent(ctx, tx, "")
-	if err != nil || selected != nil {
-		return errClusterConflict
-	}
-	exists, err = recoveryAgentEventExists(ctx, tx, op, recoveryAgentsOfflineEvent)
-	if err != nil || exists {
-		return err
-	}
-	details := map[string]any{"attempt": op.Attempt, "node_id": op.TargetNodeID, "node_uid": current.record.NodeUID, "controller": r.controllerHolder}
-	if err = insertClusterEvent(ctx, tx, op.ID, "", current.record.ClusterID, recoveryAgentsOfflineEvent, "waiting", "No enrolled device is reporting online. The cluster will confirm device traffic when an Agent returns.", details, time.Now().Unix()); err != nil {
-		return err
-	}
-	if err = checkClusterAutomaticRecoveryLease(ctx, tx, r.controllerHolder); err != nil {
-		return err
-	}
-	return tx.Commit()
 }
