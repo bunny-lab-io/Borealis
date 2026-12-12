@@ -174,6 +174,11 @@ func (s *vpnTunnelService) startClusterPeerReconciler(ctx context.Context) {
 	}()
 }
 
+// The session, address lease and public key together identify a live peer.
+type vpnPeerLease struct {
+	agentID, virtualIP, publicKey, tunnelID string
+}
+
 func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 	if s == nil || s.wg == nil {
 		return errors.New("wireguard_unavailable")
@@ -183,12 +188,6 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 	if db == nil {
 		return errors.New("wireguard peer store unavailable")
 	}
-	type peerLease struct {
-		agentID   string
-		virtualIP string
-		publicKey string
-		tunnelID  string
-	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -197,6 +196,7 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 		SELECT s.agent_id,s.virtual_ip,k.client_public_key,s.tunnel_id
 		  FROM engine.device_vpn_sessions s
 		  JOIN engine.device_vpn_key_leases k ON k.agent_id=s.agent_id
+		  JOIN engine.device_vpn_ip_leases ip ON ip.agent_id=s.agent_id AND ip.virtual_ip=s.virtual_ip
 		 WHERE s.state='active'
 		 ORDER BY s.agent_id
 	`)
@@ -204,15 +204,17 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 		conn.Close()
 		return err
 	}
-	records := make([]peerLease, 0)
+	records := make([]vpnPeerLease, 0)
 	for rows.Next() {
-		var record peerLease
+		var record vpnPeerLease
 		if err := rows.Scan(&record.agentID, &record.virtualIP, &record.publicKey, &record.tunnelID); err != nil {
 			rows.Close()
 			conn.Close()
 			return err
 		}
-		records = append(records, record)
+		if s.usablePeerVirtualIP(record.virtualIP) && cleanText(record.agentID) != "" && cleanText(record.publicKey) != "" {
+			records = append(records, record)
+		}
 	}
 	rowsErr := rows.Err()
 	rows.Close()
@@ -222,9 +224,6 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 	}
 	peers := make([]map[string]any, 0, len(records))
 	for _, record := range records {
-		if !s.usablePeerVirtualIP(record.virtualIP) || cleanText(record.agentID) == "" || cleanText(record.publicKey) == "" {
-			continue
-		}
 		peer := s.wg.buildPeerProfile(record.agentID, record.virtualIP, s.allowPorts)
 		peer["public_key"] = cleanText(record.publicKey)
 		peers = append(peers, peer)
@@ -236,13 +235,13 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 	if !boolFromAny(listenerHealth["healthy"]) {
 		return nil
 	}
-	confirmedTunnels := make([]string, 0, len(records))
+	confirmedPeers := make([]vpnPeerLease, 0, len(records))
 	for _, record := range records {
 		if boolFromAny(s.wg.checkPeerHealth(record.publicKey)["healthy"]) {
-			confirmedTunnels = append(confirmedTunnels, record.tunnelID)
+			confirmedPeers = append(confirmedPeers, record)
 		}
 	}
-	return s.confirmPersistentPeerHealth(ctx, confirmedTunnels)
+	return s.confirmPersistentPeerHealth(ctx, confirmedPeers)
 }
 
 func parsePrefixEnv(name string, fallback string) netip.Prefix {

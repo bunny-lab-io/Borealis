@@ -31,6 +31,16 @@ func (durableSessionTestWireGuard) checkPeerHealth(string) map[string]any {
 	return map[string]any{"healthy": true, "peer_present": true}
 }
 
+type recordingVPNPeerSet struct {
+	durableSessionTestWireGuard
+	peers []map[string]any
+}
+
+func (r *recordingVPNPeerSet) reconcilePeers(peers []map[string]any) error {
+	r.peers = peers
+	return nil
+}
+
 func postgresVPNSessionTestService(db *sql.DB) *vpnTunnelService {
 	auth := &authService{store: &postgresOperatorStore{db: db}}
 	service := &vpnTunnelService{
@@ -138,14 +148,41 @@ func TestVPNSessionStorePostgresReplicaConvergence(t *testing.T) {
 		t.Fatalf("stale replica update did not conflict: %v", err)
 	}
 
-	if err := first.confirmPersistentPeerHealth(ctx, []string{"old-" + leftCopy.TunnelID}); err != nil {
+	observed := vpnPeerLease{agentID: agentID, virtualIP: leftCopy.VirtualIP, publicKey: leftCopy.ClientPublicKey, tunnelID: leftCopy.TunnelID}
+	staleProof := observed
+	staleProof.tunnelID = "old-" + leftCopy.TunnelID
+	rotatedKey := observed
+	rotatedKey.publicKey = "previous-key"
+	if err := first.confirmPersistentPeerHealth(ctx, []vpnPeerLease{staleProof, rotatedKey}); err != nil {
 		t.Fatal(err)
 	}
 	stale, err := second.loadPersistentSession(ctx, agentID)
 	if err != nil || !stale.LastTransportConfirmedAt.IsZero() {
 		t.Fatal("stale tunnel marked current session healthy", err)
 	}
-	if err := first.confirmPersistentPeerHealth(ctx, []string{leftCopy.TunnelID}); err != nil {
+	capture := &recordingVPNPeerSet{}
+	first.wg = capture
+	if _, err := db.ExecContext(ctx, `UPDATE engine.device_vpn_ip_leases SET virtual_ip=$2 WHERE agent_id=$1`, agentID, "192.0.2.99/32"); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.reconcilePersistentPeers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range capture.peers {
+		if peer["agent_id"] == agentID {
+			t.Fatal("published a peer with a mismatched address lease")
+		}
+	}
+	if err := first.confirmPersistentPeerHealth(ctx, []vpnPeerLease{observed}); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := second.loadPersistentSession(ctx, agentID); err != nil || !current.LastTransportConfirmedAt.IsZero() {
+		t.Fatal("confirmed an obsolete address lease", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE engine.device_vpn_ip_leases SET virtual_ip=$2 WHERE agent_id=$1`, agentID, observed.virtualIP); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.reconcilePersistentPeers(ctx); err != nil {
 		t.Fatal(err)
 	}
 	confirmed, err := second.loadPersistentSession(ctx, agentID)

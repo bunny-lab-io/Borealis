@@ -638,8 +638,8 @@ func (s *vpnTunnelService) sharedSessions(ctx context.Context) []*vpnSession {
 	return sessions
 }
 
-func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, tunnelIDs []string) error {
-	if len(tunnelIDs) == 0 {
+func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, peers []vpnPeerLease) error {
+	if len(peers) == 0 {
 		return nil
 	}
 	now := time.Now().UTC()
@@ -653,10 +653,21 @@ func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, tunn
 		return err
 	}
 	defer conn.Close()
-	_, err = conn.ExecContext(ctx, `UPDATE engine.device_vpn_sessions
-		SET last_transport_confirmed_at=$2,generation=generation+1,updated_at=$2
-		WHERE state='active' AND tunnel_id=ANY($1)
-		  AND (last_transport_confirmed_at IS NULL OR last_transport_confirmed_at<$3)`, pq.Array(tunnelIDs), now.Format(time.RFC3339Nano), cutoff)
+	ids := make([]string, len(peers))
+	agents := make([]string, len(peers))
+	addresses := make([]string, len(peers))
+	keys := make([]string, len(peers))
+	for i, peer := range peers {
+		ids[i], agents[i], addresses[i], keys[i] = peer.tunnelID, peer.agentID, peer.virtualIP, peer.publicKey
+	}
+	_, err = conn.ExecContext(ctx, `UPDATE engine.device_vpn_sessions s
+		SET last_transport_confirmed_at=$5,generation=s.generation+1,updated_at=$5
+		FROM unnest($1::text[],$2::text[],$3::text[],$4::text[]) seen(tunnel_id,agent_id,virtual_ip,public_key)
+		JOIN engine.device_vpn_ip_leases ip ON ip.agent_id=seen.agent_id AND ip.virtual_ip=seen.virtual_ip
+		JOIN engine.device_vpn_key_leases k ON k.agent_id=seen.agent_id AND k.client_public_key=seen.public_key
+		WHERE s.state='active' AND s.tunnel_id=seen.tunnel_id AND s.agent_id=seen.agent_id AND s.virtual_ip=seen.virtual_ip
+		  AND (s.last_transport_confirmed_at IS NULL OR s.last_transport_confirmed_at<$6)`,
+		pq.Array(ids), pq.Array(agents), pq.Array(addresses), pq.Array(keys), now.Format(time.RFC3339Nano), cutoff)
 	return err
 }
 
