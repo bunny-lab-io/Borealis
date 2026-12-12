@@ -911,6 +911,7 @@ func TestBorealisOperatorListSiteWorkersAttachesKubernetesMetrics(t *testing.T) 
 }
 
 func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing.T) {
+	podUID := newClusterUUID()
 	deleted := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -924,7 +925,7 @@ func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing
 					map[string]any{
 						"metadata": map[string]any{
 							"name":      "site-worker-worker-safe",
-							"uid":       "owned-object-uid",
+							"uid":       podUID,
 							"namespace": "borealis",
 							"labels": map[string]any{
 								"app.kubernetes.io/component":  "site-worker",
@@ -988,7 +989,15 @@ func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing
 	defer server.Close()
 
 	operator := borealisOperatorTestClient(server)
-	payload, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{WorkerGUID: "worker-safe", Reason: "test"})
+	for _, uid := range []string{"", newClusterUUID()} {
+		_, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{
+			WorkerGUID: "worker-safe", Reason: "worker_signing_mount_upgrade", ExpectedPodUID: uid,
+		})
+		if status != http.StatusConflict || err == nil || len(deleted) != 0 {
+			t.Fatal("stale upgrade request touched a successor", err)
+		}
+	}
+	payload, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{WorkerGUID: "worker-safe", Reason: "worker_signing_mount_upgrade", ExpectedPodUID: podUID})
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("expected retire success status=%d payload=%#v err=%v", status, payload, err)
 	}

@@ -130,8 +130,9 @@ type borealisOperatorLaunchSiteWorkerRequest struct {
 }
 
 type borealisOperatorRetireSiteWorkerRequest struct {
-	WorkerGUID string `json:"worker_guid"`
-	Reason     string `json:"reason"`
+	WorkerGUID     string `json:"worker_guid"`
+	Reason         string `json:"reason"`
+	ExpectedPodUID string `json:"expected_pod_uid,omitempty"`
 }
 
 type borealisOperatorPostRestoreRefreshRequest struct {
@@ -648,6 +649,12 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 	pods, services, err := o.siteWorkerRetirementInventory(ctx, workerGUID)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
+	}
+	if req.Reason == "worker_signing_mount_upgrade" {
+		if !vipScopeUUID(req.ExpectedPodUID) || len(pods) != 1 || nestedMap(pods[0], "metadata")["uid"] != req.ExpectedPodUID ||
+			workerPodMasksSigningKeys(nestedMap(pods[0], "spec")) {
+			return nil, http.StatusConflict, errors.New("expected legacy Site Worker Pod is no longer present")
+		}
 	}
 	// The scheduler observed no Pod when it requested orphan Service cleanup.
 	// A Pod with the same stable GUID can be a new placement.

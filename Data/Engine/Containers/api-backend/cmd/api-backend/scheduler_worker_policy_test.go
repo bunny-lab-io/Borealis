@@ -163,7 +163,7 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 					case "image retirement failure", "late retirement failure":
 						worker["configured_image"] = "old-image"
 					case "signing mount retirement failure":
-						worker["worker_signing_keys_hidden"] = false
+						worker["worker_signing_keys_hidden"], worker["uid"] = false, newClusterUUID()
 					case "route retirement failure":
 						worker["network_mode"] = "host-loopback"
 					case "missing service retirement failure":
@@ -297,9 +297,24 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 	t.Cleanup(seedAdmissionPeer(t, m.store, ctx, "engine-one", "192.0.2.71"))
 	owner := schedulerTestOwner(t, m, ctx, "readiness/"+newClusterUUID())
 	var current atomic.Value
+	var other atomic.Value
+	var retireCount sync.Map
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req borealisOperatorCommandRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Verb == "RetireSiteWorker" {
+			if req.Params["reason"] == "worker_signing_mount_upgrade" {
+				uid := cleanText(req.Params["expected_pod_uid"])
+				if !vipScopeUUID(uid) {
+					t.Error("retirement omitted native Pod UID")
+				}
+				count, _ := retireCount.LoadOrStore(uid, new(atomic.Int32))
+				count.(*atomic.Int32).Add(1)
+				if second, ok := other.Load().(map[string]any); ok && second != nil && second["uid"] == uid {
+					other.Store(map[string]any(nil))
+					_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "verb": req.Verb, "result": map[string]any{"ok": true}})
+					return
+				}
+			}
 			http.Error(w, "retirement unavailable", http.StatusServiceUnavailable)
 			return
 		} else if err != nil || req.Verb != "ListSiteWorkers" {
@@ -307,7 +322,11 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 			http.Error(w, "unexpected call", http.StatusBadRequest)
 			return
 		}
-		result := map[string]any{"workers": []map[string]any{current.Load().(map[string]any)}}
+		workers := []map[string]any{current.Load().(map[string]any)}
+		if second, ok := other.Load().(map[string]any); ok && second != nil {
+			workers = append(workers, second)
+		}
+		result := map[string]any{"workers": workers}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "verb": req.Verb, "result": result})
 	}))
 	defer server.Close()
@@ -374,6 +393,23 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 	t.Setenv("BOREALIS_STAGED_SITE_WORKER_IMAGE", os.Getenv("BOREALIS_SITE_WORKER_IMAGE"))
 	snapshot["worker_signing_keys_hidden"] = false
 	current.Store(copyMap(snapshot))
+	second := schedulerAdmissionSnapshot(site + 1)
+	for key, value := range schedulerWorkerPolicySnapshot(site+1, schedulerK3sSiteWorkerGUID(site+1)) {
+		second[key] = value
+	}
+	second["name"], second["worker_signing_keys_hidden"] = siteWorkerPodNameForSite(site+1), false
+	secondSite := site + 1
+	secondGUID := cleanText(second["worker_guid"])
+	secondMeta := schedulerWorkerRouteMetadataForHost(secondGUID, "10.43.2.8", 60022, 61012, "borealis-operator")
+	secondMeta[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(second)
+	if err := m.upsertWorkerRoute(owner, secondGUID, cleanText(second["name"]), secondSite, 60022, secondMeta); err != nil {
+		t.Fatal(err)
+	}
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, secondGUID)
+	if route, err := servingWorkerRoute(ctx, m.store.db, &secondSite); err != nil || route == nil {
+		t.Fatal("second site did not start with an eligible route", err)
+	}
+	other.Store(second)
 	generation := check(true)
 	for i := 0; i < 2; i++ {
 		if err := m.reconcileK3sSiteWorkers(owner); err == nil || !strings.Contains(err.Error(), "worker_signing_mount_upgrade") {
@@ -382,6 +418,15 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 		if check(false) != generation+1 {
 			t.Fatal("legacy worker eligibility did not withdraw exactly once")
 		}
+	}
+	for uid, expected := range map[string]int32{cleanText(snapshot["uid"]): 2, cleanText(second["uid"]): 1} {
+		counter, ok := retireCount.Load(uid)
+		if !ok || counter.(*atomic.Int32).Load() != expected {
+			t.Fatal("one site's failed retirement starved another site")
+		}
+	}
+	if route, err := servingWorkerRoute(ctx, m.store.db, &secondSite); err != nil || route != nil {
+		t.Fatal("second site retained its legacy route", err)
 	}
 	snapshot["worker_signing_keys_hidden"] = true
 	reconcile(true, false)

@@ -1803,6 +1803,13 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		return inventoryErr
 	}
 	desiredImage := schedulerDesiredSiteWorkerImage()
+	if err := m.retireWorkersWithSigningKeys(ctx, client, snapshots, desiredImage); err != nil {
+		if !errors.Is(err, errSchedulerWorkerTerminating) {
+			return err
+		}
+		onlyRefresh = true
+		inventoryErr = errors.Join(inventoryErr, err)
+	}
 	sort.SliceStable(snapshots, func(i, j int) bool {
 		leftSite := coerceInt64(snapshots[i]["site_id"])
 		rightSite := coerceInt64(snapshots[j]["site_id"])
@@ -1837,14 +1844,13 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		containerName := firstText(cleanText(snapshot["container_name"]), cleanText(snapshot["name"]), "site-worker-"+workerGUID)
 		expectedWorkerGUID := schedulerK3sSiteWorkerGUID(siteID)
 		serviceHost, clusterIPMigrationReason := schedulerK3sSiteWorkerServiceHost(snapshot)
-		needsSigningMountUpgrade := workerNeedsSigningMountUpgrade(snapshot, desiredImage)
-		ready := !needsSigningMountUpgrade && boolFromAny(snapshot["ready"]) && cleanText(snapshot["kubernetes_phase"]) == "Running" && cleanText(snapshot["deletion_timestamp"]) == ""
+		ready := boolFromAny(snapshot["ready"]) && cleanText(snapshot["kubernetes_phase"]) == "Running" && cleanText(snapshot["deletion_timestamp"]) == ""
 		if !ready && clusterWorkerRoutesEnabled() {
 			if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
 				return err
 			}
 		}
-		if onlyRefresh && (!ready || workerGUID != expectedWorkerGUID || serviceHost == "" || clusterIPMigrationReason != "") {
+		if onlyRefresh && (!ready || workerNeedsSigningMountUpgrade(snapshot, desiredImage) || workerGUID != expectedWorkerGUID || serviceHost == "" || clusterIPMigrationReason != "") {
 			continue
 		}
 		if expectedWorkerGUID != "" && workerGUID != expectedWorkerGUID {
@@ -1870,22 +1876,18 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			}
 			continue
 		}
-		retireReason := ""
-		if needsSigningMountUpgrade {
-			retireReason = "worker_signing_mount_upgrade"
-		} else if imageOK, err := m.reconcileWorkerImage(ctx, snapshot, desiredImage); err != nil {
+		imageOK, err := m.reconcileWorkerImage(ctx, snapshot, desiredImage)
+		if err != nil {
 			return err
-		} else if !imageOK {
-			retireReason = "stale_image"
 		}
-		if retireReason != "" {
+		if !imageOK {
 			if onlyRefresh {
 				continue
 			}
-			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, retireReason); err != nil {
-				return fmt.Errorf("retire stale site-worker %s (%s): %w", workerGUID, retireReason, err)
+			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stale_image"); err != nil {
+				return fmt.Errorf("retire stale site-worker %s: %w", workerGUID, err)
 			} else {
-				log.Printf("retired stale K3s site-worker pod=%s worker_guid=%s reason=%s image=%s desired=%s", containerName, workerGUID, retireReason, cleanText(snapshot["configured_image"]), desiredImage)
+				log.Printf("retired stale K3s site-worker pod=%s worker_guid=%s image=%s desired=%s", containerName, workerGUID, cleanText(snapshot["configured_image"]), desiredImage)
 			}
 			if err := m.stopWorker(ctx, workerGUID, schedulerWorkerStatusLost); err != nil {
 				return err

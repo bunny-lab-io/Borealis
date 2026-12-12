@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/lib/pq"
 )
@@ -41,6 +42,47 @@ func validateSchedulerWorkerInventory(snapshots []map[string]any) error {
 		return errSchedulerWorkerTerminating
 	}
 	return nil
+}
+
+// Revoke every affected placement before contacting Kubernetes. A site-specific
+// retirement failure must not leave another site's signing keys accessible.
+func (m *goSchedulerManager) retireWorkersWithSigningKeys(ctx context.Context, client *borealisOperatorClient, snapshots []map[string]any, desired string) error {
+	var affected []map[string]any
+	for _, snapshot := range snapshots {
+		if !workerNeedsSigningMountUpgrade(snapshot, desired) {
+			continue
+		}
+		if clusterWorkerRoutesEnabled() {
+			if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
+				return err
+			}
+		}
+		affected = append(affected, snapshot)
+	}
+	if len(affected) == 0 {
+		return nil
+	}
+	// Even after every acknowledgement, wait for a fresh inventory before
+	// clearing SQL reservations, cleaning orphan Services or starting a worker.
+	result := errSchedulerWorkerTerminating
+	for _, snapshot := range affected {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(result, err)
+		}
+		if cleanText(snapshot["deletion_timestamp"]) != "" {
+			continue
+		}
+		guid, uid := cleanText(snapshot["worker_guid"]), cleanText(snapshot["uid"])
+		if !vipScopeUUID(uid) {
+			result = errors.Join(result, fmt.Errorf("worker_signing_mount_upgrade %s: missing valid Pod UID", guid))
+			continue
+		}
+		_, err := client.command(ctx, "RetireSiteWorker", map[string]any{"worker_guid": guid, "reason": "worker_signing_mount_upgrade", "expected_pod_uid": uid})
+		if err != nil {
+			result = errors.Join(result, fmt.Errorf("worker_signing_mount_upgrade %s: %w", guid, err))
+		}
+	}
+	return result
 }
 
 // DELETE acknowledgement is not native absence. A failed or still-present
