@@ -40,6 +40,42 @@ func finishWorkerRouteRetirement(tx *sql.Tx, files []string) error {
 	return nil
 }
 
+// Shared by Agent assignments, operator sessions and every Traefik replica.
+// An ambiguous site cannot publish either route, including when only one of
+// the two active rows points to a serving member.
+const servingWorkerRoutesSQL = `
+	FROM engine.job_scheduler_worker_routes r
+	WHERE r.status='active'
+	  AND EXISTS (SELECT 1 FROM engine.cluster_nodes n
+	               WHERE n.node_name=r.metadata_json::jsonb#>>'{worker_placement,node_name}'
+	                 AND n.membership_state='Active' AND n.application_state='active')
+	  AND NOT EXISTS (SELECT 1 FROM engine.job_scheduler_worker_routes other
+	                   WHERE other.site_id=r.site_id AND other.status='active'
+	                     AND other.worker_guid<>r.worker_guid)`
+
+func servingWorkerRoute(ctx context.Context, db clusterAutomaticRecoveryReader, site int64) (*agentWorkerRoute, error) {
+	var route agentWorkerRoute
+	var container string
+	var placement, desktop sql.NullString
+	err := db.QueryRowContext(ctx, `SELECT worker_guid,site_id,route_path_prefix,upstream_scheme,upstream_host,upstream_port,
+		generation,container_name,metadata_json::jsonb->'worker_placement',metadata_json::jsonb->'remote_desktop_guacamole'`+servingWorkerRoutesSQL+` AND r.site_id=$1`, site).
+		Scan(&route.WorkerGUID, &route.SiteID, &route.RoutePathPrefix, &route.UpstreamScheme, &route.UpstreamHost, &route.UpstreamPort,
+			&route.Generation, &container, &placement, &desktop)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !nativeWorkerRoutePlacement(placement, route.WorkerGUID, site, container, route.Generation) {
+		return nil, nil
+	}
+	if _, err := standbyWorkerRoute(route.WorkerGUID, site, route.RoutePathPrefix, route.UpstreamScheme, route.UpstreamHost, route.UpstreamPort, desktop); err != nil {
+		return nil, nil
+	}
+	return &route, nil
+}
+
 // A serving standby may materialize committed routes in its own edge directory.
 // File names, router names and middleware are derived locally. Database paths
 // and arbitrary Traefik configuration are never used as filesystem inputs.
@@ -53,7 +89,7 @@ func (m *goSchedulerManager) syncClusterWorkerRoutes(ctx context.Context) error 
 			return err
 		}
 		if publish {
-			if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.job_scheduler_worker_routes IN SHARE MODE NOWAIT"); err != nil {
+			if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_nodes, engine.job_scheduler_worker_routes IN SHARE MODE NOWAIT"); err != nil {
 				rollbackQuietly(tx)
 				return err
 			}
@@ -76,8 +112,7 @@ func reconcileStandbyRouteFiles(ctx context.Context, tx *sql.Tx, publish bool) (
 	rows, err := tx.QueryContext(ctx, `
 		SELECT worker_guid,site_id,route_path_prefix,upstream_scheme,upstream_host,upstream_port,
 		       metadata_json::jsonb->'remote_desktop_guacamole', container_name, generation,
-               metadata_json::jsonb->'worker_placement'
-		FROM engine.job_scheduler_worker_routes WHERE status='active'`)
+               metadata_json::jsonb->'worker_placement'`+servingWorkerRoutesSQL)
 	if err != nil {
 		return false, err
 	}
@@ -97,7 +132,9 @@ func reconcileStandbyRouteFiles(ctx context.Context, tx *sql.Tx, publish bool) (
 		}
 		route, err := standbyWorkerRoute(guid, site, path, scheme, host, port, desktop)
 		if err != nil {
-			return false, err
+			// The row was read in full. An invalid destination cannot keep its
+			// old file, or prevent withdrawal of another site on a drained node.
+			continue
 		}
 		wanted[filepath.Base(route.RouteFilePath)] = route
 	}

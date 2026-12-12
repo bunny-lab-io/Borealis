@@ -269,7 +269,7 @@ func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgre
 	snapshot["name"], snapshot["node_name"] = pod, "admission-test-03"
 	placement := schedulerWorkerPlacement(snapshot)
 	placement["route_generation"] = 1
-	f.exec(t, `INSERT INTO engine.job_scheduler_worker_routes(worker_guid,site_id,container_name,route_name,route_path_prefix,route_file_path,upstream_scheme,upstream_host,upstream_port,status,generation,metadata_json,created_at,updated_at) VALUES($1,$2,$3,$3,'/fixture','','http','10.43.11.11',58432,'active',1,$4,1,1)`, worker, site, pod, marshalClusterJSON(map[string]any{schedulerWorkerPlacementKey: placement}))
+	f.exec(t, `INSERT INTO engine.job_scheduler_worker_routes(worker_guid,site_id,container_name,route_name,route_path_prefix,route_file_path,upstream_scheme,upstream_host,upstream_port,status,generation,metadata_json,created_at,updated_at) VALUES($1,$2,$3,$3,$5,'','http','10.43.11.11',58432,'active',1,$4,1,1)`, worker, site, pod, marshalClusterJSON(map[string]any{schedulerWorkerPlacementKey: placement}), schedulerDefaultRouteRoot+"/"+worker)
 	fault.wrongAgentKey.Store(true)
 	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
 		t.Fatal("accepted signature from an unrelated device")

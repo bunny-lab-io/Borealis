@@ -550,26 +550,11 @@ func (s *postgresOperatorStore) updateAgentHeartbeat(ctx context.Context, device
 // Renew only the single native placement on a serving member. A heartbeat
 // from the Agent is still recorded when its Site Worker has been withdrawn.
 func heartbeatWorkerAssignment(ctx context.Context, db clusterAutomaticRecoveryReader, site int64) (map[string]any, error) {
-	var guid, container string
-	var generation, count int64
-	var placement sql.NullString
-	var serving bool
-	err := db.QueryRowContext(ctx, `SELECT r.worker_guid,r.container_name,r.generation,
-        r.metadata_json::jsonb->'worker_placement',count(*) OVER (),
-        EXISTS (SELECT 1 FROM engine.cluster_nodes n WHERE n.node_name=r.metadata_json::jsonb#>>'{worker_placement,node_name}'
-               AND n.membership_state='Active' AND n.application_state='active')
-        FROM engine.job_scheduler_worker_routes r WHERE r.site_id=$1 AND r.status='active' LIMIT 1`,
-		site).Scan(&guid, &container, &generation, &placement, &count, &serving)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
+	route, err := servingWorkerRoute(ctx, db, site)
+	if err != nil || route == nil {
 		return nil, err
 	}
-	if !serving || count != 1 || !nativeWorkerRoutePlacement(placement, guid, site, container, generation) {
-		return nil, nil
-	}
-	return map[string]any{"worker_guid": guid, "site_id": site, "route_generation": generation}, nil
+	return map[string]any{"worker_guid": route.WorkerGUID, "site_id": site, "route_generation": route.Generation}, nil
 }
 
 func (s *postgresOperatorStore) updateAgentStatus(ctx context.Context, deviceCtx deviceBearerAuthContext, payload map[string]any) (agentStatusUpdateResult, int, error) {
