@@ -11992,6 +11992,7 @@ ensure_cluster_controller_baseline() {
   find "$(dirname -- "${manifest_file}")" -maxdepth 1 -type f -name "$(basename -- "${manifest_file}")" -delete
   k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/application-availability.yaml" >> "${BUILD_LOG}" 2>&1
   if cluster_mode_enabled; then
+    k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/worker-identity-review.yaml" >> "${BUILD_LOG}" 2>&1
     ensure_cluster_wireguard_routes
     k3s_kubectl -n "${K3S_NAMESPACE}" scale deployment/borealis-cluster-controller --replicas=0 >> "${BUILD_LOG}" 2>&1
     local controller_clones=""

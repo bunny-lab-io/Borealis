@@ -140,6 +140,20 @@ def validate_cluster_scratch(pod: dict, container: dict) -> None:
         fail("cluster scratch setting must point to the disk volume")
 
 
+def validate_worker_identity_review() -> None:
+    path = ROOT / "Data/Engine/K3s/cluster/worker-identity-review.yaml"
+    role, binding = yaml.safe_load_all(path.read_text(encoding="utf-8"))
+    name = "borealis-worker-identity-review"
+    rule = {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}
+    subject = {"kind": "ServiceAccount", "name": "borealis-operator", "namespace": "borealis"}
+    role_ref = {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": name}
+    if (role["kind"] != "ClusterRole" or role["metadata"] != {"name": name} or role.get("rules") != [rule]
+            or role.get("aggregationRule") is not None or binding["kind"] != "ClusterRoleBinding"
+            or binding["metadata"] != {"name": name} or binding.get("roleRef") != role_ref
+            or binding.get("subjects") != [subject]):
+        fail("worker identity review must grant only TokenReview creation to the Borealis Operator")
+
+
 def validate_cluster_controller_contract() -> None:
     path = ROOT / "Data/Engine/K3s/cluster/controller.yaml"
     try:
@@ -1156,6 +1170,7 @@ def main() -> int:
 def validate(objects: list[tuple[Path, dict]]) -> None:
     validate_probe_conformance_contract()
     validate_cluster_controller_contract()
+    validate_worker_identity_review()
     validate_node_manager_service_contract()
     validate_longhorn_host_dependency_contract()
     validate_pinned_dependency_adoption_contract()

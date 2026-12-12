@@ -38,6 +38,7 @@ var borealisOperatorReadOnlyVerbs = []string{
 	"ListWorkloads",
 	"GetWorkloadStatus",
 	"ListSiteWorkers",
+	"VerifySiteWorkerIdentity",
 }
 
 var borealisOperatorMutationVerbs = []string{
@@ -296,6 +297,8 @@ func (o *borealisOperator) executeCommand(ctx context.Context, verb string, para
 		return map[string]any{"workloads": workloads}, http.StatusOK, nil
 	case "GetWorkloadStatus":
 		return o.getWorkloadStatus(ctx, cleanText(params["service_key"]))
+	case "VerifySiteWorkerIdentity":
+		return o.verifySiteWorkerIdentity(ctx, params)
 	case "ListSiteWorkers":
 		workers, inventory, err := o.listSiteWorkersWithInventory(ctx, true)
 		if err != nil {
@@ -1480,7 +1483,7 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 		spec["volumes"] = append(spec["volumes"].([]map[string]any), map[string]any{
 			"name": "worker-vip-identity",
 			"projected": map[string]any{"defaultMode": 0440, "sources": []map[string]any{{
-				"serviceAccountToken": map[string]any{"path": "token", "audience": "borealis-site-worker-vip", "expirationSeconds": 600},
+				"serviceAccountToken": map[string]any{"path": "token", "audience": workerIdentityAudience, "expirationSeconds": 600},
 			}}},
 		})
 		worker := spec["containers"].([]map[string]any)[0]

@@ -107,6 +107,7 @@ k3s kubectl wait --for=condition=Established crd/volumesnapshotclasses.snapshot.
 k3s kubectl wait --for=condition=Established crd/volumesnapshotcontents.snapshot.storage.k8s.io --timeout=2m
 k3s kubectl wait --for=condition=Established crd/volumesnapshots.snapshot.storage.k8s.io --timeout=2m
 k3s kubectl apply --server-side --field-manager=borealis-cluster-bootstrap -f "${script_dir}/snapshot-controller.yaml"
+k3s kubectl apply --server-side --field-manager=borealis-engine -f "${script_dir}/worker-identity-review.yaml"
 k3s kubectl -n kube-system rollout status deployment/snapshot-controller --timeout=5m
 # CNPG discovers VolumeSnapshot capability during startup. Restart also repairs a
 # prior bootstrap attempt where operator started before snapshot CRDs existed.
