@@ -118,20 +118,25 @@ func schedulerMergeActivityCustody(ctx context.Context, tx *sql.Tx, activityID i
 // scheduler configuration. An unassigned Pod or unknown profile grants no work
 // admission. Pod UID is the incarnation; a reused name cannot inherit its charge.
 func schedulerWorkerPlacement(snapshot map[string]any) map[string]any {
-	text := func(key string) string { value, _ := snapshot[key].(string); return value }
-	guid, uid, pod, node := text("worker_guid"), text("uid"), text("name"), text("node_name")
+	identity := schedulerWorkerPodIdentity(snapshot)
 	rankText := os.Getenv("BOREALIS_DEPLOYMENT_PROFILE_RANK")
 	rank, err := strconv.Atoi(rankText)
-	site := schedulerPlacementSiteID(snapshot["site_id"])
 	sizingRank, sizingPresent := os.LookupEnv("BOREALIS_CLUSTER_SIZING_RANK")
-	if err != nil || rank < 0 || rank > 3 || strconv.Itoa(rank) != rankText ||
-		(sizingPresent && sizingRank != rankText) ||
-		guid != schedulerK3sSiteWorkerGUID(site) || !clusterUUIDRE.MatchString(uid) || site <= 0 ||
-		!schedulerPlacementName(pod) || !schedulerPlacementName(node) {
+	if identity == nil || err != nil || rank < 0 || rank > 3 || strconv.Itoa(rank) != rankText || (sizingPresent && sizingRank != rankText) {
 		return nil
 	}
-	return map[string]any{"version": 1, "worker_guid": guid, "site_id": site,
-		"pod_uid": uid, "pod_name": pod, "node_name": node, "profile_rank": rank}
+	identity["profile_rank"] = rank
+	return identity
+}
+
+func schedulerWorkerPodIdentity(snapshot map[string]any) map[string]any {
+	text := func(key string) string { value, _ := snapshot[key].(string); return value }
+	guid, uid, pod, node := text("worker_guid"), text("uid"), text("name"), text("node_name")
+	site := schedulerPlacementSiteID(snapshot["site_id"])
+	if site <= 0 || guid != schedulerK3sSiteWorkerGUID(site) || !clusterUUIDRE.MatchString(uid) || !schedulerPlacementName(pod) || !schedulerPlacementName(node) {
+		return nil
+	}
+	return map[string]any{"version": 1, "worker_guid": guid, "site_id": site, "pod_uid": uid, "pod_name": pod, "node_name": node}
 }
 
 func schedulerPlacementSiteID(raw any) int64 {

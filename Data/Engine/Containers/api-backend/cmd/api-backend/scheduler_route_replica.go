@@ -43,7 +43,7 @@ func finishWorkerRouteRetirement(tx *sql.Tx, files []string) error {
 // Withdraw the exact observed incarnation during termination. Its Service,
 // execution ledger and site reservation stay intact until absence is confirmed.
 func (m *goSchedulerManager) withdrawObservedWorkerPlacement(ctx context.Context, snapshot map[string]any) error {
-	placement := schedulerWorkerPlacement(snapshot)
+	placement := schedulerWorkerPodIdentity(snapshot)
 	if placement == nil {
 		return nil
 	}
@@ -56,7 +56,7 @@ func (m *goSchedulerManager) withdrawObservedWorkerPlacement(ctx context.Context
 		SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_placement}','null')::text,
 		    generation=generation+1,updated_at=EXTRACT(EPOCH FROM clock_timestamp())::bigint
 		WHERE worker_guid=$1 AND site_id=$2 AND container_name=$3 AND status='active'
-		  AND metadata_json::jsonb->'worker_placement' = ($4::jsonb || jsonb_build_object('route_generation',generation))`,
+		  AND (metadata_json::jsonb->'worker_placement') @> ($4::jsonb || jsonb_build_object('route_generation',generation))`,
 		placement["worker_guid"], placement["site_id"], placement["pod_name"], mustJSON(placement))
 	if err != nil {
 		return err
@@ -77,27 +77,31 @@ const servingWorkerRoutesSQL = `
 	                   WHERE other.site_id=r.site_id AND other.status='active'
 	                     AND other.worker_guid<>r.worker_guid)`
 
-func servingWorkerRoute(ctx context.Context, db clusterAutomaticRecoveryReader, site int64) (*agentWorkerRoute, error) {
-	var route agentWorkerRoute
-	var container string
-	var placement, desktop sql.NullString
-	err := db.QueryRowContext(ctx, `SELECT worker_guid,site_id,route_path_prefix,upstream_scheme,upstream_host,upstream_port,
-		generation,container_name,metadata_json::jsonb->'worker_placement',metadata_json::jsonb->'remote_desktop_guacamole'`+servingWorkerRoutesSQL+` AND r.site_id=$1`, site).
-		Scan(&route.WorkerGUID, &route.SiteID, &route.RoutePathPrefix, &route.UpstreamScheme, &route.UpstreamHost, &route.UpstreamPort,
-			&route.Generation, &container, &placement, &desktop)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
+// A nil site is reserved for Engine-side work explicitly allowed on any site.
+func servingWorkerRoute(ctx context.Context, db clusterAutomaticRecoveryReader, site *int64) (*agentWorkerRoute, error) {
+	rows, err := db.QueryContext(ctx, `SELECT worker_guid,site_id,route_path_prefix,upstream_scheme,upstream_host,upstream_port,
+		generation,container_name,metadata_json::jsonb->'worker_placement',metadata_json::jsonb->'remote_desktop_guacamole'`+
+		servingWorkerRoutesSQL+` AND ($1::bigint IS NULL OR r.site_id=$1) ORDER BY r.updated_at DESC,r.generation DESC,r.worker_guid`, site)
 	if err != nil {
 		return nil, err
 	}
-	if !nativeWorkerRoutePlacement(placement, route.WorkerGUID, site, container, route.Generation) {
-		return nil, nil
+	defer rows.Close()
+	for rows.Next() {
+		var route agentWorkerRoute
+		var container string
+		var placement, desktop sql.NullString
+		if err := rows.Scan(&route.WorkerGUID, &route.SiteID, &route.RoutePathPrefix, &route.UpstreamScheme, &route.UpstreamHost, &route.UpstreamPort,
+			&route.Generation, &container, &placement, &desktop); err != nil {
+			return nil, err
+		}
+		if !nativeWorkerRoutePlacement(placement, route.WorkerGUID, route.SiteID, container, route.Generation) {
+			continue
+		}
+		if _, err := standbyWorkerRoute(route.WorkerGUID, route.SiteID, route.RoutePathPrefix, route.UpstreamScheme, route.UpstreamHost, route.UpstreamPort, desktop); err == nil {
+			return &route, nil
+		}
 	}
-	if _, err := standbyWorkerRoute(route.WorkerGUID, site, route.RoutePathPrefix, route.UpstreamScheme, route.UpstreamHost, route.UpstreamPort, desktop); err != nil {
-		return nil, nil
-	}
-	return &route, nil
+	return nil, rows.Err()
 }
 
 // A serving standby may materialize committed routes in its own edge directory.

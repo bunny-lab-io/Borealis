@@ -123,7 +123,18 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Prefer the first site by timestamp, then verify that Engine-scoped work
+	// can use only the eligible site while site-scoped work never crosses over.
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET updated_at=updated_at+3600 WHERE worker_guid=$1`, guid); err != nil {
+		t.Fatal(err)
+	}
 	setState("drained")
+	if route, err := m.store.watchdogAnsibleRoute(ctx, nil); err != nil || route == nil || route.SiteID != secondSite {
+		t.Fatalf("Engine-side work selected a drained route: %v, %v", route, err)
+	}
+	if route, err := m.store.watchdogAnsibleRoute(ctx, &site); err == nil || route != nil {
+		t.Fatal("site-scoped work escaped the drain")
+	}
 	checkAssignment(false)
 	sync()
 	absent()

@@ -283,7 +283,7 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "2")
 	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", t.TempDir())
 	t.Setenv("BOREALIS_SITE_WORKER_IMAGE", "borealis-engine/site-worker:local")
-	const site = 8192609
+	site := int64(8192609)
 	snapshot := schedulerAdmissionSnapshot(site)
 	guid := schedulerK3sSiteWorkerGUID(site)
 	for key, value := range schedulerWorkerPolicySnapshot(site, guid) {
@@ -297,7 +297,10 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 	var current atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req borealisOperatorCommandRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Verb != "ListSiteWorkers" {
+		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && req.Verb == "RetireSiteWorker" {
+			http.Error(w, "retirement unavailable", http.StatusServiceUnavailable)
+			return
+		} else if err != nil || req.Verb != "ListSiteWorkers" {
 			t.Errorf("unexpected operator call %q: %v", req.Verb, err)
 			http.Error(w, "unexpected call", http.StatusBadRequest)
 			return
@@ -323,7 +326,7 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 	}
 	check := func(available bool) int64 {
 		t.Helper()
-		route, err := servingWorkerRoute(ctx, m.store.db, site)
+		route, err := servingWorkerRoute(ctx, m.store.db, &site)
 		if err != nil || (route != nil) != available {
 			t.Fatalf("route available=%v want %v, err %v", route != nil, available, err)
 		}
@@ -346,12 +349,14 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 	if err := m.withdrawObservedWorkerPlacement(ctx, old); !errors.Is(err, errSchedulerOwnershipLost) {
 		t.Fatal("withdrawal without scheduler ownership", err)
 	}
+	t.Setenv("BOREALIS_CLUSTER_SIZING_RANK", "3") // A successor may revoke the old Pod despite a different capacity profile.
 	reconcile(true, true)
 	after := check(false)
 	reconcile(false, true)
 	if after != before+1 || check(false) != after {
 		t.Fatal("termination did not withdraw exactly once")
 	}
+	t.Setenv("BOREALIS_CLUSTER_SIZING_RANK", "2")
 	snapshot["uid"] = newClusterUUID()
 	reconcile(true, false)
 	replacement := check(true)
@@ -359,6 +364,14 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 		t.Fatal("stale termination affected replacement", err)
 	}
 	reconcile(false, false)
+	check(false)
+	reconcile(true, false)
+	check(true)
+	snapshot["kubernetes_phase"], snapshot["ready"] = "Failed", false
+	current.Store(copyMap(snapshot))
+	if err := m.reconcileK3sSiteWorkers(owner); err == nil || !strings.Contains(err.Error(), "retire terminal site-worker") {
+		t.Fatalf("expected the retirement failure, got %v", err)
+	}
 	check(false)
 	var retained bool
 	if err := m.store.db.QueryRowContext(ctx, `SELECT metadata_json::jsonb->'worker_admission'=$2::jsonb FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid, ledger).Scan(&retained); err != nil || !retained {

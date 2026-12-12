@@ -321,7 +321,7 @@ func (s *postgresOperatorStore) refreshAgentToken(ctx context.Context, request a
 
 func fetchAgentWorkerRoute(ctx context.Context, conn clusterAutomaticRecoveryReader, siteID int64) (*agentWorkerRoute, error) {
 	if clusterWorkerRoutesEnabled() {
-		return servingWorkerRoute(ctx, conn, siteID)
+		return servingWorkerRoute(ctx, conn, &siteID)
 	}
 	var route agentWorkerRoute
 	err := conn.QueryRowContext(

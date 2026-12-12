@@ -550,7 +550,7 @@ func (s *postgresOperatorStore) updateAgentHeartbeat(ctx context.Context, device
 // Renew only the single native placement on a serving member. A heartbeat
 // from the Agent is still recorded when its Site Worker has been withdrawn.
 func heartbeatWorkerAssignment(ctx context.Context, db clusterAutomaticRecoveryReader, site int64) (map[string]any, error) {
-	route, err := servingWorkerRoute(ctx, db, site)
+	route, err := servingWorkerRoute(ctx, db, &site)
 	if err != nil || route == nil {
 		return nil, err
 	}

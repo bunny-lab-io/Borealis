@@ -1838,12 +1838,12 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		expectedWorkerGUID := schedulerK3sSiteWorkerGUID(siteID)
 		serviceHost, clusterIPMigrationReason := schedulerK3sSiteWorkerServiceHost(snapshot)
 		ready := boolFromAny(snapshot["ready"]) && cleanText(snapshot["kubernetes_phase"]) == "Running" && cleanText(snapshot["deletion_timestamp"]) == ""
-		if onlyRefresh && (!ready || workerGUID != expectedWorkerGUID || serviceHost == "" || clusterIPMigrationReason != "") {
-			if !ready && clusterWorkerRoutesEnabled() {
-				if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
-					return err
-				}
+		if !ready && clusterWorkerRoutesEnabled() {
+			if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
+				return err
 			}
+		}
+		if onlyRefresh && (!ready || workerGUID != expectedWorkerGUID || serviceHost == "" || clusterIPMigrationReason != "") {
 			continue
 		}
 		if expectedWorkerGUID != "" && workerGUID != expectedWorkerGUID {
