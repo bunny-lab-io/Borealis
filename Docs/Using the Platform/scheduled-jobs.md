@@ -34,7 +34,7 @@ Scheduled wall-clock times use the Engine host timezone. If the Engine host is c
 - Historical Runs groups past occurrences.
 - Current Run and selected dated-run tabs place `Not Started` and `Started` Filter Sliders above the device grid. Counts update with live device status, only one status can be selected across both sliders, and selecting the active status again returns to all devices.
 - `Not Started` contains Pending, Expired, and Skipped. `Started` contains Running, Failed, Warning, and Success. Connection probes count as Running, while timeouts count as Failed.
-- Device rows show target status, output, errors, and skipped reasons.
+- Device rows show target status, output, errors, and skipped reasons. After a script finishes, the Job Scheduler updates its run on the next scheduling tick, normally within a minute. A worker restart after the result is saved does not lose it.
 - SSH and WinRM playbook rows show `Establishing Connection (ns)` while Engine checks WireGuard and target-port readiness. Countdown survives page navigation because probe deadline lives with run history.
 - Ansible playbooks store per-target or shared recap output depending on execution mode.
 - Patch install jobs store per-device install result, timeout or failure state, WUA result codes, reboot-required flags, and available Windows Update stdout/stderr detail.
@@ -87,6 +87,8 @@ Sites can launch local-network onboarding jobs that appear in Scheduled Jobs. Th
     - UI: `Data/Engine/Containers/webui-frontend/data/web-interface/src/Scheduling/`
 
     ### Runtime behavior
+
+    The scheduler links script activities to their run before dispatch. Its reconciliation pass reads those links, checks terminal receipts for tracked activities, and waits for all linked activities and pending dispatches before recording the run result. Socket event payloads cannot select a run to update.
 
     - `job-scheduler` owns scheduled ticks, queue leases, service-action queueing, and K3s site-worker reconciliation. K3s workload/site-worker lifecycle goes through `borealis-operator`; WireGuard reconcile goes through the mounted tunnel control socket. Docker/Compose helper execution is retired after Stage 11.
     - Quick Job creation stores Assembly `domain` and `domainLabel` beside Assembly GUID in scheduled component JSON. Scheduled Job source badges use current catalog provenance first, saved component provenance second, and `Unknown` only when neither source exists; missing provenance must never imply `User-Created`.

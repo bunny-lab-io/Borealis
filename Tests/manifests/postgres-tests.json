@@ -119,7 +119,8 @@
       "TestSchedulerPatchPolicyEnforcementPostgresRollback",
       "TestSchedulerPostgresMaintenanceAcknowledgementAtomic",
       "TestSchedulerPostgresOwnershipFences",
-      "TestSchedulerPostgresPatchResultAcknowledgementAtomic"
+      "TestSchedulerPostgresPatchResultAcknowledgementAtomic",
+      "TestSchedulerPostgresScriptResults"
     ],
     [
       "TestAegisClusterPostgresRenewedHolderUnlocksJoiningReplica",

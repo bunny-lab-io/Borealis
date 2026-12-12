@@ -410,8 +410,8 @@ func (m *goSchedulerManager) heartbeatManager(ctx context.Context) error {
 
 func (m *goSchedulerManager) tickOnce(ctx context.Context) error {
 	now := time.Now().Unix()
-	if err := m.expireRunningScheduledRuns(ctx, now); err != nil {
-		log.Printf("scheduled run expiration scan failed: %v", err)
+	if err := m.reconcileRunningScheduledRuns(ctx, now); err != nil {
+		log.Printf("scheduled run reconciliation failed: %v", err)
 	}
 	if err := m.reconcileScheduledTerminalActivities(ctx, now); err != nil {
 		log.Printf("scheduled activity reconciliation failed: %v", err)
@@ -2236,14 +2236,17 @@ func (m *goSchedulerManager) markMissingWorkersLost(ctx context.Context, live []
 	return finishWorkerRouteRetirement(tx, routeFiles)
 }
 
-func (m *goSchedulerManager) expireRunningScheduledRuns(ctx context.Context, now int64) error {
+func (m *goSchedulerManager) reconcileRunningScheduledRuns(ctx context.Context, now int64) error {
 	conn, err := m.store.db.Conn(ctx)
 	if err != nil {
 		return errors.Join(errOperatorStoreDown, err)
 	}
 	defer conn.Close()
 	rows, err := conn.QueryContext(ctx, `
-		SELECT r.id, r.started_ts, j.expiration, r.component_kind
+		SELECT r.id, r.started_ts, j.expiration, r.component_kind,
+            EXISTS (SELECT 1 FROM engine.scheduled_job_run_activity l
+                    JOIN engine.activity_history h ON h.id=l.activity_id
+                    WHERE l.run_id=r.id AND l.component_kind='script' AND h.finished_at IS NOT NULL)
 		  FROM engine.scheduled_job_runs r
 		  JOIN engine.scheduled_jobs j ON j.id = r.job_id
 		 WHERE r.status IN ($1,$2)
@@ -2251,46 +2254,42 @@ func (m *goSchedulerManager) expireRunningScheduledRuns(ctx context.Context, now
 	if err != nil {
 		return err
 	}
-	type expiringRun struct {
-		ID        int64
-		StartedTS int64
-		Seconds   int64
-		Message   string
+	type candidateRun struct {
+		id             int64
+		timeoutMessage string
 	}
-	candidates := []expiringRun{}
+	var candidates []candidateRun
 	orphanTimeout := scheduledRunOrphanTimeoutSeconds()
 	for rows.Next() {
-		var id, started sql.NullInt64
+		var id int64
+		var started sql.NullInt64
 		var expiration, componentKind sql.NullString
-		if err := rows.Scan(&id, &started, &expiration, &componentKind); err != nil {
-			_ = rows.Close()
+		var hasFinishedScript bool
+		if err := rows.Scan(&id, &started, &expiration, &componentKind, &hasFinishedScript); err != nil {
+			rows.Close()
 			return err
 		}
-		if strings.EqualFold(nullString(componentKind), "workflow") || !id.Valid || !started.Valid {
+		if strings.EqualFold(nullString(componentKind), "workflow") {
 			continue
 		}
+		candidate := candidateRun{id: id}
 		seconds := scheduledRunTimeoutSeconds(nullString(expiration), nullString(componentKind), orphanTimeout)
-		if seconds == nil {
-			continue
+		if started.Valid && seconds != nil && started.Int64+*seconds <= now {
+			candidate.timeoutMessage = fmt.Sprintf("Scheduled run timed out after %s without Agent completion.", durationForOperator(*seconds))
 		}
-		if started.Int64+*seconds <= now {
-			candidates = append(candidates, expiringRun{
-				ID:        id.Int64,
-				StartedTS: started.Int64,
-				Seconds:   *seconds,
-				Message:   fmt.Sprintf("Scheduled run timed out after %s without Agent completion.", durationForOperator(*seconds)),
-			})
+		if hasFinishedScript || candidate.timeoutMessage != "" {
+			candidates = append(candidates, candidate)
 		}
 	}
-	if err := rows.Close(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
 	for _, candidate := range candidates {
-		if err := markScheduledRunTerminalTx(ctx, conn, candidate.ID, scheduledStatusTimedOut, now, candidate.Message); err != nil {
+		if err := settleScheduledRun(ctx, conn, candidate.id, now, candidate.timeoutMessage); err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	return nil
 }
 
 func scheduledRunOrphanTimeoutSeconds() int64 {
@@ -2339,12 +2338,42 @@ func (m *goSchedulerManager) reconcileScheduledTerminalActivities(ctx context.Co
 	return err
 }
 
-func markScheduledRunTerminalTx(ctx context.Context, conn *sql.Conn, runID int64, status string, now int64, message string) error {
+func settleScheduledRun(ctx context.Context, conn *sql.Conn, runID, now int64, message string) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer rollbackQuietly(tx)
+	if _, err := requireSchedulerLeadership(ctx, tx); err != nil {
+		return err
+	}
+	var current string
+	err = tx.QueryRowContext(ctx, `SELECT status FROM engine.scheduled_job_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if current != scheduledStatusRunning && current != scheduledStatusEstablishingConnection {
+		return nil
+	}
+	result, finished, err := scheduledScriptResult(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	if result != "" {
+		_, err = tx.ExecContext(ctx, `UPDATE engine.scheduled_job_runs SET status=$1,finished_ts=$2,updated_at=$3 WHERE id=$4`, result, finished, now, runID)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if message == "" {
+		return nil
+	}
+	status := scheduledStatusTimedOut
+
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE engine.scheduled_job_runs
 		   SET status=$1, finished_ts=$2, updated_at=$3, error=COALESCE(NULLIF(error, ''), $4)

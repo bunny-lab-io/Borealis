@@ -1964,103 +1964,6 @@ class SiteWorkerSocketRuntime:
         )
         return None
 
-    def _resolve_scheduled_run_context(
-        self,
-        cursor: Any,
-        *,
-        activity_id: int,
-        context_info: Optional[Dict[str, Any]],
-    ) -> tuple[Optional[int], Optional[int]]:
-        try:
-            cursor.execute(
-                "SELECT run_id FROM scheduled_job_run_activity WHERE activity_id=?",
-                (int(activity_id),),
-            )
-            link = cursor.fetchone()
-        except sqlite3.Error:
-            link = None
-        run_id: Optional[int] = None
-        scheduled_ts_ctx: Optional[int] = None
-        if link:
-            try:
-                run_id = int(link[0])
-            except Exception:
-                run_id = None
-        if run_id is None and context_info:
-            ctx_run = context_info.get("scheduled_job_run_id") or context_info.get("run_id")
-            try:
-                if ctx_run is not None:
-                    run_id = int(ctx_run)
-            except (TypeError, ValueError):
-                run_id = None
-            try:
-                if context_info.get("scheduled_ts") is not None:
-                    scheduled_ts_ctx = int(context_info.get("scheduled_ts"))
-            except (TypeError, ValueError):
-                scheduled_ts_ctx = None
-        return run_id, scheduled_ts_ctx
-
-    def _update_scheduled_run_state(
-        self,
-        cursor: Any,
-        *,
-        run_id: Optional[int],
-        scheduled_ts_ctx: Optional[int],
-        status: str,
-        activity_id: int,
-        context_info: Optional[Dict[str, Any]] = None,
-    ) -> None:
-        if run_id is None:
-            if context_info:
-                self._log(
-                    f"scheduled_run_update_skipped activity_id={activity_id} status={status} context={context_info}",
-                    level="WARNING",
-                )
-            return
-        ts_now = _now_ts()
-        normalized_status = normalize_activity_status(status, default="Failed")
-        lowered = normalized_status.lower()
-        try:
-            if lowered == "running":
-                cursor.execute(
-                    """
-                    UPDATE scheduled_job_runs
-                       SET status='Running',
-                           started_ts=COALESCE(started_ts, ?),
-                           updated_at=?
-                     WHERE id=?
-                    """,
-                    (ts_now, ts_now, int(run_id)),
-                )
-            elif lowered == "queued":
-                cursor.execute(
-                    "UPDATE scheduled_job_runs SET updated_at=? WHERE id=?",
-                    (ts_now, int(run_id)),
-                )
-            else:
-                cursor.execute(
-                    """
-                    UPDATE scheduled_job_runs
-                       SET status=?,
-                           finished_ts=COALESCE(finished_ts, ?),
-                           updated_at=?
-                     WHERE id=?
-                    """,
-                    (normalized_status, ts_now, ts_now, int(run_id)),
-                )
-            if scheduled_ts_ctx is not None:
-                cursor.execute(
-                    "UPDATE scheduled_job_runs SET scheduled_ts=COALESCE(scheduled_ts, ?) WHERE id=?",
-                    (int(scheduled_ts_ctx), int(run_id)),
-                )
-        except Exception:
-            self.logger.debug(
-                "site-worker task event run update failed activity_id=%s run_id=%s",
-                activity_id,
-                run_id,
-                exc_info=True,
-            )
-
     def _register_task_event_handlers(self) -> None:
         @self.socketio.on("quick_job_progress")
         def _handle_quick_job_progress(data: Any) -> Any:
@@ -2080,10 +1983,8 @@ class SiteWorkerSocketRuntime:
             context_info: Optional[Dict[str, Any]] = ctx_payload if isinstance(ctx_payload, dict) else None
             metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else None
             conn: Optional[sqlite3.Connection] = None
-            cursor = None
             try:
                 conn = self.db_conn_factory()
-                cursor = conn.cursor()
                 existing_row = get_activity_history_row(conn, activity_id)
                 existing_metadata = existing_row.get("metadata") if isinstance(existing_row, dict) else {}
                 reserved = existing_metadata.get("worker_operation") if isinstance(existing_metadata, dict) else None
@@ -2094,11 +1995,14 @@ class SiteWorkerSocketRuntime:
                     # Terminal custody cannot be overwritten by late progress.
                     if "receipt_sha256" in reserved:
                         return {"status": "committed"}
+                    if normalized_status not in {"Running", "Queued"}:
+                        return {"error": "worker_receipt_required"}
                 merged_metadata = dict(existing_metadata) if isinstance(existing_metadata, dict) else {}
                 if metadata:
-                    merged_metadata.update(metadata)
+                    merged_metadata.update({key: value for key, value in metadata.items()
+                                            if not key.startswith(("scheduler_", "scheduled_"))})
                 if isinstance(context_info, dict):
-                    for key in ("assembly_source", "assembly_guid", "scheduled_job_id", "scheduled_job_run_id", "scheduled_ts"):
+                    for key in ("assembly_source", "assembly_guid"):
                         if key in context_info and context_info.get(key) not in (None, ""):
                             merged_metadata.setdefault(key, context_info.get(key))
                 ts_now = _now_ts()
@@ -2124,19 +2028,6 @@ class SiteWorkerSocketRuntime:
                     update_kwargs["started_at"] = ts_now
                 if status_is_terminal(normalized_status):
                     update_kwargs["finished_at"] = ts_now
-                run_id, scheduled_ts_ctx = self._resolve_scheduled_run_context(
-                    cursor,
-                    activity_id=activity_id,
-                    context_info=context_info,
-                )
-                self._update_scheduled_run_state(
-                    cursor,
-                    run_id=run_id,
-                    scheduled_ts_ctx=scheduled_ts_ctx,
-                    status=normalized_status,
-                    activity_id=activity_id,
-                    context_info=context_info,
-                )
                 if not self._ordinary_activity_custody(conn, activity_id, context_info, tracked=True):
                     conn.rollback()
                     return {"error": "worker_receipt_required"}
@@ -2145,11 +2036,6 @@ class SiteWorkerSocketRuntime:
             except Exception:
                 self.logger.warning("site-worker quick_job_progress handler failed activity_id=%s", activity_id, exc_info=True)
             finally:
-                if cursor is not None:
-                    try:
-                        cursor.close()
-                    except Exception:
-                        pass
                 if conn is not None:
                     try:
                         conn.close()
@@ -2168,9 +2054,6 @@ class SiteWorkerSocketRuntime:
                 except Exception:
                     self.logger.warning("tracked worker receipt rejected", exc_info=True)
                     return {"error": "worker_receipt_uncommitted"}
-                # Admission commits first. Scheduled-run projection uses its
-                # own transaction so it cannot invert run->activity locking.
-                self._project_tracked_result(data)
                 return ack
             try:
                 activity_id = int(data.get("job_id"))
@@ -2182,17 +2065,15 @@ class SiteWorkerSocketRuntime:
             ctx_payload = data.get("context")
             context_info: Optional[Dict[str, Any]] = ctx_payload if isinstance(ctx_payload, dict) else None
             conn: Optional[sqlite3.Connection] = None
-            cursor = None
             try:
                 conn = self.db_conn_factory()
-                cursor = conn.cursor()
                 existing_row = get_activity_history_row(conn, activity_id)
                 existing_metadata = existing_row.get("metadata") if isinstance(existing_row, dict) else {}
                 if isinstance(existing_metadata, dict) and "worker_operation" in existing_metadata:
                     return {"error": "worker_receipt_required"}
                 merged_metadata = dict(existing_metadata) if isinstance(existing_metadata, dict) else {}
                 if isinstance(context_info, dict):
-                    for key in ("assembly_source", "assembly_guid", "scheduled_job_id", "scheduled_job_run_id", "scheduled_ts"):
+                    for key in ("assembly_source", "assembly_guid"):
                         if key in context_info and context_info.get(key) not in (None, ""):
                             merged_metadata.setdefault(key, context_info.get(key))
                 result_ts = _now_ts()
@@ -2205,19 +2086,6 @@ class SiteWorkerSocketRuntime:
                 }
                 if merged_metadata:
                     update_kwargs["metadata"] = merged_metadata
-                run_id, scheduled_ts_ctx = self._resolve_scheduled_run_context(
-                    cursor,
-                    activity_id=activity_id,
-                    context_info=context_info,
-                )
-                self._update_scheduled_run_state(
-                    cursor,
-                    run_id=run_id,
-                    scheduled_ts_ctx=scheduled_ts_ctx,
-                    status=status,
-                    activity_id=activity_id,
-                    context_info=context_info,
-                )
                 if not self._ordinary_activity_custody(conn, activity_id, context_info, tracked=False):
                     conn.rollback()
                     return {"error": "worker_receipt_required"}
@@ -2227,11 +2095,6 @@ class SiteWorkerSocketRuntime:
             except Exception:
                 self.logger.warning("site-worker quick_job_result handler failed activity_id=%s", activity_id, exc_info=True)
             finally:
-                if cursor is not None:
-                    try:
-                        cursor.close()
-                    except Exception:
-                        pass
                 if conn is not None:
                     try:
                         conn.close()
@@ -2434,39 +2297,43 @@ class SiteWorkerSocketRuntime:
         raise AdmissionError("worker_receipt_agent_unregistered")
 
     def _ordinary_activity_custody(self, conn, job_id: int, context: Optional[dict], *, tracked: bool) -> bool:
-        lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR UPDATE"
-        cursor = conn.execute("SELECT metadata_json FROM activity_history WHERE id=?" + lock, (job_id,))
+        agent = next((entry for entry in self.registry.snapshot().values() if entry["sid"] == request.sid), None)
+        if not agent:
+            return False
+        if self.native_worker:
+            with self._registration_lock:
+                generation = self._registered_generations.get(request.sid)
+            if not self.admission.owns_registration(conn, generation):
+                return False
+        # The login GUID, current site assignment and activity target must agree.
+        # Hold these rows through the write, including for pre-receipt Agents.
+        lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR UPDATE OF h FOR SHARE OF d, ds"
+        cursor = conn.execute("""
+            SELECT h.metadata_json,d.status
+            FROM activity_history h
+            JOIN devices d ON LOWER(h.hostname)=LOWER(d.hostname)
+            JOIN device_sites ds ON ds.device_hostname=d.hostname
+            WHERE h.id=? AND UPPER(d.guid)=? AND ds.site_id=?
+        """ + lock, (job_id, agent["guid"], self.site_id))
         try:
             row = cursor.fetchone()
         finally:
             cursor.close()
-        metadata = _object(row[0] or "{}") if row else {}
+        if row is None or _normalize_device_security_status(row[1]) not in {"active", "online"}:
+            return False
+        metadata = _object(row[0] or "{}")
         reserved = metadata.get("worker_operation")
         if reserved is None:
             return not (context and "worker_operation" in context)
         if not tracked or not isinstance(reserved, dict) or "receipt_sha256" in reserved:
             return False
+        if self.native_worker and (
+            reserved.get("worker_guid") != self.worker_guid or reserved.get("site_id") != self.site_id
+            or reserved.get("pod_uid") != self.admission.pod_uid or reserved.get("route_generation") != generation
+        ):
+            return False
         operation = wire_operation((context or {}).get("worker_operation"))
         return reserved.get("token") == operation["token"] and reserved.get("agent_guid") == self._receipt_agent_guid()
-
-    def _project_tracked_result(self, data: dict) -> None:
-        conn = None
-        cursor = None
-        try:
-            conn = self.db_conn_factory()
-            cursor = conn.cursor()
-            existing = get_activity_history_row(conn, data["job_id"])
-            metadata = existing.get("metadata") if isinstance(existing, dict) else {}
-            run_id, scheduled_ts = self._resolve_scheduled_run_context(cursor, activity_id=data["job_id"], context_info=metadata)
-            self._update_scheduled_run_state(cursor, run_id=run_id, scheduled_ts_ctx=scheduled_ts, status=data["status"], activity_id=data["job_id"], context_info=metadata)
-            conn.commit()
-        except Exception:
-            self.logger.warning("tracked activity committed; scheduled projection pending", exc_info=True)
-        finally:
-            if cursor is not None:
-                cursor.close()
-            if conn is not None:
-                conn.close()
 
     def has_host_service_socket(self, hostname: str, service_mode: str) -> bool:
         return self.registry.is_host_mode_registered(hostname, service_mode)

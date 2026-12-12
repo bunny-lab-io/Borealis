@@ -2560,3 +2560,28 @@ def test_recovery_probe_requires_registered_system_agent_and_current_site(tmp_pa
     assert post(packet).status_code == 503
     assert post(packet).status_code == 503
     assert len(calls) == 2
+
+
+def test_scheduled_activity_reporting_follows_device_assignment(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    runtime, token = _runtime(tmp_path)
+    agent = _registered_agent(runtime, token, version=0)
+    try:
+        with runtime.db_conn_factory() as conn:
+            activity = conn.execute(
+                "INSERT INTO activity_history(hostname,status,metadata_json) VALUES(?,?,?)",
+                (AGENT_HOSTNAME, "Queued", '{"scheduled_job_id":12}'),
+            ).lastrowid
+        agent.emit("quick_job_progress", {"job_id": activity, "status": "Running",
+                   "metadata": {"scheduled_job_id": 18, "step": "started"}}, callback=True)
+        with runtime.db_conn_factory() as conn:
+            status, raw = conn.execute("SELECT status,metadata_json FROM activity_history WHERE id=?", (activity,)).fetchone()
+            assert status == "Running"
+            assert json.loads(raw) == {"scheduled_job_id": 12, "step": "started"}
+            conn.execute("UPDATE device_sites SET site_id=site_id+1 WHERE device_hostname=?", (AGENT_HOSTNAME,)).close()
+        agent.emit("quick_job_result", {"job_id": activity, "status": "Completed", "stdout": "done"}, callback=True)
+        with runtime.db_conn_factory() as conn:
+            assert conn.execute("SELECT status FROM activity_history WHERE id=?", (activity,)).fetchone()[0] == "Running"
+    finally:
+        agent.disconnect()

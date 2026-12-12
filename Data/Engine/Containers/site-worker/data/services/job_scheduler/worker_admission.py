@@ -202,6 +202,15 @@ class WorkerAdmission:
                 raise AdmissionError("worker_engine_unavailable")
             return self._placement(self._route(conn, self.worker_guid))["route_generation"]
 
+    def owns_registration(self, conn, generation: int | None) -> bool:
+        """Keep this Pod's current placement locked until the activity write commits."""
+        if generation is None or not self._serving_member(conn, self.node_name):
+            return False
+        try:
+            return self._placement(self._route(conn, self.worker_guid, lock=True))["route_generation"] == generation
+        except AdmissionError:
+            return False
+
     def owns_heartbeat(self, conn, container_name: str) -> bool:
         """Hold current placement through the caller's telemetry update."""
         self._begin(conn, self.node_name)

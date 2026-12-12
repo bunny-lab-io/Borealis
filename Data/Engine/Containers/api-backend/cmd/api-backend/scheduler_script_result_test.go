@@ -1,0 +1,67 @@
+package main
+
+import (
+	"errors"
+	"testing"
+	"time"
+)
+
+func TestSchedulerPostgresScriptResults(t *testing.T) {
+	m, ctx, insert := schedulerOwnershipFixture(t)
+	db := m.store.db
+	owner := schedulerTestOwner(t, m, ctx, "script-results/"+newClusterUUID())
+	now := time.Now().Unix()
+	job := schedulerReviewJob(t, m, ctx)
+	var run int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO engine.scheduled_job_runs(job_id,status,started_ts) VALUES($1,'Running',$2) RETURNING id`, job, now).Scan(&run); err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	addActivity := func() int64 {
+		t.Helper()
+		var id int64
+		if err := db.QueryRowContext(ctx, `INSERT INTO engine.activity_history(hostname,script_path,script_name,script_type,ran_at,status) VALUES('fixture','fixture','fixture','shell',$1,'Running') RETURNING id`, now).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO engine.scheduled_job_run_activity(run_id,activity_id,component_kind) VALUES($1,$2,'script')`, run, id)
+		t.Cleanup(func() {
+			if _, err := db.ExecContext(ctx, `DELETE FROM engine.activity_history WHERE id=$1`, id); err != nil {
+				t.Error(err)
+			}
+		})
+		return id
+	}
+	first, second := addActivity(), addActivity()
+	work := insert(schedulerKindScheduledRun, "{}")
+	exec(`UPDATE engine.job_scheduler_work_items SET run_id=$1 WHERE id=$2`, run, work)
+	assertStatus := func(want string) {
+		t.Helper()
+		if err := m.reconcileRunningScheduledRuns(owner, now); err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		if err := db.QueryRowContext(ctx, `SELECT status FROM engine.scheduled_job_runs WHERE id=$1`, run).Scan(&got); err != nil || got != want {
+			t.Fatalf("run status %q, want %q, err %v", got, want, err)
+		}
+	}
+	exec(`UPDATE engine.activity_history SET status='Success',finished_at=$1 WHERE id=$2`, now, first)
+	assertStatus("Running")
+	exec(`UPDATE engine.activity_history SET status='Failed',finished_at=$1 WHERE id=$2`, now, second)
+	assertStatus("Running")
+	exec(`UPDATE engine.job_scheduler_work_items SET status='succeeded' WHERE id=$1`, work)
+	exec(`UPDATE engine.activity_history SET metadata_json='{"worker_operation":{"version":1}}' WHERE id=$1`, first)
+	assertStatus("Running")
+	op := map[string]any{"version": 1, "job_id": first, "site_id": 1, "route_generation": 1, "pod_uid": newClusterUUID(), "worker_guid": newClusterUUID(), "node_name": "node01", "kind": "quick_job_run", "token": "0123456789abcdef0123456789abcdef", "agent_guid": "12345678-1234-4123-8123-1234567890AB", "grant_nonce": "0123456789abcdef0123456789abcdef", "receipt_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+	exec(`UPDATE engine.activity_history SET metadata_json=$1 WHERE id=$2`, mustJSON(map[string]any{"worker_operation": op}), first)
+	if err := m.reconcileRunningScheduledRuns(ctx, now); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatalf("missing leadership: %v", err)
+	}
+	assertStatus("Failed")
+	exec(`UPDATE engine.activity_history SET status='Success' WHERE id=$1`, second)
+	assertStatus("Failed")
+}
