@@ -231,6 +231,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             self.assertIn({"name": "BOREALIS_CLUSTER_SCRATCH_DIR", "value": "/var/tmp/borealis-cluster"}, env)
             for name, field in fields.items():
                 self.assertEqual([entry for entry in env if entry["name"] == name], [{"name": name, "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": field}}}])
+            self.assertEqual(next(entry["value"] for entry in env if entry["name"] == "BOREALIS_CLUSTER_SITE_WORKER_ROUTES"), "1")
             self.assertEqual(next(entry["value"] for entry in env if entry["name"] == "BOREALIS_API_BACKGROUND_LOOPS"), "0" if candidate else "1")
 
     def test_aegis_trust_bootstrap_preserves_existing_policy(self) -> None:

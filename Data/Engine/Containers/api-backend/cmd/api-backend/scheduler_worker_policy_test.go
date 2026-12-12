@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -69,6 +71,7 @@ func TestSchedulerWorkerInventoryPreservesAgentRotation(t *testing.T) {
 }
 
 func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) {
+	t.Run("route follows verified Pod readiness", testSchedulerWorkerReadiness)
 	t.Run("release handoff preserves only the admitted healthy worker", testSchedulerOldWorkerImage)
 
 	for _, mode := range []string{"initial inventory failure", "periodic inventory failure", "legacy retirement failure", "terminal retirement failure", "image retirement failure", "route retirement failure", "missing service retirement failure", "late retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "Service cleanup failure", "delayed Service cleanup recovery", "candidate", "unknown candidate", "terminating", "unrelated site terminating", "duplicate GUID", "confirmed absence", "completed rotation"} {
@@ -272,6 +275,95 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 		})
 	}
 	t.Run("accepted CREATE lost response", testSchedulerWorkerAcceptedCreateLostResponse)
+}
+
+func testSchedulerWorkerReadiness(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "2")
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", t.TempDir())
+	t.Setenv("BOREALIS_SITE_WORKER_IMAGE", "borealis-engine/site-worker:local")
+	const site = 8192609
+	snapshot := schedulerAdmissionSnapshot(site)
+	guid := schedulerK3sSiteWorkerGUID(site)
+	for key, value := range schedulerWorkerPolicySnapshot(site, guid) {
+		snapshot[key] = value
+	}
+	snapshot["name"] = siteWorkerPodNameForSite(site)
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid)
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_workers WHERE worker_guid=$1`, guid)
+	t.Cleanup(seedAdmissionPeer(t, m.store, ctx, "engine-one", "192.0.2.71"))
+	owner := schedulerTestOwner(t, m, ctx, "readiness/"+newClusterUUID())
+	var current atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req borealisOperatorCommandRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Verb != "ListSiteWorkers" {
+			t.Errorf("unexpected operator call %q: %v", req.Verb, err)
+			http.Error(w, "unexpected call", http.StatusBadRequest)
+			return
+		}
+		result := map[string]any{"workers": []map[string]any{current.Load().(map[string]any)}}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "verb": req.Verb, "result": result})
+	}))
+	defer server.Close()
+	m.operator = &borealisOperatorClient{baseURL: server.URL, token: "fixture-token", httpClient: server.Client()}
+	reconcile := func(ready, terminating bool) {
+		t.Helper()
+		snapshot["ready"] = ready
+		delete(snapshot, "deletion_timestamp")
+		var want error
+		if terminating {
+			snapshot["deletion_timestamp"] = "2026-12-11T12:00:00Z"
+			want = errSchedulerWorkerTerminating
+		}
+		current.Store(copyMap(snapshot))
+		if err := m.reconcileK3sSiteWorkers(owner); !errors.Is(err, want) {
+			t.Fatalf("reconcile ready=%v terminating=%v: %v", ready, terminating, err)
+		}
+	}
+	check := func(available bool) int64 {
+		t.Helper()
+		route, err := servingWorkerRoute(ctx, m.store.db, site)
+		if err != nil || (route != nil) != available {
+			t.Fatalf("route available=%v want %v, err %v", route != nil, available, err)
+		}
+		var g int64
+		if err := m.store.db.QueryRowContext(ctx, `SELECT generation FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1 AND status='active'`, guid).Scan(&g); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	reconcile(false, false)
+	check(false)
+	reconcile(true, false)
+	before := check(true)
+	// Keep the prior worker's accounting through withdrawal and replacement.
+	const ledger = `{"version":1,"operations":{"original":{"job_id":7}}}`
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_admission}',$2::jsonb)::text WHERE worker_guid=$1`, guid, ledger); err != nil {
+		t.Fatal(err)
+	}
+	old := copyMap(snapshot)
+	if err := m.withdrawObservedWorkerPlacement(ctx, old); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatal("withdrawal without scheduler ownership", err)
+	}
+	reconcile(true, true)
+	after := check(false)
+	reconcile(false, true)
+	if after != before+1 || check(false) != after {
+		t.Fatal("termination did not withdraw exactly once")
+	}
+	snapshot["uid"] = newClusterUUID()
+	reconcile(true, false)
+	replacement := check(true)
+	if err := m.withdrawObservedWorkerPlacement(owner, old); err != nil || check(true) != replacement {
+		t.Fatal("stale termination affected replacement", err)
+	}
+	reconcile(false, false)
+	check(false)
+	var retained bool
+	if err := m.store.db.QueryRowContext(ctx, `SELECT metadata_json::jsonb->'worker_admission'=$2::jsonb FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid, ledger).Scan(&retained); err != nil || !retained {
+		t.Fatal("worker accounting changed", err)
+	}
 }
 
 func testSchedulerOldWorkerImage(t *testing.T) {

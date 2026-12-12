@@ -324,6 +324,48 @@ func TestBorealisOperatorScaleKnownWorkloadBounds(t *testing.T) {
 	}
 }
 
+func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
+	for _, mode := range []string{"0", "1"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", mode)
+			o := borealisOperator{namespace: "borealis"}
+			pod := o.siteWorkerPodManifest("site-worker-site-1", "site-worker-site-1", "10.43.0.2", 1, "Site", "site", schedulerK3sSiteWorkerGUID(1), "fixture", "small", borealisOperatorResourceProfile{}, 56001, 61001)
+			spec := pod["spec"].(map[string]any)
+			if spec["automountServiceAccountToken"] != false || spec["serviceAccountName"] != nil {
+				t.Fatal("unexpected Kubernetes API credentials")
+			}
+			var projections, mounts int
+			for _, v := range spec["volumes"].([]map[string]any) {
+				if v["projected"] != nil {
+					projections++
+					if v["name"] != "worker-vip-identity" || mustJSON(v["projected"]) != `{"defaultMode":288,"sources":[{"serviceAccountToken":{"audience":"borealis-site-worker-vip","expirationSeconds":600,"path":"token"}}]}` {
+						t.Fatal("worker identity projection has unexpected scope")
+					}
+				}
+			}
+			for _, kind := range []string{"containers", "initContainers"} {
+				for _, container := range spec[kind].([]map[string]any) {
+					for _, mount := range container["volumeMounts"].([]map[string]any) {
+						if mount["name"] == "worker-vip-identity" {
+							mounts++
+							if kind != "containers" || container["name"] != "site-worker" || mount["readOnly"] != true || mount["mountPath"] != "/var/run/borealis/worker-vip-identity" {
+								t.Fatal("worker credential mounted outside its intended consumer")
+							}
+						}
+					}
+				}
+			}
+			want := 0
+			if mode == "1" {
+				want = 1
+			}
+			if projections != want || mounts != want {
+				t.Fatalf("mode %s has %d projections and %d mounts", mode, projections, mounts)
+			}
+		})
+	}
+}
+
 func TestBorealisOperatorLaunchSiteWorkerBuildsSafePod(t *testing.T) {
 	setOperatorWorkerLimitsFixture(t, workerLimitsFixture())
 	t.Setenv("BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST", "borealis-engine/site-worker:sha-cccccccccccc")

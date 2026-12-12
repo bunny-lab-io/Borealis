@@ -1253,7 +1253,7 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 	runtimeUID := borealisOperatorRuntimeIDEnv("BOREALIS_ENGINE_RUNTIME_OWNER_UID", 64646)
 	runtimeGID := borealisOperatorRuntimeIDEnv("BOREALIS_ENGINE_RUNTIME_OWNER_GID", 64646)
 	serviceHost = firstText(strings.TrimSpace(serviceHost), siteWorkerServiceDNSName(serviceName, o.namespace))
-	return map[string]any{
+	manifest := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
 		"metadata": map[string]any{
@@ -1461,6 +1461,22 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 			},
 		},
 	}
+	if clusterWorkerRoutesEnabled() {
+		// Only the Site Worker receives this audience-bound identity. Keep the
+		// normal Kubernetes API token out of the Pod and its init container.
+		spec := manifest["spec"].(map[string]any)
+		spec["volumes"] = append(spec["volumes"].([]map[string]any), map[string]any{
+			"name": "worker-vip-identity",
+			"projected": map[string]any{"defaultMode": 0440, "sources": []map[string]any{{
+				"serviceAccountToken": map[string]any{"path": "token", "audience": "borealis-site-worker-vip", "expirationSeconds": 600},
+			}}},
+		})
+		worker := spec["containers"].([]map[string]any)[0]
+		worker["volumeMounts"] = append(worker["volumeMounts"].([]map[string]any), map[string]any{
+			"name": "worker-vip-identity", "mountPath": "/var/run/borealis/worker-vip-identity", "readOnly": true,
+		})
+	}
+	return manifest
 }
 
 func borealisOperatorHostPathVolume(name string, path string, pathType string) map[string]any {

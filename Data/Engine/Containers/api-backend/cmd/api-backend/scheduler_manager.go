@@ -1837,9 +1837,13 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		containerName := firstText(cleanText(snapshot["container_name"]), cleanText(snapshot["name"]), "site-worker-"+workerGUID)
 		expectedWorkerGUID := schedulerK3sSiteWorkerGUID(siteID)
 		serviceHost, clusterIPMigrationReason := schedulerK3sSiteWorkerServiceHost(snapshot)
-		if onlyRefresh && (cleanText(snapshot["deletion_timestamp"]) != "" || workerGUID != expectedWorkerGUID ||
-			!boolFromAny(snapshot["ready"]) || cleanText(snapshot["kubernetes_phase"]) != "Running" ||
-			serviceHost == "" || clusterIPMigrationReason != "") {
+		ready := boolFromAny(snapshot["ready"]) && cleanText(snapshot["kubernetes_phase"]) == "Running" && cleanText(snapshot["deletion_timestamp"]) == ""
+		if onlyRefresh && (!ready || workerGUID != expectedWorkerGUID || serviceHost == "" || clusterIPMigrationReason != "") {
+			if !ready && clusterWorkerRoutesEnabled() {
+				if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if expectedWorkerGUID != "" && workerGUID != expectedWorkerGUID {
@@ -1916,11 +1920,13 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			remoteDesktopPort = schedulerWorkerPort(workerGUID, siteID, "BOREALIS_SITE_WORKER_REMOTE_DESKTOP_PORT_BASE", "BOREALIS_SITE_WORKER_REMOTE_DESKTOP_PORT_RANGE", schedulerDefaultRemoteDeskPortBase, schedulerDefaultRemoteDeskPortRange)
 		}
 		status := schedulerWorkerStatusStarting
-		if boolFromAny(snapshot["ready"]) && strings.EqualFold(cleanText(snapshot["kubernetes_phase"]), "Running") {
+		if ready {
 			status = schedulerWorkerStatusRunning
 		}
 		metadata := schedulerWorkerRouteMetadataForHost(workerGUID, serviceHost, remoteOpsPort, remoteDesktopPort, "borealis-operator")
-		metadata[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(snapshot)
+		if ready || !clusterWorkerRoutesEnabled() {
+			metadata[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(snapshot)
+		}
 		upstreamPort := int64(0)
 		if serviceHost != "" {
 			upstreamPort = remoteOpsPort

@@ -40,6 +40,30 @@ func finishWorkerRouteRetirement(tx *sql.Tx, files []string) error {
 	return nil
 }
 
+// Withdraw the exact observed incarnation during termination. Its Service,
+// execution ledger and site reservation stay intact until absence is confirmed.
+func (m *goSchedulerManager) withdrawObservedWorkerPlacement(ctx context.Context, snapshot map[string]any) error {
+	placement := schedulerWorkerPlacement(snapshot)
+	if placement == nil {
+		return nil
+	}
+	tx, err := m.beginWorkerRouteMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer rollbackQuietly(tx)
+	_, err = tx.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes
+		SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_placement}','null')::text,
+		    generation=generation+1,updated_at=EXTRACT(EPOCH FROM clock_timestamp())::bigint
+		WHERE worker_guid=$1 AND site_id=$2 AND container_name=$3 AND status='active'
+		  AND metadata_json::jsonb->'worker_placement' = ($4::jsonb || jsonb_build_object('route_generation',generation))`,
+		placement["worker_guid"], placement["site_id"], placement["pod_name"], mustJSON(placement))
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // Shared by Agent assignments, operator sessions and every Traefik replica.
 // An ambiguous site cannot publish either route, including when only one of
 // the two active rows points to a serving member.

@@ -647,10 +647,11 @@ def reconcile_one(
     if base in SITE_WORKER_IMAGE_ENV:
         # The standalone template can name a host-local build unavailable on joined nodes.
         set_container_environment(containers[0], SITE_WORKER_IMAGE_ENV[base], worker_image_policy(base, images, incumbent))
+    if base in ("api-backend", "borealis-operator", "job-scheduler"):
+        set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
     if base == "job-scheduler":
         set_container_environment(containers[0], "BOREALIS_STAGED_SITE_WORKER_IMAGE", staged_site_worker_image(images))
         set_container_environment(containers[0], "BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", previous or incumbent or "")
-        set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
         set_container_environment(containers[0], "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "false" if candidate else "true")
     if base == "borealis-cluster-controller":
         # Older generic templates retain the previous stock CPU ceiling.
@@ -945,19 +946,17 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
         mount_local_tls(desired, base)
         if desired != template["spec"]:
             raise RuntimeError(f"restage the Local HTTPS candidate for {base} before promotion")
+    if base in ("api-backend", "borealis-operator", "job-scheduler"):
+        containers = ((template.get("spec") or {}).get("containers") or [])
+        if not containers:
+            raise RuntimeError(f"candidate deployment {candidate_name} has no {base} container")
+        set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
     if base == "api-backend":
         template["metadata"]["labels"]["borealis.io/aegis-peer"] = "true"
-        containers = ((template.get("spec") or {}).get("containers") or [])
-        if not containers:
-            raise RuntimeError(f"candidate deployment {candidate_name} has no API container")
         set_container_environment(containers[0], "BOREALIS_API_BACKGROUND_LOOPS", "1")
     if base == "job-scheduler":
-        containers = ((template.get("spec") or {}).get("containers") or [])
-        if not containers:
-            raise RuntimeError(f"candidate deployment {candidate_name} has no scheduler container")
         set_container_environment(containers[0], "BOREALIS_STAGED_SITE_WORKER_IMAGE", staged_site_worker_image(images))
         set_container_environment(containers[0], "BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", incumbent or "")
-        set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
         set_container_environment(containers[0], "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "true")
     if base == "borealis-cluster-controller":
         containers = ((template.get("spec") or {}).get("containers") or [])
