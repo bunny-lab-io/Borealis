@@ -23,6 +23,7 @@ from Data.Engine.auth import device_purge_state, jwt_service
 from Data.Engine.db import dbapi as sqlite3
 from Data.Engine.services.RemoteDesktop import rfb_probe
 from Data.Engine.services.RemoteDesktop.rfb_probe import VncAuthProbeResult
+from Data.Engine.database_migrations import _ensure_device_vpn_lease_tables
 from Data.Engine.services.activity_history import insert_activity_history_row
 from Data.Engine.services.job_scheduler.security import INTERNAL_TOKEN_HEADER, internal_token
 from Data.Engine.services.job_scheduler import worker_socket
@@ -843,15 +844,7 @@ def _issue_remote_desktop_token(
 def _seed_vpn_lease(runtime: SiteWorkerSocketRuntime, *, agent_id: str = AGENT_ID, virtual_ip: str = "127.0.0.1") -> None:
     conn = runtime.db_conn_factory()
     try:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS device_vpn_ip_leases (
-                agent_id TEXT PRIMARY KEY,
-                virtual_ip TEXT NOT NULL,
-                updated_at INTEGER
-            )
-            """
-        )
+        _ensure_device_vpn_lease_tables(conn)
         conn.execute(
             """
             INSERT INTO device_vpn_ip_leases(agent_id, virtual_ip, updated_at)
@@ -865,6 +858,44 @@ def _seed_vpn_lease(runtime: SiteWorkerSocketRuntime, *, agent_id: str = AGENT_I
         conn.commit()
     finally:
         conn.close()
+
+
+def test_cluster_shell_peer_requires_matching_live_session_and_address(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    monkeypatch.setenv("BOREALIS_WIREGUARD_PEER_NETWORK", "10.255.0.0/16")
+    monkeypatch.setenv("BOREALIS_WIREGUARD_ENGINE_VIRTUAL_IP", "10.255.0.1/32")
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    runtime, _ = _runtime(tmp_path)
+    address = "10.255.0.20/32"
+    _seed_vpn_lease(runtime, virtual_ip=address)
+    with runtime.db_conn_factory() as conn:
+        conn.execute("""INSERT INTO cluster_state(id,cluster_id,enabled,status,active_size,desired_size,created_at,updated_at)
+                        VALUES(1,'cluster-test',1,'Healthy',3,3,1,1)""").close()
+    assert runtime._lookup_shell_peer(AGENT_ID) is None
+    with runtime.db_conn_factory() as conn:
+        conn.execute("""INSERT INTO device_vpn_sessions(agent_id,tunnel_id,virtual_ip,created_at,expires_at,last_activity_at,updated_at)
+                        VALUES(?,'tunnel-1',?,'1','2','1','1')""", (AGENT_ID, address)).close()
+    assert runtime._lookup_shell_peer(AGENT_ID) is None
+    with runtime.db_conn_factory() as conn:
+        conn.execute("""INSERT INTO device_vpn_key_leases(agent_id,client_private_key,client_public_key,updated_at)
+                        VALUES(?,'fixture','public-key-1','1')""", (AGENT_ID,)).close()
+    peer = runtime._lookup_shell_peer(AGENT_ID)
+    assert peer == worker_socket.ShellPeer("10.255.0.20", "tunnel-1", "public-key-1")
+    with runtime.db_conn_factory() as conn:
+        conn.execute("UPDATE device_vpn_key_leases SET client_public_key='public-key-2'").close()
+    assert runtime._lookup_shell_peer(AGENT_ID) != peer
+    with runtime.db_conn_factory() as conn:
+        conn.execute("UPDATE device_vpn_ip_leases SET virtual_ip='10.255.0.21/32'").close()
+    assert runtime._lookup_shell_peer(AGENT_ID) is None
+    for invalid in ("10.255.0.20", "10.255.0.0/32", "10.255.0.1/32", "10.255.255.255/32", "10.254.0.20/32", "10.255.0.20/24"):
+        with runtime.db_conn_factory() as conn:
+            conn.execute("UPDATE device_vpn_ip_leases SET virtual_ip=?", (invalid,)).close()
+            conn.execute("UPDATE device_vpn_sessions SET virtual_ip=?", (invalid,)).close()
+        assert runtime._lookup_shell_peer(AGENT_ID) is None
+    with runtime.db_conn_factory() as conn:
+        conn.execute("UPDATE device_vpn_ip_leases SET virtual_ip=?", (address,)).close()
+        conn.execute("UPDATE device_vpn_sessions SET virtual_ip=?,state='closed'", (address,)).close()
+    assert runtime._lookup_shell_peer(AGENT_ID) is None
 
 
 class _FakeShellServer:
@@ -1888,6 +1919,35 @@ def test_site_worker_remote_desktop_rejects_wrong_worker_token(tmp_path: Path, m
 
     assert response.status_code == 403
     assert response.get_json()["error"] == "worker_mismatch"
+
+
+def test_worker_shell_closes_before_binding_when_peer_changes(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    runtime, token = _runtime(tmp_path)
+    agent = _registered_agent(runtime, token)
+    _seed_vpn_lease(runtime)
+    original_ready = worker_socket.ShellSession.wait_for_ready
+
+    def withdraw_after_connect(session, timeout):
+        ready = original_ready(session, timeout)
+        assert ready
+        with runtime.db_conn_factory() as conn:
+            conn.execute("DELETE FROM device_vpn_ip_leases WHERE agent_id=?", (AGENT_ID,)).close()
+        return ready
+
+    monkeypatch.setattr(worker_socket.ShellSession, "wait_for_ready", withdraw_after_connect)
+    client = runtime.socketio.test_client(runtime.app)
+    with _FakeShellServer() as server:
+        runtime.shell_port = server.port
+        result = client.emit("vpn_shell_open", {"agent_id": AGENT_ID, "operation_token": _issue_shell_token(runtime)}, callback=True)
+        assert result == {"error": "shell_connect_failed"}
+        assert server.messages.get(timeout=2)["type"] == "ping"
+        assert server.messages.get(timeout=2)["type"] == "close"
+        assert _claim_count(runtime) == 0
+        assert runtime._shell_sessions == {}
+    client.disconnect()
+    agent.disconnect()
 
 
 def test_site_worker_shell_bridges_valid_session_to_agent_tcp(tmp_path: Path, monkeypatch) -> None:

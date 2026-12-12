@@ -584,6 +584,18 @@ def test_shell_session_logs_warning_when_inputs_close_without_output() -> None:
     assert any("vpn_shell_no_output_after_input" in message for message, _level in logs)
 
 
+@pytest.mark.parametrize("bound", [False, True])
+def test_worker_output_requires_acknowledged_operation(bound):
+    tcp = _StdoutSocket([{"type": "stdout", "data": "b2s="}])
+    socketio = _DummySocketIO()
+    session = ShellSession(sid="sid", agent_id="agent", socketio=socketio, tcp=tcp, require_bound_output=True)
+    if bound:
+        _bind_session(session)
+    session._read_loop()
+    output = [args[1]["data"] for args, _ in socketio.emits if args[0] == "vpn_shell_output"]
+    assert output == (["ok"] if bound else [])
+
+
 def test_shell_output_confirms_transport_success_with_keyword_reason() -> None:
     tcp = _StdoutSocket(
         [

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import importlib
 import importlib.util
+import ipaddress
 import copy
 import base64
 import json
@@ -17,7 +18,7 @@ import threading
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional
+from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional
 
 import jwt
 import requests
@@ -27,6 +28,7 @@ from werkzeug.wsgi import ClosingIterator
 
 from Data.Engine.auth import device_purge_state, jwt_service as jwt_service_module
 from Data.Engine.auth.guid_utils import normalize_guid
+from Data.Engine.config import WIREGUARD_ENGINE_VIRTUAL_IP, WIREGUARD_PEER_NETWORK
 from Data.Engine.db import dbapi as sqlite3
 from .worker_admission import AdmissionError, WorkerAdmission, wire_operation, _object
 from Data.Engine.services.remote_files.transfers import (
@@ -343,6 +345,12 @@ _PASSIVE_HOST_EVENTS = {
 _UNSUPPORTED_TERMINAL_EVENTS = {
     "vnc_start", "vnc_stop", "vnc_refresh", "vnc_credential_request",
 }
+
+
+class ShellPeer(NamedTuple):
+    address: str
+    tunnel_id: str
+    public_key: str
 
 
 class SiteWorkerSocketRuntime:
@@ -1739,24 +1747,33 @@ class SiteWorkerSocketRuntime:
             )
             raise
 
-    def _lookup_shell_virtual_ip(self, agent_id: str) -> str:
-        clean_agent_id = str(agent_id or "").strip()
-        if not clean_agent_id:
-            return ""
+    def _lookup_shell_peer(self, agent_id: str) -> Optional[ShellPeer]:
         try:
             with closing(self.db_conn_factory()) as conn:
-                cur = conn.cursor()
-                cur.execute(
-                    "SELECT virtual_ip FROM device_vpn_ip_leases WHERE agent_id=?",
-                    (clean_agent_id,),
-                )
-                row = cur.fetchone()
+                row = conn.execute(
+                    """SELECT ip.virtual_ip, s.tunnel_id, k.client_public_key,
+                              COALESCE((SELECT enabled FROM cluster_state WHERE id=1), 0)
+                       FROM device_vpn_ip_leases ip
+                       LEFT JOIN device_vpn_sessions s ON s.agent_id=ip.agent_id
+                            AND s.virtual_ip=ip.virtual_ip AND s.state='active'
+                       LEFT JOIN device_vpn_key_leases k ON k.agent_id=ip.agent_id
+                       WHERE ip.agent_id=?""", (agent_id,),
+                ).fetchone()
+            if row is None:
+                return None
+            raw_ip, tunnel_id, public_key, clustered = row
+            address = ipaddress.IPv4Interface(raw_ip)
+            if not clustered:
+                return ShellPeer(str(address.ip), "", "")
+            network = ipaddress.IPv4Network(os.environ.get("BOREALIS_WIREGUARD_PEER_NETWORK") or WIREGUARD_PEER_NETWORK)
+            engine = ipaddress.IPv4Interface(os.environ.get("BOREALIS_WIREGUARD_ENGINE_VIRTUAL_IP") or WIREGUARD_ENGINE_VIRTUAL_IP)
+            if (not tunnel_id or not public_key or not raw_ip.endswith("/32") or address.ip not in network
+                    or address.ip in (network.network_address, network.broadcast_address, engine.ip)):
+                return None
+            return ShellPeer(str(address.ip), tunnel_id, public_key)
         except Exception:
-            self.logger.debug("site-worker shell VPN lease lookup failed", exc_info=True)
-            return ""
-        if not row:
-            return ""
-        return str(row[0] or "").split("/")[0].strip()
+            self.logger.debug("site-worker shell VPN peer lookup failed", exc_info=True)
+            return None
 
     def _remove_shell_session(self, sid: str, session: ShellSession) -> None:
         with self._shell_lock:
@@ -1799,10 +1816,10 @@ class SiteWorkerSocketRuntime:
                 return {"error": "agent_id_required"}
             if agent_id != str(claims.get("agent_id") or "").strip():
                 return {"error": "device_mismatch"}
-            virtual_ip = self._lookup_shell_virtual_ip(agent_id)
-            if not virtual_ip:
+            peer = self._lookup_shell_peer(agent_id)
+            if peer is None:
                 self._log(
-                    "vpn_shell_open_failed agent_id={0} sid={1} reason=vpn_lease_missing".format(
+                    "vpn_shell_open_failed agent_id={0} sid={1} reason=vpn_peer_unavailable".format(
                         agent_id,
                         request.sid,
                     ),
@@ -1824,7 +1841,7 @@ class SiteWorkerSocketRuntime:
             self._close_agent_shell_session(agent_id, reason="superseded_agent_session")
             session = None
             try:
-                session = self._open_shell_session(request.sid, agent_id, virtual_ip, self.shell_port, ticket=ticket)
+                session = self._open_shell_session(request.sid, agent_id, peer, self.shell_port, ticket=ticket)
             finally:
                 if session is None:
                     self.admission.cancel_ungranted_shell(ticket)
@@ -1868,7 +1885,7 @@ class SiteWorkerSocketRuntime:
         self,
         sid: str,
         agent_id: str,
-        virtual_ip: str,
+        peer: ShellPeer,
         port: int,
         *,
         ticket: Any = None,
@@ -1882,9 +1899,12 @@ class SiteWorkerSocketRuntime:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            if attempts and self._lookup_shell_peer(agent_id) != peer:
+                last_error = RuntimeError("shell_peer_changed")
+                break
             attempts += 1
             try:
-                tcp = socket.create_connection((virtual_ip, int(port)), timeout=min(_CONNECT_TIMEOUT_SECONDS, max(0.5, remaining)))
+                tcp = socket.create_connection((peer.address, int(port)), timeout=min(_CONNECT_TIMEOUT_SECONDS, max(0.5, remaining)))
                 _configure_tcp_socket(tcp)
             except Exception as exc:
                 last_error = exc
@@ -1898,6 +1918,7 @@ class SiteWorkerSocketRuntime:
                 socketio=self.socketio,
                 tcp=tcp,
                 service_log=self.service_log,
+                require_bound_output=True,
                 on_closed=lambda closed_sid, closed_session: self._remove_shell_session(closed_sid, closed_session),
             )
             try:
@@ -1911,13 +1932,16 @@ class SiteWorkerSocketRuntime:
                 "vpn_shell_open_success agent_id={0} sid={1} host={2} port={3} attempts={4}".format(
                     agent_id,
                     sid,
-                    virtual_ip,
+                    peer.address,
                     port,
                     attempts,
                 )
             )
             session.start_reader()
             if session.wait_for_ready(timeout=min(2.0, max(0.5, deadline - time.monotonic()))):
+                if self._lookup_shell_peer(agent_id) != peer:
+                    session.close_with_reason("shell_peer_changed")
+                    return None
                 if session.bind_operation(job_id=ticket.job_id, operation=ticket.wire(), timeout=min(2.0, max(0.5, deadline-time.monotonic()))):
                     return session
                 # Bind may have reached Agent. Do not retry uncertain effects;
@@ -1931,7 +1955,7 @@ class SiteWorkerSocketRuntime:
             "vpn_shell_open_failed agent_id={0} sid={1} host={2} port={3} attempts={4} error={5}".format(
                 agent_id,
                 sid,
-                virtual_ip,
+                peer.address,
                 port,
                 attempts,
                 str(last_error) if last_error else "-",

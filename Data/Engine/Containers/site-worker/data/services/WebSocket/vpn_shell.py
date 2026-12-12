@@ -124,6 +124,7 @@ class ShellSession:
     _close_reason: str = ""
     _operation_binding: Optional[Dict[str, Any]] = None
     _operation_bound: threading.Event = field(default_factory=threading.Event)
+    require_bound_output: bool = False
 
     def start_reader(self) -> None:
         starter = getattr(self.socketio, "start_background_task", None)
@@ -258,6 +259,8 @@ class ShellSession:
                     if msg.get("type") == "worker_operation_bound":
                         self._accept_operation_bound(msg)
                     elif msg.get("type") == "stdout":
+                        if self.require_bound_output and not self._operation_bound.is_set():
+                            continue
                         payload = msg.get("data") or ""
                         try:
                             decoded = _b64decode(str(payload)).decode("utf-8", errors="replace")
