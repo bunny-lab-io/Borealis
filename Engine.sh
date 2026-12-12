@@ -5,6 +5,13 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+# System services can start without HOME. Keep client caches outside the source checkout.
+if [[ -z "${HOME:-}" ]]; then
+  HOME="$(getent passwd "${EUID}" | cut -d: -f6)"
+  [[ "${HOME}" == /* && -d "${HOME}" ]] || { printf 'Cannot resolve installer account home.\n' >&2; exit 1; }
+  export HOME
+fi
+
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 else
@@ -29,6 +36,11 @@ RUNTIME_ENV="${DEPLOY_DIR}/runtime.env"
 WEBUI_ENV="${DEPLOY_DIR}/webui-frontend.env"
 IMAGE_MANIFEST="${DEPLOY_DIR}/image-manifest.json"
 CLUSTER_STAGED_REVISION_FILE="${DEPLOY_DIR}/cluster-staged-revision"
+if [[ -n "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" ]]; then
+  [[ "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE}" =~ ^dev-[0-9a-f]{64}$ ]] || exit 2
+  IMAGE_MANIFEST="/etc/borealis/image-manifest-${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE}.json"
+  CLUSTER_STAGED_REVISION_FILE="/etc/borealis/staged-${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE}"
+fi
 DEPLOY_MANIFEST="${DEPLOY_DIR}/deploy-manifest.json"
 BUILD_LOG="${DEPLOY_DIR}/build.log"
 K3S_NAMESPACE="${BOREALIS_K3S_NAMESPACE:-borealis}"
@@ -149,6 +161,8 @@ REQUESTED_RELEASE_SHA="${BOREALIS_ENGINE_SOURCE_SHA:-}"
 ENGINE_NETWORK_MODE="${BOREALIS_ENGINE_NETWORK_MODE:-}"
 ENGINE_DEPLOYMENT_PROFILE="${BOREALIS_ENGINE_DEPLOYMENT_PROFILE:-}"
 SYNC_REQUESTED=0
+FRESH_SOURCE_OPTION=""
+FRESH_SOURCE_VERSION=""
 DISTRO_ID="unknown"
 LAUNCH_ARGS=()
 CLUSTER_NON_HA_ACKNOWLEDGED=0
@@ -1560,15 +1574,13 @@ log_detail() {
 }
 
 log_webui_url() {
-  local public_base_url
-  public_base_url="$(read_env_value BOREALIS_PUBLIC_BASE_URL)"
-  [[ -n "${public_base_url}" ]] || return 0
+  DASHBOARD_WEBUI_URL="$(read_env_value BOREALIS_PUBLIC_BASE_URL)"
+  [[ -n "${DASHBOARD_WEBUI_URL}" ]] || return 0
   if [[ "${DASHBOARD_ACTIVE}" -eq 1 ]]; then
-    DASHBOARD_WEBUI_URL="${public_base_url}"
-    dashboard_update_status "WebUI Accessible" "${public_base_url}" "${C_GREEN}"
+    dashboard_update_status "WebUI Accessible" "${DASHBOARD_WEBUI_URL}" "${C_GREEN}"
     return 0
   fi
-  printf '[%s] WebUI Accessible @ %b%s%b\n' "$(date +%FT%T)" "${C_BLUE}${C_BOLD}" "${public_base_url}" "${C_RESET}"
+  printf '[%s] WebUI Accessible @ %b%s%b\n' "$(date +%FT%T)" "${C_BLUE}${C_BOLD}" "${DASHBOARD_WEBUI_URL}" "${C_RESET}"
 }
 
 append_public_tls_diagnostics() {
@@ -1892,22 +1904,64 @@ normalize_release_channel() {
   raw="$(printf '%s' "${raw}" | tr '[:upper:]' '[:lower:]')"
   case "${raw}" in
     ""|unstable) printf '%s\n' "unstable" ;;
-    stable) printf '%s\n' "stable" ;;
-    *) die "Unsupported release channel '${1}'. Use stable or unstable." ;;
+    stable|qualification) printf '%s\n' "${raw}" ;;
+    *) die "Unsupported release channel '${1}'. Use stable, qualification or unstable." ;;
   esac
 }
+
+# The directly downloaded launcher can run without a checkout. Authenticate the
+# release's verifier before executing it; that verifier checks the entire bundle.
+install_qualification_release() (
+  local tag="$1" repo="${BOREALIS_GITHUB_REPOSITORY:-bunny-lab-io/Borealis}"
+  local release_api="${BOREALIS_GITHUB_API_BASE_URL:-https://api.github.com}" tmp digest
+  local -a fetch=(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2)
+  [[ "$tag" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?-rc\.[1-9][0-9]*$ ]] || die "Expected an exact -rc.N tag."
+  [[ "$release_api" == https://* && "$repo" =~ ^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$ ]] || die "Invalid GitHub repository or API URL."
+  collect_initial_deployment_inputs prod
+  tmp="$(mktemp -d)"
+  trap 'rm -rf -- "${tmp}"' EXIT
+  if [[ -n "${BOREALIS_GITHUB_TOKEN:-}" ]]; then
+    printf 'Authorization: Bearer %s\n' "$BOREALIS_GITHUB_TOKEN" > "$tmp/auth"
+    fetch+=(-H "@$tmp/auth")
+  fi
+  local base="${release_api%/}/repos/$repo/releases"
+  "${fetch[@]}" -H 'Accept: application/vnd.github+json' "$base/tags/$tag" -o "$tmp/release.json"
+  python3 - "$tmp/release.json" "$tag" "$base" > "$tmp/asset" <<'PYRC'
+import json, re, sys
+with open(sys.argv[1]) as f:
+    release = json.load(f)
+if (release.get("tag_name") != sys.argv[2] or release.get("draft") is not False
+        or release.get("immutable") is not True or release.get("prerelease") is not True):
+    sys.exit("Expected a published immutable qualification release.")
+assets = [a for a in release.get("assets", []) if a.get("name") == "Install-Engine.sh"]
+if len(assets) != 1:
+    sys.exit("This RC has no unique standalone installer asset.")
+asset = assets[0]
+if (asset.get("state") != "uploaded" or not re.fullmatch("sha256:[0-9a-f]{64}", asset.get("digest", ""))
+        or not re.fullmatch(re.escape(sys.argv[3]) + "/assets/[0-9]+", asset.get("url", ""))):
+    sys.exit("Invalid installer asset metadata.")
+print(asset["url"])
+print(asset["digest"][7:])
+PYRC
+  local url
+  { read -r url; read -r digest; } < "$tmp/asset"
+  "${fetch[@]}" -H 'Accept: application/octet-stream' "$url" -o "$tmp/Install-Engine.sh"
+  printf '%s  %s\n' "$digest" "$tmp/Install-Engine.sh" | sha256sum --check --status || die "Installer asset digest mismatch."
+  BOREALIS_ENGINE_REPO_URL="$REPO_URL" bash "$tmp/Install-Engine.sh" --prerelease "$tag" --network-mode "$ENGINE_NETWORK_MODE" --install-dir "$INSTALL_DIR"
+)
 
 resolve_repo_ref() {
   RELEASE_CHANNEL="$(normalize_release_channel "${RELEASE_CHANNEL}")"
   if [[ -n "${REQUESTED_RELEASE}" || -n "${REQUESTED_RELEASE_SHA}" ]]; then
     [[ -n "${REQUESTED_RELEASE}" && -n "${REQUESTED_RELEASE_SHA}" ]] \
       || die "Stable release sync requires both --release and --release-sha."
-    [[ "${REQUESTED_RELEASE}" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?$ ]] \
-      || die "Release must use stable YYYY.MM.REVISION[.HOTFIX] form."
-    [[ "${REQUESTED_RELEASE_SHA}" =~ ^[0-9a-f]{40}$ ]] \
-      || die "Release source SHA must be 40 lowercase hexadecimal characters."
-    [[ "${RELEASE_CHANNEL}" == "stable" ]] \
-      || die "--release and --release-sha cannot be combined with unstable channel."
+    local tag_pattern='^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?'
+    case "${RELEASE_CHANNEL}" in
+      stable) [[ "${REQUESTED_RELEASE}" =~ ${tag_pattern}$ ]] || die "Expected an exact stable tag." ;;
+      qualification) [[ "${REQUESTED_RELEASE}" =~ ${tag_pattern}-rc\.[1-9][0-9]*$ ]] || die "Expected an exact qualification tag." ;;
+      *) die "A verified release cannot use the unstable channel." ;;
+    esac
+    [[ "${REQUESTED_RELEASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || die "Expected the verified full release commit SHA."
     if [[ "${REPO_REF_EXPLICIT}" -eq 1 && "${REPO_REF}" != "${REQUESTED_RELEASE}" ]]; then
       die "Repository ref '${REPO_REF}' conflicts with release '${REQUESTED_RELEASE}'."
     fi
@@ -1917,8 +1971,8 @@ resolve_repo_ref() {
     return 0
   fi
 
-  if [[ "${RELEASE_CHANNEL}" == "stable" ]]; then
-    die "Stable repository sync requires exact --release and --release-sha values from Install-Engine.sh."
+  if [[ "${RELEASE_CHANNEL}" != "unstable" ]]; then
+    die "Release sync requires exact --release and --release-sha values from Install-Engine.sh."
   fi
   if [[ "${REPO_REF_EXPLICIT}" -eq 1 ]]; then
     [[ -n "${REPO_REF}" ]] || die "Repository ref cannot be empty."
@@ -2001,7 +2055,15 @@ sync_repo() {
     [[ "${resolved_release_sha}" == "${REQUESTED_RELEASE_SHA}" ]] \
       || die "Release tag '${REQUESTED_RELEASE}' resolves to '${resolved_release_sha:-unknown}', expected '${REQUESTED_RELEASE_SHA}'."
   else
-    run_privileged git -C "${INSTALL_DIR}" fetch --depth 1 --force origin "${REPO_REF}"
+    local -a fetch_flags=()
+    if [[ "${FRESH_SOURCE_OPTION}" == "--dev-commit" ]]; then
+      fetch_flags+=(--no-tags)
+    fi
+    run_privileged git -C "${INSTALL_DIR}" fetch --depth 1 --force "${fetch_flags[@]}" origin "${REPO_REF}"
+    if [[ "${REPO_REF}" =~ ^[0-9a-f]{40}$ ]]; then
+      [[ "$(run_privileged git -C "${INSTALL_DIR}" rev-parse 'FETCH_HEAD^{commit}')" == "${REPO_REF}" ]] \
+        || die "Fetched source differs from the requested commit."
+    fi
   fi
   run_privileged git -C "${INSTALL_DIR}" checkout --force -B "${checkout_branch}" FETCH_HEAD
   run_privileged git -C "${INSTALL_DIR}" reset --hard FETCH_HEAD
@@ -2025,6 +2087,18 @@ parse_launch_options() {
   LAUNCH_ARGS=()
   while (($#)); do
     case "$1" in
+      --prerelease|--dev-commit|--prerelease=*|--dev-commit=*)
+        [[ -z "$FRESH_SOURCE_OPTION" ]] || die "Choose only one fresh install source."
+        FRESH_SOURCE_OPTION="${1%%=*}"
+        if [[ "$1" == *=* ]]; then
+          FRESH_SOURCE_VERSION="${1#*=}"
+        else
+          [[ $# -ge 2 ]] || die "Missing value for $1."
+          FRESH_SOURCE_VERSION="$2"
+          shift
+        fi
+        shift
+        ;;
       --install-dir|--repo-url|--ref|--branch|--repo-branch|--repo_branch|--release-channel|--release_channel|--release|--release-sha|--network-mode|--network_mode|--deployment-profile|--deployment_profile|--cluster-vip|--revision|--schema-phase)
         [[ $# -ge 2 ]] || die "Missing value for ${1}."
         case "$1" in
@@ -2126,7 +2200,7 @@ sync_and_reexec_if_needed() {
 
   sync_repo
   log "Launching ${INSTALL_DIR}/Engine.sh ${LAUNCH_ARGS[*]:-deploy}."
-  if [[ ! -t 0 && -r /dev/tty ]]; then
+  if [[ ! -t 0 ]] && ( : </dev/tty ) 2>/dev/null; then
     exec "${INSTALL_DIR}/Engine.sh" "${LAUNCH_ARGS[@]}" < /dev/tty
   fi
   exec "${INSTALL_DIR}/Engine.sh" "${LAUNCH_ARGS[@]}"
@@ -2632,38 +2706,60 @@ CLUSTER_CIDR="${BOREALIS_K3S_CLUSTER_CIDR:-10.42.0.0/16}"
 SERVICE_CIDR="${BOREALIS_K3S_SERVICE_CIDR:-10.43.0.0/16}"
 PEER_CIDRS="${BOREALIS_K3S_PEER_CIDRS:-}"
 
-iptables -N "${CHAIN}" 2>/dev/null || true
-iptables -F "${CHAIN}"
-iptables -A "${CHAIN}" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -A "${CHAIN}" -i lo -j ACCEPT
-iptables -A "${CHAIN}" -s 127.0.0.0/8 -j ACCEPT
-for cidr in "${CLUSTER_CIDR}" "${SERVICE_CIDR}"; do
-  iptables -A "${CHAIN}" -i cni+ -s "${cidr}" -j ACCEPT
-  iptables -A "${CHAIN}" -i flannel+ -s "${cidr}" -j ACCEPT
-done
-if [ -n "${PEER_CIDRS}" ]; then
-  old_ifs="${IFS}"
-  IFS=','
-  for cidr in ${PEER_CIDRS}; do
-    iptables -A "${CHAIN}" -s "${cidr}" -j ACCEPT
-  done
-  IFS="${old_ifs}"
-fi
-iptables -A "${CHAIN}" -j DROP
+# Restore changes only this chain in one commit. Existing jumps never observe
+# an empty allowlist during a retry; unrelated chains/rules remain untouched.
+case "${PORT}" in ''|*[!0-9]*) exit 1 ;; esac
+case "${CLUSTER_CIDR},${SERVICE_CIDR},${PEER_CIDRS}" in *[!0-9.,/]*) exit 1 ;; esac
+# The earlier INPUT hook enforces the port restrictions even when Kubernetes
+# prepends filter rules. RETURN lets allowed traffic traverse subsequent
+# administrator mangle rules. Keep filter admission for existing DROP policies.
+install_guard() {
+  table="$1"
+  allowed="$2"
+  if [ "$table" = mangle ] && iptables -t mangle -S "$CHAIN" >/dev/null 2>&1; then
+    iptables -t mangle -C "$CHAIN" -m comment --comment borealis-k3s-input-v1 -j DROP
+  fi
+  {
+    printf '*%s\n:%s - [0:0]\n' "$table" "$CHAIN"
+    printf '%s\n' "-A ${CHAIN} -m conntrack --ctstate ESTABLISHED,RELATED -j ${allowed}"
+    printf '%s\n' "-A ${CHAIN} -i lo -j ${allowed}"
+    printf '%s\n' "-A ${CHAIN} -s 127.0.0.0/8 -j ${allowed}"
+    for cidr in "${CLUSTER_CIDR}" "${SERVICE_CIDR}"; do
+      printf '%s\n' "-A ${CHAIN} -i cni+ -s ${cidr} -j ${allowed}"
+      printf '%s\n' "-A ${CHAIN} -i flannel+ -s ${cidr} -j ${allowed}"
+    done
+    if [ -n "${PEER_CIDRS}" ]; then
+      old_ifs="${IFS}"
+      IFS=','
+      for cidr in ${PEER_CIDRS}; do
+        printf '%s\n' "-A ${CHAIN} -s ${cidr} -j ${allowed}"
+      done
+      IFS="${old_ifs}"
+    fi
+    if [ "$table" = mangle ]; then
+      printf '%s\n' "-A ${CHAIN} -m comment --comment borealis-k3s-input-v1 -j DROP"
+    else
+      printf '%s\n' "-A ${CHAIN} -j DROP"
+    fi
+    printf '%s\n' COMMIT
+  } | iptables-restore --noflush --wait 5
 
-if ! iptables -C INPUT -p tcp --dport "${PORT}" -j "${CHAIN}" 2>/dev/null; then
-  iptables -I INPUT 1 -p tcp --dport "${PORT}" -j "${CHAIN}"
-fi
-for tcp_ports in 2379:2381 10250 5001; do
-  if ! iptables -C INPUT -p tcp --dport "${tcp_ports}" -j "${CHAIN}" 2>/dev/null; then
-    iptables -I INPUT 1 -p tcp --dport "${tcp_ports}" -j "${CHAIN}"
+  if ! iptables -t "${table}" -C INPUT -p tcp --dport "${PORT}" -j "${CHAIN}" 2>/dev/null; then
+    iptables -t "${table}" -I INPUT 1 -p tcp --dport "${PORT}" -j "${CHAIN}"
   fi
-done
-for udp_port in 8472 51820 51821; do
-  if ! iptables -C INPUT -p udp --dport "${udp_port}" -j "${CHAIN}" 2>/dev/null; then
-    iptables -I INPUT 1 -p udp --dport "${udp_port}" -j "${CHAIN}"
-  fi
-done
+  for tcp_ports in 2379:2381 10250 5001; do
+    if ! iptables -t "${table}" -C INPUT -p tcp --dport "${tcp_ports}" -j "${CHAIN}" 2>/dev/null; then
+      iptables -t "${table}" -I INPUT 1 -p tcp --dport "${tcp_ports}" -j "${CHAIN}"
+    fi
+  done
+  for udp_port in 8472 51820 51821; do
+    if ! iptables -t "${table}" -C INPUT -p udp --dport "${udp_port}" -j "${CHAIN}" 2>/dev/null; then
+      iptables -t "${table}" -I INPUT 1 -p udp --dport "${udp_port}" -j "${CHAIN}"
+    fi
+  done
+  }
+install_guard filter ACCEPT
+install_guard mangle RETURN
 EOF
 }
 
@@ -2781,7 +2877,8 @@ ensure_k3s_api_firewall() {
     log_status "Ensuring Cluster Exists" "Firewall Failed" "${C_RED}"
     die "Failed to apply K3s API firewall. See ${BUILD_LOG}."
   fi
-  if ! run_privileged iptables -C INPUT -p tcp --dport "${K3S_API_PORT}" -j BOREALIS-K3S-API >/dev/null 2>&1; then
+  if ! run_privileged iptables -C INPUT -p tcp --dport "${K3S_API_PORT}" -j BOREALIS-K3S-API >/dev/null 2>&1 ||
+     ! run_privileged iptables -t mangle -C INPUT -p tcp --dport "${K3S_API_PORT}" -j BOREALIS-K3S-API >/dev/null 2>&1; then
     log_status "Ensuring Cluster Exists" "Firewall Failed" "${C_RED}"
     die "K3s API firewall rule missing after reconcile."
   fi
@@ -2940,6 +3037,11 @@ label_k3s_nodes() {
   done
 }
 
+enable_k3s_conditional_image_imports() {
+  run_privileged python3 -I "${SCRIPT_DIR}/Data/Engine/K3s/k3s_image_import.py" enable "${K3S_IMAGE_IMPORT_DIR}" \
+    "${SCRIPT_DIR}/Data/Engine/Containers/api-backend/internal/clusterbootstrap/external_images.lock.json" "${BUILD_ROLES[@]}"
+}
+
 ensure_k3s_cluster_baseline() {
   log_section "k3s Cluster"
   validate_k3s_baseline_settings
@@ -2960,6 +3062,7 @@ ensure_k3s_cluster_baseline() {
 
   ensure_k3s_api_firewall
 
+  enable_k3s_conditional_image_imports || die "Could not enable K3s conditional image imports."
   local installed_now=0
   if install_k3s_if_missing; then
     installed_now=1
@@ -2977,6 +3080,7 @@ ensure_k3s_cluster_baseline() {
   verify_k3s_kubeconfig
   wait_for_k3s_nodes_ready
   verify_k3s_container_runtime
+  run_privileged python3 -I "${SCRIPT_DIR}/Data/Engine/K3s/apparmor/ensure_profiles.py" "${SCRIPT_DIR}" "$(k3s_binary_path)"
   verify_k3s_packaged_ingress_disabled
   ensure_k3s_namespace
   label_k3s_nodes
@@ -3166,6 +3270,31 @@ classify_longhorn_multipath_maps() {
   done
 }
 
+longhorn_multipath_unit_is_quiescent() {
+  local unit="$1"
+  local active file_state dependencies
+  active="$(run_privileged systemctl show "${unit}" --property=ActiveState --value)" \
+    || die "Cannot inspect ${unit} activity before Longhorn reconcile."
+  [[ -n "${active}" ]] || die "Missing ${unit} activity before Longhorn reconcile."
+  [[ "${active}" == "inactive" ]] || return 1
+  file_state="$(run_privileged systemctl show "${unit}" --property=UnitFileState --value)" \
+    || die "Cannot inspect ${unit} enablement before Longhorn reconcile."
+  [[ -n "${file_state}" ]] || die "Missing ${unit} enablement before Longhorn reconcile."
+  case "${file_state}" in
+    disabled|masked|masked-runtime) return 0 ;;
+    static)
+      [[ "${unit}" == "multipathd.socket" ]] || return 1
+      # Ubuntu can ship the socket without an installation target. Prove
+      # that no loaded unit pulls it in before treating it as quiescent.
+      dependencies="$(run_privileged systemctl show "${unit}" --value \
+        --property=WantedBy --property=RequiredBy --property=BoundBy --property=UpheldBy)" \
+        || die "Cannot inspect activation dependencies for ${unit}."
+      [[ -z "${dependencies}" ]]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
 ensure_longhorn_multipath_compatibility() {
   local -a multipath_units=()
   local unit=""
@@ -3178,8 +3307,7 @@ ensure_longhorn_multipath_compatibility() {
 
   local enabled_or_active=0
   for unit in "${multipath_units[@]}"; do
-    if run_privileged systemctl is-active --quiet "${unit}" 2>/dev/null \
-      || run_privileged systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
+    if ! longhorn_multipath_unit_is_quiescent "${unit}"; then
       enabled_or_active=1
     fi
   done
@@ -3210,9 +3338,8 @@ ensure_longhorn_multipath_compatibility() {
     fi
   done
   for unit in "${multipath_units[@]}"; do
-    if run_privileged systemctl is-active --quiet "${unit}" 2>/dev/null \
-      || run_privileged systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
-      die "${unit} remained active or enabled after Longhorn multipath safety reconcile."
+    if ! longhorn_multipath_unit_is_quiescent "${unit}"; then
+      die "${unit} did not reach a quiescent state after Longhorn multipath safety reconcile."
     fi
   done
   mapfile -t longhorn_maps < <(classify_longhorn_multipath_maps "longhorn")
@@ -3382,6 +3509,71 @@ ensure_borealis_longhorn_storage_class() {
   wait_for_k3s_storage_class "${storage_class}" "k3s-longhorn-storage"
 }
 
+seed_longhorn_replica_timeout() {
+  [[ "$(stored_k3s_config_hash "${K3S_LONGHORN_CONFIG_HASH_FILE}")" == "initial-longhorn-settings" ]] || return 0
+  local setting="settings.longhorn.io/engine-replica-timeout" defaults patch attempt
+  for attempt in 1 2 3; do
+    defaults="$(k3s_kubectl -n "${K3S_LONGHORN_NAMESPACE}" get configmap longhorn-default-setting -o 'jsonpath={.data.default-setting\.yaml}')" \
+      || die "Cannot read the Longhorn installer defaults."
+    # An explicit native default also takes precedence when its V1 value is eight.
+    [[ "${defaults}" != *engine-replica-timeout* ]] || return 0
+    patch="$(k3s_kubectl -n "${K3S_LONGHORN_NAMESPACE}" get "${setting}" --show-managed-fields -o json \
+      | python3 "${K3S_CLUSTER_ASSET_DIR}/render-system-upgrade.py" initial-replica-timeout)" \
+      || die "Cannot read the initial Longhorn engine replica timeout."
+    [[ -n "${patch}" ]] || return 0
+    if k3s_kubectl -n "${K3S_LONGHORN_NAMESPACE}" patch "${setting}" --type=json -p "${patch}" >> "${BUILD_LOG}" 2>&1; then
+      return 0
+    fi
+    printf 'Initial V1 engine timeout patch attempt %s failed; checking the current setting.\n' "${attempt}" >> "${BUILD_LOG}"
+  done
+  die "Cannot initialize the Longhorn engine replica timeout. See ${BUILD_LOG}."
+}
+
+apply_initial_longhorn_manifest() (
+  # Scope the staged install to the pinned upstream manifest whose manager
+  # DaemonSet uses app=longhorn-manager. Preserve custom standalone manifests.
+  local sha bounds_file renderer work attempt
+  sha="$(awk -F '|' -v url="${K3S_LONGHORN_MANIFEST_URL}" -v version="${K3S_LONGHORN_VERSION}" \
+    '$1 == "longhorn" && $2 == version && $3 == url {print $4}' "${K3S_CLUSTER_ASSET_DIR}/dependencies.lock")"
+  if [[ -z "${sha}" || "${K3S_LONGHORN_NAMESPACE}" != longhorn-system ]]; then
+    k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}"
+    return
+  fi
+  load_deployment_profile_tuning
+  ensure_profile_infrastructure_resources
+  bounds_file="${DEPLOY_DIR}/longhorn-instance-manager-resources.json"
+  if [[ -n "${PROFILE_CLUSTER_SIZING_RANK}" || ! -e "${bounds_file}" ]]; then
+    k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}"
+    return
+  fi
+  renderer="${K3S_CLUSTER_ASSET_DIR}/render-longhorn-instance-manager.py"
+  work="$(mktemp -d)"
+  trap 'rm -f -- "${work}/manifest" "${work}/bounds"; rmdir -- "${work}"' EXIT
+  python3 "${renderer}" config "${bounds_file}" > "${work}/bounds" || die "Invalid Longhorn instance-manager resource bounds."
+  curl --fail --silent --show-error --location --proto '=https' "${K3S_LONGHORN_MANIFEST_URL}" -o "${work}/manifest" \
+    || die "Could not download the pinned Longhorn manifest."
+  printf '%s  %s\n' "${sha}" "${work}/manifest" | sha256sum --check --status \
+    || die "Longhorn manifest checksum differs from the dependency lock."
+
+  # Create the upstream namespace, service account and RBAC before testing
+  # admission as Longhorn. Only the manager can create the first instance Pod.
+  k3s_kubectl apply -l 'app!=longhorn-manager' -f "${work}/manifest" || die "Could not install Longhorn prerequisites."
+  python3 "${renderer}" policy "${work}/bounds" | k3s_kubectl apply --server-side --field-manager=borealis-cluster-bootstrap -f - \
+    || die "Could not install the Longhorn instance-manager admission policy."
+  for attempt in {1..15}; do
+    if python3 "${renderer}" probe "${work}/bounds" \
+      | k3s_kubectl --request-timeout=5s --as=system:serviceaccount:longhorn-system:longhorn-service-account create --dry-run=server -f - -o json \
+      | python3 "${renderer}" verify-probe "${work}/bounds"; then
+      python3 "${renderer}" config "${bounds_file}" | cmp -s - "${work}/bounds" \
+        || die "Longhorn instance-manager resource bounds changed during installation."
+      k3s_kubectl apply -l 'app=longhorn-manager' -f "${work}/manifest"
+      return
+    fi
+    [[ "${attempt}" -lt 15 ]] || die "Longhorn instance-manager admission did not apply the configured bounds."
+    sleep 2
+  done
+)
+
 ensure_longhorn_storage_baseline() {
   validate_k3s_longhorn_settings
   local config_hash
@@ -3417,9 +3609,18 @@ ensure_longhorn_storage_baseline() {
   fi
 
   log_status "k3s-longhorn-storage" "Applying Manifests" "${C_YELLOW}"
-  if ! k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}" >> "${BUILD_LOG}" 2>&1; then
-    log_status "k3s-longhorn-storage" "Apply Failed" "${C_RED}"
-    die "Failed to apply Longhorn manifest ${K3S_LONGHORN_MANIFEST_URL}. See ${BUILD_LOG}."
+  local settings_crd
+  settings_crd="$(k3s_kubectl get crd settings.longhorn.io --ignore-not-found -o name)" \
+    || die "Cannot determine whether Longhorn settings already exist."
+  if [[ -z "${settings_crd}" ]]; then
+    # Retain fresh-install intent across an interrupted upstream rollout.
+    printf '%s\n' initial-longhorn-settings > "${K3S_LONGHORN_CONFIG_HASH_FILE}"
+  fi
+  if [[ "$(stored_k3s_config_hash "${K3S_LONGHORN_CONFIG_HASH_FILE}")" == initial-longhorn-settings ]]; then
+    apply_initial_longhorn_manifest >> "${BUILD_LOG}" 2>&1
+  else
+    k3s_kubectl apply -f "${K3S_LONGHORN_MANIFEST_URL}" >> "${BUILD_LOG}" 2>&1 \
+      || die "Failed to apply Longhorn manifest ${K3S_LONGHORN_MANIFEST_URL}. See ${BUILD_LOG}."
   fi
 
   if ! k3s_kubectl get namespace "${K3S_LONGHORN_NAMESPACE}" >/dev/null 2>&1; then
@@ -3445,6 +3646,7 @@ ensure_longhorn_storage_baseline() {
   ensure_longhorn_csi_probe_guard
   wait_for_longhorn_rollouts
   wait_for_k3s_storage_class "${K3S_LONGHORN_UPSTREAM_STORAGE_CLASS}" "k3s-longhorn-storage"
+  seed_longhorn_replica_timeout
   ensure_k3s_storage_class_explicit_only "${K3S_LONGHORN_UPSTREAM_STORAGE_CLASS}"
   ensure_borealis_longhorn_storage_class
   printf '%s  k3s-longhorn-storage\n' "${config_hash}" > "${K3S_LONGHORN_CONFIG_HASH_FILE}"
@@ -3520,6 +3722,7 @@ import_k3s_local_image_into_k3s() {
   local pending_archive="${pinned_archive}.pending.$$"
   run_privileged install -d -m 0755 "${K3S_IMAGE_IMPORT_DIR}"
   if ! run_privileged install -m 0644 "${image_archive}" "${pending_archive}" >> "${BUILD_LOG}" 2>&1 \
+    || ! run_privileged python3 -I "${SCRIPT_DIR}/Data/Engine/K3s/k3s_image_import.py" publish "${K3S_IMAGE_IMPORT_DIR}" "${pending_archive##*/}" "${pinned_archive##*/}" >> "${BUILD_LOG}" 2>&1 \
     || ! run_privileged mv "${pending_archive}" "${pinned_archive}" >> "${BUILD_LOG}" 2>&1; then
     find "${DEPLOY_DIR}" -maxdepth 1 -type f -name "$(basename -- "${image_archive}")" -delete
     if [[ -n "${status_row}" ]]; then
@@ -3665,6 +3868,7 @@ borealis_runtime_env_secret_data_with_override() {
 borealis_postgres_runtime_secret_data() {
   local key
   for key in \
+    BOREALIS_DATABASE_URL \
     POSTGRES_DB \
     POSTGRES_USER \
     POSTGRES_PASSWORD \
@@ -3829,6 +4033,37 @@ generic_k3s_workload_replicas() {
   printf '1\n'
 }
 
+# This private producer has no missing-value defaults. Validate before the
+# generic formatters, which otherwise trim input, round CPU or supply defaults.
+borealis_site_worker_resource_limit() {
+  local kind="$1" key="BOREALIS_SITE_WORKER_${1}_LIMIT" raw count number factor
+  count="$(awk -F= -v key="${key}" '$1 == key { n++ } END { print n+0 }' "${COMPOSE_ENV}")" || return 1
+  [[ "${count}" == 1 ]] || { printf 'Missing or duplicate site-worker resource setting: %s\n' "${key}" >&2; return 1; }
+  raw="$(read_env_value "${key}")"
+  case "${kind}" in
+    CPU)
+      [[ "${raw}" =~ ^(0|[1-9][0-9]{0,8})(\.[0-9]{1,3})?m?$ && ! "${raw}" =~ \..*m$ ]] || return 1
+      raw="$(format_k3s_cpu_quantity "${raw}")" || return 1
+      [[ "${raw}" =~ ^[1-9][0-9]{0,8}m$ ]] || return 1
+      ;;
+    MEMORY)
+      [[ "${raw}" =~ ^([1-9][0-9]{0,8})(Ki|Mi|Gi|Ti|[kKmMgGT])$ ]] || return 1
+      number="${BASH_REMATCH[1]}"
+      case "${BASH_REMATCH[2]}" in
+        k|K|Ki) factor=1024 ;; m|M|Mi) factor=1048576 ;;
+        g|G|Gi) factor=1073741824 ;; Ti) factor=1099511627776 ;; T) factor=1000000000000 ;;
+      esac
+      (( number <= 9007199254740991 / factor )) || return 1
+      raw="$(format_k3s_memory_quantity "${raw}")" || return 1
+      ;;
+    PIDS)
+      [[ "${raw}" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+      ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "${raw}"
+}
+
 render_borealis_operator_manifest() {
   local image="$1"
   local secret="$2"
@@ -3840,6 +4075,10 @@ render_borealis_operator_manifest() {
   local runtime_uid
   local runtime_gid
   local replicas
+  local worker_cpu_limit worker_memory_limit worker_pids_limit
+  worker_cpu_limit="$(borealis_site_worker_resource_limit CPU)" || return 1
+  worker_memory_limit="$(borealis_site_worker_resource_limit MEMORY)" || return 1
+  worker_pids_limit="$(borealis_site_worker_resource_limit PIDS)" || return 1
   secret_b64="$(base64_inline "${secret}")"
   runtime_uid="$(resolve_runtime_owner_uid)"
   runtime_gid="$(resolve_runtime_owner_gid)"
@@ -4033,6 +4272,12 @@ $(k3s_timezone_env_entries)
               value: "${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}"
             - name: BOREALIS_SITE_WORKER_RUNTIME_CONFIG_HASH
               value: "${site_worker_runtime_secret_hash}"
+            - name: BOREALIS_SITE_WORKER_CPU_LIMIT
+              value: "${worker_cpu_limit}"
+            - name: BOREALIS_SITE_WORKER_MEMORY_LIMIT
+              value: "${worker_memory_limit}"
+            - name: BOREALIS_SITE_WORKER_PIDS_LIMIT
+              value: "${worker_pids_limit}"
             - name: BOREALIS_ENGINE_RUNTIME_OWNER_UID
               value: "${runtime_uid}"
             - name: BOREALIS_ENGINE_RUNTIME_OWNER_GID
@@ -4140,8 +4385,10 @@ ensure_borealis_operator_bridge() {
   workload_image_allowlist="$(borealis_operator_workload_image_allowlist)"
   site_worker_image_allowlist="$(borealis_operator_site_worker_image_allowlist)"
   site_worker_runtime_secret_hash="$(borealis_site_worker_runtime_secret_hash)"
+  local worker_resource_limits
+  worker_resource_limits="$(borealis_site_worker_resource_limit CPU && borealis_site_worker_resource_limit MEMORY && borealis_site_worker_resource_limit PIDS)" || die "Effective site-worker resource settings unavailable."
   local config_hash
-  config_hash="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "${image}" "${K3S_NAMESPACE}" "${BOREALIS_OPERATOR_SERVICE_NAME}" "${BOREALIS_OPERATOR_PORT}" "${secret}" "${workload_image_allowlist}" "${site_worker_image_allowlist}" "${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}" "${site_worker_runtime_secret_hash}" "${ENGINE_HOST_ROOT}" "$(host_timezone_value)" "timezone-host-mounts-v1" "operator-rbac-controller-v2" | sha256sum | awk '{print $1}')"
+  config_hash="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "${image}" "${K3S_NAMESPACE}" "${BOREALIS_OPERATOR_SERVICE_NAME}" "${BOREALIS_OPERATOR_PORT}" "${secret}" "${workload_image_allowlist}" "${site_worker_image_allowlist}" "${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}" "${site_worker_runtime_secret_hash}" "${ENGINE_HOST_ROOT}" "$(host_timezone_value)" "timezone-host-mounts-v1" "operator-rbac-controller-v2" "${worker_resource_limits}" | sha256sum | awk '{print $1}')"
 
   import_borealis_operator_image_into_k3s "${image}"
   if [[ -n "${site_worker_image_allowlist}" ]]; then
@@ -4265,6 +4512,7 @@ render_k3s_api_backend_bridge_manifest() {
   local source_sha="${10}"
   local probe_conformance="${11}"
   local k3s_version="${12}"
+  local development_catalog_enabled="${13:-false}"
   local service_host
   local replicas
   service_host="$(api_backend_service_dns_name)"
@@ -4407,6 +4655,8 @@ spec:
                 name: ${BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME}
           env:
 $(k3s_timezone_env_entries)
+            - name: BOREALIS_CLUSTER_SCRATCH_DIR
+              value: /var/tmp/borealis-cluster
             - name: BOREALIS_GO_API_HOST
               value: "0.0.0.0"
             - name: BOREALIS_GO_API_PORT
@@ -4427,6 +4677,8 @@ $(k3s_timezone_env_entries)
               value: "${k3s_version}"
             - name: BOREALIS_K3S_UPGRADE_IMAGE
               value: "${K3S_UPGRADE_IMAGE}"
+            - name: BOREALIS_DEVELOPMENT_CATALOG_ENABLED
+              value: "${development_catalog_enabled}"
             - name: BOREALIS_ENGINE_RELEASE_VERSION
               value: "${release_version}"
             - name: BOREALIS_ENGINE_SOURCE_SHA
@@ -4435,6 +4687,14 @@ $(k3s_timezone_env_entries)
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: BOREALIS_ENGINE_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: BOREALIS_ENGINE_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
             - name: BOREALIS_ENGINE_MANAGEMENT_IP
               valueFrom:
                 fieldRef:
@@ -4480,6 +4740,8 @@ $(k3s_timezone_env_entries)
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: cluster-scratch
+              mountPath: /var/tmp/borealis-cluster
             - name: tmp
               mountPath: /tmp
 $(k3s_timezone_volume_mount_entries)
@@ -4510,6 +4772,8 @@ $(k3s_timezone_volume_mount_entries)
             - name: wireguard-secrets
               mountPath: /opt/Borealis/Engine/Services/wireguard-tunnel/secrets
       volumes:
+        - name: cluster-scratch
+          emptyDir: {}
         - name: tmp
           emptyDir:
             medium: Memory
@@ -4597,6 +4861,14 @@ ensure_k3s_api_backend_bridge() {
   traffic_owner="$(resolve_api_backend_traffic_owner)"
   service_host="$(api_backend_service_dns_name)"
   pids_limit="$(read_env_value BOREALIS_API_BACKEND_PIDS_LIMIT)"
+  local development_catalog_enabled=false
+  if [[ -f /etc/borealis/development-catalog.env ]]; then
+    development_catalog_enabled="$(python3 - "${K3S_CLUSTER_ASSET_DIR}/reconcile-node-workloads.py" <<'PYMARKER'
+import runpy, sys
+print(str(runpy.run_path(sys.argv[1])["development_catalog_enabled"]()).lower())
+PYMARKER
+)" || die "Invalid development catalog opt-in."
+  fi
   release_version="$(engine_release_version)"
   source_sha="$(git -C "${SCRIPT_DIR}" rev-parse HEAD 2>/dev/null || true)"
   probe_conformance="$(k3s_probe_conformance_status)"
@@ -4621,6 +4893,7 @@ ensure_k3s_api_backend_bridge() {
       "pids_limit=${pids_limit}" \
       "traffic_owner=${traffic_owner}" \
       "release_version=${release_version}" \
+      "development_catalog_enabled=${development_catalog_enabled}" \
       "source_sha=${source_sha}" \
       "probe_conformance=${probe_conformance}" \
       "k3s_version=${k3s_version}" \
@@ -4660,6 +4933,7 @@ ensure_k3s_api_backend_bridge() {
     "${source_sha}" \
     "${probe_conformance}" \
     "${k3s_version}" \
+    "${development_catalog_enabled}" \
     > "${manifest_file}"
   if ! k3s_kubectl apply -f "${manifest_file}" >> "${BUILD_LOG}" 2>&1; then
     rm -f "${manifest_file}"
@@ -5538,6 +5812,7 @@ ensure_k3s_postgres_statefulset() {
       "storage_class=${storage_class}" \
       "storage_size=${K3S_POSTGRES_STORAGE_SIZE}" \
       "rollout_timeout=${K3S_POSTGRES_ROLLOUT_TIMEOUT}" \
+      "schema_job_db_url=1" \
       "runtime_secret=${BOREALIS_POSTGRES_RUNTIME_SECRET_NAME}" \
       "runtime_env_hash=$(sha256sum "${RUNTIME_ENV}" | awk '{print $1}')" \
       | sha256sum | awk '{print $1}'
@@ -5695,15 +5970,30 @@ postgres_shadow_import_summary() {
 }
 
 current_k3s_postgres_traffic_owner() {
-  k3s_cluster_installed || return 0
-  [[ -s "${K3S_KUBECONFIG}" ]] || return 0
-  k3s_kubectl -n "${K3S_NAMESPACE}" get statefulset postgres-db \
-    -o jsonpath='{.metadata.annotations.borealis\.io/traffic-owner}' 2>/dev/null || true
+  local statefulset retained_claim
+  statefulset="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get statefulset postgres-db --ignore-not-found=true \
+    -o jsonpath='{.metadata.name}{"|"}{.metadata.annotations.borealis\.io/traffic-owner}')" \
+    || die "Cannot determine the current PostgreSQL owner. Check K3s access before retrying the deployment."
+  case "${statefulset}" in
+    'postgres-db|k3s'|'postgres-db|docker-compose')
+      printf '%s\n' "${statefulset#*|}"
+      ;;
+    '')
+      # A StatefulSet can disappear while its database PVC survives. An old
+      # Compose database must never be imported into that retained volume.
+      retained_claim="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get pvc postgres-data-postgres-db-0 --ignore-not-found=true -o name)" \
+        || die "Cannot verify the existing PostgreSQL volume. Check K3s access before retrying the deployment."
+      [[ -z "${retained_claim}" ]] || die "PostgreSQL volume postgres-data-postgres-db-0 exists without its StatefulSet. Recover the original database owner before retrying deployment."
+      ;;
+    *)
+      die "The existing postgres-db StatefulSet has an unrecognized traffic owner. Check database ownership before retrying deployment."
+      ;;
+  esac
 }
 
 ensure_k3s_postgres_shadow_traffic_owner() {
   local owner=""
-  owner="$(current_k3s_postgres_traffic_owner)"
+  owner="$(current_k3s_postgres_traffic_owner)" || return 1
   if [[ "${owner}" != "docker-compose" ]]; then
     die "Refusing K3s PostgreSQL shadow import because StatefulSet traffic owner is '${owner:-unknown}', not docker-compose."
   fi
@@ -5807,6 +6097,7 @@ render_k3s_postgres_schema_job_manifest() {
   local config_hash="$2"
   local runtime_uid="$3"
   local runtime_gid="$4"
+  local schema_secret="$5"
   cat <<EOF
 apiVersion: batch/v1
 kind: Job
@@ -5861,10 +6152,12 @@ spec:
               import os
               from Data.Engine.database import initialise_engine_database
               initialise_engine_database(os.environ["BOREALIS_DATABASE_URL"], progress_callback=lambda table_name: print("BOREALIS_SCHEMA_PROGRESS\t" + str(table_name), flush=True))
-          envFrom:
-            - secretRef:
-                name: ${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}
           env:
+            - name: BOREALIS_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ${schema_secret}
+                  key: BOREALIS_DATABASE_URL
 $(k3s_timezone_env_entries)
             - name: PYTHONPATH
               value: "/opt/Borealis:/opt/Borealis/Data/Engine:/opt/Borealis/Data/Agent"
@@ -5908,6 +6201,12 @@ ensure_k3s_engine_database_schema() {
   local config_hash=""
   local manifest_file=""
 
+  # The API Secret exists after CNPG conversion. A fresh single Engine creates
+  # its PostgreSQL Secret before either the schema Job or the API starts.
+  local schema_secret="${BOREALIS_POSTGRES_RUNTIME_SECRET_NAME}"
+  if runtime_cnpg_database_url >/dev/null; then
+    schema_secret="${BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME}"
+  fi
   image="$(service_image_tag_or_previous site-worker borealis-engine/site-worker:local)"
   [[ -n "${image}" ]] || die "Site worker image tag unavailable for K3s database schema initialization."
   runtime_uid="$(resolve_runtime_owner_uid)"
@@ -5920,7 +6219,7 @@ ensure_k3s_engine_database_schema() {
       "image=${image}" \
       "runtime_uid=${runtime_uid}" \
       "runtime_gid=${runtime_gid}" \
-      "runtime_secret=${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}" \
+      "runtime_secret=${schema_secret}" \
       "runtime_env_hash=$(sha256sum "${RUNTIME_ENV}" | awk '{print $1}')" \
       "job=${K3S_POSTGRES_SCHEMA_JOB_NAME}" \
       "postgres_service=postgres-db.${K3S_NAMESPACE}.svc" \
@@ -5947,6 +6246,7 @@ ensure_k3s_engine_database_schema() {
     "${config_hash}" \
     "${runtime_uid}" \
     "${runtime_gid}" \
+    "${schema_secret}" \
     > "${manifest_file}"
   if ! k3s_kubectl apply -f "${manifest_file}" >> "${BUILD_LOG}" 2>&1; then
     rm -f "${manifest_file}"
@@ -5977,7 +6277,7 @@ validate_k3s_postgres_shadow_import() {
 
   ensure_k3s_cluster_baseline
   ensure_longhorn_storage_baseline
-  current_owner="$(current_k3s_postgres_traffic_owner)"
+  current_owner="$(current_k3s_postgres_traffic_owner)" || return 1
   if [[ -n "${current_owner}" && "${current_owner}" != "docker-compose" ]]; then
     die "Refusing K3s PostgreSQL shadow import because StatefulSet traffic owner is '${current_owner}', not docker-compose."
   fi
@@ -7762,6 +8062,31 @@ apply_traefik_dynamic_config_permissions() {
   chmod 0775 "${dynamic_dir}" 2>/dev/null || true
 }
 
+ensure_traefik_acme_storage() {
+  # Traefik starts as root. Create the store first so the backup API can read it at 0600.
+  python3 -I - "$RUNTIME_ROOT/Services/traefik-edge/state" "$1" "$2" <<'PYTHON'
+import os
+import stat
+import sys
+
+directory, uid, gid = sys.argv[1:]
+parent = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open("acme.json", flags, 0o600, dir_fd=parent)
+    try:
+        state = os.fstat(fd)
+        if not stat.S_ISREG(state.st_mode) or state.st_nlink != 1:
+            raise SystemExit("ACME storage must be a regular file with a single link")
+        os.fchmod(fd, 0o600)
+        os.fchown(fd, int(uid), int(gid))
+    finally:
+        os.close(fd)
+finally:
+    os.close(parent)
+PYTHON
+}
+
 apply_runtime_service_ownership() {
   local owner_uid
   local owner_gid
@@ -7774,6 +8099,10 @@ apply_runtime_service_ownership() {
   [[ "${owner_uid}" =~ ^[0-9]+$ && "${owner_gid}" =~ ^[0-9]+$ ]] || return 0
   [[ "${postgres_uid}" =~ ^[0-9]+$ && "${postgres_gid}" =~ ^[0-9]+$ ]] || return 0
   [[ "${EUID:-$(id -u)}" -eq 0 ]] || return 0
+
+  if [[ -d "${RUNTIME_ROOT}/Services/traefik-edge/state" ]]; then
+    ensure_traefik_acme_storage "${owner_uid}" "${owner_gid}" || die "Could not prepare private Traefik ACME storage."
+  fi
 
   local path
   for path in \
@@ -7806,6 +8135,12 @@ apply_runtime_service_ownership() {
   chmod 0750 "${RUNTIME_ROOT}/Services/api-backend/secrets" 2>/dev/null || true
   chmod 0750 "${RUNTIME_ROOT}/Services/api-backend/secrets/Auth_Tokens" 2>/dev/null || true
   chmod 0750 "${RUNTIME_ROOT}/Services/api-backend/secrets/Certificates" 2>/dev/null || true
+  # The control Pod uses the runtime group without DAC override. Joining hosts
+  # create this parent under umask 077, so the group must be able to traverse it.
+  path="${RUNTIME_ROOT}/Services/wireguard-tunnel"
+  if [[ -d "${path}" && ! -L "${path}" ]]; then
+    chmod g+x -- "${path}" || die "Could not enable WireGuard runtime group traversal."
+  fi
   chmod 0770 "${RUNTIME_ROOT}/Services/wireguard-tunnel/secrets" 2>/dev/null || true
   chmod 0770 "${RUNTIME_ROOT}/Services/wireguard-tunnel/config" 2>/dev/null || true
   find "${RUNTIME_ROOT}/Services/api-backend/secrets" \
@@ -7824,11 +8159,6 @@ apply_runtime_service_ownership() {
   chmod 0664 "${RUNTIME_ROOT}/Services/traefik-edge/config/dynamic/core.yml" 2>/dev/null || true
   chmod 0664 "${RUNTIME_ROOT}/Services/traefik-edge/state/Settings.json" 2>/dev/null || true
   find "${RUNTIME_ROOT}/Services/traefik-edge/logs" -type f -exec chmod 0664 {} + 2>/dev/null || true
-  if [[ -e "${RUNTIME_ROOT}/Services/traefik-edge/state/acme.json" ]]; then
-    # Keep Traefik ACME storage 0600 while allowing api-backend backup export to read it.
-    chown "${owner_uid}:${owner_gid}" "${RUNTIME_ROOT}/Services/traefik-edge/state/acme.json" 2>/dev/null || true
-    chmod 0600 "${RUNTIME_ROOT}/Services/traefik-edge/state/acme.json" 2>/dev/null || true
-  fi
 }
 
 apply_deploy_env_file_permissions() {
@@ -8457,9 +8787,9 @@ resolve_public_hostname() {
 resolve_acme_email() {
   local existing
   existing="$(read_env_value BOREALIS_ACME_EMAIL)"
-  if [[ -n "${BOREALIS_ACME_EMAIL:-}" ]]; then
+  if [[ -v BOREALIS_ACME_EMAIL ]]; then
     printf '%s\n' "${BOREALIS_ACME_EMAIL}"
-  elif [[ -n "${existing}" ]]; then
+  elif env_key_exists BOREALIS_ACME_EMAIL; then
     printf '%s\n' "${existing}"
   elif [[ -t 0 ]]; then
     local input=""
@@ -8660,7 +8990,7 @@ resolve_traefik_trusted_proxy_ips() {
   engine_profile="$(normalize_engine_deployment_profile "${engine_profile}")"
   local existing
   existing="$(read_env_value BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS)"
-  if [[ -n "${BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS:-}" ]]; then
+  if [[ -v BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS ]]; then
     printf '%s\n' "${BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS}"
   elif [[ "${engine_profile}" == "internal-only" ]]; then
     printf '%s\n' "${existing}"
@@ -8780,7 +9110,7 @@ profile_rank_for_memory() {
 profile_name_for_rank() {
   case "$1" in
     3) printf '%s\n' "Enterprise" ;;
-    2) printf '%s\n' "MSP / Production" ;;
+    2) printf '%s\n' "Enterprise Clustered" ;;
     1) printf '%s\n' "Small Business" ;;
     *) printf '%s\n' "Homelab" ;;
   esac
@@ -8789,16 +9119,58 @@ profile_name_for_rank() {
 load_profile_tuning() {
   local vcpu="$1"
   local mem_mib="$2"
+  local inherited_rank="${3-}"
+  local inherited_memory_mib="${4-}"
+  local tuning_memory_mib="${mem_mib}"
+  # These arguments come from the controller-supplied private configuration,
+  # never a joining host's independent profile choice.
+  PROFILE_CLUSTER_SIZING_RANK=""
+  PROFILE_CLUSTER_SIZING_MEMORY_MIB=""
+  if [[ -n "${inherited_rank}" || -n "${inherited_memory_mib}" ]]; then
+    [[ "${inherited_rank}" =~ ^[0-3]$ && "${inherited_memory_mib}" =~ ^[1-9][0-9]{0,8}$ ]] \
+      || die "Cluster sizing contract is missing or invalid."
+    [[ "${vcpu}" =~ ^[1-9][0-9]{0,8}$ && "${mem_mib}" =~ ^[1-9][0-9]{0,8}$ ]] \
+      || die "Cluster sizing requires valid observed CPU and memory capacity."
+    (( $(profile_rank_for_memory "${inherited_memory_mib}") >= inherited_rank )) \
+      || die "Cluster sizing memory does not support its recorded profile."
+  fi
   local cpu_rank
   local memory_rank
   local profile_rank
   cpu_rank="$(profile_rank_for_cpu "${vcpu}")"
   memory_rank="$(profile_rank_for_memory "${mem_mib}")"
+  # Preserve the four historical rank contracts only when replaying inherited
+  # tuning. Fresh installations select one of three public profiles.
+  if [[ -z "${inherited_rank}" ]]; then
+    (( cpu_rank <= 2 )) || cpu_rank=2
+    if (( mem_mib >= 44690 )); then
+      memory_rank=2
+    elif (( mem_mib >= 16384 )); then
+      memory_rank=1
+    else
+      memory_rank=0
+    fi
+  fi
   profile_rank="${cpu_rank}"
   if (( memory_rank < profile_rank )); then
     profile_rank="${memory_rank}"
   fi
 
+  if [[ -n "${inherited_rank}" ]]; then
+    (( cpu_rank >= inherited_rank && memory_rank >= inherited_rank )) \
+      || die "Joining host capacity is below the cluster sizing profile."
+    profile_rank="${inherited_rank}"
+    tuning_memory_mib="${inherited_memory_mib}"
+    PROFILE_CLUSTER_SIZING_RANK="${inherited_rank}"
+    PROFILE_CLUSTER_SIZING_MEMORY_MIB="${inherited_memory_mib}"
+  fi
+
+  # Use the proven rank-2 application defaults at a fixed tuning reference.
+  # Extra guest RAM is available to replicas and update overlap.
+  if [[ -z "${inherited_rank}" && "${profile_rank}" == 2 ]]; then
+    tuning_memory_mib=32768
+  fi
+  PROFILE_TUNING_MEMORY_MIB="${tuning_memory_mib}"
   PROFILE_RANK="${profile_rank}"
   PROFILE_NAME="$(profile_name_for_rank "${profile_rank}")"
   PROFILE_CPU_RANK="${cpu_rank}"
@@ -8815,8 +9187,8 @@ load_profile_tuning() {
       PROFILE_DB_MAX_OVERFLOW=24
       PROFILE_SITE_WORKER_CONCURRENCY=16
       PROFILE_POSTGRES_MAX_CONNECTIONS=180
-      shared_mib="$(clamp_mib "$((mem_mib * 25 / 100))" 12288 24576)"
-      cache_mib="$(clamp_mib "$((mem_mib * 625 / 1000))" 32768 65536)"
+      shared_mib="$(clamp_mib "$((tuning_memory_mib * 25 / 100))" 12288 24576)"
+      cache_mib="$(clamp_mib "$((tuning_memory_mib * 625 / 1000))" 32768 65536)"
       PROFILE_POSTGRES_WORK_MEM="16MB"
       PROFILE_POSTGRES_MAINTENANCE_WORK_MEM="1GB"
       PROFILE_POSTGRES_MAX_WORKER_PROCESSES=16
@@ -8834,8 +9206,8 @@ load_profile_tuning() {
       PROFILE_DB_MAX_OVERFLOW=20
       PROFILE_SITE_WORKER_CONCURRENCY=12
       PROFILE_POSTGRES_MAX_CONNECTIONS=150
-      shared_mib="$(clamp_mib "$((mem_mib * 25 / 100))" 8192 16384)"
-      cache_mib="$(clamp_mib "$((mem_mib * 625 / 1000))" 20480 32768)"
+      shared_mib="$(clamp_mib "$((tuning_memory_mib * 25 / 100))" 8192 16384)"
+      cache_mib="$(clamp_mib "$((tuning_memory_mib * 625 / 1000))" 20480 32768)"
       PROFILE_POSTGRES_WORK_MEM="8MB"
       PROFILE_POSTGRES_MAINTENANCE_WORK_MEM="512MB"
       PROFILE_POSTGRES_MAX_WORKER_PROCESSES=12
@@ -8853,8 +9225,8 @@ load_profile_tuning() {
       PROFILE_DB_MAX_OVERFLOW=16
       PROFILE_SITE_WORKER_CONCURRENCY=8
       PROFILE_POSTGRES_MAX_CONNECTIONS=120
-      shared_mib="$(clamp_mib "$((mem_mib * 25 / 100))" 4096 8192)"
-      cache_mib="$(clamp_mib "$((mem_mib * 625 / 1000))" 8192 16384)"
+      shared_mib="$(clamp_mib "$((tuning_memory_mib * 25 / 100))" 4096 8192)"
+      cache_mib="$(clamp_mib "$((tuning_memory_mib * 625 / 1000))" 8192 16384)"
       PROFILE_POSTGRES_WORK_MEM="8MB"
       PROFILE_POSTGRES_MAINTENANCE_WORK_MEM="512MB"
       PROFILE_POSTGRES_MAX_WORKER_PROCESSES=8
@@ -8872,8 +9244,8 @@ load_profile_tuning() {
       PROFILE_DB_MAX_OVERFLOW=10
       PROFILE_SITE_WORKER_CONCURRENCY=5
       PROFILE_POSTGRES_MAX_CONNECTIONS=80
-      shared_mib="$(clamp_mib "$((mem_mib * 25 / 100))" 1024 4096)"
-      cache_mib="$(clamp_mib "$((mem_mib * 625 / 1000))" 4096 12288)"
+      shared_mib="$(clamp_mib "$((tuning_memory_mib * 25 / 100))" 1024 4096)"
+      cache_mib="$(clamp_mib "$((tuning_memory_mib * 625 / 1000))" 4096 12288)"
       PROFILE_POSTGRES_WORK_MEM="4MB"
       PROFILE_POSTGRES_MAINTENANCE_WORK_MEM="256MB"
       PROFILE_POSTGRES_MAX_WORKER_PROCESSES=8
@@ -9004,6 +9376,10 @@ load_profile_tuning() {
       ;;
   esac
 
+  if [[ -n "${inherited_rank}" ]] && (( shared_mib + postgres_extra_mib > mem_mib )); then
+    die "Joining host cannot fit the inherited PostgreSQL memory cap."
+  fi
+
   PROFILE_POSTGRES_DB_MEMORY_LIMIT="$(format_docker_memory_mib "$((shared_mib + postgres_extra_mib))")"
   PROFILE_POSTGRES_SHARED_BUFFERS="$(format_pg_memory_mib "${shared_mib}")"
   PROFILE_POSTGRES_EFFECTIVE_CACHE_SIZE="$(format_pg_memory_mib "${cache_mib}")"
@@ -9013,6 +9389,64 @@ load_profile_tuning() {
   PROFILE_POSTGRES_CHECKPOINT_TIMEOUT="15min"
   PROFILE_POSTGRES_CHECKPOINT_COMPLETION_TARGET="0.9"
   PROFILE_POSTGRES_RANDOM_PAGE_COST="1.1"
+}
+
+# Use a retained contract after hydration/redeploy. Legacy clustered sources
+# establish the same contract from their existing profile fields once; fresh
+# standalone deployment retains automatic sizing. Do not read ambient override
+# variables for this authority-bound configuration.
+load_deployment_profile_tuning() {
+  local inherited_rank inherited_memory_mib
+  inherited_rank="$(read_env_value BOREALIS_CLUSTER_SIZING_RANK)"
+  inherited_memory_mib="$(read_env_value BOREALIS_CLUSTER_SIZING_MEMORY_MIB)"
+  if [[ -z "${inherited_rank}" && -z "${inherited_memory_mib}" ]] && cluster_mode_enabled; then
+    inherited_rank="$(read_env_value BOREALIS_DEPLOYMENT_PROFILE_RANK)"
+    inherited_memory_mib="$(read_env_value BOREALIS_DEPLOYMENT_TUNING_MEMORY_MIB)"
+    if [[ -z "${inherited_memory_mib}" ]]; then
+      inherited_memory_mib="$(read_env_value BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB)"
+    fi
+    [[ -n "${inherited_rank}" && -n "${inherited_memory_mib}" ]] \
+      || die "Cluster preparation requires the source sizing configuration."
+  fi
+  load_profile_tuning "$(detect_host_vcpu)" "$(detect_host_memory_mib)" "${inherited_rank}" "${inherited_memory_mib}"
+}
+
+# The local installer keeps automatic selection until conversion. Workloads and
+# the original controller publish the effective source sizing for joining hosts.
+write_profile_environments() {
+  cp "${RUNTIME_ENV}" "${COMPOSE_ENV}"
+  printf 'BOREALIS_CLUSTER_SIZING_RANK=%s\nBOREALIS_CLUSTER_SIZING_MEMORY_MIB=%s\n' \
+    "${PROFILE_CLUSTER_SIZING_RANK}" "${PROFILE_CLUSTER_SIZING_MEMORY_MIB}" >> "${COMPOSE_ENV}"
+  printf 'BOREALIS_CLUSTER_SIZING_RANK=%s\nBOREALIS_CLUSTER_SIZING_MEMORY_MIB=%s\n' \
+    "${PROFILE_CLUSTER_SIZING_RANK:-${PROFILE_RANK}}" \
+    "${PROFILE_CLUSTER_SIZING_MEMORY_MIB:-${PROFILE_TUNING_MEMORY_MIB}}" >> "${RUNTIME_ENV}"
+}
+
+ensure_profile_infrastructure_resources() {
+  # The original Engine owns these conversion inputs. Joined nodes consume the
+  # resulting shared workloads and admission policy, including explicit overrides.
+  if [[ ( "${PROFILE_RANK}" == "1" || "${PROFILE_RANK}" == "2" ) && -z "${PROFILE_CLUSTER_SIZING_RANK}" ]]; then
+    python3 "${K3S_CLUSTER_ASSET_DIR}/render-system-upgrade.py" seed-infrastructure "${DEPLOY_DIR}"
+  fi
+}
+
+ensure_profile_csi_resources() {
+  [[ ( "${PROFILE_RANK}" == "1" || "${PROFILE_RANK}" == "2" ) && -z "${PROFILE_CLUSTER_SIZING_RANK}" ]] || return 0
+  k3s_longhorn_enabled || return 0
+  local setting="settings.longhorn.io/system-managed-csi-components-resource-limits"
+  local patch attempt
+  for attempt in 1 2 3; do
+    patch="$(k3s_kubectl -n "${K3S_LONGHORN_NAMESPACE}" get "${setting}" -o json \
+      | python3 "${K3S_CLUSTER_ASSET_DIR}/render-system-upgrade.py" infrastructure-csi-patch)" \
+      || die "Cannot read profile Longhorn CSI resource settings."
+    [[ -n "${patch}" ]] || return 0
+    if k3s_kubectl -n "${K3S_LONGHORN_NAMESPACE}" patch "${setting}" --type=json -p "${patch}" >> "${BUILD_LOG}" 2>&1; then
+      log_status "k3s-longhorn-storage" "Applied missing profile CSI defaults" "${C_GREEN}"
+      return 0
+    fi
+    printf 'Longhorn CSI setting patch attempt %s failed.\n' "${attempt}" >> "${BUILD_LOG}"
+  done
+  die "Cannot update profile Longhorn CSI resource settings. See ${BUILD_LOG}."
 }
 
 write_compose_env() {
@@ -9105,7 +9539,8 @@ write_compose_env() {
   postgres_runtime_gid="$(resolve_postgres_runtime_gid)"
   validate_numeric_id "BOREALIS_POSTGRES_RUNTIME_UID" "${postgres_runtime_uid}"
   validate_numeric_id "BOREALIS_POSTGRES_RUNTIME_GID" "${postgres_runtime_gid}"
-  load_profile_tuning "$(detect_host_vcpu)" "$(detect_host_memory_mib)"
+  load_deployment_profile_tuning
+  ensure_profile_infrastructure_resources
   webui_memory_limit="${PROFILE_WEBUI_FRONTEND_MEMORY_LIMIT}"
   webui_cpu_limit="${PROFILE_WEBUI_FRONTEND_CPU_LIMIT}"
   if [[ "${mode}" == "dev" ]]; then
@@ -9130,6 +9565,7 @@ write_compose_env() {
   internal_api_base_url="http://${api_backend_upstream_host}:${api_backend_upstream_port}"
   if [[ "${BOREALIS_SUPPRESS_DEPLOYMENT_PROFILE_LOG:-0}" != "1" ]]; then
     log_status "Profile" "${PROFILE_NAME} (${PROFILE_HOST_VCPU} vCPU, ${PROFILE_HOST_MEMORY_GIB} GiB RAM, ${PROFILE_SITE_WORKER_CONCURRENCY} site-worker tasks)" "${C_BLUE}"
+    log_status "Clustering" "Enterprise Clustered requires 16 vCPUs and 46.86 GB guest-visible RAM per Engine. Paired inspection also checks workload and storage capacity." "${C_BLUE}"
   fi
 
   cat > "${RUNTIME_ENV}" <<EOF
@@ -9207,6 +9643,7 @@ BOREALIS_DEPLOYMENT_CPU_RANK=${PROFILE_CPU_RANK}
 BOREALIS_DEPLOYMENT_MEMORY_RANK=${PROFILE_MEMORY_RANK}
 BOREALIS_DEPLOYMENT_HOST_VCPU=${PROFILE_HOST_VCPU}
 BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB=${PROFILE_HOST_MEMORY_MIB}
+BOREALIS_DEPLOYMENT_TUNING_MEMORY_MIB=${PROFILE_TUNING_MEMORY_MIB}
 BOREALIS_DEPLOYMENT_HOST_MEMORY_GIB=${PROFILE_HOST_MEMORY_GIB}
 
 BOREALIS_API_BACKEND_MEMORY_LIMIT=${BOREALIS_API_BACKEND_MEMORY_LIMIT:-${PROFILE_API_BACKEND_MEMORY_LIMIT}}
@@ -9316,7 +9753,7 @@ EOF
 
   write_webui_mode_env_file "${WEBUI_ENV}" "${mode}"
 
-  cp "${RUNTIME_ENV}" "${COMPOSE_ENV}"
+  write_profile_environments
   cat >> "${COMPOSE_ENV}" <<EOF
 BOREALIS_OPERATOR_IMAGE=${IMAGE_TAGS[borealis-operator]:-borealis-engine/borealis-operator:local}
 BOREALIS_API_BACKEND_IMAGE=${IMAGE_TAGS[api-backend]:-borealis-engine/api-backend:local}
@@ -10146,6 +10583,109 @@ prepare_runtime() {
   write_compose_env "${mode}" "${public_host}" "${acme_email}" "${traefik_trusted_proxy_ips}" "${engine_profile}" "${fqdn_aliases}"
 }
 
+# Validate operator-entered networks before the installer applies firewall or
+# proxy settings. Require an explicit network boundary to avoid widening trust.
+normalize_setup_network_list() {
+  python3 - "$1" "$2" <<'PY'
+import ipaddress
+import re
+import sys
+
+kind, value = sys.argv[1:]
+private = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+result = []
+for item in value.split(",") if value else ():
+    item = item.strip(" ")
+    try:
+        if not re.fullmatch(r"[0-9a-fA-F:.]+(?:/[0-9]+)?", item):
+            raise ValueError
+        network = ipaddress.ip_network(item, strict=True)
+        if kind == "peers":
+            if network.version != 4 or not any(network.subnet_of(n) for n in private):
+                raise ValueError
+            entry = str(network)
+        else:
+            if network.prefixlen == 0:
+                raise ValueError
+            entry = str(network) if "/" in item else str(network.network_address)
+        if entry in result:
+            raise ValueError
+        result.append(entry)
+    except ValueError:
+        sys.exit(f"Invalid {kind} list. Use distinct IP addresses or networks with an explicit network address.")
+print(",".join(result))
+PY
+}
+
+prompt_initial_cluster_peers() {
+  if [[ "$1" == prod && -t 0 && ! -v BOREALIS_K3S_PEER_CIDRS ]]; then
+    load_profile_tuning "$(detect_host_vcpu)" "$(detect_host_memory_mib)"
+    if [[ "${PROFILE_RANK}" == 2 ]]; then
+      printf '%s\n' \
+        "Plan to enable clustering later? Include this Engine and both future Engines." \
+        "Use private management IPv4 addresses. Each address in a listed network gets peer port access." \
+        "Three hosts: 192.168.3.18,192.168.3.19,192.168.3.20" \
+        "One trusted network: 192.168.3.0/24" \
+        "Network and host: 192.168.3.16/30,192.168.3.20/32" >&2
+      read -r -p "Cluster peer addresses or CIDRs [Enter for standalone]: " K3S_PEER_CIDRS || die "Setup input ended."
+      K3S_PEER_CIDRS="$(normalize_setup_network_list peers "${K3S_PEER_CIDRS}")"
+    fi
+  fi
+  validate_k3s_baseline_settings
+  export BOREALIS_K3S_PEER_CIDRS="${K3S_PEER_CIDRS}"
+}
+
+collect_initial_deployment_inputs() {
+  local mode="$1" env_dir="${DEPLOY_DIR}" answer
+  if ! source_available || [[ "${SYNC_REQUESTED}" == 1 || -n "${FRESH_SOURCE_OPTION}" ]]; then
+    env_dir="${BOREALIS_ENGINE_RUNTIME_ROOT:-${BOREALIS_ENGINE_HOST_ROOT:-${INSTALL_DIR}}/Engine}/Deploy"
+  fi
+  [[ ! -e "${env_dir}/runtime.env" ]] || return 0
+  local COMPOSE_ENV="${env_dir}/compose.env"
+  if [[ ! -v BOREALIS_K3S_PEER_CIDRS ]] && env_key_exists BOREALIS_K3S_PEER_CIDRS; then
+    BOREALIS_K3S_PEER_CIDRS="$(read_env_value BOREALIS_K3S_PEER_CIDRS)"
+  fi
+  K3S_PEER_CIDRS="${BOREALIS_K3S_PEER_CIDRS:-}"
+  if [[ -z "${ENGINE_NETWORK_MODE}${ENGINE_DEPLOYMENT_PROFILE}" ]]; then
+    ENGINE_NETWORK_MODE="$(read_env_value BOREALIS_ENGINE_NETWORK_MODE)"
+  fi
+  if [[ -t 0 && -z "${ENGINE_NETWORK_MODE}${ENGINE_DEPLOYMENT_PROFILE}" ]]; then
+    read -r -p "Engine network mode (public or local for internal use): " ENGINE_NETWORK_MODE || die "Setup input ended."
+  fi
+  require_explicit_engine_network_mode
+  BOREALIS_PUBLIC_HOSTNAME="$(resolve_public_hostname)"
+  BOREALIS_PUBLIC_HOSTNAME_ALIASES="$(resolve_engine_hostname_aliases "${BOREALIS_PUBLIC_HOSTNAME}")"
+  validate_engine_hostname_aliases "${BOREALIS_PUBLIC_HOSTNAME_ALIASES}"
+  if [[ "${ENGINE_NETWORK_MODE}" == public ]]; then
+    BOREALIS_ACME_EMAIL="$(resolve_acme_email)"
+    local atom="[[:alnum:]_%+'-]+"
+    local label='[[:alnum:]]([[:alnum:]-]*[[:alnum:]])?'
+    local email_pattern="^${atom}(\.${atom})*@${label}(\.${label})+$"
+    [[ -z "${BOREALIS_ACME_EMAIL}" || "${BOREALIS_ACME_EMAIL}" =~ ${email_pattern} ]] || die "Enter a valid Let's Encrypt registration email."
+  else
+    BOREALIS_ACME_EMAIL=""
+  fi
+  BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS="$(resolve_traefik_trusted_proxy_ips "${ENGINE_DEPLOYMENT_PROFILE}")"
+  BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS="$(normalize_setup_network_list 'trusted proxy' "${BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS}")"
+  prompt_initial_cluster_peers "${mode}"
+  export BOREALIS_PUBLIC_HOSTNAME BOREALIS_PUBLIC_HOSTNAME_ALIASES BOREALIS_ACME_EMAIL BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS
+
+  # Verified release launchers and the checked-out script inherit these inputs.
+  # Revalidate on re-entry, but ask for confirmation only once.
+  if [[ "${BOREALIS_INSTALL_INPUTS_REVIEWED:-0}" != 1 ]]; then
+    printf '\nEngine setup\n  Network mode: %s\n  Engine FQDN: %s\n' "${ENGINE_NETWORK_MODE}" "${BOREALIS_PUBLIC_HOSTNAME}" >&2
+    if [[ "${ENGINE_NETWORK_MODE}" == public ]]; then
+      printf "  Let's Encrypt email: %s\n" "${BOREALIS_ACME_EMAIL:-none (use the default certificate)}" >&2
+    fi
+    printf '  Trusted outer proxy: %s\n  Cluster peer access: %s\n' "${BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS:-none}" "${K3S_PEER_CIDRS:-none}" >&2
+    if [[ -t 0 ]]; then
+      read -r -p "Start deployment with these settings? [y/N] " answer || die "Setup input ended."
+      [[ "${answer,,}" == y || "${answer,,}" == yes ]] || die "Deployment canceled."
+    fi
+    export BOREALIS_INSTALL_INPUTS_REVIEWED=1
+  fi
+}
+
 deploy_engine() {
   local mode
   mode="$(normalize_mode "${1:-prod}")"
@@ -10165,6 +10705,7 @@ deploy_engine() {
   local previous_internal_api_base_url=""
   previous_internal_api_base_url="$(read_env_value BOREALIS_INTERNAL_API_BASE_URL)"
   prepare_runtime "${mode}"
+  ensure_profile_csi_resources
   ensure_engine_agent_install_cache
   build_images "${mode}"
   ensure_borealis_node_manager
@@ -10177,7 +10718,7 @@ deploy_engine() {
   if [[ "${desired_postgres_traffic_owner}" == "k3s" ]] && ! k3s_postgres_enabled; then
     die "K3s PostgreSQL is the only supported PostgreSQL traffic owner. Do not disable BOREALIS_K3S_POSTGRES_ENABLED after Stage 9 cutover."
   fi
-  previous_postgres_traffic_owner="$(current_k3s_postgres_traffic_owner)"
+  previous_postgres_traffic_owner="$(current_k3s_postgres_traffic_owner)" || return 1
   if [[ "${desired_postgres_traffic_owner}" == "k3s" && "${previous_postgres_traffic_owner}" != "k3s" ]]; then
     postgres_cutover_pending=1
     ensure_k3s_postgres_statefulset "${mode}" "docker-compose"
@@ -10194,6 +10735,9 @@ deploy_engine() {
     ensure_k3s_postgres_statefulset "${mode}" "${desired_postgres_traffic_owner}"
   fi
   ensure_k3s_engine_database_schema "${mode}"
+  if [[ "${mode}" == prod ]] && ! cluster_mode_enabled; then
+    ensure_standalone_probe_conformance
+  fi
   ensure_k3s_api_backend_bridge "${mode}"
   ensure_cluster_controller_baseline
   ensure_cluster_dependency_probe_guards
@@ -10241,7 +10785,6 @@ deploy_engine() {
     write_deploy_manifest "${mode}" "retired" "${requested_target_services[@]}"
     log_section "Docker Housekeeping"
     prune_engine_docker_storage "${mode}"
-    log_section "Engine Deployment Complete"
     log_webui_url
     return 0
   fi
@@ -10509,6 +11052,11 @@ agent_redeploy_verify_api_cache_mount() {
   local config_path="${RUNTIME_ROOT}/Services/api-backend/config/agent_artifact.json"
   local artifact_path="$1"
   local build_id="$2"
+  if cluster_mode_enabled; then
+    local node="${BOREALIS_CLUSTER_NODE_NAME:-$(hostname -s | tr '[:upper:]' '[:lower:]')}"
+    python3 "${K3S_CLUSTER_ASSET_DIR}/cluster_agent_publisher.py" --required "${node}" >>"${BUILD_LOG}" 2>&1
+    return
+  fi
   k3s_kubectl -n "${K3S_NAMESPACE}" exec deployment/api-backend -c api-backend -- sh -c \
     'test -s "$1" && test -s "$2" && grep -Fq "$3" "$1"' \
     _ "${config_path}" "${artifact_path}" "${build_id}" >>"${BUILD_LOG}" 2>&1
@@ -11244,6 +11792,20 @@ redeploy_agent_binaries() {
   trap dashboard_finish EXIT
 }
 
+ensure_standalone_probe_conformance() {
+  [[ "$(k3s_probe_conformance_status)" != passed ]] || return 0
+  log_status "Ensuring Cluster Exists" "Running 10 K3s probe trials" "${C_BLUE}"
+  if run_privileged env "BOREALIS_K3S_PROBE_CONFORMANCE_FILE=${K3S_PROBE_CONFORMANCE_FILE}" \
+      bash "${K3S_CLUSTER_ASSET_DIR}/run-probe-conformance.sh" >> "${BUILD_LOG}" 2>&1 && \
+      [[ "$(k3s_probe_conformance_status)" == passed ]]; then
+    log_status "Ensuring Cluster Exists" "K3s probe conformance passed" "${C_GREEN}"
+  elif [[ -n "${K3S_PEER_CIDRS}" ]]; then
+    die "K3s probe conformance failed. Check ${BUILD_LOG} and rerun deployment before enabling clustering."
+  else
+    printf 'K3s probe conformance failed. Standalone setup will continue. Cluster conversion is blocked. See %s.\n' "${BUILD_LOG}" >&2
+  fi
+}
+
 k3s_probe_conformance_status() {
   [[ -s "${K3S_PROBE_CONFORMANCE_FILE}" ]] || {
     printf '%s\n' "failed"
@@ -11355,6 +11917,30 @@ schedule_borealis_node_manager_refresh() {
   local main_pid=""
   current_revision="$(run_privileged cat "${BOREALIS_NODE_MANAGER_REVISION_FILE}" 2>/dev/null || true)"
   main_pid="$(run_privileged systemctl show --property=MainPID --value "${BOREALIS_NODE_MANAGER_SERVICE}" 2>/dev/null || true)"
+  local unit_name="borealis-node-manager-refresh-${revision:0:12}-$$"
+  if [[ -n "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" ]]; then
+    local expected="${BOREALIS_CLUSTER_SNAPSHOT_MANAGER_SHA256:-}"
+    [[ "${expected}" =~ ^[0-9a-f]{64}$ ]] || die "Development refresh requires the packaged helper digest."
+    local installed_digest
+    installed_digest="$(run_privileged sha256sum -- "${BOREALIS_NODE_MANAGER_BINARY}")" || die "Cannot inspect installed node-manager."
+    if [[ "${installed_digest%% *}" == "${expected}" && "${main_pid}" =~ ^[1-9][0-9]*$ ]] \
+      && run_privileged test "/proc/${main_pid}/exe" -ef "${BOREALIS_NODE_MANAGER_BINARY}" \
+      && git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" diff --quiet "${revision}" -- Data/Engine/K3s/cluster/node-manager.service \
+      && run_privileged cmp -s "${K3S_CLUSTER_ASSET_DIR}/node-manager.service" "/etc/systemd/system/${BOREALIS_NODE_MANAGER_SERVICE}" \
+      && [[ "$(run_privileged systemctl show --property=NeedDaemonReload --value "${BOREALIS_NODE_MANAGER_SERVICE}")" == no ]] \
+      && run_privileged systemctl is-active --quiet "${BOREALIS_NODE_MANAGER_SERVICE}" \
+      && run_privileged test -S /run/borealis/node-manager.sock; then
+      if [[ "${current_revision}" != "${revision}" ]]; then
+        record_borealis_node_manager_revision "${revision}"
+      fi
+      return 0
+    fi
+    run_privileged systemd-run --unit "${unit_name}" --on-active=5s --property=Type=oneshot \
+      --property=EnvironmentFile=/etc/borealis/development-catalog.env --collect \
+      "${BOREALIS_NODE_MANAGER_BINARY}" activate-update --target-sha "${revision}" \
+      --source-root "${SCRIPT_DIR}" --development-candidate "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE}"
+    return
+  fi
   if [[ "${current_revision}" == "${revision}" && "${main_pid}" =~ ^[1-9][0-9]*$ ]] \
     && run_privileged test "/proc/${main_pid}/exe" -ef "${BOREALIS_NODE_MANAGER_BINARY}"; then
     return 0
@@ -11363,7 +11949,6 @@ schedule_borealis_node_manager_refresh() {
   local service_source="${K3S_CLUSTER_ASSET_DIR}/node-manager.service"
   [[ -x "${staged_binary}" ]] || die "Node-manager refresh binary unavailable: ${staged_binary}"
   [[ -f "${service_source}" ]] || die "Node-manager refresh service unit unavailable: ${service_source}"
-  local unit_name="borealis-node-manager-refresh-${revision:0:12}-$$"
   run_privileged systemd-run \
     --unit "${unit_name}" \
     --on-active=5s \
@@ -11542,11 +12127,12 @@ cluster_hmr_membership_status() {
     return 1
   fi
   [[ -s "${K3S_KUBECONFIG}" ]] || return 2
-  local resource=""
+  local resource="" cluster_definition_present=0
   if ! resource="$(k3s_kubectl --request-timeout=10s get crd borealisclusters.borealis.io --ignore-not-found -o name 2>/dev/null)"; then
     return 2
   fi
   if [[ -n "${resource}" ]]; then
+    cluster_definition_present=1
     if ! resource="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get borealiscluster/borealis --ignore-not-found -o name 2>/dev/null)"; then
       return 2
     fi
@@ -11555,10 +12141,27 @@ cluster_hmr_membership_status() {
   # Conversion records cluster_state before publishing its Kubernetes CR.
   # Missing CR alone cannot prove standalone, including failed conversion.
   local recorded_cluster=""
-  if ! recorded_cluster="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" exec postgres-db-0 -c postgres-db -- sh -c \
-    'PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c statement_timeout=5000 -c default_transaction_read_only=on" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "$1"' \
-    sh 'SELECT EXISTS (SELECT 1 FROM engine.cluster_state);' 2>/dev/null)"; then
-    return 2
+  local -a membership_query=(--request-timeout=10s -n "${K3S_NAMESPACE}" exec postgres-db-0 -c postgres-db -- sh -c
+    'PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c statement_timeout=5000 -c default_transaction_read_only=on" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "$1"' sh)
+  if ! recorded_cluster="$(k3s_kubectl "${membership_query[@]}" 'SELECT EXISTS (SELECT 1 FROM engine.cluster_state);' 2>/dev/null)"; then
+    # The published pre-clustering standalone has a populated Engine schema
+    # but no cluster tables. Prove that layout on its original K3s primary.
+    [[ "${1:-}" == prod && "${cluster_definition_present}" == 0 ]] || return 2
+    local legacy_database nodes owner primary_node
+    legacy_database="$(k3s_kubectl "${membership_query[@]}" "
+      SELECT NOT pg_is_in_recovery()
+        AND to_regclass('engine.users') IS NOT NULL
+        AND to_regclass('engine.sites') IS NOT NULL
+        AND to_regclass('engine.devices') IS NOT NULL
+        AND to_regclass('assemblies.user_created_assemblies') IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+          WHERE n.nspname='engine' AND starts_with(c.relname, 'cluster_'));" 2>/dev/null)" || return 2
+    [[ "${legacy_database}" == t ]] || return 2
+    owner="$(current_k3s_postgres_traffic_owner)" && [[ "${owner}" == k3s ]] || return 2
+    nodes="$(k3s_kubectl --request-timeout=10s get nodes -o name 2>/dev/null)" || return 2
+    primary_node="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get pod postgres-db-0 -o jsonpath='{.spec.nodeName}' 2>/dev/null)" || return 2
+    [[ -n "${primary_node}" && "${nodes}" == "node/${primary_node}" ]] || return 2
+    return 1
   fi
   case "${recorded_cluster}" in
     t) return 0 ;;
@@ -11571,7 +12174,7 @@ cluster_hmr_guard() {
   local mode="$1"
   [[ "${mode}" == "dev" || "${mode}" == "prod" ]] || return 0
   local membership_status=0
-  cluster_hmr_membership_status || membership_status=$?
+  cluster_hmr_membership_status "${mode}" || membership_status=$?
   case "${membership_status}" in
     0) ;;
     1) return 0 ;;
@@ -11642,6 +12245,13 @@ PY
     [[ "${operation_id}" =~ ^[0-9a-f-]{36}$ ]] || die "Cluster enable request did not return operation ID."
     cluster_wait_for_operation "${operation_id}"
     return 0
+  fi
+  local baseline_release
+  baseline_release="$(cluster_image_release "${BOREALIS_CLUSTER_BASELINE_SHA}" "${BOREALIS_CLUSTER_PUBLISHED_RELEASE:-}")"
+  if [[ -n "${baseline_release}" ]]; then
+    stage_published_cluster_images "${baseline_release}" "${BOREALIS_CLUSTER_BASELINE_SHA}"
+    load_existing_image_tags
+    api_image="${IMAGE_TAGS[api-backend]}"
   fi
   BOREALIS_CLUSTER_API_IMAGE="${api_image}" BOREALIS_CLUSTER_ACTIVE_SIZE=1 "${K3S_CLUSTER_ASSET_DIR}/cluster-node-workflow.sh" enable "${CLUSTER_VIP}"
   ensure_cluster_controller_baseline
@@ -11768,6 +12378,106 @@ for key,value in sorted((payload.get("data") or {}).items()):
   restore_previous=0
 )
 
+# Older node managers pass only the approved revision. A release checkout has
+# the exact Git tag. The asset reader independently verifies it against GitHub.
+cluster_image_release() {
+  local revision="$1" release="$2"
+  if [[ -z "${release}" ]]; then
+    local tags tag
+    tags="$(git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" tag --points-at "${revision}")" || return 1
+    while IFS= read -r tag; do
+      [[ "${tag}" =~ ^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(\.[0-9]+)?(-rc\.[1-9][0-9]*)?$ ]] || continue
+      [[ -z "${release}" ]] || die "Multiple published release tags match this revision. An explicit managed release is required."
+      release="${tag}"
+    done <<< "${tags}"
+  fi
+  case "${release}" in
+    ""|dev-*) return 0 ;;
+    *) printf '%s\n' "${release}" ;;
+  esac
+}
+
+stage_published_cluster_images() (
+  local release="$1" revision="$2" staged
+  staged="$(mktemp "${DEPLOY_DIR}/.published-images.XXXXXXXX")"
+  trap 'rm -f -- "${staged}"' EXIT
+  python3 -B "${K3S_CLUSTER_ASSET_DIR}/stage-release-images.py" --release "${release}" --revision "${revision}" \
+    --manager "${BOREALIS_NODE_MANAGER_BINARY}" --images "${K3S_IMAGE_IMPORT_DIR}" --manifest "${staged}"
+  local CLUSTER_TARGET_REVISION="${revision}"
+  wait_for_snapshot_images "" "${staged}" "${release}"
+  chmod --reference="${IMAGE_MANIFEST}" "${staged}"
+  chown --reference="${IMAGE_MANIFEST}" "${staged}"
+  python3 - "${staged}" "${IMAGE_MANIFEST}" <<'PYPUBLISH'
+import os, sys
+staged, manifest = sys.argv[1:]
+with open(staged, "rb") as stream:
+    os.fsync(stream.fileno())
+os.replace(staged, manifest)
+directory = os.open(os.path.dirname(manifest), os.O_DIRECTORY)
+try:
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PYPUBLISH
+)
+
+# K3s imports the verified archives from its normal watched directory.
+# Resolve all roles in one observation and retain the ordinary Spegel check.
+wait_for_snapshot_images() {
+  local expected=""
+  expected="$(python3 - "${2:-${IMAGE_MANIFEST}}" "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" "${CLUSTER_TARGET_REVISION}" "${1:-}" "${3:-}" <<'PYMANIFEST'
+import hashlib, json, sys
+path, candidate, revision, prepared_digest, published = sys.argv[1:]
+with open(path, "rb") as stream:
+    raw = stream.read(512 * 1024 + 1)
+if len(raw) > 512 * 1024:
+    raise SystemExit("Image manifest exceeds the publication limit")
+manifest = json.loads(raw)
+if prepared_digest:
+    if candidate or manifest["source_sha"] != revision or hashlib.sha256(raw).hexdigest() != prepared_digest:
+        raise SystemExit("Prepared image manifest changed")
+elif published:
+    if candidate or (manifest["release"], manifest["source_sha"]) != (published, revision):
+        raise SystemExit("Selected published image generation changed")
+elif (manifest["channel"], manifest["release"], manifest["source_sha"]) != ("development", candidate, revision):
+    raise SystemExit("Selected development image generation changed")
+if len(manifest["services"]) != 9:
+    raise SystemExit("Incomplete application image generation")
+for item in manifest["services"].values():
+    print(item["archive_reference"], item["image"], item["manifest_digest"])
+PYMANIFEST
+)" || die "Invalid staged image manifest."
+  local listing="" content="" source="" target="" digest="" seen="" present="" repository=""
+  local attempt=0 ready=0
+  for ((attempt=0; attempt<60; attempt++)); do
+    listing="$(k3s_ctr images ls)" || return 1
+    content="$(k3s_ctr content ls)" || return 1
+    ready=1
+    while read -r source target digest; do
+      present="$(awk -v image="${target}" '$1==image {print $3}' <<< "${listing}")"
+      if [[ -n "${present}" && "${present}" != "${digest}" ]]; then
+        die "Imported image conflicts with an existing digest reference."
+      fi
+      if [[ -z "${present}" ]]; then
+        seen="$(awk -v image="${source}" '$1==image {print $3}' <<< "${listing}")"
+        if [[ "${seen}" == "${digest}" ]]; then
+          k3s_ctr images tag "${source}" "${target}" >/dev/null || return 1
+        fi
+        ready=0
+      fi
+      repository="${target#*/}"
+      repository="${repository%@*}"
+      if ! awk -v digest="${digest}" -v label="containerd.io/distribution.source.${target%%/*}=${repository}" \
+          '$1==digest && index($0,label) {found=1} END {exit !found}' <<< "${content}"; then
+        ready=0
+      fi
+    done <<< "${expected}"
+    (( ready == 0 )) || return 0
+    sleep 2
+  done
+  die "Image digests did not become available for local distribution."
+}
+
 stage_cluster_node_revision_images() {
   prepare_cluster_node_runtime
   K3S_PEER_CIDRS="$(read_env_value BOREALIS_K3S_PEER_CIDRS "${RUNTIME_ENV}")"
@@ -11776,15 +12486,27 @@ stage_cluster_node_revision_images() {
   export BOREALIS_ENGINE_NETWORK_MODE="${ENGINE_NETWORK_MODE}"
   export BOREALIS_ENGINE_DEPLOYMENT_PROFILE="${ENGINE_DEPLOYMENT_PROFILE}"
   load_existing_image_tags
-  build_images prod
-  export_image_manifest_env
-  write_image_manifest prod
-  local service=""
-  for service in "${BUILD_ROLES[@]}"; do
-    [[ -n "${IMAGE_TAGS[${service}]:-}" ]] || continue
-    import_k3s_local_image_into_k3s "${service}" "${IMAGE_TAGS[${service}]}" "cluster-node-redeploy"
-  done
-  prune_stale_k3s_borealis_image_archives
+  if [[ -n "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" ]]; then
+    wait_for_snapshot_images
+  else
+    local release
+    release="$(cluster_image_release "${CLUSTER_TARGET_REVISION}" "${BOREALIS_CLUSTER_PUBLISHED_RELEASE:-}")"
+    if [[ -n "${release}" ]]; then
+      prepare_service_build_artifacts api-backend
+      stage_published_cluster_images "${release}" "${CLUSTER_TARGET_REVISION}"
+      load_existing_image_tags
+    else
+      build_images prod
+      export_image_manifest_env
+      write_image_manifest prod
+      local service
+      for service in "${BUILD_ROLES[@]}"; do
+        [[ -n "${IMAGE_TAGS[${service}]:-}" ]] || continue
+        import_k3s_local_image_into_k3s "${service}" "${IMAGE_TAGS[${service}]}" "cluster-node-redeploy"
+      done
+    fi
+    prune_stale_k3s_borealis_image_archives
+  fi
   local marker_temp=""
   marker_temp="$(mktemp "${DEPLOY_DIR}/cluster-staged-revision.XXXXXX")"
   printf '%s\n' "${CLUSTER_TARGET_REVISION}" > "${marker_temp}"
@@ -11800,9 +12522,16 @@ cluster_node_stage_revision() {
 
 cluster_node_redeploy() {
   validate_cluster_node_revision "redeploy"
+  local prepared_digest="${1:-}"
   local staged_revision=""
   [[ -r "${CLUSTER_STAGED_REVISION_FILE}" ]] && staged_revision="$(tr -d '[:space:]' < "${CLUSTER_STAGED_REVISION_FILE}")"
-  if [[ "${staged_revision}" == "${CLUSTER_TARGET_REVISION}" && -f "${IMAGE_MANIFEST}" ]]; then
+  if [[ -n "${prepared_digest}" ]]; then
+    [[ "${IMAGE_MANIFEST}" == "${SCRIPT_DIR}/Engine/Deploy/image-manifest.json" && "${prepared_digest}" =~ ^[0-9a-f]{64}$ \
+      && -z "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" && "${BOREALIS_CLUSTER_DEPLOYMENT_MODE:-}" == candidate ]] || die "Invalid prepared admission manifest binding."
+    wait_for_snapshot_images "${prepared_digest}"
+    prepare_cluster_node_runtime
+    load_existing_image_tags
+  elif [[ "${staged_revision}" == "${CLUSTER_TARGET_REVISION}" && -f "${IMAGE_MANIFEST}" ]]; then
     load_existing_image_tags
   else
     stage_cluster_node_revision_images
@@ -11815,13 +12544,17 @@ cluster_node_redeploy() {
     --revision "${CLUSTER_TARGET_REVISION}"
     --image-manifest "${IMAGE_MANIFEST}"
   )
+  [[ -z "${prepared_digest}" ]] || reconcile_args+=(--admission)
   case "${BOREALIS_CLUSTER_DEPLOYMENT_MODE:-active}" in
     active) ;;
     candidate) reconcile_args+=(--candidate) ;;
     *) die "BOREALIS_CLUSTER_DEPLOYMENT_MODE must be active or candidate." ;;
   esac
   python3 "${K3S_CLUSTER_ASSET_DIR}/reconcile-node-workloads.py" "${reconcile_args[@]}"
-  schedule_borealis_node_manager_refresh "${CLUSTER_TARGET_REVISION}"
+  # Joined hosts already activated the authenticated helper in native preparation.
+  if [[ -z "${prepared_digest}" ]]; then
+    schedule_borealis_node_manager_refresh "${CLUSTER_TARGET_REVISION}"
+  fi
 }
 
 render_cluster_schema_phase_job_manifest() {
@@ -11889,10 +12622,12 @@ spec:
                   progress_callback=lambda table_name: print("BOREALIS_SCHEMA_PROGRESS\t" + str(table_name), flush=True),
               )
               print("BOREALIS_CLUSTER_SCHEMA_PHASE\t" + ("applied" if changed else "already-complete"), flush=True)
-          envFrom:
-            - secretRef:
-                name: ${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}
           env:
+            - name: BOREALIS_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ${BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME}
+                  key: BOREALIS_DATABASE_URL
 $(k3s_timezone_env_entries)
             - name: BOREALIS_CLUSTER_SCHEMA_PHASE
               value: "${phase}"
@@ -11998,11 +12733,14 @@ PY
 usage() {
   cat <<'EOF'
 Usage:
-  Engine.sh --network-mode <public|local> deploy [prod|dev]
+  Engine.sh [--network-mode <public|local>] deploy [prod|dev]
+  Engine.sh [--network-mode <public|local>] --prerelease YYYY.MM.REVISION[.HOTFIX]-rc.N
+  Engine.sh [--network-mode <public|local>] --dev-commit FULL_GIT_SHA
   Engine.sh --network-mode <public|local> --service <api-backend|job-scheduler|webui-frontend|traefik-edge|postgres-db|remote-desktop-guacd|wireguard-tunnel> <restart|rebuild|reload|reconcile|shadow-import|shadow-db-validate> [prod|dev]
   Engine.sh --network-mode <public|local> [--install-dir PATH] [--repo-url URL] --release VERSION --release-sha COMMIT_SHA deploy [prod|dev]
   Engine.sh --network-mode <public|local> [--install-dir PATH] [--repo-url URL] --release-channel unstable [--repo-branch REF] deploy [prod|dev]
   Engine.sh --redeploy-agent-binaries
+  Engine.sh --joining-host-prerequisites
   Engine.sh --cluster-prepare-node
   Engine.sh --cluster-enable --cluster-vip IPv4
   Engine.sh --cluster-stage-revision --revision COMMIT_SHA
@@ -12014,7 +12752,50 @@ EOF
 main() {
   parse_launch_options "$@"
   local pending_command="${LAUNCH_ARGS[0]:-deploy}"
+  case "$FRESH_SOURCE_OPTION" in
+    --prerelease|--dev-commit)
+      [[ "${#LAUNCH_ARGS[@]}" == 0 && -z "${REQUESTED_RELEASE}${REQUESTED_RELEASE_SHA}${REPO_REF}" && "$RELEASE_CHANNEL" == stable ]] \
+        || die "Choose one exact RC tag or development commit."
+      # The normal source sync cleans its destination. These shortcuts are for
+      # fresh installs only; an existing Engine uses its managed update workflow.
+      local existing=""
+      [[ ! -L "$INSTALL_DIR" ]] || die "Expected a fresh installation directory."
+      if [[ -e "$INSTALL_DIR" ]]; then
+        [[ -d "$INSTALL_DIR" ]] || die "Expected an installation directory."
+        existing="$(find "$INSTALL_DIR" -mindepth 1 -maxdepth 1 -printf x -quit)" || die "Cannot inspect installation directory."
+        [[ -z "$existing" ]] || die "Installation directory must be empty for a fresh install."
+      fi
+      if [[ "$FRESH_SOURCE_OPTION" == --prerelease ]]; then
+        install_qualification_release "$FRESH_SOURCE_VERSION"
+        return
+      fi
+      REPO_REF="$FRESH_SOURCE_VERSION"
+      [[ "$REPO_REF" =~ ^[0-9a-f]{40}$ ]] || die "--dev-commit requires the full 40-character Git commit SHA."
+      REPO_REF_EXPLICIT=1
+      RELEASE_CHANNEL=unstable
+      SYNC_REQUESTED=1
+      LAUNCH_ARGS=(deploy prod)
+      pending_command=deploy
+      ;;
+  esac
+  # The guarded native admission supplies an exact fingerprint for the
+  # already-published manifest. This path needs no installer UI or source sync.
+  if [[ "${pending_command}" == --cluster-node-redeploy && "${#LAUNCH_ARGS[@]}" -eq 2 ]]; then
+    [[ "${LAUNCH_ARGS[1]}" =~ ^[0-9a-f]{64}$ && "${SYNC_REQUESTED}" -eq 0 ]] || die "Invalid prepared admission request."
+    cluster_node_redeploy "${LAUNCH_ARGS[1]}"
+    return
+  fi
   case "${pending_command}" in
+    deploy) collect_initial_deployment_inputs "$(normalize_mode "${LAUNCH_ARGS[1]:-prod}")" ;;
+    prod|production|dev|developer) collect_initial_deployment_inputs "$(normalize_mode "${pending_command}")" ;;
+  esac
+  case "${pending_command}" in
+    --joining-host-prerequisites)
+      [[ "${#LAUNCH_ARGS[@]}" -eq 1 ]] || die "Usage: Engine.sh --joining-host-prerequisites"
+      ensure_git_dependency
+      run_privileged systemctl daemon-reload
+      return
+      ;;
     -h|--help|help)
       ;;
     *)
@@ -12074,6 +12855,12 @@ main() {
   # Deployment-time Git inspection may refresh index metadata while this script
   # runs as root. Restore operator ownership after successful command dispatch.
   reconcile_install_checkout_owner "${SCRIPT_DIR}"
+  case "${command}" in
+    deploy|prod|production|dev|developer)
+      dashboard_finish
+      printf 'Borealis Engine Successfully Deployed%s\n' "${DASHBOARD_WEBUI_URL:+: ${DASHBOARD_WEBUI_URL}}"
+      ;;
+  esac
 }
 
 if [[ "${BOREALIS_ENGINE_LIBRARY_MODE:-0}" != "1" ]]; then

@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bunny-lab-io/borealis/go-agent/internal/auth"
@@ -73,10 +74,14 @@ type Agent struct {
 	socketMu      sync.RWMutex
 	socketState   string
 	socketStateAt int64
+	workerRoute   *workerRouteLease
+	workerMu      sync.Mutex
+	workerOutbox  *workerOperationOutbox
 }
 
 type heartbeatResponse struct {
-	MetadataFieldAcks []string `json:"metadata_field_acks"`
+	WorkerAssignment  *workerAssignment `json:"worker_assignment"`
+	MetadataFieldAcks []string          `json:"metadata_field_acks"`
 }
 
 func New(options Options, logger *log.Logger) (*Agent, error) {
@@ -137,6 +142,7 @@ func New(options Options, logger *log.Logger) (*Agent, error) {
 	registryManager := registrymanagement.New(hostname, options.ServiceMode)
 	rdpManager := rdprole.New(authClient, configPath)
 	remoteShellManager := remoteshell.New(hostname, options.ServiceMode, configPath)
+	remoteShellManager.SetOperationBinder(nil)
 	serviceManager := servicemanagement.New(authClient, hostname, options.ServiceMode)
 	softwareManager := softwaremanagement.New(authClient, hostname, options.ServiceMode)
 	vncManager := vncrole.New(authClient, hostname, options.ServiceMode, configPath)
@@ -355,62 +361,91 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 		a.logger.Printf("status post failed: %v", err)
 	}
 	if err := a.authClient.RefreshRemoteOpsRoute(ctx); err != nil {
-		a.logger.Printf("remote ops route refresh failed: %v", err)
+		return fmt.Errorf("refresh Site Worker assignment: %w", err)
 	}
-	socketBaseURL := a.authClient.RemoteOpsBaseURL()
-	if socketBaseURL == "" {
+	route := a.authClient.Config().RemoteOps
+	socketBaseURL := route.BaseURL
+	if !auth.RemoteOpsRouteUsable(route) || (route.RequireWorkerRouteAck && (route.SiteID <= 0 || route.RouteGeneration <= 0 || route.RouteGeneration > 1<<53-1)) {
 		return fmt.Errorf("site-worker remote ops route unavailable")
+	}
+	socketCtx := ctx
+	if route.RequireWorkerRouteAck {
+		var release func()
+		socketCtx, release = a.watchWorkerRoute(ctx, workerAssignment{route.SiteID, route.WorkerGUID, route.RouteGeneration}, time.Now(), workerRouteLifetime)
+		defer release()
 	}
 	a.logger.Printf("socket connecting route=%s", socketBaseURL)
 	headers := a.authClient.AuthHeaders()
 	socket := transport.NewClient(socketBaseURL, headers, transport.WithTLSConfig(a.authClient.TLSConfig()), transport.WithDialContext(a.authClient.DialContext()))
 	socket.OnActivity(a.recordConnectedSocketActivity)
-	role := systemcontext.New(socket, a.authClient, a.dispatcher)
+	operations := a.workerOperationConnection(socket)
+	defer operations.close()
+	role := systemcontext.New(operations, a.authClient, a.dispatcher)
 	role.Hostname = a.hostname
 	if a.software != nil {
 		role.SoftwareRefresh = a.software
 	}
-	socket.On("quick_job_run", role.HandleQuickJob)
+	var routeVerified atomic.Bool
+	routeVerified.Store(!route.RequireWorkerRouteAck)
+	defer routeVerified.Store(false)
+	onWorkerEvent := func(event string, handler transport.Handler) {
+		socket.On(event, func(ctx context.Context, packet any) (any, error) {
+			if !routeVerified.Load() || socketCtx.Err() != nil {
+				return nil, fmt.Errorf("worker_route_unverified")
+			}
+			return handler(ctx, packet)
+		})
+	}
+	if route.RequireWorkerRouteAck {
+		onWorkerEvent("recovery_reachability", a.recoveryReachability)
+	}
+	onWorkerEvent("quick_job_run", operations.scripts(role.HandleQuickJob, a.hostname))
 	if a.files != nil {
-		socket.On("file_management_request", a.files.HandleRequest)
+		onWorkerEvent("file_management_request", operations.async("file_management_request", a.files.HandleRequestWithCompletion))
 	}
 	if a.processes != nil {
-		socket.On("process_management_request", a.processes.HandleRequest)
+		onWorkerEvent("process_management_request", operations.synchronous("process_management_request", a.processes.HandleRequest, workerOperationSynchronousProcess))
 	}
 	if a.registry != nil {
-		socket.On("registry_management_request", a.registry.HandleRequest)
+		onWorkerEvent("registry_management_request", operations.synchronous("registry_management_request", a.registry.HandleRequest, workerOperationSynchronousRegistry))
 	}
 	if a.services != nil {
-		socket.On("service_control_action", a.services.HandleControlAction)
+		onWorkerEvent("service_control_action", operations.async("service_control_action", a.services.HandleControlActionWithCompletion))
 	}
 	if a.patches != nil {
-		socket.On("patch_inventory_refresh_request", a.patches.HandleRefreshRequest)
-		socket.On("patch_install_request", a.patches.HandleInstallRequest)
-		socket.On("patch_policy_enforcement_request", a.patches.HandlePolicyEnforcementRequest)
-		socket.On("patch_reboot_request", a.patches.HandleRebootRequest)
+		onWorkerEvent("patch_inventory_refresh_request", operations.async("patch_inventory_refresh_request", a.patches.HandleRefreshRequestWithCompletion))
+		onWorkerEvent("patch_install_request", operations.synchronous("patch_install_request", a.patches.HandleInstallRequest, workerOperationUnsupported))
+		onWorkerEvent("patch_policy_enforcement_request", operations.async("patch_policy_enforcement_request", a.patches.HandlePolicyEnforcementRequestWithCompletion))
+		onWorkerEvent("patch_reboot_request", operations.synchronous("patch_reboot_request", a.patches.HandleRebootRequest, workerOperationUnsupported))
 	}
 	if a.software != nil {
-		socket.On("software_inventory_refresh_request", a.software.HandleRefreshRequest)
+		onWorkerEvent("software_inventory_refresh_request", operations.async("software_inventory_refresh_request", a.software.HandleRefreshRequestWithCompletion))
 	}
 	if a.wireguard != nil {
-		socket.On("vpn_tunnel_start", a.wireguard.HandleStart)
-		socket.On("vpn_tunnel_stop", a.wireguard.HandleStop)
-		socket.On("vpn_tunnel_activity", a.wireguard.HandleActivity)
+		onWorkerEvent("vpn_tunnel_start", a.wireguard.HandleStart)
+		onWorkerEvent("vpn_tunnel_stop", a.wireguard.HandleStop)
+		onWorkerEvent("vpn_tunnel_activity", a.wireguard.HandleActivity)
 	}
 	if a.remoteShell != nil {
-		socket.On("remote_shell_restart", a.handleRemoteShellRestart)
+		defer a.remoteShell.SetOperationBinder(func(ctx context.Context, packet map[string]any) (func(error), error) {
+			if !routeVerified.Load() || socketCtx.Err() != nil {
+				return nil, fmt.Errorf("worker_route_unverified")
+			}
+			return operations.bindShell(ctx, packet)
+		})()
+		onWorkerEvent("remote_shell_restart", operations.async("remote_shell_restart", a.handleRemoteShellRestartWithCompletion))
 	}
 	if a.vnc != nil {
-		socket.On("vnc_start", a.vnc.HandleStart)
-		socket.On("vnc_stop", a.vnc.HandleStop)
-		socket.On("vnc_refresh", a.vnc.HandleRefresh)
-		socket.On("vnc_credential_request", a.vnc.HandleCredentialRequest)
+		onWorkerEvent("vnc_start", operations.synchronous("vnc_start", a.vnc.HandleStart, workerOperationUnsupported))
+		onWorkerEvent("vnc_stop", operations.synchronous("vnc_stop", a.vnc.HandleStop, workerOperationUnsupported))
+		onWorkerEvent("vnc_refresh", operations.synchronous("vnc_refresh", a.vnc.HandleRefresh, workerOperationUnsupported))
+		onWorkerEvent("vnc_credential_request", operations.synchronous("vnc_credential_request", a.vnc.HandleCredentialRequest, workerOperationUnsupported))
 	}
 	if a.rdp != nil {
-		socket.On("rdp_start", a.rdp.HandleStart)
+		onWorkerEvent("rdp_start", operations.async("rdp_start", a.rdp.HandleStartWithCompletion))
 	}
-	socket.On("agent_update_request", a.handleUpdateRequest)
-	socket.On("agent_maintenance_request", a.handleAgentMaintenanceRequest)
+	onWorkerEvent("agent_update_request", operations.synchronous("agent_update_request", a.handleUpdateRequest, workerOperationUnsupported))
+	onWorkerEvent("agent_maintenance_request", operations.synchronous("agent_maintenance_request", a.handleAgentMaintenanceRequest, workerOperationUnsupported))
 	socket.OnConnected(func(ctx context.Context) error {
 		payload := map[string]any{
 			"agent_id":     a.authClient.AgentID(),
@@ -437,13 +472,31 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 			payload["helper_contexts"] = []string{"currentuser"}
 			payload["capabilities"].(map[string]any)["helper_contexts"] = []string{"currentuser"}
 		}
+		operations.addRegistrationCapabilities(payload)
+		if route.RequireWorkerRouteAck {
+			payload["route_generation"] = route.RouteGeneration
+		}
 		ack, err := socket.EmitWithAck(ctx, "connect_agent", payload, socketRegistrationAckTimeout)
 		if err != nil {
 			return err
 		}
-		if err := validateSocketRegistrationAck(ack); err != nil {
+		if err := validateSocketRegistrationAck(ack, route); err != nil {
 			return err
 		}
+		if route.RequireWorkerRouteAck {
+			routeVerified.Store(true)
+			payload["confirm_route"] = true
+			ack, err = socket.EmitWithAck(ctx, "connect_agent", payload, socketRegistrationAckTimeout)
+			if err != nil {
+				routeVerified.Store(false)
+				return err
+			}
+			if err = validateSocketRegistrationAck(ack, route); err != nil {
+				routeVerified.Store(false)
+				return err
+			}
+		}
+		operations.startReplay(ctx)
 		a.recordSocketState("connected")
 		if a.wireguard != nil {
 			a.wireguard.RequestEnsure("socket_connect")
@@ -451,20 +504,10 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 		_ = a.postStatus(ctx, "steady_state_online", "healthy", "Agent steady state online.")
 		return nil
 	})
-	if err := socket.Connect(ctx); err != nil {
-		if ctx.Err() == nil {
-			refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-			defer cancel()
-			if refreshErr := a.authClient.RefreshRemoteOpsRoute(refreshCtx); refreshErr != nil {
-				a.logger.Printf("remote ops route refresh after socket disconnect failed: %v", refreshErr)
-			}
-		}
-		return err
-	}
-	return nil
+	return socket.Connect(socketCtx)
 }
 
-func validateSocketRegistrationAck(ack []any) error {
+func validateSocketRegistrationAck(ack []any, route agentconfig.RemoteOpsSection) error {
 	if len(ack) == 0 {
 		return fmt.Errorf("site-worker socket registration missing ack")
 	}
@@ -481,6 +524,16 @@ func validateSocketRegistrationAck(ack []any) error {
 	status := strings.ToLower(cleanSocketAckText(payload["status"]))
 	if status != "ok" {
 		return fmt.Errorf("site-worker socket registration rejected: status=%s", cleanSocketAckText(payload["status"]))
+	}
+	if route.RequireWorkerRouteAck {
+		generation, genOK := payload["route_generation"].(float64)
+		site, siteOK := payload["site_id"].(float64)
+		worker, workerOK := payload["worker_guid"].(string)
+		if !genOK || !siteOK || !workerOK || route.RouteGeneration < 1 || route.RouteGeneration > 1<<53-1 ||
+			route.SiteID < 1 || route.WorkerGUID == "" || generation != float64(route.RouteGeneration) ||
+			site != float64(route.SiteID) || worker != route.WorkerGUID {
+			return fmt.Errorf("Site Worker registration differs from current Engine assignment")
+		}
 	}
 	return nil
 }
@@ -748,8 +801,10 @@ func (a *Agent) postHeartbeat(ctx context.Context) error {
 	a.updateUIHeartbeat(payload)
 	a.recordHeartbeatAttempt()
 	var response heartbeatResponse
+	requestStarted := time.Now()
 	_, err := a.authClient.PostJSON(ctx, "/api/agent/heartbeat", payload, &response)
 	if err == nil {
+		a.observeWorkerAssignment(requestStarted, response.WorkerAssignment)
 		if syncErr := agentconfig.AckQueuedMetadataFields(a.configPath, response.MetadataFieldAcks); syncErr != nil {
 			a.logger.Printf("metadata queue ack failed: %v", syncErr)
 		}

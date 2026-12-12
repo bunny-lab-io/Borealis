@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 import pathlib
+import pty
 import subprocess
 import tempfile
 import unittest
@@ -40,6 +41,114 @@ class EngineReleaseBootstrapTests(unittest.TestCase):
             text=True,
             check=False,
         )
+
+    def test_first_install_reviews_settings_before_work_and_only_once(self):
+        # Exercise the same shell entry point as a fresh installation. Intercept
+        # only the source sync and deployment, which would change the host.
+        fixture = r"""
+source ./Engine.sh
+DEPLOY_DIR="$TEST_DIR"
+detect_host_vcpu() { echo 16; }
+detect_host_memory_mib() { echo 47000; }
+ensure_gum_bootstrap() { echo bootstrap; }
+sync_and_reexec_if_needed() {
+  bash -c 'source ./Engine.sh
+    DEPLOY_DIR="$TEST_DIR"
+    collect_initial_deployment_inputs prod
+    echo "reexec $ENGINE_NETWORK_MODE $BOREALIS_PUBLIC_HOSTNAME $BOREALIS_ACME_EMAIL $BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS $K3S_PEER_CIDRS"'
+}
+reconcile_install_checkout_owner() { :; }
+deploy_engine() { echo deployed; }
+main "$@" deploy prod
+"""
+        cases = [
+            ([], "public\nborealis.bunny-lab.io\nops@example.test\n192.168.3.17\n192.168.3.16/30,192.168.3.20\ny\n",
+             {}, "reexec public borealis.bunny-lab.io ops@example.test 192.168.3.17 192.168.3.16/30,192.168.3.20/32"),
+            (["--network-mode", "local"], "engine.example.test\n\ny\n", {}, "reexec local engine.example.test   "),
+            ([], "y\n", {"BOREALIS_ENGINE_NETWORK_MODE": "public", "BOREALIS_PUBLIC_HOSTNAME": "engine.example.test",
+                          "BOREALIS_ACME_EMAIL": "", "BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS": "", "BOREALIS_K3S_PEER_CIDRS": ""},
+             "reexec public engine.example.test   "),
+            (["--network-mode", "local"], "engine.example.test\n\nn\n", {}, None),
+            ([], "public\nengine.example.test\nbad-email\n", {}, None),
+            ([], "public\nengine.example.test\n\n192.168.3.17/24\n", {}, None),
+        ]
+        for flags, answers, values, expected in cases:
+            with self.subTest(flags=flags, answers=answers), tempfile.TemporaryDirectory() as temp:
+                master, slave = pty.openpty()
+                try:
+                    os.write(master, answers.encode())
+                    result = subprocess.run(
+                        ["bash", "-c", fixture, "bash", *flags], cwd=REPO_ROOT,
+                        env={**os.environ, "TEST_DIR": temp, "BOREALIS_ENGINE_LIBRARY_MODE": "1", **values},
+                        stdin=slave, capture_output=True, text=True, timeout=10)
+                finally:
+                    os.close(master)
+                    os.close(slave)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertNotIn("bootstrap", result.stdout)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn(expected, result.stdout)
+                    self.assertEqual(result.stderr.count("Start deployment with these settings?"), 1)
+                    self.assertIn("deployed", result.stdout)
+                    if flags or values:
+                        self.assertNotIn("Engine network mode (", result.stderr)
+                        self.assertNotIn("Let's Encrypt email [", result.stderr)
+                        self.assertNotIn("Outer reverse proxy IP/CIDR [", result.stderr)
+
+    def test_unattended_setup_checks_required_input_before_download(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fixture = f"""
+DEPLOY_DIR="{temp}"
+unset BOREALIS_PUBLIC_HOSTNAME
+ensure_gum_bootstrap() {{ echo downloading; exit 42; }}
+"""
+            missing = self.run_engine_library(fixture + "main --network-mode local deploy prod </dev/null")
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("Engine FQDN is required", missing.stderr)
+            self.assertNotIn("downloading", missing.stdout)
+            pathlib.Path(temp, "compose.env").write_text(
+                "BOREALIS_ENGINE_NETWORK_MODE=public\nBOREALIS_PUBLIC_HOSTNAME=engine.example.test\n"
+                "BOREALIS_K3S_PEER_CIDRS=192.168.3.16/30,192.168.3.20/32\n")
+            configured = self.run_engine_library(fixture + "main deploy prod </dev/null")
+            self.assertEqual(configured.returncode, 42, configured.stderr)
+            self.assertIn("Cluster peer access: 192.168.3.16/30,192.168.3.20/32", configured.stderr)
+            self.assertNotIn("Start deployment with these settings?", configured.stderr)
+
+    def test_final_deployment_message_survives_dashboard_cleanup(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            env_file = pathlib.Path(temp_dir) / "compose.env"
+            url = "https://my-engine.example.test"
+            env_file.write_text(f"BOREALIS_PUBLIC_BASE_URL={url}\n")
+            fixture = f"""
+BOREALIS_PUBLIC_HOSTNAME=my-engine.example.test
+COMPOSE_ENV="{env_file}"
+ensure_gum_bootstrap() {{ :; }}
+sync_and_reexec_if_needed() {{ :; }}
+reconcile_install_checkout_owner() {{ :; }}
+dashboard_render() {{ echo dashboard-redrawn; }}
+deploy_engine() {{
+    DASHBOARD_ACTIVE=1
+    DASHBOARD_CURSOR_HIDDEN=1
+    log_webui_url
+}}
+"""
+            message = f"Borealis Engine Successfully Deployed: {url}"
+            result = self.run_engine_library(fixture + "main --network-mode public deploy prod")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], message)
+            self.assertEqual(result.stdout.count(message), 1)
+            self.assertIn("\x1b[?25h\n" + message, result.stdout)
+
+            for failure in (
+                "deploy_engine() { return 17; }",
+                'reconcile_install_checkout_owner() { if [[ -n "$DASHBOARD_WEBUI_URL" ]]; then return 17; fi; }',
+            ):
+                with self.subTest(failure=failure):
+                    result = self.run_engine_library(fixture + failure + "\nmain --network-mode public deploy prod")
+                    self.assertEqual(result.returncode, 17, result.stderr)
+                    self.assertNotIn("Successfully Deployed", result.stdout)
 
     def test_stable_repo_ref_requires_exact_release_identity(self):
         result = self.run_engine_library(
@@ -130,6 +239,23 @@ git -C "$INSTALL_DIR" rev-parse HEAD
                 f"borealis-release-{RELEASE}",
             )
 
+            rc = RELEASE + "-rc.31"
+            subprocess.run(["git", "tag", rc], cwd=source, check=True)
+            result = self.run_engine_library(f"""
+INSTALL_DIR={root / 'rc-install'}
+REPO_URL=file://{source}
+RELEASE_CHANNEL=qualification
+REQUESTED_RELEASE={rc}
+REQUESTED_RELEASE_SHA={source_sha}
+run_privileged() {{ "$@"; }}
+reconcile_install_checkout_owner() {{ :; }}
+restore_selinux_context_if_needed() {{ :; }}
+sync_repo
+git -C "$INSTALL_DIR" rev-parse HEAD
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.splitlines()[-1], source_sha)
+
             wrong_sha = "b" * 40
             rejected = self.run_engine_library(
                 f"""
@@ -147,7 +273,7 @@ sync_repo
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("expected", rejected.stderr)
 
-    def make_release_fixture(self, root: pathlib.Path, *, immutable=True):
+    def make_release_fixture(self, root: pathlib.Path, *, immutable=True, release=RELEASE):
         source = root / "source"
         source.mkdir()
         engine = source / "Engine.sh"
@@ -163,7 +289,7 @@ sync_repo
                 "python3",
                 str(REPO_ROOT / "Tests/tools/build_engine_release_assets.py"),
                 "--release",
-                RELEASE,
+                release,
                 "--repository",
                 REPOSITORY,
                 "--source-sha",
@@ -200,9 +326,9 @@ sync_repo
         release_json.write_text(
             json.dumps(
                 {
-                    "tag_name": RELEASE,
+                    "tag_name": release,
                     "draft": False,
-                    "prerelease": False,
+                    "prerelease": "-rc." in release,
                     "immutable": immutable,
                     "assets": assets,
                 }
@@ -241,6 +367,7 @@ done
 case "$url" in
   */releases/tags/*) source="$BOREALIS_TEST_RELEASE_JSON" ;;
   */git/ref/tags/*) source="$BOREALIS_TEST_TAG_JSON" ;;
+  */releases/assets/1) source="$BOREALIS_TEST_ARTIFACTS/Install-Engine.sh" ;;
   */releases/assets/2) source="$BOREALIS_TEST_ARTIFACTS/Engine.sh" ;;
   */releases/assets/3) source="$BOREALIS_TEST_ARTIFACTS/borealis-engine-install-manifest.json" ;;
   *) printf 'unexpected curl URL: %s\\n' "$url" >&2; exit 70 ;;
@@ -259,6 +386,7 @@ cp "$source" "$output"
         fake_bin: pathlib.Path,
         release_json: pathlib.Path,
         tag_json: pathlib.Path,
+        *, version=RELEASE, option="--release", launcher=None,
     ):
         capture = root / "engine-args"
         env = os.environ.copy()
@@ -271,14 +399,15 @@ cp "$source" "$output"
                 "BOREALIS_TEST_TAG_JSON": str(tag_json),
                 "BOREALIS_TEST_ARTIFACTS": str(artifacts),
                 "BOREALIS_TEST_CAPTURE": str(capture),
+                "BOREALIS_PUBLIC_HOSTNAME": "engine.example.test",
             }
         )
         result = subprocess.run(
             [
                 "bash",
-                str(artifacts / "Install-Engine.sh"),
-                "--release",
-                RELEASE,
+                str(launcher or artifacts / "Install-Engine.sh"),
+                option,
+                version,
                 "--network-mode",
                 "local",
                 "--install-dir",
@@ -342,6 +471,68 @@ cp "$source" "$output"
                 manifest["assets"]["engine"]["url"],
                 f"https://github.com/{REPOSITORY}/releases/download/{RELEASE}/Engine.sh",
             )
+
+    def test_native_rc_verifies_bootstrap_manifest_and_release_channel(self):
+        rc = RELEASE + "-rc.31"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            files = self.make_release_fixture(root, release=rc)
+            def install():
+                return self.invoke_bootstrap(root, *files, launcher=REPO_ROOT / "Engine.sh",
+                                             version=rc, option="--prerelease")
+            result, capture = install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = capture.read_text().splitlines()
+            for flag, expected in (("--release-channel", "qualification"), ("--release", rc),
+                                   ("--release-sha", SOURCE_SHA), ("--network-mode", "local")):
+                self.assertEqual(args[args.index(flag) + 1], expected)
+            self.assertEqual(args[-2:], ["deploy", "prod"])
+            capture.unlink()
+            rejected, _ = self.invoke_bootstrap(root, *files, version=rc)
+            self.assertNotEqual(rejected.returncode, 0)
+            release_json = files[2]
+            payload = json.loads(release_json.read_text())
+            for field in ("immutable", "prerelease", "draft"):
+                release_json.write_text(json.dumps({**payload, field: not payload[field]}))
+                self.assertNotEqual(install()[0].returncode, 0, field)
+            release_json.write_text(json.dumps(payload))
+            bootstrap = files[0] / "Install-Engine.sh"
+            bootstrap.write_bytes(bootstrap.read_bytes() + b"# changed")
+            self.assertIn("digest mismatch", install()[0].stderr)
+            self.assertFalse(capture.exists())
+
+    def test_native_dev_selector_installs_exact_commit_from_fresh_directory(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = pathlib.Path(temp_dir)
+            source = root / "source"
+            subprocess.run(["git", "init", "-q", str(source)], check=True)
+            (source / "Engine.sh").write_text("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$(dirname \"$0\")/deployed-args\"\n")
+            (source / "Engine.sh").chmod(0o755)
+            subprocess.run(["git", "-C", str(source), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(source), "-c", "user.name=fixture", "-c",
+                            "user.email=fixture@example.invalid", "commit", "-qm", "fixture"], check=True)
+            sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+            result = self.run_engine_library(f"""
+ensure_gum_bootstrap() {{ :; }}
+run_privileged() {{ "$@"; }}
+reconcile_install_checkout_owner() {{ :; }}
+restore_selinux_context_if_needed() {{ :; }}
+BOREALIS_PUBLIC_HOSTNAME=engine.example.test
+main --dev-commit {sha} --network-mode local --repo-url file://{source} --install-dir {root}/install
+""")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(subprocess.check_output(["git", "-C", str(root / "install"),
+                                                     "rev-parse", "HEAD"], text=True).strip(), sha)
+            self.assertEqual((root / "install/deployed-args").read_text().splitlines(), ["deploy", "prod"])
+            # The fixture launcher runs through the same re-exec as a real checkout.
+            for unsafe in ("main", "abc123", "dev-" + "1" * 64):
+                result = self.run_engine_library(f"main --network-mode local --install-dir {root}/empty --dev-commit {unsafe}")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((root / "empty").exists())
+            before = (source / "Engine.sh").read_bytes()
+            rejected = self.run_engine_library(f"main --network-mode public --install-dir {source} --dev-commit {sha}")
+            self.assertIn("empty", rejected.stderr)
+            self.assertEqual((source / "Engine.sh").read_bytes(), before)
 
     def test_bootstrap_rejects_mutable_release(self):
         with tempfile.TemporaryDirectory() as temp_dir:

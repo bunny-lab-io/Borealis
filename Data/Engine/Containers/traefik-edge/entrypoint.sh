@@ -15,6 +15,7 @@ NETWORK_MODE_LABEL="${BOREALIS_ENGINE_NETWORK_MODE_LABEL:-Public}"
 DEPLOYMENT_PROFILE="${BOREALIS_ENGINE_DEPLOYMENT_PROFILE:-externally-accessible}"
 DEPLOYMENT_PROFILE_LABEL="${BOREALIS_ENGINE_DEPLOYMENT_PROFILE_LABEL:-Externally Accessible}"
 ACME_EMAIL="${BOREALIS_ACME_EMAIL:-}"
+CLUSTER_PUBLIC="${BOREALIS_CLUSTER_PUBLIC_TLS:-0}"
 LOCAL_CA_ENABLED="${BOREALIS_LOCAL_CA_ENABLED:-0}"
 LOCAL_CA_CERT_PATH="${BOREALIS_LOCAL_CA_CERT_PATH:-}"
 LOCAL_TLS_CERT_PATH="${BOREALIS_LOCAL_TLS_CERT_PATH:-}"
@@ -61,7 +62,8 @@ EOF
 
 build_host_rule() {
   raw_hosts="${HOSTNAME},${HOSTNAME_ALIASES}"
-  host_args=""
+  host_rule=""
+  host_count=0
   seen_hosts=","
   old_ifs="${IFS}"
   IFS=','
@@ -75,16 +77,18 @@ build_host_rule() {
       *",${host},"*) continue ;;
     esac
     seen_hosts="${seen_hosts}${host},"
-    if [ -n "${host_args}" ]; then
-      host_args="${host_args},"
+    if [ -n "${host_rule}" ]; then
+      host_rule="${host_rule} || "
     fi
-    host_args="${host_args}\`${host}\`"
+    host_rule="${host_rule}Host(\`${host}\`)"
+    host_count=$((host_count + 1))
   done
   IFS="${old_ifs}"
-  if [ -z "${host_args}" ]; then
-    host_args="\`${HOSTNAME}\`"
-  fi
-  printf 'Host(%s)' "${host_args}"
+  case "${host_count}" in
+    0) printf 'Host(`localhost`)' ;;
+    1) printf '%s' "${host_rule}" ;;
+    *) printf '(%s)' "${host_rule}" ;;
+  esac
 }
 
 apply_dynamic_config_permissions() {
@@ -94,6 +98,32 @@ apply_dynamic_config_permissions() {
     chown "${RUNTIME_OWNER_UID}:${RUNTIME_OWNER_GID}" "${DYNAMIC_CONFIG_DIR}" 2>/dev/null || true
   fi
   chmod 0775 "${DYNAMIC_CONFIG_DIR}" 2>/dev/null || true
+}
+
+# Kubelet swaps ..data atomically. Point both TLS files at one generation
+# and update the watched configuration when that generation changes.
+refresh_local_store() {
+  generation="$(readlink "${serving_dir}/..data")" || return 1
+  case "${generation}" in
+    ""|.|..|*[!a-zA-Z0-9._-]*) return 1 ;;
+  esac
+  [ -s "${serving_dir}/${generation}/tls.crt" ] && [ -s "${serving_dir}/${generation}/tls.key" ] || return 1
+  [ "${last_generation}" != "${generation}" ] || return 0
+  tmp="$(mktemp "${DYNAMIC_CONFIG_DIR}/.local-store.XXXXXX")" || return 1
+  if cat > "${tmp}" <<EOF && mv -f "${tmp}" "${local_store}"
+tls:
+  stores:
+    default:
+      defaultCertificate:
+        certFile: "${serving_dir}/${generation}/tls.crt"
+        keyFile: "${serving_dir}/${generation}/tls.key"
+EOF
+  then
+    last_generation="${generation}"
+  else
+    rm -f "${tmp}"
+    return 1
+  fi
 }
 
 mkdir -p "${CONFIG_DIR}" "${DYNAMIC_CONFIG_DIR}" "${LOG_DIR}" "${STATE_DIR}"
@@ -156,12 +186,31 @@ EOF
 append_trusted_ips_section "forwardedHeaders" "${FORWARDED_HEADERS_TRUSTED_IPS}" "${CONFIG_DIR}/traefik.yml"
 append_trusted_ips_section "proxyProtocol" "${PROXY_PROTOCOL_TRUSTED_IPS}" "${CONFIG_DIR}/traefik.yml"
 cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
+EOF
+if [ "${CLUSTER_PUBLIC}" = "1" ]; then
+  cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
+  borealis-http01:
+    address: "127.0.0.1:${BOREALIS_CLUSTER_HTTP01_LOOPBACK_PORT:-18081}"
+EOF
+fi
+cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
 ping:
   entryPoint: borealis-health
 providers:
   file:
     directory: "${DYNAMIC_CONFIG_DIR}"
     watch: true
+EOF
+if [ "${CLUSTER_PUBLIC}" = "1" ]; then
+  cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
+  kubernetesIngress:
+    namespaces: [borealis-public-edge]
+    ingressClass: borealis-public-edge
+    disableClusterScopeResources: true
+    crossProviderNamespaces: []
+EOF
+fi
+cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
 log:
   level: INFO
   filePath: "${LOG_DIR}/traefik.log"
@@ -169,14 +218,21 @@ accessLog:
   filePath: "${LOG_DIR}/traefik-access.log"
 EOF
 
-if [ "${DEPLOYMENT_PROFILE}" = "internal-only" ] && [ "${LOCAL_CA_ENABLED}" = "1" ]; then
+local_store="${DYNAMIC_CONFIG_DIR}/cluster-local-tls.yml"
+if [ "${BOREALIS_CLUSTER_LOCAL_TLS:-0}" = "1" ]; then
+  serving_dir="${LOCAL_TLS_CERT_PATH%/*}"
+  last_generation=""
+  refresh_local_store || { echo "Cannot load the projected Local serving pair." >&2; exit 1; }
+  TLS_BLOCK="      tls: {}"
+  TLS_STATIC_BLOCK=""
+elif [ "${DEPLOYMENT_PROFILE}" = "internal-only" ] && [ "${LOCAL_CA_ENABLED}" = "1" ]; then
   if [ ! -s "${LOCAL_TLS_CERT_PATH}" ] || [ ! -s "${LOCAL_TLS_KEY_PATH}" ]; then
     echo "Internal-Only profile requires local TLS certificate and key." >&2
     exit 1
   fi
   TLS_BLOCK="      tls: {}"
   TLS_STATIC_BLOCK="tls:\n  stores:\n    default:\n      defaultCertificate:\n        certFile: \"${LOCAL_TLS_CERT_PATH}\"\n        keyFile: \"${LOCAL_TLS_KEY_PATH}\""
-elif [ -n "${ACME_EMAIL}" ] && [ "${HOSTNAME}" != "localhost" ]; then
+elif [ "${CLUSTER_PUBLIC}" != "1" ] && [ -n "${ACME_EMAIL}" ] && [ "${HOSTNAME}" != "localhost" ]; then
   cat >> "${CONFIG_DIR}/traefik.yml" <<EOF
 certificatesResolvers:
   letsencrypt:
@@ -227,7 +283,7 @@ $(printf "%b" "${TLS_BLOCK}")
     borealis-webui:
       entryPoints:
         - websecure
-      rule: "${HOST_RULE}"
+      rule: "${HOST_RULE} && !(Path(\`/_borealis/site-workers\`) || PathPrefix(\`/_borealis/site-workers/\`))"
       service: borealis-webui
       priority: 10
 $(printf "%b" "${TLS_BLOCK}")
@@ -245,5 +301,34 @@ $(printf "%b" "${TLS_BLOCK}")
         servers:
           - url: "http://127.0.0.1:${BOREALIS_VNC_WS_PORT:-4823}"
 EOF
+
+# A frontend may redirect public HTTP to HTTPS before the request reaches us.
+# Send only RFC 8555 token-shaped requests to the native HTTP solver router.
+# The loopback-only entry point returns 404 when no exact token is active.
+if [ "${CLUSTER_PUBLIC}" = "1" ]; then
+  cat > "${DYNAMIC_CONFIG_DIR}/public-http01.yml" <<EOF
+http:
+  routers:
+    borealis-http01-redirected:
+      entryPoints: [websecure]
+      rule: '(${HOST_RULE}) && PathRegexp(\`^/[.]well-known/acme-challenge/[A-Za-z0-9_-]+$\`)'
+      priority: 10000
+      tls: {}
+      service: borealis-http01
+  services:
+    borealis-http01:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:${BOREALIS_CLUSTER_HTTP01_LOOPBACK_PORT:-18081}"
+EOF
+else
+  rm -f "${DYNAMIC_CONFIG_DIR}/public-http01.yml"
+fi
+
+if [ "${BOREALIS_CLUSTER_LOCAL_TLS:-0}" = "1" ]; then
+  (while sleep 5; do refresh_local_store || echo "Failed to reload the Local serving pair." >&2; done) &
+else
+  rm -f "${local_store}"
+fi
 
 exec traefik --configFile="${CONFIG_DIR}/traefik.yml"

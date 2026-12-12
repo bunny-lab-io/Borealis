@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -99,4 +100,47 @@ func TestAgentDetailsStoreRejectsMissingDetailsPayload(t *testing.T) {
 	if status != http.StatusBadRequest || err == nil {
 		t.Fatalf("expected bad request for missing details, status=%d err=%v", status, err)
 	}
+}
+
+func TestAgentSoftwareInventoryPostgresAtomicReplacement(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	guid := "3BE74F35-BDEF-4DB9-849C-66BD4100C419"
+	hostname := "test-pacman-bulk-" + strings.ToLower(guid)
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.devices WHERE hostname=$1`, hostname)
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.device_software_inventory WHERE device_guid=$1`, guid)
+	packages := make([]map[string]any, 1625)
+	for i := range packages {
+		packages[i] = map[string]any{"name": fmt.Sprintf("Package-%04d", i), "source": "pacman", "version": "1:2.3-4", "metadata": map[string]any{"marker": "test"}}
+	}
+	input := agentDetailsWriteInput{Hostname: hostname, GUID: guid, CreatedAt: time.Now().Unix(), Columns: map[string]any{"software": mustJSONString(packages)}, Software: packages, SoftwarePresent: true}
+	write := func() {
+		t.Helper()
+		if _, err := m.store.writeAgentDetails(ctx, input); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(want int) {
+		t.Helper()
+		var rows, stored int
+		err := m.store.db.QueryRowContext(ctx, `SELECT count(*) FROM engine.device_software_inventory WHERE device_guid=$1 AND source='pacman' AND version='1:2.3-4' AND name_normalized=lower(name) AND metadata_json::jsonb->>'marker'='test'`, guid).Scan(&rows)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = m.store.db.QueryRowContext(ctx, `SELECT jsonb_array_length(software::jsonb) FROM engine.devices WHERE hostname=$1`, hostname).Scan(&stored)
+		if err != nil || rows != want || stored != want {
+			t.Fatalf("report rows=%d audit rows=%d want=%d err=%v", stored, rows, want, err)
+		}
+	}
+	write()
+	check(len(packages))
+	input.Columns["software"] = "[]"
+	input.Software = nil
+	input.SoftwarePresent = false
+	write()
+	check(len(packages))
+	if _, status, err := m.store.updateAgentDetails(ctx, deviceBearerAuthContext{GUID: guid},
+		map[string]any{"hostname": hostname, "details": map[string]any{"software": []any{}}}); err != nil || status != 200 {
+		t.Fatalf("clear through Agent API store status=%d err=%v", status, err)
+	}
+	check(0)
 }

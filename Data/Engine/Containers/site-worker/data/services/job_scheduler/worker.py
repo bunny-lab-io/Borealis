@@ -38,8 +38,8 @@ from typing import Any, Dict, Mapping, Optional
 
 import requests
 
-from Data.Engine import database
-from Data.Engine.config import initialise_engine_logger, load_runtime_config
+from Data.Engine.config import ENGINE_SECRET_PATH, initialise_engine_logger, load_runtime_config
+from Data.Engine.identity_consumer import acquire_identity_consumer, require_worker_signing_masks
 from Data.Engine.db import dbapi as sqlite3
 from Data.Engine.services.ansible import EngineAnsibleRunner
 
@@ -53,9 +53,14 @@ from .queue import (
     stop_worker,
 )
 from .security import INTERNAL_TOKEN_HEADER, internal_token
+from .worker_admission import WorkerAdmission
 from .worker_socket import SiteWorkerSocketRuntime
 
 LANE_AGENT_SOCKETS = "agent_sockets"
+
+# No close at main() return: background key users may still be alive. Kernel
+# process teardown releases the shared directory lock, including on SIGKILL.
+_identity_consumer_fd: Optional[int] = None
 
 _TRANSIENT_HEARTBEAT_DB_ERRORS = (
     "deadlock detected",
@@ -184,15 +189,16 @@ def _commit_worker_heartbeat(
     lanes,
     task_links,
     idle_since: Optional[int],
-    claimed_count: int,
+    claimed_count: Optional[int],
     container_name: str = "",
+    native_owner: Optional[WorkerAdmission] = None,
     max_attempts: int = 3,
     sleep_fn=time.sleep,
 ) -> bool:
     attempt = 1
     while True:
         try:
-            heartbeat_worker(
+            accepted = heartbeat_worker(
                 conn,
                 worker_guid=worker_guid,
                 status=status,
@@ -201,9 +207,10 @@ def _commit_worker_heartbeat(
                 idle_since=idle_since,
                 claimed_count=claimed_count,
                 container_name=container_name,
+                native_owner=native_owner,
             )
             conn.commit()
-            return True
+            return accepted
         except Exception as exc:
             _rollback_quietly(conn)
             if not _is_transient_heartbeat_db_error(exc):
@@ -345,10 +352,14 @@ def _lanes_with_agent_sockets(lanes: list[str], connected_device_count: int, onl
 
 
 def main() -> None:
+    global _identity_consumer_fd
+    secret_path = os.path.expanduser(os.environ.get("BOREALIS_ENGINE_SECRET_PATH") or str(ENGINE_SECRET_PATH))
+    identity_root = os.path.dirname(os.path.abspath(secret_path))
+    _identity_consumer_fd = acquire_identity_consumer(identity_root)
+    require_worker_signing_masks(identity_root)
     settings = load_runtime_config()
     logger = initialise_engine_logger(settings, name="borealis.site_worker")
     secret = str(settings.secret_key or "")
-    database.initialise_engine_database(settings.database_url, logger=logger)
     db_factory = _db_factory(settings.database_url)
     worker_guid = str(os.environ.get("BOREALIS_SITE_WORKER_GUID") or "").strip()
     site_id = int(str(os.environ.get("BOREALIS_SITE_WORKER_SITE_ID") or "0").strip() or "0")
@@ -378,6 +389,7 @@ def main() -> None:
         site_id=site_id,
         host=remote_ops_bind_host,
         port=remote_ops_port,
+        shell_port=settings.wireguard_shell_port,
         guacamole_host=remote_ops_bind_host,
         guacamole_port=remote_desktop_port,
         internal_secret=settings.secret_key,
@@ -388,31 +400,33 @@ def main() -> None:
     )
     _attach_ansible_runner(socket_runtime, logger, db_factory)
     socket_runtime.start()
-    conn = _connect_worker_db_with_retry(
-        logger,
-        db_factory,
-        worker_guid=worker_guid,
-        purpose="register",
-    )
-    try:
-        register_worker(
-            conn,
+    # K3s publishes placement from observed Pod identity, even on a single Engine.
+    if not socket_runtime.native_worker:
+        conn = _connect_worker_db_with_retry(
+            logger,
+            db_factory,
             worker_guid=worker_guid,
-            container_name=container_name,
-            site_id=site_id,
-            status=WORKER_STATUS_RUNNING,
-            upstream_host=remote_ops_host,
-            upstream_port=remote_ops_port,
-            route_metadata=_remote_ops_route_metadata(
-                worker_guid=worker_guid,
-                host=remote_ops_host,
-                port=remote_ops_port,
-                remote_desktop_port=remote_desktop_port,
-            ),
+            purpose="register",
         )
-        conn.commit()
-    finally:
-        conn.close()
+        try:
+            register_worker(
+                conn,
+                worker_guid=worker_guid,
+                container_name=container_name,
+                site_id=site_id,
+                status=WORKER_STATUS_RUNNING,
+                upstream_host=remote_ops_host,
+                upstream_port=remote_ops_port,
+                route_metadata=_remote_ops_route_metadata(
+                    worker_guid=worker_guid,
+                    host=remote_ops_host,
+                    port=remote_ops_port,
+                    remote_desktop_port=remote_desktop_port,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     idle_since = None
 
     def connected_device_count() -> int:
@@ -427,6 +441,7 @@ def main() -> None:
     exit_reason = "shutdown"
     try:
         while True:
+            socket_runtime.reconcile_agent_connections()
             agent_device_count = connected_device_count()
             try:
                 conn = db_factory()
@@ -454,12 +469,15 @@ def main() -> None:
                     lanes=_lanes_with_agent_sockets([], agent_device_count, online_device_total),
                     task_links=_agent_socket_task_links(agent_device_count) + _agent_online_task_links(online_device_total),
                     idle_since=None if online_device_total > 0 else idle_since,
-                    claimed_count=0,
+                    # Active ownership belongs to durable admission, not
+                    # connected-device heartbeat or idle status.
+                    claimed_count=None,
+                    native_owner=socket_runtime.admission if socket_runtime.native_worker else None,
                     container_name=container_name,
                 )
             finally:
                 conn.close()
-            if idle_since is not None and (_now_ts() - idle_since) >= idle_ttl:
+            if not socket_runtime.native_worker and idle_since is not None and (_now_ts() - idle_since) >= idle_ttl:
                 exit_reason = "idle_ttl"
                 logger.info(
                     "site worker idle ttl reached; exiting worker_guid=%s site_id=%s idle_seconds=%s",
@@ -484,12 +502,13 @@ def main() -> None:
             site_id,
             exit_reason,
         )
-        _stop_worker_quietly(
-            logger,
-            db_factory,
-            worker_guid=worker_guid,
-            container_name=container_name,
-        )
+        if not socket_runtime.native_worker:
+            _stop_worker_quietly(
+                logger,
+                db_factory,
+                worker_guid=worker_guid,
+                container_name=container_name,
+            )
 
 
 if __name__ == "__main__":

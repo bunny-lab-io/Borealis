@@ -254,7 +254,7 @@ func (c *Client) BaseURL() string {
 func (c *Client) RemoteOpsBaseURL() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if remoteOpsRouteUsable(c.cfg.RemoteOps) {
+	if RemoteOpsRouteUsable(c.cfg.RemoteOps) {
 		return strings.TrimRight(strings.TrimSpace(c.cfg.RemoteOps.BaseURL), "/")
 	}
 	return ""
@@ -263,7 +263,7 @@ func (c *Client) RemoteOpsBaseURL() string {
 func (c *Client) RemoteOpsRouteNeedsRefresh(maxAge time.Duration) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !remoteOpsRouteUsable(c.cfg.RemoteOps) {
+	if !RemoteOpsRouteUsable(c.cfg.RemoteOps) {
 		return true
 	}
 	if c.cfg.RemoteOps.UpdatedAt <= 0 {
@@ -536,14 +536,15 @@ type enrollFinalResponse struct {
 }
 
 type remoteOpsRouteResponse struct {
-	Available       bool   `json:"available"`
-	SiteID          int    `json:"site_id"`
-	WorkerGUID      string `json:"worker_guid"`
-	RouteGeneration int64  `json:"route_generation"`
-	RoutePathPrefix string `json:"route_path_prefix"`
-	BaseURL         string `json:"base_url"`
-	SocketURL       string `json:"socket_url"`
-	Reason          string `json:"reason"`
+	Available             bool   `json:"available"`
+	RequireWorkerRouteAck bool   `json:"require_worker_route_ack"`
+	SiteID                int    `json:"site_id"`
+	WorkerGUID            string `json:"worker_guid"`
+	RouteGeneration       int64  `json:"route_generation"`
+	RoutePathPrefix       string `json:"route_path_prefix"`
+	BaseURL               string `json:"base_url"`
+	SocketURL             string `json:"socket_url"`
+	Reason                string `json:"reason"`
 }
 
 func (c *Client) applyTokensLocked(response enrollFinalResponse) error {
@@ -614,32 +615,39 @@ func (c *Client) refreshLocked(ctx context.Context) error {
 }
 
 func applyRemoteOpsRoute(cfg *agentconfig.AgentConfig, route *remoteOpsRouteResponse) {
-	if cfg == nil || route == nil {
+	if cfg == nil {
 		return
 	}
+	if route == nil {
+		cfg.RemoteOps = agentconfig.RemoteOpsSection{RequireWorkerRouteAck: cfg.RemoteOps.RequireWorkerRouteAck}
+		return
+	}
+	required := cfg.RemoteOps.RequireWorkerRouteAck || route.RequireWorkerRouteAck
 	now := time.Now().Unix()
 	if route.Available && strings.TrimSpace(route.BaseURL) != "" {
 		cfg.RemoteOps = agentconfig.RemoteOpsSection{
-			Available:       true,
-			SiteID:          route.SiteID,
-			WorkerGUID:      strings.TrimSpace(route.WorkerGUID),
-			RouteGeneration: route.RouteGeneration,
-			RoutePathPrefix: strings.TrimSpace(route.RoutePathPrefix),
-			BaseURL:         agentconfig.NormalizeRemoteOpsURL(route.BaseURL),
-			SocketURL:       agentconfig.NormalizeRemoteOpsURL(route.SocketURL),
-			UpdatedAt:       now,
+			Available:             true,
+			RequireWorkerRouteAck: required,
+			SiteID:                route.SiteID,
+			WorkerGUID:            strings.TrimSpace(route.WorkerGUID),
+			RouteGeneration:       route.RouteGeneration,
+			RoutePathPrefix:       strings.TrimSpace(route.RoutePathPrefix),
+			BaseURL:               agentconfig.NormalizeRemoteOpsURL(route.BaseURL),
+			SocketURL:             agentconfig.NormalizeRemoteOpsURL(route.SocketURL),
+			UpdatedAt:             now,
 		}
 		return
 	}
 	cfg.RemoteOps = agentconfig.RemoteOpsSection{
-		Available: false,
-		SiteID:    route.SiteID,
-		Reason:    strings.TrimSpace(route.Reason),
-		UpdatedAt: now,
+		Available:             false,
+		RequireWorkerRouteAck: required,
+		SiteID:                route.SiteID,
+		Reason:                strings.TrimSpace(route.Reason),
+		UpdatedAt:             now,
 	}
 }
 
-func remoteOpsRouteUsable(route agentconfig.RemoteOpsSection) bool {
+func RemoteOpsRouteUsable(route agentconfig.RemoteOpsSection) bool {
 	if !route.Available {
 		return false
 	}

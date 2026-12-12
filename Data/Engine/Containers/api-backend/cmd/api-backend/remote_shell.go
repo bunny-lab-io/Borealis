@@ -119,6 +119,11 @@ func remoteShellEstablishHandler(auth *authService, signer *agentJWTSigner, conn
 		response := copyMap(tunnelPayload)
 		response["status"] = "ok"
 		response["agent_socket"] = true
+		if clusterWireGuardEnabled() {
+			statusCtx, cancelStatus := context.WithTimeout(r.Context(), 3*time.Second)
+			response["agent_socket"] = workerHostServiceRegistered(statusCtx, auth, result.Route, result.Device.Hostname, serviceModeFromAgentID(result.Device.AgentID))
+			cancelStatus()
+		}
 		response["shell_port"] = parseIntDefault(os.Getenv("BOREALIS_WIREGUARD_SHELL_PORT"), 47002)
 		if cleanText(response["agent_id"]) == "" {
 			response["agent_id"] = result.Device.AgentID
@@ -232,6 +237,11 @@ func (c *goRemoteShellTunnelConnector) connectTunnel(ctx context.Context, source
 	})
 	if err != nil {
 		return nil, http.StatusInternalServerError, map[string]any{"error": "connect_failed", "detail": err.Error()}
+	}
+	// The assigned Site Worker opens and verifies the Agent connection. An
+	// API replica can serve this request from a different network path.
+	if clusterWireGuardEnabled() {
+		return payload, http.StatusOK, nil
 	}
 	host := strings.Split(cleanText(payload["virtual_ip"]), "/")[0]
 	if host != "" && !waitForTCP(host, shellPort, vncEnvFloat("BOREALIS_SHELL_RECOVERY_READY_WAIT_SECONDS", 10), vncEnvFloat("BOREALIS_SHELL_RECOVERY_READY_POLL_INTERVAL_SECONDS", 0.5)) {

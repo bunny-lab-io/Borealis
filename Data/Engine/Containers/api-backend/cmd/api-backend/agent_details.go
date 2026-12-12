@@ -50,8 +50,14 @@ func (s *postgresOperatorStore) updateAgentDetails(ctx context.Context, deviceCt
 		return agentDetailsUpdateResult{}, http.StatusBadRequest, errors.New("invalid payload")
 	}
 	summary := ensureMap(details, "summary")
-	if rawSoftware, exists := details["software"]; exists {
-		details["software"] = normalizeAgentSoftwareInventory(rawSoftware)
+	rawSoftware, softwarePresent := details["software"]
+	if _, ok := rawSoftware.([]any); !ok {
+		_, softwarePresent = rawSoftware.([]map[string]any)
+	}
+	var software []map[string]any
+	if softwarePresent {
+		software = normalizeAgentSoftwareInventory(rawSoftware)
+		details["software"] = software
 	}
 	patchesPresent := false
 	normalizedPatches := []map[string]any{}
@@ -145,6 +151,9 @@ func (s *postgresOperatorStore) updateAgentDetails(ctx context.Context, deviceCt
 	}
 
 	merged := deepMergePreserve(prevDetails, details)
+	if softwarePresent {
+		merged["software"] = software
+	}
 	if incomingServices != nil {
 		mergedServices := mergeDeviceServicesForDetails(existing.Row.Services, incomingServices)
 		merged["services"] = mapSliceToAny(mergedServices["services"])
@@ -200,7 +209,7 @@ func (s *postgresOperatorStore) updateAgentDetails(ctx context.Context, deviceCt
 	columns := extractAgentDetailDeviceColumns(merged)
 	existingServices, _ := normalizeDeviceServicePayload(existing.Row.Services)
 	servicesChanged := canonicalJSON(mapSliceToAny(existingServices)) != canonicalJSON(columns["services_payload"])
-	softwareChanged := canonicalJSON(normalizeAgentSoftwareInventory(parseJSON(existing.Row.Software))) != canonicalJSON(normalizeAgentSoftwareInventory(merged["software"]))
+	softwareChanged := softwarePresent && canonicalJSON(normalizeAgentSoftwareInventory(parseJSON(existing.Row.Software))) != canonicalJSON(software)
 
 	patchesChanged, err := s.writeAgentDetails(ctx, agentDetailsWriteInput{
 		Hostname:        hostname,
@@ -211,7 +220,8 @@ func (s *postgresOperatorStore) updateAgentDetails(ctx context.Context, deviceCt
 		GUID:            effectiveGUID,
 		Fingerprint:     deviceCtx.Fingerprint,
 		Columns:         columns,
-		Software:        normalizeAgentSoftwareInventory(merged["software"]),
+		Software:        software,
+		SoftwarePresent: softwarePresent,
 		PatchesPresent:  patchesPresent,
 		Patches:         normalizedPatches,
 		IconAssets:      iconAssets,
@@ -243,6 +253,7 @@ type agentDetailsWriteInput struct {
 	Fingerprint     string
 	Columns         map[string]any
 	Software        []map[string]any
+	SoftwarePresent bool
 	PatchesPresent  bool
 	Patches         []map[string]any
 	IconAssets      []softwareIconAsset
@@ -325,7 +336,7 @@ func (s *postgresOperatorStore) writeAgentDetails(ctx context.Context, input age
 		input.Columns["sessions"], input.Columns["processes"], input.Columns["device_type"], input.Columns["domain"], input.Columns["external_ip"], input.Columns["internal_ip"],
 		input.Columns["last_reboot"], input.Columns["last_seen"], input.Columns["cpu_percent"], input.Columns["memory_percent"], input.Columns["last_user"],
 		input.Columns["operating_system"], input.Columns["uptime"], input.Columns["agent_id"], input.Columns["connection_type"], input.Columns["connection_endpoint"],
-		input.Columns["agent_update_target_build_id"], input.Columns["agent_update_state"], input.Columns["agent_update_error"], input.Columns["agent_update_source"],
+		input.Columns["agent_update_target_build_id"], input.Columns["agent_update_state"], input.Columns["agent_update_error"], input.Columns["agent_update_source"], input.SoftwarePresent,
 	}
 	_, err = tx.ExecContext(ctx, agentDetailsUpsertSQL(), params...)
 	if err != nil {
@@ -335,7 +346,7 @@ func (s *postgresOperatorStore) writeAgentDetails(ctx context.Context, input age
 		}
 		return false, err
 	}
-	if input.GUID != "" {
+	if input.GUID != "" && input.SoftwarePresent {
 		if err := syncAgentDetailsSoftwareInventory(ctx, tx, input.GUID, input.Software); err != nil {
 			return false, err
 		}
@@ -393,7 +404,7 @@ func agentDetailsUpsertSQL() string {
 			guid=COALESCE(NULLIF(EXCLUDED.guid, ''), engine.devices.guid),
 			memory=EXCLUDED.memory,
 			network=EXCLUDED.network,
-			software=EXCLUDED.software,
+			software=CASE WHEN $33 THEN EXCLUDED.software ELSE engine.devices.software END,
 			services=EXCLUDED.services,
 			storage=EXCLUDED.storage,
 			cpu=EXCLUDED.cpu,
@@ -952,21 +963,31 @@ func syncAgentDetailsSoftwareInventory(ctx context.Context, tx *sql.Tx, guid str
 	if _, err := tx.ExecContext(ctx, `DELETE FROM engine.device_software_inventory WHERE device_guid=$1`, guid); err != nil {
 		return err
 	}
-	now := time.Now().Unix()
+	if len(rows) == 0 {
+		return nil
+	}
+	// Rows have already been normalized by the report parser. Retain Go's
+	// case folding for the search column even under a different database locale.
+	records := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {
 		name := cleanText(row["name"])
 		if name == "" {
 			continue
 		}
-		metadata := mustJSONString(agentDetailsMapFromAny(row["metadata"]))
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO engine.device_software_inventory(device_guid, name, name_normalized, version, source, captured_at, metadata_json)
-			VALUES($1,$2,$3,$4,$5,$6,$7)
-		`, guid, name, strings.ToLower(name), cleanText(row["version"]), normalizeSoftwareSource(row["source"]), now, metadata); err != nil {
-			return err
-		}
+		records = append(records, map[string]any{"name": name, "name_normalized": strings.ToLower(name),
+			"version": cleanText(row["version"]), "source": normalizeSoftwareSource(row["source"]),
+			"metadata": agentDetailsMapFromAny(row["metadata"])})
 	}
-	return nil
+	payload, err := json.Marshal(records)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
+        INSERT INTO engine.device_software_inventory(device_guid,name,name_normalized,version,source,captured_at,metadata_json)
+        SELECT $1,r.name,r.name_normalized,r.version,r.source,$2,r.metadata::text
+        FROM jsonb_to_recordset($3::jsonb) AS r(name text,name_normalized text,version text,source text,metadata jsonb)
+    `, guid, time.Now().Unix(), string(payload))
+	return err
 }
 
 func syncAgentDetailsPatchInventory(ctx context.Context, tx *sql.Tx, guid string, rows []map[string]any) (bool, error) {

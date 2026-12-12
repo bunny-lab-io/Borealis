@@ -130,8 +130,9 @@ type borealisOperatorLaunchSiteWorkerRequest struct {
 }
 
 type borealisOperatorRetireSiteWorkerRequest struct {
-	WorkerGUID string `json:"worker_guid"`
-	Reason     string `json:"reason"`
+	WorkerGUID     string `json:"worker_guid"`
+	Reason         string `json:"reason"`
+	ExpectedPodUID string `json:"expected_pod_uid,omitempty"`
 }
 
 type borealisOperatorPostRestoreRefreshRequest struct {
@@ -296,11 +297,20 @@ func (o *borealisOperator) executeCommand(ctx context.Context, verb string, para
 	case "GetWorkloadStatus":
 		return o.getWorkloadStatus(ctx, cleanText(params["service_key"]))
 	case "ListSiteWorkers":
-		workers, err := o.listSiteWorkers(ctx)
+		workers, inventory, err := o.listSiteWorkersWithInventory(ctx, true)
 		if err != nil {
 			return nil, http.StatusBadGateway, err
 		}
-		return map[string]any{"workers": workers}, http.StatusOK, nil
+		result := map[string]any{"workers": workers, "source_inventory": inventory}
+		if !operatorSiteWorkerInventoryResponseBounded(result) {
+			result["source_inventory"] = nil
+			if !operatorSiteWorkerInventoryResponseBounded(result) {
+				// Even null has wire overhead. Preserve the exact legacy view
+				// at its existing bound; absent proof is unavailable too.
+				delete(result, "source_inventory")
+			}
+		}
+		return result, http.StatusOK, nil
 	case "RolloutKnownWorkload":
 		var req borealisOperatorRolloutRequest
 		if err := decodeBorealisOperatorParams(params, &req); err != nil {
@@ -565,9 +575,9 @@ func (o *borealisOperator) launchSiteWorker(ctx context.Context, req borealisOpe
 		return nil, http.StatusForbidden, fmt.Errorf("image_ref %q is not allowed for site-worker", imageRef)
 	}
 	profileName := strings.ToLower(firstText(cleanText(req.ResourceProfile), "standard"))
-	profile, ok := borealisOperatorSiteWorkerResourceProfile(profileName)
+	profile, ok := operatorSiteWorkerResources(profileName, operatorSiteWorkerLimitsFromEnv())
 	if !ok {
-		return nil, http.StatusBadRequest, fmt.Errorf("unsupported resource_profile %q", profileName)
+		return nil, http.StatusBadRequest, errors.New("site-worker resource profile or effective deployment limits unavailable")
 	}
 	remoteOpsPort := req.RemoteOpsPort
 	if remoteOpsPort <= 0 {
@@ -577,33 +587,12 @@ func (o *borealisOperator) launchSiteWorker(ctx context.Context, req borealisOpe
 	if remoteDesktopPort <= 0 {
 		return nil, http.StatusBadRequest, errors.New("remote_desktop_port is required")
 	}
-	existing, err := o.siteWorkerPodsByGUID(ctx, workerGUID)
-	if err != nil {
-		return nil, http.StatusBadGateway, err
-	}
-	if len(existing) > 0 {
-		return nil, http.StatusConflict, fmt.Errorf("site-worker %s already has %d K3s pod(s)", workerGUID, len(existing))
-	}
-	staleServices, err := o.siteWorkerServicesByGUID(ctx, workerGUID)
-	if err != nil {
-		return nil, http.StatusBadGateway, err
-	}
-	for _, service := range staleServices {
-		metadata := nestedMap(service, "metadata")
-		name := cleanText(metadata["name"])
-		if name == "" {
-			continue
-		}
-		if err := o.kubeDelete(ctx, "core", "services", name, map[string]any{
-			"apiVersion": "v1",
-			"kind":       "DeleteOptions",
-		}); err != nil {
-			return nil, http.StatusBadGateway, err
-		}
+	if err := o.siteWorkerLaunchPreflight(ctx, req.SiteID, workerGUID); err != nil {
+		return nil, http.StatusConflict, err
 	}
 	siteName := cleanText(req.SiteName)
 	siteSlug := siteWorkerSiteSlug(req.SiteID, siteName)
-	podName := siteWorkerNameForSite(req.SiteID, siteName, workerGUID)
+	podName := siteWorkerPodNameForSite(req.SiteID)
 	if !borealisOperatorKubernetesObjectNameAllowed(podName) {
 		return nil, http.StatusBadRequest, errors.New("generated site-worker pod name must be a Kubernetes DNS label segment")
 	}
@@ -612,6 +601,8 @@ func (o *borealisOperator) launchSiteWorker(ctx context.Context, req borealisOpe
 		return nil, http.StatusBadRequest, errors.New("generated site-worker service name must be a Kubernetes DNS label segment")
 	}
 	service := o.siteWorkerServiceManifest(serviceName, req.SiteID, siteName, siteSlug, workerGUID, remoteOpsPort, remoteDesktopPort)
+	// Only the creator of this immutable per-site reservation may create a Pod.
+	// Conflict or an ambiguous response retains the existing Service untouched.
 	createdService, err := o.kubeCreate(ctx, "core", "services", service)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
@@ -621,10 +612,8 @@ func (o *borealisOperator) launchSiteWorker(ctx context.Context, req borealisOpe
 	pod := o.siteWorkerPodManifest(podName, serviceName, serviceHost, req.SiteID, siteName, siteSlug, workerGUID, imageRef, profileName, profile, remoteOpsPort, remoteDesktopPort)
 	created, err := o.kubeCreate(ctx, "core", "pods", pod)
 	if err != nil {
-		_ = o.kubeDelete(context.Background(), "core", "services", serviceName, map[string]any{
-			"apiVersion": "v1",
-			"kind":       "DeleteOptions",
-		})
+		// A failed response does not prove Kubernetes rejected creation. Keep
+		// the Service and its routing identity until explicit retirement.
 		return nil, http.StatusBadGateway, err
 	}
 	podSummary := summarizeBorealisSiteWorkerPod(created)
@@ -657,13 +646,20 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 	if !borealisOperatorKubernetesNameAllowed(workerGUID) {
 		return nil, http.StatusBadRequest, errors.New("worker_guid must be a Kubernetes DNS label segment")
 	}
-	pods, err := o.siteWorkerPodsByGUID(ctx, workerGUID)
+	pods, services, err := o.siteWorkerRetirementInventory(ctx, workerGUID)
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
-	services, err := o.siteWorkerServicesByGUID(ctx, workerGUID)
-	if err != nil {
-		return nil, http.StatusBadGateway, err
+	if req.Reason == "worker_signing_mount_upgrade" {
+		if !vipScopeUUID(req.ExpectedPodUID) || len(pods) != 1 || nestedMap(pods[0], "metadata")["uid"] != req.ExpectedPodUID ||
+			workerPodMasksSigningKeys(nestedMap(pods[0], "spec")) {
+			return nil, http.StatusConflict, errors.New("expected legacy Site Worker Pod is no longer present")
+		}
+	}
+	// The scheduler observed no Pod when it requested orphan Service cleanup.
+	// A Pod with the same stable GUID can be a new placement.
+	if req.Reason == "missing_pod_cleanup" && len(pods) != 0 {
+		return nil, http.StatusConflict, errors.New("Site Worker Pod is present during missing-Pod cleanup")
 	}
 	if len(pods) == 0 && len(services) == 0 {
 		return map[string]any{"ok": true, "missing": true, "worker_guid": workerGUID}, http.StatusOK, nil
@@ -679,10 +675,16 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 			"apiVersion":         "v1",
 			"kind":               "DeleteOptions",
 			"gracePeriodSeconds": 15,
+			"preconditions":      map[string]any{"uid": metadata["uid"]},
 		}); err != nil {
 			return nil, http.StatusBadGateway, err
 		}
 		retired = append(retired, name)
+	}
+	// DELETE acceptance is not absence. Keep the Service while the old Pod
+	// terminates, a replacement appears, or the fresh inventory is uncertain.
+	if err := o.siteWorkerRetirementAbsent(ctx, workerGUID, pods, services); err != nil {
+		return nil, http.StatusConflict, err
 	}
 	retiredServices := make([]string, 0, len(services))
 	for _, service := range services {
@@ -692,8 +694,9 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 			continue
 		}
 		if err := o.kubeDelete(ctx, "core", "services", name, map[string]any{
-			"apiVersion": "v1",
-			"kind":       "DeleteOptions",
+			"apiVersion":    "v1",
+			"kind":          "DeleteOptions",
+			"preconditions": map[string]any{"uid": metadata["uid"]},
 		}); err != nil {
 			return nil, http.StatusBadGateway, err
 		}
@@ -769,13 +772,34 @@ func (o *borealisOperator) runPostRestoreRefresh(delay time.Duration, workloads 
 }
 
 func (o *borealisOperator) listSiteWorkers(ctx context.Context) ([]map[string]any, error) {
-	pods, err := o.kubeListItems(ctx, "core", "pods")
-	if err != nil {
-		return nil, err
+	workers, _, err := o.listSiteWorkersWithInventory(ctx, false)
+	return workers, err
+}
+
+// Both views use these same complete lists. Legacy lifecycle/display callers
+// retain their existing summaries; only ListSiteWorkers adds private evidence.
+func (o *borealisOperator) listSiteWorkersWithInventory(ctx context.Context, includeInventory bool) ([]map[string]any, *operatorSiteWorkerInventory, error) {
+	read := func(resource string) ([]map[string]any, []map[string]any, error) {
+		if includeInventory {
+			return o.siteWorkerObjectsWithInventory(ctx, resource)
+		}
+		objects, err := o.siteWorkerObjects(ctx, resource)
+		return objects, nil, err
 	}
-	services, err := o.kubeListItems(ctx, "core", "services")
+	pods, exactPods, err := read("pods")
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	services, exactServices, err := read("services")
+	if err != nil {
+		return nil, nil, err
+	}
+	var inventory *operatorSiteWorkerInventory
+	if includeInventory {
+		// Legacy worker/display views remain available when the stronger
+		// projection cannot represent an object. Null is unavailable proof,
+		// distinct from version 1 with complete empty arrays.
+		inventory, _ = projectOperatorSiteWorkerInventory(exactPods, exactServices, o.namespace)
 	}
 	servicesByGUID := borealisSiteWorkerServiceSummariesByGUID(services)
 	podMetricsByName, _ := o.kubernetesPodMetricsByName(ctx)
@@ -798,7 +822,7 @@ func (o *borealisOperator) listSiteWorkers(ctx context.Context) ([]map[string]an
 		}
 		workers = append(workers, worker)
 	}
-	return workers, nil
+	return workers, inventory, nil
 }
 
 func (o *borealisOperator) kubernetesPodMetricsByName(ctx context.Context) (map[string]map[string]any, error) {
@@ -1154,10 +1178,6 @@ func (o *borealisOperator) siteWorkerServicesByGUID(ctx context.Context, workerG
 	return result, nil
 }
 
-func siteWorkerServiceNameForSite(siteID int64, siteName string, workerGUID string) string {
-	return siteWorkerNameForSite(siteID, siteName, workerGUID)
-}
-
 func siteWorkerServiceDNSName(serviceName string, namespace string) string {
 	serviceName = strings.TrimSpace(serviceName)
 	namespace = firstText(strings.TrimSpace(namespace), "borealis")
@@ -1216,6 +1236,21 @@ func (o *borealisOperator) siteWorkerServiceManifest(serviceName string, siteID 
 	}
 }
 
+// Services select a single site's worker. Count all managed site workers when
+// scoring a new placement so the scheduler also sees load from other sites.
+func siteWorkerTopologySpread() []map[string]any {
+	return []map[string]any{{
+		"topologyKey":        "kubernetes.io/hostname",
+		"maxSkew":            1,
+		"whenUnsatisfiable":  "ScheduleAnyway",
+		"nodeAffinityPolicy": "Honor",
+		"nodeTaintsPolicy":   "Honor",
+		"labelSelector": map[string]any{"matchLabels": map[string]string{
+			"app.kubernetes.io/name": "site-worker", "app.kubernetes.io/managed-by": "borealis-operator",
+		}},
+	}}
+}
+
 func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName string, serviceHost string, siteID int64, siteName string, siteSlug string, workerGUID string, imageRef string, profileName string, profile borealisOperatorResourceProfile, remoteOpsPort int64, remoteDesktopPort int64) map[string]any {
 	projectRoot := envDefault("BOREALIS_PROJECT_ROOT", "/opt/Borealis")
 	apiRoot := filepath.Join(projectRoot, "Engine", "Services", "api-backend")
@@ -1225,7 +1260,7 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 	runtimeUID := borealisOperatorRuntimeIDEnv("BOREALIS_ENGINE_RUNTIME_OWNER_UID", 64646)
 	runtimeGID := borealisOperatorRuntimeIDEnv("BOREALIS_ENGINE_RUNTIME_OWNER_GID", 64646)
 	serviceHost = firstText(strings.TrimSpace(serviceHost), siteWorkerServiceDNSName(serviceName, o.namespace))
-	return map[string]any{
+	manifest := map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
 		"metadata": map[string]any{
@@ -1264,6 +1299,7 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 			"dnsPolicy":                     "ClusterFirst",
 			"restartPolicy":                 "OnFailure",
 			"terminationGracePeriodSeconds": int64(60),
+			"topologySpreadConstraints":     siteWorkerTopologySpread(),
 			"affinity": map[string]any{
 				"nodeAffinity": map[string]any{
 					"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{
@@ -1295,7 +1331,19 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 					"name":            "prepare-site-worker-logs",
 					"image":           imageRef,
 					"imagePullPolicy": "IfNotPresent",
-					"command":         []string{"sh", "-c"},
+					// Sequential init inherits the selected worker envelope. Leaving
+					// it unbounded prevents a finite whole-Pod memory budget.
+					"resources": map[string]any{
+						"requests": map[string]string{
+							"cpu":    profile.RequestCPU,
+							"memory": profile.RequestMemory,
+						},
+						"limits": map[string]string{
+							"cpu":    profile.LimitCPU,
+							"memory": profile.LimitMemory,
+						},
+					},
+					"command": []string{"sh", "-c"},
 					"args": []string{
 						fmt.Sprintf("mkdir -p %s && chown %d:%d %s && chmod 0775 %s", shellQuote(logRoot), runtimeUID, runtimeGID, shellQuote(logRoot), shellQuote(logRoot)),
 					},
@@ -1355,6 +1403,8 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 					"env": []map[string]any{
 						{"name": "BOREALIS_PROCESS_ROLE", "value": "site-worker"},
 						{"name": "BOREALIS_SITE_WORKER_GUID", "value": workerGUID},
+						{"name": "BOREALIS_SITE_WORKER_POD_UID", "valueFrom": map[string]any{"fieldRef": map[string]any{"apiVersion": "v1", "fieldPath": "metadata.uid"}}},
+						{"name": "BOREALIS_SITE_WORKER_NODE_NAME", "valueFrom": map[string]any{"fieldRef": map[string]any{"apiVersion": "v1", "fieldPath": "spec.nodeName"}}},
 						{"name": "BOREALIS_SITE_WORKER_SITE_ID", "value": fmt.Sprintf("%d", siteID)},
 						{"name": "BOREALIS_SITE_WORKER_CONTAINER_NAME", "value": podName},
 						{"name": "BOREALIS_SITE_WORKER_SERVICE_NAME", "value": serviceName},
@@ -1398,6 +1448,10 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 						{"name": "api-cache", "mountPath": filepath.Join(apiRoot, "cache")},
 						{"name": "api-config", "mountPath": filepath.Join(apiRoot, "config"), "readOnly": true},
 						{"name": "api-secrets", "mountPath": filepath.Join(apiRoot, "secrets"), "readOnly": true},
+						// Keep the original directory inode for the worker's recovery lock.
+						// These nested read-only mounts hide both private signing directories.
+						{"name": "worker-signing-mask", "mountPath": filepath.Join(apiRoot, "secrets", "Auth_Tokens"), "readOnly": true},
+						{"name": "worker-signing-mask", "mountPath": filepath.Join(apiRoot, "secrets", "Certificates", "Code-Signing"), "readOnly": true},
 					},
 				},
 			},
@@ -1413,11 +1467,28 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 				borealisOperatorHostPathVolume("api-cache", filepath.Join(apiRoot, "cache"), "DirectoryOrCreate"),
 				borealisOperatorHostPathVolume("api-config", filepath.Join(apiRoot, "config"), "Directory"),
 				borealisOperatorHostPathVolume("api-secrets", filepath.Join(apiRoot, "secrets"), "Directory"),
+				{"name": "worker-signing-mask", "emptyDir": map[string]any{"medium": "Memory", "sizeLimit": "1Mi"}},
 				borealisOperatorHostPathVolume("host-localtime", "/etc/localtime", "File"),
 				borealisOperatorHostPathVolume("host-zoneinfo", "/usr/share/zoneinfo", "Directory"),
 			},
 		},
 	}
+	if clusterWorkerRoutesEnabled() {
+		// Only the Site Worker receives this audience-bound identity. Keep the
+		// normal Kubernetes API token out of the Pod and its init container.
+		spec := manifest["spec"].(map[string]any)
+		spec["volumes"] = append(spec["volumes"].([]map[string]any), map[string]any{
+			"name": "worker-vip-identity",
+			"projected": map[string]any{"defaultMode": 0440, "sources": []map[string]any{{
+				"serviceAccountToken": map[string]any{"path": "token", "audience": "borealis-site-worker-vip", "expirationSeconds": 600},
+			}}},
+		})
+		worker := spec["containers"].([]map[string]any)[0]
+		worker["volumeMounts"] = append(worker["volumeMounts"].([]map[string]any), map[string]any{
+			"name": "worker-vip-identity", "mountPath": "/var/run/borealis/worker-vip-identity", "readOnly": true,
+		})
+	}
+	return manifest
 }
 
 func borealisOperatorHostPathVolume(name string, path string, pathType string) map[string]any {
@@ -1515,6 +1586,7 @@ func summarizeKubernetesWorkload(kind string, item map[string]any) map[string]an
 
 func summarizeKubernetesPod(item map[string]any) map[string]any {
 	metadata := nestedMap(item, "metadata")
+	spec := nestedMap(item, "spec")
 	status := nestedMap(item, "status")
 	labels := mapStringAny(metadata["labels"])
 	return map[string]any{
@@ -1522,7 +1594,7 @@ func summarizeKubernetesPod(item map[string]any) map[string]any {
 		"namespace":     cleanText(metadata["namespace"]),
 		"labels":        labels,
 		"phase":         cleanText(status["phase"]),
-		"node_name":     cleanText(status["nodeName"]),
+		"node_name":     cleanText(spec["nodeName"]),
 		"pod_ip":        cleanText(status["podIP"]),
 		"started_at":    cleanText(status["startTime"]),
 		"ready":         kubernetesPodReady(status),
@@ -1547,9 +1619,18 @@ func summarizeBorealisSiteWorkerPod(pod map[string]any) map[string]any {
 	}
 	phase := cleanText(status["phase"])
 	summary["site_id"] = siteID
+	summary["uid"] = cleanText(metadata["uid"])
+	summary["deletion_timestamp"] = cleanText(metadata["deletionTimestamp"])
 	summary["worker_guid"] = workerGUID
 	summary["container_name"] = firstText(cleanText(metadata["name"]), "site-worker-"+workerGUID)
-	summary["configured_image"] = firstText(cleanText(annotations["borealis.io/image-ref"]), kubernetesPodContainerImage(spec, "site-worker"))
+	nativeImage := kubernetesPodContainerImage(spec, "site-worker")
+	launchImage := cleanText(annotations["borealis.io/image-ref"])
+	summary["configured_image"] = firstText(nativeImage, launchImage)
+	summary["worker_signing_keys_hidden"] = workerPodMasksSigningKeys(spec)
+	summary["operator_launch_image"] = ""
+	if nativeImage != "" && nativeImage == launchImage && labels["app.kubernetes.io/managed-by"] == "borealis-operator" {
+		summary["operator_launch_image"] = nativeImage
+	}
 	summary["resource_profile"] = cleanText(labels["borealis.io/resource-profile"])
 	summary["remote_ops_port"] = remoteOpsPort
 	summary["remote_desktop_port"] = remoteDesktopPort
@@ -1560,6 +1641,53 @@ func summarizeBorealisSiteWorkerPod(pod map[string]any) map[string]any {
 	summary["docker_state"] = phase
 	summary["lifecycle_owner"] = "borealis-operator"
 	return summary
+}
+
+// Read the admitted Pod spec. Image labels cannot describe an incumbent's mounts.
+func workerPodMasksSigningKeys(spec map[string]any) bool {
+	root := filepath.Join(envDefault("BOREALIS_PROJECT_ROOT", "/opt/Borealis"), "Engine", "Services", "api-backend", "secrets")
+	var maskVolume, secretVolume bool
+	for _, raw := range schedulerAnyList(spec["volumes"]) {
+		v := mapStringAny(raw)
+		if v["name"] == "worker-signing-mask" {
+			maskVolume = nestedMap(v, "emptyDir")["medium"] == "Memory"
+		}
+		host := cleanText(nestedMap(v, "hostPath")["path"])
+		if host != "" {
+			host = filepath.Clean(host)
+			if host == root && v["name"] == "api-secrets" {
+				secretVolume = true
+			} else if host == root || strings.HasPrefix(host, root+"/") || strings.HasPrefix(root+"/", strings.TrimSuffix(host, "/")+"/") {
+				return false
+			}
+		}
+	}
+	var parent, tokens, signing bool
+	for _, kind := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		for _, raw := range schedulerAnyList(spec[kind]) {
+			c := mapStringAny(raw)
+			for _, rawMount := range schedulerAnyList(c["volumeMounts"]) {
+				m := mapStringAny(rawMount)
+				if m["name"] != "api-secrets" && m["name"] != "worker-signing-mask" {
+					continue
+				}
+				if kind != "containers" || c["name"] != "site-worker" || m["readOnly"] != true || m["subPath"] != nil || m["subPathExpr"] != nil {
+					return false
+				}
+				switch {
+				case m["name"] == "api-secrets" && m["mountPath"] == root:
+					parent = true
+				case m["name"] == "worker-signing-mask" && m["mountPath"] == filepath.Join(root, "Auth_Tokens"):
+					tokens = true
+				case m["name"] == "worker-signing-mask" && m["mountPath"] == filepath.Join(root, "Certificates", "Code-Signing"):
+					signing = true
+				default:
+					return false
+				}
+			}
+		}
+	}
+	return secretVolume && maskVolume && parent && tokens && signing
 }
 
 func summarizeBorealisSiteWorkerService(service map[string]any) map[string]any {
@@ -2026,6 +2154,14 @@ func (c *kubernetesAPIClient) doJSON(ctx context.Context, method string, path st
 	if resp.StatusCode == http.StatusNoContent {
 		return nil
 	}
+	if strict, ok := out.(*operatorSiteWorkerInventoryJSONObject); ok {
+		return strict.decode(resp.Body)
+	}
+	if strict, ok := out.(*operatorSiteWorkerJSONObject); ok {
+		payload, err := decodeOperatorSiteWorkerObject(resp.Body)
+		*strict = payload
+		return err
+	}
 	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
 }
 
@@ -2065,6 +2201,20 @@ func (c *borealisOperatorClient) command(ctx context.Context, verb string, param
 	}
 	defer resp.Body.Close()
 	var payload map[string]any
+	if verb == "ListSiteWorkers" || verb == "LaunchSiteWorker" || verb == "RetireSiteWorker" {
+		payload, err = decodeOperatorSiteWorkerObject(resp.Body)
+		if err != nil {
+			return nil, err
+		}
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("borealis-operator %s returned HTTP %d", verb, resp.StatusCode)
+		}
+		result, ok := payload["result"].(map[string]any)
+		if payload["ok"] != true || payload["verb"] != verb || !ok || result == nil {
+			return nil, errors.New("invalid site-worker command receipt")
+		}
+		return payload, nil
+	}
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&payload)
 	if resp.StatusCode >= 400 {
 		return payload, fmt.Errorf("borealis-operator %s returned HTTP %d", verb, resp.StatusCode)
@@ -2098,13 +2248,17 @@ func (c *borealisOperatorClient) listSiteWorkers(ctx context.Context) ([]map[str
 		return nil, err
 	}
 	result := schedulerAnyMap(payload["result"])
-	items, _ := result["workers"].([]any)
+	items, ok := result["workers"].([]any)
+	if !ok {
+		return nil, errors.New("site-worker inventory must contain workers array")
+	}
 	workers := make([]map[string]any, 0, len(items))
 	for _, item := range items {
 		worker, ok := item.(map[string]any)
-		if ok {
-			workers = append(workers, worker)
+		if !ok || worker == nil {
+			return nil, errors.New("site-worker inventory contains invalid worker")
 		}
+		workers = append(workers, worker)
 	}
 	return workers, nil
 }
@@ -2162,6 +2316,30 @@ func borealisOperatorResultValue(response map[string]any, key string) any {
 	return result[key]
 }
 
+// Custody fields belong to the internal lifecycle protocol. Preserve the
+// existing public status shape without removing them from internal snapshots.
+func borealisOperatorPublicSiteWorkers(value any) []map[string]any {
+	workers, ok := value.([]any)
+	if !ok {
+		return nil
+	}
+	public := make([]map[string]any, 0, len(workers))
+	for _, raw := range workers {
+		worker, ok := raw.(map[string]any)
+		if !ok {
+			return nil
+		}
+		copy := make(map[string]any, len(worker))
+		for key, item := range worker {
+			if key != "uid" && key != "deletion_timestamp" {
+				copy[key] = item
+			}
+		}
+		public = append(public, copy)
+	}
+	return public
+}
+
 func borealisOperatorStatusHandler(auth *authService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -2204,7 +2382,7 @@ func borealisOperatorStatusHandler(auth *authService) http.HandlerFunc {
 			payload["workloads_error"] = workloadErr.Error()
 		}
 		if workerErr == nil {
-			payload["site_workers"] = borealisOperatorResultValue(siteWorkers, "workers")
+			payload["site_workers"] = borealisOperatorPublicSiteWorkers(borealisOperatorResultValue(siteWorkers, "workers"))
 		} else {
 			payload["site_workers_error"] = workerErr.Error()
 		}

@@ -59,6 +59,7 @@ const SOURCE_FILTER_OPTIONS = [
   { key: "windows_store", label: "Windows Store" },
   { key: "dpkg", label: "DPKG" },
   { key: "rpm", label: "RPM" },
+  { key: "pacman", label: "pacman" },
 ];
 
 const FILTER_LABEL_SX = {
@@ -298,13 +299,12 @@ function compareSoftwareRowsByName(left = {}, right = {}) {
   );
 }
 
-function sourceFilterCategory(source = "") {
+export function sourceFilterCategory(source = "") {
   const normalized = text(source).toLowerCase();
   if (["windows_store", "appx", "ms_store", "store"].includes(normalized)) {
     return "windows_store";
   }
-  if (normalized === "dpkg") return "dpkg";
-  if (normalized === "rpm") return "rpm";
+  if (SOURCE_FILTER_OPTIONS.some(({ key }) => key === normalized)) return normalized;
   return "locally_installed";
 }
 

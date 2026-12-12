@@ -147,6 +147,7 @@ func (s *postgresOperatorStore) ensureClusterSchema(ctx context.Context) error {
 			PRIMARY KEY (release_sha, phase)
 		)`,
 	}
+	statements = append(statements, clusterSSHSchemaStatements...)
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return errors.Join(errClusterUnavailable, err)
@@ -396,10 +397,20 @@ func (s *postgresOperatorStore) createClusterOperation(ctx context.Context, acto
 	} else if mutation.Kind != "cluster_enable" && enabled == 0 {
 		return nil, fmt.Errorf("%w: cluster is not enabled", errClusterConflict)
 	}
+	operationID := newClusterUUID()
+	heldRepair := ""
 	if activeOperationID != "" {
 		var activeState string
 		if err := tx.QueryRowContext(ctx, `SELECT state FROM engine.cluster_operations WHERE id=$1`, activeOperationID).Scan(&activeState); err == nil && textInSet(activeState, "queued", "running", "waiting") {
-			return nil, fmt.Errorf("%w: operation %s is %s", errClusterConflict, activeOperationID, activeState)
+			if activeState != "running" || !confirmedSingleEmergencyRemoval(mutation) {
+				return nil, fmt.Errorf("%w: operation %s is %s", errClusterConflict, activeOperationID, activeState)
+			}
+			heldRepair = activeOperationID
+		}
+	}
+	if confirmedSingleEmergencyRemoval(mutation) {
+		if err := fencePoweredOffRepair(ctx, tx, heldRepair, operationID, mutation.TargetNodeID, actor); err != nil {
+			return nil, err
 		}
 	}
 	if mutation.Kind != "cluster_enable" {
@@ -553,8 +564,20 @@ func (s *postgresOperatorStore) createClusterOperation(ctx context.Context, acto
 		}
 		compatibility := clusterCompatibilityMap(mutation.Payload["compatibility"])
 		releaseChannel := firstText(cleanText(mutation.Payload["release_channel"]), clusterReleaseChannel(mutation.TargetRelease))
-		if releaseChannel != clusterReleaseChannel(mutation.TargetRelease) || !textInSet(releaseChannel, "stable", "qualification") {
+		if releaseChannel != clusterReleaseChannel(mutation.TargetRelease) || !textInSet(releaseChannel, "stable", "qualification", "development") {
 			return nil, fmt.Errorf("%w: Engine update release channel does not match target tag", errClusterConflict)
+		}
+		if releaseChannel == "development" {
+			floor := clusterReleaseBase(baselineRelease)
+			if floor == "" {
+				floor = cleanText(parseClusterJSON(configJSON)["development_version_floor"])
+			}
+			if floor == "" || cleanText(mutation.Payload["development_version_floor"]) != floor || cleanText(mutation.Payload["source_release"]) != baselineRelease || cleanText(mutation.Payload["source_sha"]) != baselineSHA {
+				return nil, fmt.Errorf("%w: development baseline changed", errClusterConflict)
+			}
+		}
+		if clusterSnapshotReleaseRE.MatchString(baselineRelease) && cleanText(mutation.Payload["scope"]) != "all" {
+			return nil, fmt.Errorf("%w: leaving development requires a whole-cluster update", errClusterConflict)
 		}
 		mutation.Payload["release_channel"] = releaseChannel
 		if sourceRelease := cleanText(mutation.Payload["source_release"]); sourceRelease != "" && sourceRelease != baselineRelease {
@@ -648,7 +671,31 @@ func (s *postgresOperatorStore) createClusterOperation(ctx context.Context, acto
 		}
 		mutation.Payload["update_node_ids"] = pinnedOrder
 	}
-	operationID := newClusterUUID()
+	if mutation.Kind == "node_maintenance" || mutation.Kind == "node_remove" {
+		delete(mutation.Payload, poweredOffRepairKey)
+		if err := bindPoweredOffRepair(ctx, tx, mutation, false); err != nil {
+			return nil, err
+		}
+		delete(mutation.Payload, "supersedes_automatic_incident")
+		target := ""
+		if mutation.Kind == "node_maintenance" && cleanText(mutation.Payload["action"]) == "exit" {
+			target = mutation.TargetNodeID
+		} else if mutation.Kind == "node_remove" {
+			ids := clusterRemovalNodeIDs(mutation.TargetNodeID, mutation.Payload)
+			if len(ids) == 1 {
+				target = ids[0]
+			}
+		}
+		if target != "" {
+			var reason string
+			if err := tx.QueryRowContext(ctx, `SELECT COALESCE(drain_reason,'') FROM engine.cluster_nodes WHERE id=$1 AND membership_state='Active'`, target).Scan(&reason); err != nil {
+				return nil, err
+			}
+			if id, ok := strings.CutPrefix(reason, "automatic_recovery:"); ok && vipScopeUUID(id) {
+				mutation.Payload["supersedes_automatic_incident"] = id
+			}
+		}
+	}
 	now := time.Now().UTC().Unix()
 	payloadJSON := marshalClusterJSON(mutation.Payload)
 	if _, err := tx.ExecContext(ctx, `
@@ -1003,7 +1050,12 @@ func (s *postgresOperatorStore) retryClusterOperation(ctx context.Context, actor
 }
 
 func (s *postgresOperatorStore) cancelClusterOperation(ctx context.Context, actor string, operationID string) (map[string]any, error) {
-	return s.transitionClusterOperation(ctx, actor, operationID, "cancel")
+	result, err := s.transitionClusterOperation(ctx, actor, operationID, "cancel")
+	if err == nil && (cleanText(result["kind"]) == "ssh_onboarding" || cleanText(result["kind"]) == clusterExistingIdentityKind) {
+		// transition has returned its pooled connection before credential cleanup.
+		err = s.cleanupClusterSSHCredentials(ctx)
+	}
+	return result, err
 }
 
 func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, actor string, operationID string, action string) (map[string]any, error) {
@@ -1022,9 +1074,9 @@ func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, 
 	if _, err := tx.ExecContext(ctx, `SELECT id FROM engine.cluster_state WHERE id=1 FOR UPDATE`); err != nil {
 		return nil, err
 	}
-	var state, kind, currentStep, payloadJSON string
+	var state, kind, currentStep, payloadJSON, targetNodeID string
 	var attempt int64
-	if err := tx.QueryRowContext(ctx, `SELECT state, kind, current_step, payload_json, attempt FROM engine.cluster_operations WHERE id=$1 FOR UPDATE`, operationID).Scan(&state, &kind, &currentStep, &payloadJSON, &attempt); errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(ctx, `SELECT state, kind, current_step, payload_json, attempt, coalesce(target_node_id,'') FROM engine.cluster_operations WHERE id=$1 FOR UPDATE`, operationID).Scan(&state, &kind, &currentStep, &payloadJSON, &attempt, &targetNodeID); errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("%w: operation does not exist", errClusterNotFound)
 	} else if err != nil {
 		return nil, err
@@ -1033,6 +1085,15 @@ func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, 
 	nextState, step, message := "", "", ""
 	retryResumeStep := ""
 	if action == "retry" {
+		if kind == "node_maintenance" && currentStep == clusterAutomaticRecoveryStep {
+			return nil, fmt.Errorf("%w: automatic recovery observation requires its own authority reconciliation", errClusterConflict)
+		}
+		if err := rejectClusterAutomaticRecoveryRetry(kind, payloadJSON); err != nil {
+			return nil, fmt.Errorf("%w: %v", errClusterConflict, err)
+		}
+		if kind == "ssh_onboarding" || kind == clusterExistingIdentityKind {
+			return nil, fmt.Errorf("%w: SSH retry requires explicit credential resubmission and target reconciliation", errClusterConflict)
+		}
 		if kind == "hmr_start" {
 			return nil, errClusterHMREntryDisabled
 		}
@@ -1060,6 +1121,31 @@ func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, 
 			}
 		}
 		payload := parseClusterJSON(payloadJSON)
+		if kind == "node_remove" && payload["emergency"] == true {
+			// An admission can reuse the old logical node row. An earlier
+			// removal request cannot carry forward to that new membership.
+			var retired bool
+			err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+                SELECT 1 FROM engine.cluster_operations old JOIN engine.cluster_operations done ON done.id<>old.id
+                WHERE old.id=$1 AND done.kind='node_remove' AND done.state='succeeded'
+                AND CASE WHEN done.payload_json::jsonb ? 'removal_node_ids'
+                    THEN (done.payload_json::jsonb->'removal_node_ids') ? $2
+                    ELSE done.target_node_id=$2 OR done.payload_json::jsonb->>'paired_node_id'=$2 END
+                AND coalesce((SELECT min(id) FROM engine.cluster_operation_events WHERE operation_id=done.id AND event_type='operation_succeeded') >
+                             (SELECT min(id) FROM engine.cluster_operation_events WHERE operation_id=old.id AND event_type='operation_queued'),
+                             coalesce(done.finished_at,done.updated_at)>=old.created_at))`, operationID, targetNodeID).Scan(&retired)
+			if err != nil {
+				return nil, err
+			}
+			if retired {
+				return nil, fmt.Errorf("%w: the original removal target has already left the cluster", errClusterConflict)
+			}
+		}
+		if kind == "node_remove" || kind == "node_maintenance" {
+			if err := bindPoweredOffRepair(ctx, tx, clusterMutation{Kind: kind, TargetNodeID: targetNodeID, Payload: payload}, true); err != nil {
+				return nil, err
+			}
+		}
 		if kind == "membership_admit" {
 			var ids []string
 			for _, rawID := range anySlice(payload["admission_ids"]) {
@@ -1107,11 +1193,91 @@ func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, 
 			return nil, fmt.Errorf("%w: another cluster operation is active", errClusterConflict)
 		}
 	} else {
+		if kind == "node_maintenance" && currentStep != clusterAutomaticRecoveryStep && parseClusterJSON(payloadJSON)[clusterAutomaticRecoveryField] != nil {
+			return nil, fmt.Errorf("%w: an automatic maintenance action owns this drain", errClusterConflict)
+		}
+		if kind == clusterExistingIdentityKind {
+			if state != "waiting" || (currentStep != clusterExistingIdentityReserved && currentStep != clusterExistingIdentityConfirmed) {
+				return nil, fmt.Errorf("%w: identity recovery cancellation requires untouched reservation", errClusterConflict)
+			}
+			if currentStep == clusterExistingIdentityConfirmed && cancelClusterExistingIdentityConfirmation(ctx, tx, operationID) != nil {
+				return nil, errClusterConflict
+			}
+		}
 		if kind == "membership_admit" {
 			return nil, fmt.Errorf("%w: approved admission may already have joined; retry recovery instead of cancelling membership", errClusterConflict)
 		}
-		if state != "queued" && state != "waiting" {
+		if state != "queued" && state != "waiting" && !(kind == "ssh_onboarding" && state == "running") {
 			return nil, fmt.Errorf("%w: running or completed operation cannot be cancelled", errClusterConflict)
+		}
+		if kind == "ssh_onboarding" {
+			if currentStep == clusterSSHInspectionOperationStep && parseClusterJSON(payloadJSON)["prerequisite_phase"] == "running" {
+				var dispatch bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_onboarding_targets WHERE operation_id=$1 AND current_step IN ('prerequisite_started','prerequisite_unknown'))`, operationID).Scan(&dispatch); err != nil {
+					return nil, err
+				}
+				if dispatch {
+					res, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET error_text=$2,updated_at=$3 WHERE id=$1 AND COALESCE(error_text,'')<>$2`, operationID, clusterSSHPrerequisiteStopReason, now)
+					if err != nil {
+						return nil, err
+					}
+					if n, err := res.RowsAffected(); err != nil {
+						return nil, err
+					} else if n == 1 {
+						details := map[string]any{"attempt": attempt}
+						if insertClusterEvent(ctx, tx, operationID, "", "", "ssh_prerequisites_stop_requested", state, clusterSSHPrerequisiteStopReason, details, now) != nil || insertClusterAudit(ctx, tx, actor, "operation_cancel", operationID, state, details, now) != nil {
+							return nil, errClusterUnavailable
+						}
+					}
+					if tx.Commit() != nil {
+						return nil, errClusterUnavailable
+					}
+					return map[string]any{"operation_id": operationID, "kind": kind, "state": state, "current_step": currentStep, "attempt": attempt, "stop_requested": true}, nil
+				}
+			}
+			if q, e := pairReport(payloadJSON); e == nil && q.Ready && state == "running" && currentStep == clusterSSHPreparationOperationStep {
+				var entered, completed bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2), (payload_json::jsonb ? 'ssh_preparation')
+                    FROM engine.cluster_operations WHERE id=$1`, operationID, sshPreparationAllocated).Scan(&entered, &completed); err != nil {
+					return nil, err
+				}
+				if completed {
+					return nil, errClusterConflict
+				}
+				if entered {
+					// Keep the operation and both targets in custody. Cancellation
+					// revokes every new grant, including a queued recovery pass.
+					const message = clusterSSHPairStopReason
+					res, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET error_text=$2,updated_at=$3 WHERE id=$1 AND coalesce(error_text,'')<>$2`, operationID, message, now)
+					if err != nil {
+						return nil, err
+					}
+					n, err := res.RowsAffected()
+					if err != nil {
+						return nil, err
+					}
+					if n == 1 {
+						if err = insertClusterEvent(ctx, tx, operationID, "", "", "ssh_pair_stop_requested", state, message, map[string]any{"attempt": attempt}, now); err != nil {
+							return nil, err
+						}
+						if err = insertClusterAudit(ctx, tx, actor, "operation_cancel", operationID, state, map[string]any{"kind": kind, "attempt": attempt}, now); err != nil {
+							return nil, err
+						}
+					}
+					if err = tx.Commit(); err != nil {
+						return nil, err
+					}
+					return map[string]any{"operation_id": operationID, "kind": kind, "state": state, "current_step": currentStep, "attempt": attempt, "stop_requested": true}, nil
+				}
+				if _, err := tx.ExecContext(ctx, `DELETE FROM engine.cluster_onboarding_credentials WHERE target_id IN (SELECT id FROM engine.cluster_onboarding_targets WHERE operation_id=$1)`, operationID); err != nil {
+					return nil, err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets SET state='cancelled',credential_state='required',lease_holder='',lease_expires_at=0,lease_generation=lease_generation+1,updated_at=$2 WHERE operation_id=$1`, operationID, now); err != nil {
+					return nil, err
+				}
+			} else if err := cancelClusterSSHInspectionTargets(ctx, tx, operationID, currentStep); err != nil {
+				return nil, err
+			}
 		}
 		nextState, step, message = "cancelled", "cancelled", "Cluster operation cancelled at safe boundary."
 		if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state=$1, current_step=$2, finished_at=$3, updated_at=$3 WHERE id=$4`, nextState, step, now, operationID); err != nil {

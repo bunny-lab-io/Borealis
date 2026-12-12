@@ -122,15 +122,16 @@ type TrustSection struct {
 }
 
 type RemoteOpsSection struct {
-	Available       bool   `json:"available"`
-	SiteID          int    `json:"site_id,omitempty"`
-	WorkerGUID      string `json:"worker_guid,omitempty"`
-	RouteGeneration int64  `json:"route_generation,omitempty"`
-	RoutePathPrefix string `json:"route_path_prefix,omitempty"`
-	BaseURL         string `json:"base_url,omitempty"`
-	SocketURL       string `json:"socket_url,omitempty"`
-	Reason          string `json:"reason,omitempty"`
-	UpdatedAt       int64  `json:"updated_at,omitempty"`
+	Available             bool   `json:"available"`
+	RequireWorkerRouteAck bool   `json:"require_worker_route_ack,omitempty"`
+	SiteID                int    `json:"site_id,omitempty"`
+	WorkerGUID            string `json:"worker_guid,omitempty"`
+	RouteGeneration       int64  `json:"route_generation,omitempty"`
+	RoutePathPrefix       string `json:"route_path_prefix,omitempty"`
+	BaseURL               string `json:"base_url,omitempty"`
+	SocketURL             string `json:"socket_url,omitempty"`
+	Reason                string `json:"reason,omitempty"`
+	UpdatedAt             int64  `json:"updated_at,omitempty"`
 }
 
 type DependencyStateSection struct {
@@ -273,7 +274,7 @@ func NormalizeDependencyName(value string) string {
 
 func Load(path string) (AgentConfig, error) {
 	var cfg AgentConfig
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfg = Default()
@@ -423,7 +424,7 @@ func saveUnlocked(path string, cfg *AgentConfig, writer string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := replaceConfigFile(tmpPath, path); err != nil {
 		return err
 	}
 	return RestrictFile(path)
@@ -450,7 +451,7 @@ func UpdateWithWriter(path string, writer string, update func(*AgentConfig)) err
 
 func loadUnlocked(path string) (AgentConfig, error) {
 	var cfg AgentConfig
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfg = Default()

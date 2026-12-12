@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -323,7 +324,104 @@ func TestBorealisOperatorScaleKnownWorkloadBounds(t *testing.T) {
 	}
 }
 
+func TestWorkerSigningMountUpgrade(t *testing.T) {
+	o := borealisOperator{namespace: "borealis"}
+	manifest := o.siteWorkerPodManifest("test", "test", "10.43.0.2", 1, "Site", "site", schedulerK3sSiteWorkerGUID(1), "fixture", "small", borealisOperatorResourceProfile{}, 56001, 61001)
+	// Decode as the Kubernetes client does for the inventory response.
+	var pod map[string]any
+	if err := json.Unmarshal([]byte(mustJSON(manifest)), &pod); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() map[string]any { return summarizeBorealisSiteWorkerPod(pod) }
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	t.Setenv("BOREALIS_STAGED_SITE_WORKER_IMAGE", "candidate")
+	if snapshot()["worker_signing_keys_hidden"] != true || workerNeedsSigningMountUpgrade(snapshot(), "candidate") {
+		t.Fatal("current worker unnecessarily retired")
+	}
+	spec := nestedMap(pod, "spec")
+	container := spec["containers"].([]any)[0].(map[string]any)
+	mounts := container["volumeMounts"].([]any)
+	container["volumeMounts"] = append(mounts, map[string]any{"name": "api-secrets", "mountPath": "/alias", "readOnly": true})
+	if snapshot()["worker_signing_keys_hidden"] != false {
+		t.Fatal("additional identity mount accepted")
+	}
+	container["volumeMounts"] = mounts
+	for _, raw := range mounts {
+		m := raw.(map[string]any)
+		if m["name"] == "worker-signing-mask" {
+			m["readOnly"] = false
+			break
+		}
+	}
+	legacy := snapshot()
+	if legacy["worker_signing_keys_hidden"] != false || workerNeedsSigningMountUpgrade(legacy, "incumbent") || !workerNeedsSigningMountUpgrade(legacy, "candidate") {
+		t.Fatal("expected legacy mount retirement only after cluster promotion")
+	}
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "0")
+	if !workerNeedsSigningMountUpgrade(legacy, "candidate") || workerNeedsSigningMountUpgrade(map[string]any{}, "candidate") {
+		t.Fatal("expected standalone retirement only on current native inventory")
+	}
+}
+
+func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
+	for _, mode := range []string{"0", "1"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", mode)
+			o := borealisOperator{namespace: "borealis"}
+			pod := o.siteWorkerPodManifest("site-worker-site-1", "site-worker-site-1", "10.43.0.2", 1, "Site", "site", schedulerK3sSiteWorkerGUID(1), "fixture", "small", borealisOperatorResourceProfile{}, 56001, 61001)
+			spec := pod["spec"].(map[string]any)
+			if spec["automountServiceAccountToken"] != false || spec["serviceAccountName"] != nil {
+				t.Fatal("unexpected Kubernetes API credentials")
+			}
+			var projections, mounts int
+			masks := map[string]bool{}
+			maskVolume := false
+			for _, v := range spec["volumes"].([]map[string]any) {
+				if v["name"] == "worker-signing-mask" {
+					maskVolume = mustJSON(v["emptyDir"]) == `{"medium":"Memory","sizeLimit":"1Mi"}`
+				}
+				if v["projected"] != nil {
+					projections++
+					if v["name"] != "worker-vip-identity" || mustJSON(v["projected"]) != `{"defaultMode":288,"sources":[{"serviceAccountToken":{"audience":"borealis-site-worker-vip","expirationSeconds":600,"path":"token"}}]}` {
+						t.Fatal("worker identity projection has unexpected scope")
+					}
+				}
+			}
+			for _, kind := range []string{"containers", "initContainers"} {
+				for _, container := range spec[kind].([]map[string]any) {
+					for _, mount := range container["volumeMounts"].([]map[string]any) {
+						if mount["name"] == "worker-signing-mask" {
+							if kind != "containers" || mount["readOnly"] != true {
+								t.Fatal("invalid signing mask")
+							}
+							masks[cleanText(mount["mountPath"])] = true
+						}
+						if mount["name"] == "worker-vip-identity" {
+							mounts++
+							if kind != "containers" || container["name"] != "site-worker" || mount["readOnly"] != true || mount["mountPath"] != "/var/run/borealis/worker-vip-identity" {
+								t.Fatal("worker credential mounted outside its intended consumer")
+							}
+						}
+					}
+				}
+			}
+			const secrets = "/opt/Borealis/Engine/Services/api-backend/secrets/"
+			if !maskVolume || len(masks) != 2 || !masks[secrets+"Auth_Tokens"] || !masks[secrets+"Certificates/Code-Signing"] {
+				t.Fatal("private signing paths exposed")
+			}
+			want := 0
+			if mode == "1" {
+				want = 1
+			}
+			if projections != want || mounts != want {
+				t.Fatalf("mode %s has %d projections and %d mounts", mode, projections, mounts)
+			}
+		})
+	}
+}
+
 func TestBorealisOperatorLaunchSiteWorkerBuildsSafePod(t *testing.T) {
+	setOperatorWorkerLimitsFixture(t, workerLimitsFixture())
 	t.Setenv("BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST", "borealis-engine/site-worker:sha-cccccccccccc")
 	t.Setenv("BOREALIS_SITE_WORKER_RUNTIME_CONFIG_HASH", "runtime-hash-test")
 	var createdPod map[string]any
@@ -446,7 +544,7 @@ func TestBorealisOperatorLaunchSiteWorkerBuildsSafePod(t *testing.T) {
 	if err != nil || status != http.StatusAccepted {
 		t.Fatalf("expected site-worker launch accepted status=%d payload=%#v err=%v", status, payload, err)
 	}
-	if cleanText(nestedMap(createdPod, "metadata")["name"]) != "site-worker-bunnys-lab" {
+	if cleanText(nestedMap(createdPod, "metadata")["name"]) != "site-worker-site-7" {
 		t.Fatalf("unexpected site-worker pod name: %#v", nestedMap(createdPod, "metadata"))
 	}
 	annotations := nestedMap(nestedMap(createdPod, "metadata"), "annotations")
@@ -461,10 +559,40 @@ func TestBorealisOperatorLaunchSiteWorkerBuildsSafePod(t *testing.T) {
 	}
 	spec := nestedMap(createdPod, "spec")
 	containers, _ := spec["containers"].([]any)
+	spread := anySlice(spec["topologySpreadConstraints"])
+	if len(spread) != 1 {
+		t.Fatal("worker does not declare a single host spread preference")
+	}
+	preference := mapStringAny(spread[0])
+	selector := nestedMap(nestedMap(preference, "labelSelector"), "matchLabels")
+	workerLabels := nestedMap(nestedMap(createdPod, "metadata"), "labels")
+	if preference["whenUnsatisfiable"] != "ScheduleAnyway" || preference["topologyKey"] != "kubernetes.io/hostname" ||
+		coerceInt64(preference["maxSkew"]) != 1 || preference["nodeTaintsPolicy"] != "Honor" || preference["nodeAffinityPolicy"] != "Honor" ||
+		len(selector) != 2 || selector["app.kubernetes.io/name"] != workerLabels["app.kubernetes.io/name"] ||
+		selector["app.kubernetes.io/managed-by"] != workerLabels["app.kubernetes.io/managed-by"] {
+		t.Fatalf("worker scheduling preference lost active-host or cross-site scope: %#v", preference)
+	}
 	if len(containers) != 1 {
 		t.Fatalf("expected one site-worker container: %#v", containers)
 	}
 	container, _ := containers[0].(map[string]any)
+	for name, path := range map[string]string{"BOREALIS_SITE_WORKER_POD_UID": "metadata.uid", "BOREALIS_SITE_WORKER_NODE_NAME": "spec.nodeName"} {
+		found := 0
+		for _, raw := range schedulerAnyList(container["env"]) {
+			env := schedulerAnyMap(raw)
+			if env["name"] != name {
+				continue
+			}
+			found++
+			field := nestedMap(nestedMap(env, "valueFrom"), "fieldRef")
+			if _, literal := env["value"]; literal || field["apiVersion"] != "v1" || field["fieldPath"] != path {
+				t.Fatalf("worker incarnation must use fixed Downward API field: %#v", env)
+			}
+		}
+		if found != 1 {
+			t.Fatalf("missing or duplicate worker identity environment %s", name)
+		}
+	}
 	readinessProbe := nestedMap(container, "readinessProbe")
 	readinessHTTP := nestedMap(readinessProbe, "httpGet")
 	if cleanText(readinessHTTP["path"]) != "/ready" || cleanText(readinessHTTP["port"]) != "remote-ops" {
@@ -513,7 +641,82 @@ func TestBorealisOperatorLaunchSiteWorkerBuildsSafePod(t *testing.T) {
 	}
 }
 
+func TestBorealisOperatorLaunchSiteWorkerResourceEnvelope(t *testing.T) {
+	t.Setenv("BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST", "borealis-engine/site-worker:sha-cccccccccccc")
+	for _, tc := range []struct {
+		profile, selected, requestCPU, requestMemory, limitCPU, limitMemory string
+	}{
+		{"", "standard", "50m", "128Mi", "1000m", "512Mi"},
+		{"small", "small", "25m", "96Mi", "250m", "256Mi"},
+		{"standard", "standard", "50m", "128Mi", "1000m", "512Mi"},
+		{"large", "large", "100m", "256Mi", "2000m", "1024Mi"},
+		{"unsupported", "", "", "", "", ""},
+	} {
+		t.Run(tc.profile, func(t *testing.T) {
+			setOperatorWorkerLimitsFixture(t, borealisOperatorSiteWorkerLimits{CPU: tc.limitCPU, Memory: tc.limitMemory, PIDs: "128"})
+			var pod map[string]any
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.selected == "" {
+					t.Error("unsupported profile reached Kubernetes")
+				}
+				switch {
+				case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/namespaces/borealis/pods" || r.URL.Path == "/api/v1/namespaces/borealis/services"):
+					writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+				case r.Method == http.MethodPost && (r.URL.Path == "/api/v1/namespaces/borealis/pods" || r.URL.Path == "/api/v1/namespaces/borealis/services"):
+					var object map[string]any
+					if err := json.NewDecoder(r.Body).Decode(&object); err != nil {
+						t.Error(err)
+					}
+					if r.URL.Path == "/api/v1/namespaces/borealis/pods" {
+						pod = object
+					}
+					writeJSON(w, http.StatusCreated, object)
+				default:
+					t.Errorf("unexpected Kubernetes request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+			_, status, err := borealisOperatorTestClient(server).launchSiteWorker(context.Background(), borealisOperatorLaunchSiteWorkerRequest{
+				SiteID: 7, SiteName: "Resource test", WorkerGUID: "worker-resource-test",
+				ImageRef: "borealis-engine/site-worker:sha-cccccccccccc", ResourceProfile: tc.profile,
+				RemoteOpsPort: 56001, RemoteDesktopPort: 61001,
+			})
+			if tc.selected == "" {
+				if err == nil || status != http.StatusBadRequest || pod != nil {
+					t.Fatalf("unsupported profile accepted: status=%d err=%v", status, err)
+				}
+				return
+			}
+			if err != nil || status != http.StatusAccepted || pod == nil {
+				t.Fatalf("launch failed: status=%d err=%v", status, err)
+			}
+			if nestedMap(nestedMap(pod, "metadata"), "labels")["borealis.io/resource-profile"] != tc.selected {
+				t.Fatal("selected resource profile lost")
+			}
+			want := map[string]any{
+				"requests": map[string]any{"cpu": tc.requestCPU, "memory": tc.requestMemory},
+				"limits":   map[string]any{"cpu": tc.limitCPU, "memory": tc.limitMemory},
+			}
+			for _, kind := range []string{"initContainers", "containers"} {
+				containers, ok := nestedMap(pod, "spec")[kind].([]any)
+				if !ok || len(containers) != 1 {
+					t.Fatalf("unexpected %s: %#v", kind, containers)
+				}
+				container := containers[0].(map[string]any)
+				if !reflect.DeepEqual(container["resources"], want) {
+					t.Fatalf("%s resources = %#v; want %#v", kind, container["resources"], want)
+				}
+				if _, exists := container["restartPolicy"]; exists {
+					t.Fatal("resource envelope assumes sequential init, not restartable sidecar")
+				}
+			}
+		})
+	}
+}
+
 func TestBorealisOperatorLaunchSiteWorkerKeepsFullUUIDAsWorkerIdentity(t *testing.T) {
+	setOperatorWorkerLimitsFixture(t, workerLimitsFixture())
 	t.Setenv("BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST", "borealis-engine/site-worker:sha-cccccccccccc")
 	var createdPod map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -557,7 +760,7 @@ func TestBorealisOperatorLaunchSiteWorkerKeepsFullUUIDAsWorkerIdentity(t *testin
 		t.Fatalf("expected full UUID site-worker launch accepted status=%d payload=%#v err=%v", status, payload, err)
 	}
 	metadata := nestedMap(createdPod, "metadata")
-	if cleanText(metadata["name"]) != "site-worker-bunny-lab" {
+	if cleanText(metadata["name"]) != "site-worker-site-1" {
 		t.Fatalf("unexpected full UUID site-worker pod name: %#v", nestedMap(createdPod, "metadata"))
 	}
 	labels := nestedMap(metadata, "labels")
@@ -708,20 +911,27 @@ func TestBorealisOperatorListSiteWorkersAttachesKubernetesMetrics(t *testing.T) 
 }
 
 func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing.T) {
+	podUID := newClusterUUID()
 	deleted := []string{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/borealis/pods":
+			if len(deleted) > 0 {
+				writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"items": []any{
 					map[string]any{
 						"metadata": map[string]any{
 							"name":      "site-worker-worker-safe",
+							"uid":       podUID,
 							"namespace": "borealis",
 							"labels": map[string]any{
 								"app.kubernetes.io/component":  "site-worker",
 								"app.kubernetes.io/managed-by": "borealis-operator",
 								"borealis.io/worker-guid":      "worker-safe",
+								"borealis.io/site-id":          "7",
 							},
 						},
 					},
@@ -733,6 +943,7 @@ func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing
 								"app.kubernetes.io/component":  "site-worker",
 								"app.kubernetes.io/managed-by": "manual",
 								"borealis.io/worker-guid":      "worker-safe",
+								"borealis.io/site-id":          "7",
 							},
 						},
 					},
@@ -744,11 +955,13 @@ func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing
 					map[string]any{
 						"metadata": map[string]any{
 							"name":      "site-worker-worker-safe",
+							"uid":       "owned-object-uid",
 							"namespace": "borealis",
 							"labels": map[string]any{
 								"app.kubernetes.io/component":  "site-worker",
 								"app.kubernetes.io/managed-by": "borealis-operator",
 								"borealis.io/worker-guid":      "worker-safe",
+								"borealis.io/site-id":          "7",
 							},
 						},
 					},
@@ -760,6 +973,7 @@ func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing
 								"app.kubernetes.io/component":  "site-worker",
 								"app.kubernetes.io/managed-by": "manual",
 								"borealis.io/worker-guid":      "worker-safe",
+								"borealis.io/site-id":          "7",
 							},
 						},
 					},
@@ -775,7 +989,15 @@ func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing
 	defer server.Close()
 
 	operator := borealisOperatorTestClient(server)
-	payload, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{WorkerGUID: "worker-safe", Reason: "test"})
+	for _, uid := range []string{"", newClusterUUID()} {
+		_, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{
+			WorkerGUID: "worker-safe", Reason: "worker_signing_mount_upgrade", ExpectedPodUID: uid,
+		})
+		if status != http.StatusConflict || err == nil || len(deleted) != 0 {
+			t.Fatal("stale upgrade request touched a successor", err)
+		}
+	}
+	payload, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{WorkerGUID: "worker-safe", Reason: "worker_signing_mount_upgrade", ExpectedPodUID: podUID})
 	if err != nil || status != http.StatusOK {
 		t.Fatalf("expected retire success status=%d payload=%#v err=%v", status, payload, err)
 	}
@@ -802,11 +1024,16 @@ func TestBorealisOperatorPostRestoreRefreshRetiresWorkersAndRestartsRuntime(t *t
 		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/borealis/pods":
+			if deleted["/api/v1/namespaces/borealis/pods/site-worker-bunny-lab"] {
+				writeJSON(w, http.StatusOK, map[string]any{"items": []any{}})
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"items": []any{
 					map[string]any{
 						"metadata": map[string]any{
 							"name":      "site-worker-bunny-lab",
+							"uid":       "refresh-object-uid",
 							"namespace": "borealis",
 							"labels": map[string]any{
 								"app.kubernetes.io/component":  "site-worker",
@@ -825,6 +1052,7 @@ func TestBorealisOperatorPostRestoreRefreshRetiresWorkersAndRestartsRuntime(t *t
 					map[string]any{
 						"metadata": map[string]any{
 							"name":      "site-worker-bunny-lab",
+							"uid":       "refresh-object-uid",
 							"namespace": "borealis",
 							"labels": map[string]any{
 								"app.kubernetes.io/component":  "site-worker",

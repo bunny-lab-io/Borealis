@@ -3,6 +3,9 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
+import hashlib
+import subprocess
+import tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -15,6 +18,36 @@ if SPEC is None or SPEC.loader is None:
     raise RuntimeError("cluster workload reconciler module unavailable")
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+
+
+PUBLISHER_SPEC = importlib.util.spec_from_file_location("agent_publisher", MODULE_PATH.with_name("cluster_agent_publisher.py"))
+PUBLISHER = importlib.util.module_from_spec(PUBLISHER_SPEC)
+PUBLISHER_SPEC.loader.exec_module(PUBLISHER)
+
+
+class ClusterReleaseSchemaTests(unittest.TestCase):
+    def test_snapshot_digest_and_previous_release_limits_on_all_projections(self):
+        import yaml
+
+        documents = yaml.safe_load_all((MODULE_PATH.parent / "crds.yaml").read_text())
+        fields = {"BorealisCluster": "baselineRelease", "BorealisNodeRuntime": "desiredRelease",
+                  "BorealisClusterOperation": "targetRelease"}
+        for crd in documents:
+            kind = crd["spec"]["names"]["kind"]
+            if kind not in fields:
+                continue
+            with self.subTest(kind=kind):
+                schema = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
+                field = schema["properties"]["spec"]["properties"][fields.pop(kind)]
+                self.assertEqual((field["type"], field["maxLength"]), ("string", len("dev-" + "a" * 64)))
+                legacy, snapshot = field["anyOf"]
+                self.assertEqual(legacy["maxLength"], 32)
+                if kind == "BorealisCluster":
+                    self.assertRegex("2026.11.1-rc.30", legacy["pattern"])
+                    self.assertRegex("dev-0123456789ab", legacy["pattern"])
+                    self.assertNotRegex("arbitrary", legacy["pattern"])
+                self.assertEqual(snapshot, {"pattern": "^dev-[0-9a-f]{64}$"})
+        self.assertFalse(fields)
 
 
 def patched_generic_deployment(container_name: str, image: str, revision: str) -> str:
@@ -33,6 +66,174 @@ def patched_generic_deployment(container_name: str, image: str, revision: str) -
 
 
 class ClusterWorkloadReconcilerTests(unittest.TestCase):
+    def test_only_founder_publishes_selected_agent_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config/agent_artifact.json"
+            config.parent.mkdir()
+            build = "a" * 64
+            archive = b"compiled installer fixture"
+            digest = hashlib.sha256(archive).hexdigest()
+            selected = {"artifact_id": "engine-" + build[:20], "build_id": build, "compiled_at": 123,
+                        "artifact_size": len(archive), "artifact_sha256": digest}
+            config.write_text(json.dumps({"source": "engine", "artifact": {**selected, "unrelated": "private"}}))
+            founding_config = root / "30-borealis-cluster.yaml"
+            node = "borealis-node-01"
+            pod = {"metadata": {"name": "api-pod"}, "spec": {"nodeName": node,
+                   "containers": [{"name": "api-backend", "volumeMounts": [{"name": "agent-artifacts", "mountPath": PUBLISHER.CACHE_DIR}]}],
+                   "volumes": [{"name": "agent-artifacts", "persistentVolumeClaim": {"claimName": "borealis-agent-artifacts"}}]},
+                   "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+            source = root / "cache/AgentUpdates" / (selected["artifact_id"] + ".zip")
+            source.parent.mkdir(parents=True)
+            source.write_bytes(archive)
+            shared = root / "shared"
+            shared.mkdir()
+            published = []
+
+            def kube(*args, stage, stream=None, data=None):
+                if args[0] == "get":
+                    return json.dumps({"items": [pod]}).encode()
+                if args[0] == "apply":
+                    published.append(json.loads(data))
+                    return b""
+                self.assertEqual(args[0], "exec")
+                cmd = list(args[args.index("--") + 1:])
+                cmd[cmd.index(PUBLISHER.CACHE_DIR)] = str(shared)
+                return subprocess.run(cmd, stdin=stream, capture_output=True, check=True).stdout
+
+            with mock.patch.object(PUBLISHER, "CONVERSION_CONFIG", founding_config), mock.patch.object(PUBLISHER, "kubectl", side_effect=kube) as calls:
+                PUBLISHER.publish_agent_target(root, node)
+                calls.assert_not_called()
+                founding_config.write_text("cluster-init: true\n")
+                PUBLISHER.publish_agent_target(root, node)
+                self.assertEqual(json.loads(published[-1]["data"]["agent_artifact.json"])["artifact"], selected)
+                self.assertEqual((shared / source.name).read_bytes(), archive)
+                calls.reset_mock()
+                PUBLISHER.publish_agent_target(root, node)
+                self.assertFalse(any("-i" in call.args for call in calls.call_args_list))
+                selected["artifact_sha256"] = "b" * 64
+                config.write_text(json.dumps({"source": "engine", "artifact": selected}))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    PUBLISHER.publish_agent_target(root, node)
+                self.assertEqual(len(published), 2)
+                self.assertEqual(list(shared.iterdir()), [shared / source.name])
+                self.assertEqual((shared / source.name).read_bytes(), archive)
+                selected["artifact_id"] = "different"
+                config.write_text(json.dumps({"source": "engine", "artifact": selected}))
+                with self.assertRaisesRegex(RuntimeError, "identity"):
+                    PUBLISHER.publish_agent_target(root, node)
+
+    def test_route_daemonset_follows_a_fully_promoted_digest(self):
+        image = "docker.io/borealis-engine/wireguard-tunnel@sha256:" + "a" * 64
+        for case in ("converged", "mixed", "unchanged", "single member"):
+            with self.subTest(case=case):
+                route = {"metadata": {"resourceVersion": "23"}, "spec": {"template": {"spec": {"containers": [
+                    {"name": "route-reconciler", "image": image if case == "unchanged" else "previous"}]}}}}
+                members = ("engine-01",) if case == "single member" else ("engine-01", "engine-02", "engine-03")
+                calls = []
+                def command(*args):
+                    calls.append(args)
+                    if "nodes" in args:
+                        return json.dumps({"items": [{"metadata": {"name": n}} for n in members]})
+                    if "pods" in args:
+                        return json.dumps({"items": [
+                            {"metadata": {}, "spec": {"nodeName": n}, "status": {"containerStatuses": [
+                                {"name": "wireguard-tunnel", "ready": True,
+                                 "imageID": "previous" if case == "mixed" and n == "engine-02" else image}]}}
+                            for n in members]})
+                    return ""
+                with mock.patch.object(MODULE, "load_json", return_value=route), mock.patch.object(MODULE, "kubectl", side_effect=command):
+                    MODULE.reconcile_route_image(image)
+                patches = [args for args in calls if "patch" in args]
+                self.assertEqual(len(patches), int(case in ("converged", "single member")))
+                self.assertEqual(any("rollout" in args for args in calls), case != "mixed")
+                if patches:
+                    self.assertEqual(json.loads(patches[0][-1]), {
+                        "metadata": {"resourceVersion": "23"}, "spec": {"template": {"spec": {
+                            "containers": [{"name": "route-reconciler", "image": image}]}}}})
+
+    def test_route_daemonset_preserves_tag_only_manifest(self):
+        with mock.patch.object(MODULE, "kubectl") as command, mock.patch.object(MODULE, "load_json") as load:
+            MODULE.reconcile_route_image("borealis-engine/wireguard-tunnel:sha-123456789abc")
+            command.assert_not_called()
+            load.assert_not_called()
+
+    def test_running_image_verification_after_promotion(self):
+        image = "docker.io/borealis-engine/api-backend@sha256:" + "a" * 64
+        base = "borealis-cluster-controller"
+        for case in ("ready", "old digest", "missing", "terminating", "wrong node", "unready", "wrong container", "waiting"):
+            with self.subTest(case=case):
+                container = {"name": "controller", "ready": True, "state": {"running": {}}, "imageID": image}
+                pod = {"metadata": {"labels": {"app.kubernetes.io/name": base}},
+                       "spec": {"nodeName": "engine-01"},
+                       "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                                  "containerStatuses": [container]}}
+                if case == "old digest":
+                    container["imageID"] = image[:-1] + "b"
+                elif case == "terminating":
+                    pod["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+                elif case == "wrong node":
+                    pod["spec"]["nodeName"] = "engine-02"
+                elif case == "unready":
+                    pod["status"]["conditions"][0]["status"] = "False"
+                elif case == "wrong container":
+                    container["name"] = "other"
+                elif case == "waiting":
+                    container["state"] = {"waiting": {}}
+                response = json.dumps({"items": [] if case == "missing" else [pod]})
+                with mock.patch.object(MODULE, "kubectl", return_value=response):
+                    if case == "ready":
+                        MODULE.verify_running_images("engine-01", [base], {"api-backend": image})
+                    else:
+                        with self.assertRaises(RuntimeError):
+                            MODULE.verify_running_images("engine-01", [base], {"api-backend": image})
+
+    def test_development_mount_requires_local_opt_in(self):
+        pod, container = {}, {}
+        for enabled in (True, True, False, True):
+            MODULE.mount_development_catalog(pod, container, enabled)
+            self.assertEqual(len(pod["volumes"]), int(enabled))
+            self.assertEqual(len(container["env"]), int(enabled))
+            self.assertEqual(len(container["volumeMounts"]), int(enabled))
+        self.assertTrue(container["volumeMounts"][0]["readOnly"])
+        self.assertEqual(pod["volumes"][0]["hostPath"]["type"], "Directory")
+        container["volumeMounts"][0]["readOnly"] = False
+        with self.assertRaisesRegex(RuntimeError, "conflicting"):
+            MODULE.mount_development_catalog(pod, container, True)
+
+    def test_cluster_scratch_preserves_existing_mounts_and_rejects_conflicts(self) -> None:
+        path = "/var/tmp/borealis-cluster"
+        memory = {"name": "tmp", "emptyDir": {"medium": "Memory", "sizeLimit": "128Mi"}}
+        mount = {"name": "tmp", "mountPath": "/tmp"}
+        pod = {"volumes": [memory]}
+        container = {"volumeMounts": [mount]}
+        for _ in range(2):
+            MODULE.mount_cluster_scratch(pod, container)
+        self.assertEqual(pod["volumes"], [memory, {"name": "cluster-scratch", "emptyDir": {}}])
+        self.assertEqual(container["volumeMounts"], [mount, {"name": "cluster-scratch", "mountPath": path}])
+        self.assertEqual(container["env"], [{"name": "BOREALIS_CLUSTER_SCRATCH_DIR", "value": path}])
+        for volume, extra_mount in [
+            ({"name": "cluster-scratch", "emptyDir": {"medium": "Memory"}}, []),
+            ({"name": "cluster-scratch", "hostPath": {"path": "/tmp"}}, []),
+            (memory, [{"name": "tmp", "mountPath": path}]),
+        ]:
+            with self.subTest(volume=volume, mounts=extra_mount), self.assertRaises(RuntimeError):
+                MODULE.mount_cluster_scratch({"volumes": [volume]}, {"volumeMounts": extra_mount})
+
+    def test_api_identity_custody_uses_actual_pod_and_node(self) -> None:
+        fields = {"BOREALIS_ENGINE_NODE_NAME": "spec.nodeName", "BOREALIS_ENGINE_POD_NAME": "metadata.name", "BOREALIS_ENGINE_POD_UID": "metadata.uid"}
+        for candidate in (False, True):
+            source = {"metadata": {}, "spec": {"template": {"metadata": {}, "spec": {"containers": [{"name": "api-backend", "startupProbe": {"periodSeconds": 2, "failureThreshold": 30}, "livenessProbe": {"initialDelaySeconds": 0}, "env": [{"name": name, "value": "copied-source"} for name in fields for _ in range(2)]}]}}}}
+            with mock.patch.object(MODULE, "load_json", return_value=source), mock.patch.object(MODULE, "cluster_virtual_ip", return_value="192.168.3.248"), mock.patch.object(MODULE, "kubectl", return_value="") as kubectl:
+                MODULE.reconcile_one("api-backend", "api-backend", "engine-2", "a" * 40, {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, candidate, network=b"local")
+            manifest = json.loads(next(call.kwargs["stdin"] for call in kubectl.call_args_list if "apply" in call.args))
+            env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+            self.assertIn({"name": "BOREALIS_CLUSTER_SCRATCH_DIR", "value": "/var/tmp/borealis-cluster"}, env)
+            for name, field in fields.items():
+                self.assertEqual([entry for entry in env if entry["name"] == name], [{"name": name, "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": field}}}])
+            self.assertEqual(next(entry["value"] for entry in env if entry["name"] == "BOREALIS_CLUSTER_SITE_WORKER_ROUTES"), "1")
+            self.assertEqual(next(entry["value"] for entry in env if entry["name"] == "BOREALIS_API_BACKGROUND_LOOPS"), "0" if candidate else "1")
+
     def test_aegis_trust_bootstrap_preserves_existing_policy(self) -> None:
         with mock.patch.object(MODULE, "kubectl", return_value='{"data":{"ca-bundle.crt":"old+new"}}') as kubectl:
             MODULE.ensure_aegis_trust_bundle()
@@ -78,9 +279,16 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         for candidate in (False, True):
             source = {"metadata": {}, "spec": {"replicas": 1, "template": {"metadata": {}, "spec": {"containers": [{"name": "api", "startupProbe": {"periodSeconds": 2, "failureThreshold": 30}, "livenessProbe": {"initialDelaySeconds": 0}}]}}}}
             with mock.patch.object(MODULE, "load_json", return_value=source), mock.patch.object(MODULE, "cluster_virtual_ip", return_value="192.168.3.248"), mock.patch.object(MODULE, "kubectl", return_value="") as kubectl:
-                MODULE.reconcile_one("api-backend", "api-backend", "engine-2", "a" * 40, {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, candidate)
+                MODULE.reconcile_one("api-backend", "api-backend", "engine-2", "a" * 40, {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, candidate, network=b"local")
             manifest = json.loads(next(call.kwargs["stdin"] for call in kubectl.call_args_list if "apply" in call.args))
             pod = manifest["spec"]["template"]["spec"]
+            publisher = next(item["configMap"] for item in pod["volumes"] if item["name"] == "agent-publisher")
+            self.assertEqual(publisher["name"], "borealis-agent-publisher")
+            self.assertTrue(publisher["optional"])
+            self.assertTrue(next(m["readOnly"] for m in pod["containers"][0]["volumeMounts"] if m["name"] == "agent-publisher"))
+            public = next(item["secret"] for item in pod["volumes"] if item["name"] == "local-edge-public")
+            self.assertEqual(public["secretName"], "borealis-local-edge-serving")
+            self.assertEqual({row["key"] for row in public["items"]}, {"ca.crt", "tls.crt"})
             volume = next(item for item in pod["volumes"] if item["name"] == "aegis-mtls")
             self.assertEqual(volume["projected"]["defaultMode"], 0o440)
             sources = volume["projected"]["sources"]
@@ -165,29 +373,249 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             return ""
 
         image = "borealis-engine/api-backend:sha-" + "b" * 12
-        with mock.patch.object(MODULE, "load_json", return_value=source), mock.patch.object(
-            MODULE, "kubectl", side_effect=fake_kubectl
-        ):
-            MODULE.reconcile_one(
-                "borealis-cluster-controller",
-                "api-backend",
-                "engine-02",
-                "a" * 40,
-                {"api-backend": image},
-                True,
-            )
+        for previous, expected in (("500m", "1500m"), ("2", "2")):
+            with self.subTest(cpu=previous):
+                calls.clear()
+                source["spec"]["template"]["spec"]["containers"][0]["resources"] = {
+                    "requests": {"cpu": "50m"}, "limits": {"cpu": previous, "memory": "256Mi"},
+                }
+                with mock.patch.object(MODULE, "load_json", return_value=source), mock.patch.object(
+                    MODULE, "kubectl", side_effect=fake_kubectl
+                ):
+                    MODULE.reconcile_one(
+                        "borealis-cluster-controller", "api-backend", "engine-02", "a" * 40, {"api-backend": image}, True
+                    )
+                manifest = json.loads(next(stdin for args, stdin in calls if args[:2] == ("apply", "--server-side")))
+                controller = manifest["spec"]["template"]["spec"]["containers"][0]
+                self.assertEqual(controller["resources"], {"requests": {"cpu": "50m"}, "limits": {"cpu": expected, "memory": "256Mi"}})
+                environment = {item["name"]: item.get("value") for item in controller["env"]}
+                self.assertEqual(environment["BOREALIS_CLUSTER_SCRATCH_DIR"], "/var/tmp/borealis-cluster")
+                self.assertEqual(environment["BOREALIS_CLUSTER_ACTION_IMAGE"], image)
+                self.assertEqual(environment["BOREALIS_CLUSTER_CONTROLLER_ELIGIBLE"], "false")
 
-        manifest = json.loads(next(stdin for args, stdin in calls if args[:2] == ("apply", "--server-side")))
-        environment = {
-            item["name"]: item.get("value")
-            for item in manifest["spec"]["template"]["spec"]["containers"][0]["env"]
-        }
-        self.assertEqual(environment["BOREALIS_CLUSTER_ACTION_IMAGE"], image)
-        self.assertEqual(environment["BOREALIS_CLUSTER_CONTROLLER_ELIGIBLE"], "false")
+    def test_worker_image_handoff_waits_for_every_original_member(self):
+        revision = "a" * 40
+        old = "borealis-engine/site-worker:sha-" + "b" * 12
+        target = "docker.io/borealis-engine/site-worker@sha256:" + "c" * 64
+        images = {"site-worker": target, **{
+            service: "borealis-engine/" + service + "@sha256:" + "a" * 64
+            for service in ("job-scheduler", "borealis-operator")}}
+        self.assertEqual(MODULE.worker_image_policy("job-scheduler", images, old), old)
+        self.assertEqual(MODULE.worker_image_policy("borealis-operator", images, old), f"{old},{target}")
+        for mode in ("ready", "old member", "absent member", "old terminating pod", "missing image",
+                     "unready operator", "interrupted handoff", "generic still eligible"):
+            with self.subTest(mode=mode):
+                deployments, pods, nodes, patched = [], [], [], []
+                for base in MODULE.SITE_WORKER_IMAGE_ENV:
+                    env = MODULE.SITE_WORKER_IMAGE_ENV[base]
+                    for n in ("", "a", "b", "c"):
+                        name = MODULE.deployment_name(base, n) if n else base
+                        labels = {"app.kubernetes.io/name": base, "borealis.io/engine-node": n,
+                                  MODULE.CANDIDATE_LABEL: "false"}
+                        meta = {"name": name, "labels": labels, "resourceVersion": "42",
+                                "annotations": {"borealis.io/revision": revision}}
+                        desired = MODULE.worker_image_policy(base, images, old)
+                        if mode == "interrupted handoff" and n == "a" and base == "job-scheduler":
+                            desired = target
+                        container = {"name": base, "image": images[base], "env": [{"name": env, "value": desired}]}
+                        if base == "job-scheduler" and not (mode == "missing image" and n == "c"):
+                            container["env"].append({"name": "BOREALIS_STAGED_SITE_WORKER_IMAGE", "value": target})
+                        spec = {"containers": [container], "nodeName": n}
+                        deployments.append({"metadata": meta, "spec": {
+                            "replicas": int(bool(n) or mode == "generic still eligible"),
+                            "template": {"spec": spec}}})
+                        if not n:
+                            continue
+                        status = {"containerStatuses": [{"name": base, "imageID": images[base], "ready": True}]}
+                        pods.append({"metadata": meta, "status": status, "spec": spec})
+                        if n == "c" and base == "borealis-operator":
+                            if mode == "unready operator":
+                                status["containerStatuses"][0]["ready"] = False
+                            if mode == "old member":
+                                meta["annotations"]["borealis.io/revision"] = "d" * 40
+                        if base == "job-scheduler":
+                            nodes.append({"metadata": {"name": n}, "status": {
+                                "conditions": [{"type": "Ready", "status": "True"}],
+                                "images": [{"names": [target]}]}})
+                if mode == "absent member":
+                    nodes.pop()
+                if mode == "old terminating pod":
+                    pods.append({**pods[0], "metadata": {**pods[0]["metadata"], "deletionTimestamp": "now"}})
+
+                def kube(*args):
+                    if "patch" in args:
+                        self.assertEqual(json.loads(args[-1])["metadata"]["resourceVersion"], "42")
+                        patched.append(args[3])
+                        resource = args[3].removeprefix("deployment/")
+                        changed = next(x for x in deployments if x["metadata"]["name"] == resource)
+                        changed["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] = target
+                        return ""
+                    if "rollout" in args:
+                        self.assertEqual(args[4], patched[-1])
+                        return ""
+                    if "borealiscluster/borealis" in args:
+                        return json.dumps({"spec": {"activeSize": 3}})
+                    values = nodes if "nodes" in args else pods if "pods" in args else deployments
+                    return json.dumps({"items": values})
+
+                with mock.patch.object(MODULE, "kubectl", side_effect=kube):
+                    if mode in ("absent member", "old terminating pod", "missing image", "unready operator", "generic still eligible"):
+                        with self.assertRaises(MODULE.WorkerRolloutPending):
+                            MODULE.advance_worker_image(revision, images, old)
+                    else:
+                        MODULE.advance_worker_image(revision, images, old)
+                expected = [f"deployment/{base}{suffix}" for base in ("job-scheduler", "borealis-operator")
+                            for suffix in ("-a", "-b", "-c", "")]
+                self.assertEqual(patched, expected if mode == "ready" else
+                                 expected[1:] if mode == "interrupted handoff" else [])
+
+    def test_worker_image_checks_containerd_even_when_kubelet_truncates_its_image_list(self):
+        digest = "sha256:" + "a" * 64
+        repo = "docker.io/borealis-engine/site-worker"
+        ref = repo + "@" + digest
+        for reported, ok in ((digest, True), ("sha256:" + "c" * 64, False), ("", False)):
+            with mock.patch.object(MODULE.subprocess, "run", return_value=mock.Mock(stdout=f"{ref} manifest {reported}")):
+                if ok:
+                    MODULE.local_image_digest(ref)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        MODULE.local_image_digest(ref)
+
+    def test_worker_release_replays_the_normal_promotion_after_candidate_cleanup(self):
+        revision = "a" * 40
+        target = "docker.io/borealis-engine/site-worker@sha256:" + "e" * 64
+        old = "borealis-engine/site-worker:sha-" + "a" * 12
+        node = "engine-01"
+        roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
+        images = {role: "docker.io/borealis-engine/" + role + "@sha256:" + "c" * 64 for role in roles}
+        images["site-worker"] = target
+        deployments, pods = {}, []
+        for base in roles:
+            labels = {"app.kubernetes.io/name": base, "borealis.io/engine-node": node,
+                      "borealis.io/node-workload": "true", MODULE.CANDIDATE_LABEL: "false", MODULE.TRAFFIC_LABEL: "active"}
+            name = MODULE.deployment_name(base, node)
+            meta = {"name": name, "labels": labels, "annotations": {"borealis.io/revision": revision}}
+            env = MODULE.SITE_WORKER_IMAGE_ENV[base]
+            spec = {"nodeName": node, "containers": [{"name": base, "image": images[base],
+                    "env": [{"name": env, "value": MODULE.worker_image_policy(base, images, old)}]}]}
+            deployments["deployment/" + name] = {"metadata": meta, "spec": {
+                "replicas": 1, "template": {"metadata": {"labels": labels, "annotations": dict(meta["annotations"])}, "spec": spec}}}
+            meta["uid"] = "member-" + base
+            meta["annotations"][MODULE.PROMOTED_TEMPLATE] = MODULE.promoted_template_hash(deployments["deployment/" + name], base)
+            pods.append({"metadata": meta, "spec": spec, "status": {"phase": "Running",
+                         "conditions": [{"type": "Ready", "status": "True"}], "containerStatuses": [
+                             {"name": base, "imageID": images[base], "ready": True, "state": {"running": {}}}]}})
+        calls = []
+        def kubectl(*args):
+            calls.append(args)
+            if "pods" in args:
+                return json.dumps({"items": pods})
+            if "deployments" in args:
+                return json.dumps({"items": list(deployments.values())})
+            if "get" in args and args[3] in {"deployment/" + r for r in roles}:
+                role = args[3].split("/")[1]
+                return patched_generic_deployment(role, deployments["deployment/" + MODULE.deployment_name(role, node)]["spec"]["template"]["spec"]["containers"][0]["image"], revision)
+            return ""
+        argv = ["reconcile", "--node", node, "--revision", revision, "--promote-candidate",
+                "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
+        with mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
+                mock.patch.object(MODULE, "load_json", side_effect=deployments.get), \
+                mock.patch.object(MODULE, "kubectl", side_effect=kubectl), \
+                mock.patch.object(MODULE, "advance_worker_image", side_effect=[MODULE.WorkerRolloutPending("terminating"), None]) as advance, \
+                mock.patch.object(MODULE.time, "sleep") as sleep:
+            self.assertEqual(MODULE.main(), 0)
+            self.assertEqual(advance.call_args_list, [mock.call(revision, images, old)] * 2)
+            sleep.assert_called_once()
+            self.assertFalse(any("apply" in c or "scale" in c or "delete" in c for c in calls))
+            # Replay may change only the worker image selection, never role eligibility.
+            env = pods[0]["spec"]["containers"][0]["env"]
+            env.append({"name": "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "value": "true"})
+            with self.assertRaisesRegex(RuntimeError, "changed verified promotion"):
+                MODULE.main()
+            env.pop()
+            role = roles[0]
+            digest_ref = images[role]
+            for repository in (f"borealis-engine/{role}", f"docker.io/borealis-engine/{role}"):
+                images[role] = repository + ":sha-" + revision[:12]
+                with mock.patch.object(MODULE, "local_image_digest", return_value=digest_ref.split("@")[1]):
+                    self.assertEqual(MODULE.promote_one(role, node, revision, images, incumbent=old),
+                                     MODULE.deployment_name(role, node))
+            images[role] = digest_ref
+            pods[0]["status"]["containerStatuses"][0]["imageID"] = images[roles[0]][:-1] + "b"
+            with self.assertRaisesRegex(RuntimeError, "pinned image"):
+                MODULE.main()
+
+    def test_admission_preserves_verified_source_selection_on_joining_host(self):
+        revision = "a" * 40
+        old = "borealis-engine/site-worker:sha-" + "b" * 12
+        target = "docker.io/borealis-engine/site-worker@sha256:" + "c" * 64
+        roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
+        argv = ["reconcile", "--node", "engine-02", "--revision", revision, "--admission",
+                "--candidate", "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
+        for missing in (False, True):
+            with self.subTest(missing=missing), mock.patch.object(MODULE.sys, "argv", argv), \
+                    mock.patch.object(MODULE, "load_images", return_value={"site-worker": target}), \
+                    mock.patch.object(MODULE, "current_worker_images", return_value=(old, old)), \
+                    mock.patch.object(MODULE, "local_image_digest", side_effect=[None, RuntimeError("missing")] if missing else [None, None]) as inspect, \
+                    mock.patch.object(MODULE, "reconcile_one") as render, \
+                    mock.patch.object(MODULE, "finish_worker_rollout") as finish:
+                render.side_effect = lambda base, *args, **kwargs: base
+                if missing:
+                    with self.assertRaisesRegex(RuntimeError, "missing"):
+                        MODULE.main()
+                    render.assert_not_called()
+                else:
+                    self.assertEqual(MODULE.main(), 0)
+                    self.assertEqual(render.call_count, len(roles))
+                    for call in render.call_args_list:
+                        self.assertEqual(call.args[4]["site-worker"], old)
+                        self.assertEqual(call.kwargs["incumbent"], old)
+                self.assertEqual(inspect.call_args_list, [mock.call(target), mock.call(old)])
+                finish.assert_not_called()
+
+    def test_conversion_uses_staged_worker_after_stopping_generic_roles(self):
+        revision = "a" * 40
+        images = {"site-worker": "borealis-engine/site-worker:sha-" + "b" * 12}
+        old = "borealis-engine/site-worker:sha-" + "c" * 12
+        roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
+        calls = []
+        def kubectl(*args):
+            calls.append(args)
+            if "deployments" in args:
+                return json.dumps({"items": [{"metadata": {"name": "job-scheduler", "labels": {
+                    "app.kubernetes.io/name": "job-scheduler"}}, "spec": {"replicas": 1, "template": {"spec": {
+                        "containers": [{"name": "job-scheduler", "env": [{"name": "BOREALIS_SITE_WORKER_IMAGE", "value": old}]}]}}}}]})
+            if "pods" in args:
+                return json.dumps({"items": []})
+            if "borealiscluster/borealis" in args:
+                return json.dumps({"spec": {"activeSize": 1}})
+            return json.dumps({"spec": {"replicas": 1}})
+        def reconcile(base, service, node, rev, selected, candidate, *, network, incumbent, previous):
+            self.assertEqual(previous, old)
+            self.assertEqual(incumbent, images["site-worker"])
+            self.assertEqual(sum("wait" in call for call in calls), 2)
+            return base
+        argv = ["reconcile", "--node", "engine-01", "--revision", revision, "--initialize",
+                "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
+        with mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
+                mock.patch.object(MODULE, "kubectl", side_effect=kubectl), \
+                mock.patch.object(MODULE, "reconcile_one", side_effect=reconcile), \
+                mock.patch.object(MODULE, "finish_worker_rollout") as finish:
+            self.assertEqual(MODULE.main(), 0)
+            finish.assert_called_once_with(revision, images, images["site-worker"])
+
+    def test_site_worker_image_requires_the_immutable_worker_reference(self):
+        for ref in ("", "borealis-engine/site-worker:latest", "docker.io/other/site-worker@sha256:" + "a" * 64,
+                    "borealis-engine/api-backend:sha-" + "b" * 12, "borealis-engine/site-worker@sha256:bad"):
+            with self.subTest(ref=ref), self.assertRaisesRegex(RuntimeError, "site-worker"):
+                MODULE.staged_site_worker_image({"site-worker": ref})
+        dev = "borealis-engine/site-worker:sha-" + "a" * 12
+        self.assertEqual(MODULE.staged_site_worker_image({"site-worker": dev}), dev)
 
     def test_reconcile_refreshes_node_clone_from_generic_template(self) -> None:
         stale_image = "borealis-engine/site-worker:sha-" + "a" * 12
-        current_image = "borealis-engine/site-worker:sha-" + "b" * 12
+        template_image = "borealis-engine/site-worker:sha-" + "b" * 12
+        current_image = "docker.io/borealis-engine/site-worker@sha256:" + "e" * 64
 
         def deployment(image: str) -> dict:
             return {
@@ -224,7 +652,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 active["spec"]["selector"]["matchLabels"]["borealis.io/node-workload"] = "true"
                 return active
             if resource == "deployment/borealis-operator":
-                return deployment(current_image)
+                return deployment(template_image)
             return None
 
         def fake_kubectl(*args: str, stdin: str | None = None) -> str:
@@ -239,7 +667,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 "borealis-operator",
                 "engine-01",
                 "c" * 40,
-                {"borealis-operator": "borealis-engine/borealis-operator:sha-" + "d" * 12},
+                {"borealis-operator": "borealis-engine/borealis-operator:sha-" + "d" * 12, "site-worker": current_image},
                 False,
             )
 
@@ -384,7 +812,15 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         with mock.patch.object(MODULE, "load_json", side_effect=fake_load), mock.patch.object(
             MODULE, "kubectl", side_effect=fake_kubectl
         ):
-            MODULE.promote_one("borealis-operator", "engine-01", revision)
+            worker = "docker.io/borealis-engine/site-worker@sha256:" + "d" * 64
+            images = {"site-worker": worker}
+            with self.assertRaisesRegex(RuntimeError, "restage"):
+                MODULE.promote_one("borealis-operator", "engine-01", revision, images)
+            self.assertEqual(calls, [])
+            candidate["spec"]["template"]["spec"]["containers"][0]["env"] = [
+                {"name": "BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST", "value": worker}
+            ]
+            MODULE.promote_one("borealis-operator", "engine-01", revision, images)
 
         commands = [args for args, _stdin in calls]
         rollout = (
@@ -596,7 +1032,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
 
         def fake_kubectl(*args: str, stdin: str | None = None) -> str:
             calls.append((args, stdin))
-            return ""
+            return "cHVibGlj" if "secret/borealis-traefik-edge-runtime-env" in args else ""
 
         with mock.patch.object(
             MODULE,
@@ -613,6 +1049,9 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             )
 
         manifest = json.loads(next(stdin for args, stdin in calls if args[:2] == ("apply", "--server-side")))
+        pod_spec = manifest["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["serviceAccountName"], "borealis-public-edge")
+        self.assertTrue(pod_spec["automountServiceAccountToken"])
         self.assertEqual(manifest["spec"]["replicas"], 0)
         self.assertGreaterEqual(manifest["spec"]["minReadySeconds"], 15)
         self.assertEqual(
@@ -620,6 +1059,26 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             130,
         )
         self.assertFalse(any(args[:3] == ("-n", "borealis", "rollout") for args, _ in calls))
+
+        for candidate in (True, False):
+            calls.clear()
+            with mock.patch.object(MODULE, "load_json", side_effect=lambda resource: source if resource.endswith("traefik-edge") else None), \
+                    mock.patch.object(MODULE, "edge_network_mode", return_value=b"local"), \
+                    mock.patch.object(MODULE, "kubectl", side_effect=fake_kubectl):
+                MODULE.reconcile_one("traefik-edge", "traefik-edge", "engine-01", "a" * 40,
+                                     {"traefik-edge": "borealis-engine/traefik-edge:sha-" + "b" * 12}, candidate)
+            local = json.loads(next(stdin for args, stdin in calls if args[0] == "apply"))["spec"]["template"]["spec"]
+            volume = next(item["secret"] for item in local["volumes"] if item["name"] == "local-edge-serving")
+            self.assertEqual(volume["defaultMode"], 0o440)
+            self.assertEqual(volume["secretName"], "borealis-local-edge-serving")
+            self.assertEqual([row["key"] for row in volume["items"]], ["tls.crt", "tls.key"])
+            self.assertTrue(local["containers"][0]["volumeMounts"][0]["readOnly"])
+            env = {row["name"]: row.get("value") for row in local["containers"][0]["env"]}
+            self.assertEqual(env["BOREALIS_LOCAL_TLS_KEY_PATH"], "/run/borealis-local-serving/tls.key")
+            self.assertNotEqual(local.get("serviceAccountName"), "borealis-public-edge")
+            original = json.dumps(local)
+            MODULE.mount_local_tls(local, "traefik-edge")
+            self.assertEqual(json.dumps(local), original)
 
     def test_traefik_promotion_uses_bounded_host_port_handoff(self) -> None:
         selector = {
@@ -672,6 +1131,8 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
 
         def fake_kubectl(*args: str, stdin: str | None = None) -> str:
             commands.append(args)
+            if "secret/borealis-traefik-edge-runtime-env" in args:
+                return "cHVibGlj"
             if args[:3] == ("-n", "borealis", "patch"):
                 return patched_generic_deployment(
                     "traefik-edge",
@@ -683,7 +1144,11 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         with mock.patch.object(MODULE, "load_json", side_effect=fake_load), mock.patch.object(
             MODULE, "kubectl", side_effect=fake_kubectl
         ):
-            MODULE.promote_one("traefik-edge", "engine-01", "a" * 40)
+            with mock.patch.object(MODULE, "edge_network_mode", return_value=b"local"):
+                with self.assertRaisesRegex(RuntimeError, "restage"):
+                    MODULE.promote_one("traefik-edge", "engine-01", "a" * 40, {})
+                self.assertFalse(any("scale" in command for command in commands))
+            MODULE.promote_one("traefik-edge", "engine-01", "a" * 40, {})
 
         active_name = "deployment/traefik-edge-engine-01"
         candidate_name = "deployment/traefik-edge-engine-01-candidate"
@@ -764,7 +1229,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         with mock.patch.object(MODULE, "load_json", side_effect=fake_load), mock.patch.object(
             MODULE, "kubectl", side_effect=fake_kubectl
         ):
-            MODULE.promote_one("wireguard-tunnel", "engine-01", "a" * 40)
+            MODULE.promote_one("wireguard-tunnel", "engine-01", "a" * 40, {})
 
         manifest = json.loads(next(stdin for args, stdin in calls if args[:2] == ("apply", "--server-side")))
         probe = manifest["spec"]["template"]["spec"]["containers"][0]["readinessProbe"]
@@ -786,7 +1251,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         }
         with mock.patch.object(MODULE, "load_json", side_effect=[candidate, None]):
             with self.assertRaisesRegex(RuntimeError, "does not match requested revision"):
-                MODULE.promote_one("api-backend", "engine-01", "b" * 40)
+                MODULE.promote_one("api-backend", "engine-01", "b" * 40, {})
 
 
 if __name__ == "__main__":
