@@ -160,7 +160,7 @@ render_k3s_postgres_statefulset_manifest \
   "borealis-longhorn" "20Gi" "k3s" \
   >"${OUTPUT_DIR}/postgres-db.yaml"
 render_k3s_postgres_schema_job_manifest \
-  "borealis/api-backend:fixture" "fixture-hash" "64646" "64646" \
+  "borealis/site-worker:fixture" "fixture-hash" "64646" "64646" "${BOREALIS_POSTGRES_RUNTIME_SECRET_NAME}" \
   >"${OUTPUT_DIR}/postgres-schema.yaml"
 render_cluster_schema_phase_job_manifest \
   "borealis-schema-expand-0123456789ab" "borealis/site-worker:fixture" "engine-1" "expand" \
