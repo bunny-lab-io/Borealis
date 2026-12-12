@@ -99,6 +99,17 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 						if badEdge == "wrong returning scheduler" && role == "job-scheduler" {
 							pin = edgeOwner
 						}
+						status := map[string]any{"replicas": 1, "observedGeneration": 1, "readyReplicas": ready, "availableReplicas": ready, "updatedReplicas": 1}
+						if roleNode == r.NodeName && role == "job-scheduler" {
+							switch badEdge {
+							case "old pod still ready":
+								status["replicas"] = 2
+							case "old pod terminating":
+								status["terminatingReplicas"] = 1
+							case "rollout total unavailable":
+								delete(status, "replicas")
+							}
+						}
 						labels := map[string]any{"borealis.io/engine-node": roleNode, "app.kubernetes.io/name": role, "borealis.io/node-workload": "true", "borealis.io/update-candidate": "false", "borealis.io/traffic-state": "active"}
 						pinTerm := map[string]any{"matchExpressions": []any{map[string]any{"key": "kubernetes.io/hostname", "operator": "In", "values": []string{pin}}}}
 						affinity := map[string]any{"nodeAffinity": map[string]any{"requiredDuringSchedulingIgnoredDuringExecution": map[string]any{"nodeSelectorTerms": []any{pinTerm}}}}
@@ -106,7 +117,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 							"apiVersion": "apps/v1", "kind": "Deployment",
 							"metadata": map[string]any{"name": nodeWorkloadDeploymentName(role, roleNode), "namespace": "borealis", "uid": edgeUID, "resourceVersion": "17", "generation": 1, "labels": labels},
 							"spec":     map[string]any{"replicas": 1, "template": map[string]any{"spec": map[string]any{"affinity": affinity}}},
-							"status":   map[string]any{"observedGeneration": 1, "readyReplicas": ready, "availableReplicas": ready, "updatedReplicas": 1},
+							"status":   status,
 						})
 						return
 					}
@@ -363,7 +374,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 							if !observed {
 								t.Fatal("did not observe WireGuard readiness")
 							}
-							for _, fault := range []string{"redirect", "duplicate", "wrong returning scheduler"} {
+							for _, fault := range []string{"redirect", "duplicate", "wrong returning scheduler", "old pod still ready", "old pod terminating", "rollout total unavailable"} {
 								mu.Lock()
 								badEdge = fault
 								mu.Unlock()

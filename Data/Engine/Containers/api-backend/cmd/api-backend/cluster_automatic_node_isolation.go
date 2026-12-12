@@ -562,5 +562,5 @@ func (r *kubernetesClusterStepRunner) recoveryDeploymentReady(ctx context.Contex
 	ready, _ := clusterSSHStorageInteger(status["readyReplicas"])
 	available, _ := clusterSSHStorageInteger(status["availableReplicas"])
 	updated, _ := clusterSSHStorageInteger(status["updatedReplicas"])
-	return generation > 0 && generation == observed && replicas == 1 && ready == 1 && available == 1 && updated == 1, nil
+	return generation > 0 && generation == observed && replicas == 1 && ready == 1 && available == 1 && updated == 1 && recoverySingleReplica(status), nil
 }

@@ -189,6 +189,24 @@ func recoveryApplicationWorkload(objects map[string]map[string]any, b clusterAut
 	return recoveryApplicationCurrentRollout(deployment, rs, pod, b, name, node, b.Image)
 }
 
+// Deployment counters can count the old Ready Pod and a different updated Pod
+// during a surge. Recovery needs one observed replica and a completed rollout.
+func recoverySingleReplica(status map[string]any) bool {
+	replicas, ok := clusterSSHStorageInteger(status["replicas"])
+	if !ok || replicas != 1 {
+		return false
+	}
+	for _, key := range []string{"unavailableReplicas", "terminatingReplicas"} {
+		if value, exists := status[key]; exists {
+			count, valid := clusterSSHStorageInteger(value)
+			if !valid || count != 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func recoveryApplicationCurrentRollout(deployment, rs, pod map[string]any, b clusterAutomaticRecoveryWorkloadBinding, name, node, runtimeImage string) bool {
 	for _, object := range []map[string]any{deployment, rs, pod} {
 		if !recoveryApplicationLabels(clusterSSHStorageMap(clusterSSHStorageMap(object, "metadata"), "labels"), name, node) {
@@ -201,7 +219,7 @@ func recoveryApplicationCurrentRollout(deployment, rs, pod map[string]any, b clu
 		observed, observedOK := clusterSSHStorageInteger(status["observedGeneration"])
 		replicas, replicasOK := clusterSSHStorageInteger(spec["replicas"])
 		ready, readyOK := clusterSSHStorageInteger(status["readyReplicas"])
-		if !genOK || generation < 1 || !observedOK || generation != observed || !replicasOK || replicas != 1 || !readyOK || ready != 1 {
+		if !genOK || generation < 1 || !observedOK || generation != observed || !replicasOK || replicas != 1 || !readyOK || ready != 1 || !recoverySingleReplica(status) {
 			return false
 		}
 		template := clusterSSHStorageMap(spec, "template")
@@ -382,7 +400,7 @@ func recoveryApplicationExactFields(value any) bool {
 	case clusterNativeObservationObject:
 		return recoveryApplicationExactFields(map[string]any(object))
 	case map[string]any:
-		if !clusterNativeObservationFieldNames(object, "apiVersion", "kind", "metadata", "name", "uid", "namespace", "resourceVersion", "deletionTimestamp", "generation", "labels", "spec", "status", "ownerReferences", "controller", "selector", "matchLabels", "template", "replicas", "observedGeneration", "readyReplicas", "availableReplicas", "updatedReplicas", "containers", "initContainers", "ephemeralContainers", "hostNetwork", "image", "imageID", "containerID", "nodeName", "phase", "conditions", "type", "ready", "started", "state", "running", "startedAt", "containerStatuses", "podIP", "clusterIP", "ports", "port", "targetPort", "containerPort", "protocol", "addressType", "endpoints", "targetRef", "addresses", "serving", "terminating") {
+		if !clusterNativeObservationFieldNames(object, "apiVersion", "kind", "metadata", "name", "uid", "namespace", "resourceVersion", "deletionTimestamp", "generation", "labels", "spec", "status", "ownerReferences", "controller", "selector", "matchLabels", "template", "replicas", "observedGeneration", "readyReplicas", "availableReplicas", "updatedReplicas", "unavailableReplicas", "terminatingReplicas", "containers", "initContainers", "ephemeralContainers", "hostNetwork", "image", "imageID", "containerID", "nodeName", "phase", "conditions", "type", "ready", "started", "state", "running", "startedAt", "containerStatuses", "podIP", "clusterIP", "ports", "port", "targetPort", "containerPort", "protocol", "addressType", "endpoints", "targetRef", "addresses", "serving", "terminating") {
 			return false
 		}
 		for _, child := range object {

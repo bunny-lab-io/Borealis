@@ -42,7 +42,7 @@ func automaticRecoveryApplicationFixture() (clusterAutomaticRecoveryApplicationB
 			meta := clusterSSHStorageMap(x, "metadata")
 			meta["labels"], meta["generation"] = labels(), 1
 			x["spec"] = map[string]any{"replicas": 1, "selector": map[string]any{"matchLabels": labels()}, "template": map[string]any{"metadata": map[string]any{"labels": labels()}, "spec": map[string]any{"containers": container()}}}
-			x["status"] = map[string]any{"observedGeneration": 1, "readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1}
+			x["status"] = map[string]any{"replicas": 1, "observedGeneration": 1, "readyReplicas": 1, "updatedReplicas": 1, "availableReplicas": 1}
 			if kind == "ReplicaSet" {
 				meta["ownerReferences"] = []any{map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "name": w.Deployment, "uid": w.DeploymentUID, "controller": true}}
 			}
