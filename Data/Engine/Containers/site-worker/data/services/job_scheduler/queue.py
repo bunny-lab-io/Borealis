@@ -428,6 +428,7 @@ def _remove_worker_route_files(routes: Sequence[Mapping[str, Any]]) -> None:
 
 
 def ensure_job_scheduler_tables(conn: sqlite3.Connection) -> None:
+    """Initialize scheduler storage in the deployment schema job."""
     cache_key = _table_ensure_cache_key(conn)
     with _TABLE_ENSURE_LOCK:
         if cache_key in _TABLES_ENSURED_TARGETS:
@@ -557,7 +558,6 @@ def _insert_work_item(
     payload: Mapping[str, Any],
     priority: int = 0,
 ) -> int:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     if dedupe_key:
@@ -805,7 +805,6 @@ def claim_next_work_item(
     lease_seconds: int = 300,
     kinds: Optional[Sequence[str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     lanes_norm = [str(lane or "").strip() for lane in lanes if str(lane or "").strip()]
     if not lanes_norm:
@@ -915,7 +914,6 @@ def claim_next_work_item(
 
 
 def complete_work_item(conn: sqlite3.Connection, *, work_id: int, status: str, error: str = "") -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized = status if status in {WORK_STATUS_SUCCEEDED, WORK_STATUS_FAILED, WORK_STATUS_CANCELLED} else WORK_STATUS_FAILED
     cur = conn.cursor()
@@ -935,7 +933,6 @@ def complete_work_item(conn: sqlite3.Connection, *, work_id: int, status: str, e
 
 
 def requeue_work_item(conn: sqlite3.Connection, *, work_id: int, delay_seconds: int = 0, error: str = "") -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     available_at = now + max(0, int(delay_seconds or 0))
     cur = conn.cursor()
@@ -1004,7 +1001,6 @@ def _release_worker_running_work_items(
 
 
 def heartbeat_work_item(conn: sqlite3.Connection, *, work_id: int, lease_owner: str, lease_seconds: int = 300) -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     cur.execute(
@@ -1020,7 +1016,6 @@ def heartbeat_work_item(conn: sqlite3.Connection, *, work_id: int, lease_owner: 
 
 
 def expire_stale_leases(conn: sqlite3.Connection) -> int:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     cur.execute(
@@ -1070,7 +1065,6 @@ def expire_stale_leases(conn: sqlite3.Connection) -> int:
 
 
 def release_worker_running_work_items(conn: sqlite3.Connection, *, worker_guid: str, reason: str = "") -> int:
-    ensure_job_scheduler_tables(conn)
     return _release_worker_running_work_items(
         conn,
         worker_guids=[str(worker_guid or "")],
@@ -1079,7 +1073,6 @@ def release_worker_running_work_items(conn: sqlite3.Connection, *, worker_guid: 
 
 
 def queued_site_ids(conn: sqlite3.Connection) -> List[int]:
-    ensure_job_scheduler_tables(conn)
     cur = conn.cursor()
     cur.execute(
         """
@@ -1213,7 +1206,6 @@ def upsert_worker_route(
     metadata: Optional[Mapping[str, Any]] = None,
     _deferred_route_files: Optional[list] = None,
 ) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     normalized_guid = str(worker_guid or "").strip()
     try:
         normalized_site_id = int(site_id)
@@ -1392,7 +1384,6 @@ def retire_worker_routes(
     status: str = WORKER_ROUTE_STATUS_RETIRED,
     _deferred_route_files: Optional[list] = None,
 ) -> int:
-    ensure_job_scheduler_tables(conn)
     guids = [str(item or "").strip() for item in worker_guids or [] if str(item or "").strip()]
     if not guids:
         return 0
@@ -1427,12 +1418,10 @@ def retire_worker_routes(
 
 
 def worker_route_for_worker(conn: sqlite3.Connection, *, worker_guid: str) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     return _fetch_worker_route(conn, worker_guid=worker_guid)
 
 
 def active_worker_route_for_site(conn: sqlite3.Connection, *, site_id: int) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cur = conn.cursor()
     cur.execute(
         f"""
@@ -1456,7 +1445,6 @@ def list_worker_routes(
     statuses: Optional[Sequence[str]] = None,
     include_retired_since: int = 86400,
 ) -> List[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     where: List[str] = []
     params: List[Any] = []
     if site_id is not None:
@@ -1496,7 +1484,6 @@ def register_worker(
     upstream_port: Optional[int] = None,
     route_metadata: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized_guid = str(worker_guid or "").strip()
     normalized_container = str(container_name or "").strip()
@@ -1567,7 +1554,6 @@ def heartbeat_worker(
     container_name: Optional[str] = None,
     native_owner: Optional[WorkerAdmission] = None,
 ) -> bool:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized_guid = str(worker_guid or "").strip()
     expected_container = str(container_name or "").strip()
@@ -1647,7 +1633,6 @@ def stop_worker(
     status: str = WORKER_STATUS_STOPPED,
     container_name: Optional[str] = None,
 ) -> bool:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized_guid = str(worker_guid or "").strip()
     expected_container = str(container_name or "").strip()
@@ -1694,7 +1679,6 @@ def update_worker_docker_state(
     docker_state: str,
     exit_code: Optional[int] = None,
 ) -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     cur.execute(
@@ -1710,7 +1694,6 @@ def update_worker_docker_state(
 
 
 def active_worker_for_site(conn: sqlite3.Connection, *, site_id: int, stale_after_seconds: int = 180) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(30, int(stale_after_seconds or 180))
     cur = conn.cursor()
     cur.execute(
@@ -1739,7 +1722,6 @@ def active_worker_for_site(conn: sqlite3.Connection, *, site_id: int, stale_afte
 
 
 def mark_lost_workers(conn: sqlite3.Connection, *, stale_after_seconds: int = 300) -> int:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(60, int(stale_after_seconds or 300))
     now = _now_ts()
     cur = conn.cursor()
@@ -1778,7 +1760,6 @@ def mark_lost_workers(conn: sqlite3.Connection, *, stale_after_seconds: int = 30
 
 
 def mark_missing_workers_lost(conn: sqlite3.Connection, *, live_worker_guids: Sequence[str]) -> int:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     live = [str(item or "").strip() for item in live_worker_guids or [] if str(item or "").strip()]
     cur = conn.cursor()
@@ -1822,7 +1803,6 @@ def mark_missing_workers_lost(conn: sqlite3.Connection, *, live_worker_guids: Se
 
 
 def prune_worker_history(conn: sqlite3.Connection, *, retention_seconds: int = 300) -> int:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(0, int(retention_seconds or 300))
     lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR UPDATE"
     cur = conn.execute("SELECT worker_guid FROM job_scheduler_workers WHERE status IN (?,?) UNION SELECT worker_guid FROM job_scheduler_worker_routes WHERE status IN (?,?) ORDER BY worker_guid", (*WORKER_TERMINAL_STATUSES, *WORKER_ROUTE_TERMINAL_STATUSES))
@@ -1868,7 +1848,6 @@ def prune_worker_history(conn: sqlite3.Connection, *, retention_seconds: int = 3
 
 
 def list_worker_snapshots(conn: sqlite3.Connection, *, include_stopped_since: int = 86400) -> List[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(0, int(include_stopped_since or 0))
     cur = conn.cursor()
     cur.execute(
@@ -1907,7 +1886,6 @@ def list_worker_snapshots(conn: sqlite3.Connection, *, include_stopped_since: in
 
 
 def list_active_work_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cur = conn.cursor()
     cur.execute(
         """
@@ -1948,7 +1926,6 @@ def list_active_work_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
 
 
 def list_recent_work_items(conn: sqlite3.Connection, *, history_seconds: int = 600) -> List[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cutoff = now - max(0, int(history_seconds or 600))
     cur = conn.cursor()
@@ -2005,7 +1982,6 @@ def list_recent_work_items(conn: sqlite3.Connection, *, history_seconds: int = 6
 
 
 def replace_service_snapshots(conn: sqlite3.Connection, snapshots: Sequence[Mapping[str, Any]]) -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     for snapshot in snapshots or []:
@@ -2025,7 +2001,6 @@ def replace_service_snapshots(conn: sqlite3.Connection, snapshots: Sequence[Mapp
 
 
 def list_service_snapshots(conn: sqlite3.Connection, *, max_age_seconds: int = 120) -> Dict[str, Mapping[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(10, int(max_age_seconds or 120))
     cur = conn.cursor()
     cur.execute(

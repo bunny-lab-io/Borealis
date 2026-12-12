@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import sqlite3 as sqlite_native
 import time
 from pathlib import Path
 
@@ -113,6 +114,20 @@ def _work_item_row(conn, work_id: int):
     return cur.fetchone()
 
 
+def test_worker_heartbeat_leaves_missing_schema_for_deployment(tmp_path: Path) -> None:
+    raw = sqlite_native.connect(tmp_path / "uninitialized.sqlite3")
+    conn = sqlite3.Connection(raw, dialect="sqlite")
+    statements = []
+    raw.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            heartbeat_worker(conn, worker_guid="fixture", status="running")
+        assert not any(sql.lstrip().upper().startswith(("CREATE", "ALTER", "DROP")) for sql in statements)
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 def test_site_worker_source_excludes_go_owned_work_item_claims(tmp_path: Path) -> None:
     conn = _connect_queue_db(tmp_path)
     now = int(time.time())
@@ -174,6 +189,7 @@ def test_site_worker_source_excludes_go_owned_work_item_claims(tmp_path: Path) -
         conn.commit()
 
         worker_source = inspect.getsource(site_worker)
+        assert "initialise_engine_database" not in worker_source
         assert "claim_next_work_item" not in worker_source
         assert "WORK_KIND_ONBOARDING_RUN" not in worker_source
         assert "_run_onboarding_item" not in worker_source

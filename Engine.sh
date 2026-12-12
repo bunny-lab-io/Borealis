@@ -3868,6 +3868,7 @@ borealis_runtime_env_secret_data_with_override() {
 borealis_postgres_runtime_secret_data() {
   local key
   for key in \
+    BOREALIS_DATABASE_URL \
     POSTGRES_DB \
     POSTGRES_USER \
     POSTGRES_PASSWORD \
@@ -5811,6 +5812,7 @@ ensure_k3s_postgres_statefulset() {
       "storage_class=${storage_class}" \
       "storage_size=${K3S_POSTGRES_STORAGE_SIZE}" \
       "rollout_timeout=${K3S_POSTGRES_ROLLOUT_TIMEOUT}" \
+      "schema_job_db_url=1" \
       "runtime_secret=${BOREALIS_POSTGRES_RUNTIME_SECRET_NAME}" \
       "runtime_env_hash=$(sha256sum "${RUNTIME_ENV}" | awk '{print $1}')" \
       | sha256sum | awk '{print $1}'
@@ -6095,6 +6097,7 @@ render_k3s_postgres_schema_job_manifest() {
   local config_hash="$2"
   local runtime_uid="$3"
   local runtime_gid="$4"
+  local schema_secret="$5"
   cat <<EOF
 apiVersion: batch/v1
 kind: Job
@@ -6149,10 +6152,12 @@ spec:
               import os
               from Data.Engine.database import initialise_engine_database
               initialise_engine_database(os.environ["BOREALIS_DATABASE_URL"], progress_callback=lambda table_name: print("BOREALIS_SCHEMA_PROGRESS\t" + str(table_name), flush=True))
-          envFrom:
-            - secretRef:
-                name: ${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}
           env:
+            - name: BOREALIS_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ${schema_secret}
+                  key: BOREALIS_DATABASE_URL
 $(k3s_timezone_env_entries)
             - name: PYTHONPATH
               value: "/opt/Borealis:/opt/Borealis/Data/Engine:/opt/Borealis/Data/Agent"
@@ -6196,6 +6201,12 @@ ensure_k3s_engine_database_schema() {
   local config_hash=""
   local manifest_file=""
 
+  # The API Secret exists after CNPG conversion. A fresh single Engine creates
+  # its PostgreSQL Secret before either the schema Job or the API starts.
+  local schema_secret="${BOREALIS_POSTGRES_RUNTIME_SECRET_NAME}"
+  if runtime_cnpg_database_url >/dev/null; then
+    schema_secret="${BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME}"
+  fi
   image="$(service_image_tag_or_previous site-worker borealis-engine/site-worker:local)"
   [[ -n "${image}" ]] || die "Site worker image tag unavailable for K3s database schema initialization."
   runtime_uid="$(resolve_runtime_owner_uid)"
@@ -6208,7 +6219,7 @@ ensure_k3s_engine_database_schema() {
       "image=${image}" \
       "runtime_uid=${runtime_uid}" \
       "runtime_gid=${runtime_gid}" \
-      "runtime_secret=${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}" \
+      "runtime_secret=${schema_secret}" \
       "runtime_env_hash=$(sha256sum "${RUNTIME_ENV}" | awk '{print $1}')" \
       "job=${K3S_POSTGRES_SCHEMA_JOB_NAME}" \
       "postgres_service=postgres-db.${K3S_NAMESPACE}.svc" \
@@ -6235,6 +6246,7 @@ ensure_k3s_engine_database_schema() {
     "${config_hash}" \
     "${runtime_uid}" \
     "${runtime_gid}" \
+    "${schema_secret}" \
     > "${manifest_file}"
   if ! k3s_kubectl apply -f "${manifest_file}" >> "${BUILD_LOG}" 2>&1; then
     rm -f "${manifest_file}"
@@ -12610,10 +12622,12 @@ spec:
                   progress_callback=lambda table_name: print("BOREALIS_SCHEMA_PROGRESS\t" + str(table_name), flush=True),
               )
               print("BOREALIS_CLUSTER_SCHEMA_PHASE\t" + ("applied" if changed else "already-complete"), flush=True)
-          envFrom:
-            - secretRef:
-                name: ${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}
           env:
+            - name: BOREALIS_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ${BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME}
+                  key: BOREALIS_DATABASE_URL
 $(k3s_timezone_env_entries)
             - name: BOREALIS_CLUSTER_SCHEMA_PHASE
               value: "${phase}"

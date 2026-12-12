@@ -20,6 +20,27 @@ SPEC.loader.exec_module(RENDERER)
 
 
 class ClusterPostgresResourceTests(unittest.TestCase):
+    def test_schema_jobs_use_only_the_database_owners_url(self):
+        script = r'''set -euo pipefail
+source "$TEST_ROOT/Engine.sh"
+k3s_timezone_env_entries() { :; }
+k3s_timezone_volume_mount_entries() { :; }
+k3s_timezone_volumes() { :; }
+render_k3s_postgres_schema_job_manifest fixture hash 64646 64646 test-owner-secret
+printf '%s\n' '---'
+render_cluster_schema_phase_job_manifest job fixture node expand revision 64646 64646
+'''
+        env = dict(os.environ, BOREALIS_ENGINE_LIBRARY_MODE="1", TEST_ROOT=str(ROOT),
+                   BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME="test-engine-secret")
+        rendered = subprocess.run(["bash", "-c", script], env=env, cwd=ROOT, capture_output=True, text=True, check=True)
+        jobs = list(yaml.safe_load_all(rendered.stdout))
+        self.assertEqual(len(jobs), 2)
+        for job, owner in zip(jobs, ("test-owner-secret", "test-engine-secret")):
+            container = job["spec"]["template"]["spec"]["containers"][0]
+            self.assertNotIn("envFrom", container)
+            refs = {entry["name"]: entry["valueFrom"] for entry in container["env"] if "valueFrom" in entry}
+            self.assertEqual(refs, {"BOREALIS_DATABASE_URL": {"secretKeyRef": {"name": owner, "key": "BOREALIS_DATABASE_URL"}}})
+
     @classmethod
     def engine_source(cls, cpu=2, memory=8192, rank=0, memory_override="", cpu_override=""):
         script = r'''

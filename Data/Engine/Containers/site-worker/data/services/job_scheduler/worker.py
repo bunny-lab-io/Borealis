@@ -38,7 +38,6 @@ from typing import Any, Dict, Mapping, Optional
 
 import requests
 
-from Data.Engine import database
 from Data.Engine.config import ENGINE_SECRET_PATH, initialise_engine_logger, load_runtime_config
 from Data.Engine.identity_consumer import acquire_identity_consumer, require_worker_signing_masks
 from Data.Engine.db import dbapi as sqlite3
@@ -361,7 +360,6 @@ def main() -> None:
     settings = load_runtime_config()
     logger = initialise_engine_logger(settings, name="borealis.site_worker")
     secret = str(settings.secret_key or "")
-    database.initialise_engine_database(settings.database_url, logger=logger)
     db_factory = _db_factory(settings.database_url)
     worker_guid = str(os.environ.get("BOREALIS_SITE_WORKER_GUID") or "").strip()
     site_id = int(str(os.environ.get("BOREALIS_SITE_WORKER_SITE_ID") or "0").strip() or "0")
