@@ -62,7 +62,8 @@ EOF
 
 build_host_rule() {
   raw_hosts="${HOSTNAME},${HOSTNAME_ALIASES}"
-  host_args=""
+  host_rule=""
+  host_count=0
   seen_hosts=","
   old_ifs="${IFS}"
   IFS=','
@@ -76,16 +77,18 @@ build_host_rule() {
       *",${host},"*) continue ;;
     esac
     seen_hosts="${seen_hosts}${host},"
-    if [ -n "${host_args}" ]; then
-      host_args="${host_args},"
+    if [ -n "${host_rule}" ]; then
+      host_rule="${host_rule} || "
     fi
-    host_args="${host_args}\`${host}\`"
+    host_rule="${host_rule}Host(\`${host}\`)"
+    host_count=$((host_count + 1))
   done
   IFS="${old_ifs}"
-  if [ -z "${host_args}" ]; then
-    host_args="\`${HOSTNAME}\`"
-  fi
-  printf 'Host(%s)' "${host_args}"
+  case "${host_count}" in
+    0) printf 'Host(`localhost`)' ;;
+    1) printf '%s' "${host_rule}" ;;
+    *) printf '(%s)' "${host_rule}" ;;
+  esac
 }
 
 apply_dynamic_config_permissions() {
@@ -280,7 +283,7 @@ $(printf "%b" "${TLS_BLOCK}")
     borealis-webui:
       entryPoints:
         - websecure
-      rule: "${HOST_RULE}"
+      rule: "${HOST_RULE} && !(Path(\`/_borealis/site-workers\`) || PathPrefix(\`/_borealis/site-workers/\`))"
       service: borealis-webui
       priority: 10
 $(printf "%b" "${TLS_BLOCK}")

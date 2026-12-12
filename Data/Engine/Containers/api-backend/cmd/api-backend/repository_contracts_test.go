@@ -322,7 +322,7 @@ func TestTraefikEntrypointWritesHostnameAndProxyContracts(t *testing.T) {
 		"BOREALIS_ACME_EMAIL":                "operator@example.test",
 		"BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS": "192.168.5.29/32, 10.42.0.0/16",
 	})
-	hostRule := "Host(`borealis.example.test`,`alias.example.test`)"
+	hostRule := "(Host(`borealis.example.test`) || Host(`alias.example.test`))"
 	if count := strings.Count(dynamicConfig, hostRule); count != 4 {
 		t.Fatalf("hostname rule occurs %d times, want 4", count)
 	}

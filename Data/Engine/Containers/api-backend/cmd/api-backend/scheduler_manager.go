@@ -3022,7 +3022,7 @@ func schedulerRouteYAML(route schedulerRoute) string {
 		"    "+route.RouteName+":",
 		"      entryPoints:",
 		"        - websecure",
-		fmt.Sprintf("      rule: \"%s && PathPrefix(`%s`)\"", hostRule, route.RoutePath),
+		fmt.Sprintf("      rule: \"%s && (Path(`%[2]s`) || PathPrefix(`%[2]s/`))\"", hostRule, route.RoutePath),
 		"      middlewares:",
 		"        - "+stripName,
 		"      service: "+route.RouteName,
@@ -3034,7 +3034,7 @@ func schedulerRouteYAML(route schedulerRoute) string {
 			"    "+guacamoleRouteName+":",
 			"      entryPoints:",
 			"        - websecure",
-			fmt.Sprintf("      rule: \"%s && PathPrefix(`%s`)\"", hostRule, guacamoleRoutePath),
+			fmt.Sprintf("      rule: \"%s && (Path(`%[2]s`) || PathPrefix(`%[2]s/`))\"", hostRule, guacamoleRoutePath),
 			"      middlewares:",
 			"        - "+stripName,
 			"      service: "+guacamoleRouteName,
@@ -3067,23 +3067,23 @@ func schedulerPublicHostRule(primary string) string {
 		rawHosts = append(rawHosts, strings.Split(strings.ReplaceAll(aliases, "\n", ","), ",")...)
 	}
 	seen := map[string]bool{}
-	hosts := []string{}
+	var rules []string
 	for _, raw := range rawHosts {
 		host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
 		if host == "" || seen[host] || strings.ContainsAny(host, "`\"' \t\r\n") {
 			continue
 		}
 		seen[host] = true
-		hosts = append(hosts, host)
+		rules = append(rules, "Host(`"+host+"`)")
 	}
-	if len(hosts) == 0 {
-		hosts = []string{"localhost"}
+	switch len(rules) {
+	case 0:
+		return "Host(`localhost`)"
+	case 1:
+		return rules[0]
+	default:
+		return "(" + strings.Join(rules, " || ") + ")"
 	}
-	parts := make([]string, 0, len(hosts))
-	for _, host := range hosts {
-		parts = append(parts, "`"+host+"`")
-	}
-	return "Host(" + strings.Join(parts, ",") + ")"
 }
 
 func schedulerRouteTLSLines(hostname string) []string {

@@ -232,6 +232,8 @@ class ClusterPublicEdgeTLS(unittest.TestCase):
             core = yaml.safe_load((config / "dynamic/core.yml").read_bytes())
             self.assertEqual(static["entryPoints"]["websecure"]["proxyProtocol"]["trustedIPs"], ["192.0.2.5"])
             self.assertEqual(core["http"]["routers"]["borealis-api"]["entryPoints"], ["websecure"])
+            self.assertEqual(core["http"]["routers"]["borealis-webui"]["rule"],
+                             f"Host(`{HOST}`) && !(Path(`/_borealis/site-workers`) || PathPrefix(`/_borealis/site-workers/`))")
             if clustered == "1":
                 self.assertNotIn("certificatesResolvers", static)
                 self.assertTrue(static["providers"]["kubernetesIngress"]["disableClusterScopeResources"])

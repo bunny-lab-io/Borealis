@@ -473,9 +473,9 @@ def test_worker_route_upsert_writes_and_removes_traefik_route_file(tmp_path: Pat
         assert route_file.exists()
         route_text = route_file.read_text(encoding="utf-8")
         assert "borealis-site-worker-worker-route-file" in route_text
-        assert "Host(`engine.example.test`,`alias.example.test`)" in route_text
-        assert "PathPrefix(`/_borealis/site-workers/worker-route-file`)" in route_text
-        assert "PathPrefix(`/_borealis/site-workers/worker-route-file/remote-desktop/vnc`)" in route_text
+        assert "(Host(`engine.example.test`) || Host(`alias.example.test`))" in route_text
+        assert "(Path(`/_borealis/site-workers/worker-route-file`) || PathPrefix(`/_borealis/site-workers/worker-route-file/`))" in route_text
+        assert "(Path(`/_borealis/site-workers/worker-route-file/remote-desktop/vnc`) || PathPrefix(`/_borealis/site-workers/worker-route-file/remote-desktop/vnc/`))" in route_text
         assert 'url: "http://127.0.0.1:58123"' in route_text
         assert 'url: "http://127.0.0.1:61234"' in route_text
         assert "stripPrefix:" in route_text

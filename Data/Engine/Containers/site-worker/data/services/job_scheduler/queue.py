@@ -301,7 +301,8 @@ def _public_host_rule() -> str:
         seen.add(host)
     if not hosts:
         hosts = ["localhost"]
-    return "Host(" + ",".join(f"`{host}`" for host in hosts) + ")"
+    rules = [f"Host(`{host}`)" for host in hosts]
+    return rules[0] if len(rules) == 1 else "(" + " || ".join(rules) + ")"
 
 
 def _worker_route_config(route: Mapping[str, Any]) -> str:
@@ -341,7 +342,7 @@ def _worker_route_config(route: Mapping[str, Any]) -> str:
         f"    {route_name}:",
         "      entryPoints:",
         "        - websecure",
-        f"      rule: \"{host_rule} && PathPrefix(`{route_path_prefix}`)\"",
+        f"      rule: \"{host_rule} && (Path(`{route_path_prefix}`) || PathPrefix(`{route_path_prefix}/`))\"",
         "      middlewares:",
         f"        - {strip_name}",
         f"      service: {service_name}",
@@ -354,7 +355,7 @@ def _worker_route_config(route: Mapping[str, Any]) -> str:
                 f"    {guacamole_route_name}:",
                 "      entryPoints:",
                 "        - websecure",
-                f"      rule: \"{host_rule} && PathPrefix(`{guacamole_route_path}`)\"",
+                f"      rule: \"{host_rule} && (Path(`{guacamole_route_path}`) || PathPrefix(`{guacamole_route_path}/`))\"",
                 "      middlewares:",
                 f"        - {strip_name}",
                 f"      service: {guacamole_service_name}",

@@ -266,7 +266,7 @@ func TestSchedulerManagerRouteYAMLIncludesRemoteDesktop(t *testing.T) {
 	content := schedulerRouteYAML(route)
 	for _, expected := range []string{
 		"borealis-site-worker-worker-1-remote-desktop",
-		"PathPrefix(`/_borealis/site-workers/worker-1/remote-desktop/vnc`)",
+		"(Path(`/_borealis/site-workers/worker-1/remote-desktop/vnc`) || PathPrefix(`/_borealis/site-workers/worker-1/remote-desktop/vnc/`))",
 		"\"http://127.0.0.1:61001\"",
 	} {
 		if !strings.Contains(content, expected) {
@@ -283,8 +283,8 @@ func TestSchedulerManagerRouteYAMLIncludesHostnameAliases(t *testing.T) {
 	content := schedulerRouteYAML(route)
 
 	for _, expected := range []string{
-		"Host(`engine.example.test`,`alias.example.test`) && PathPrefix(`/_borealis/site-workers/worker-1`)",
-		"Host(`engine.example.test`,`alias.example.test`) && PathPrefix(`/_borealis/site-workers/worker-1/remote-desktop/vnc`)",
+		"(Host(`engine.example.test`) || Host(`alias.example.test`)) && (Path(`/_borealis/site-workers/worker-1`) || PathPrefix(`/_borealis/site-workers/worker-1/`))",
+		"(Host(`engine.example.test`) || Host(`alias.example.test`)) && (Path(`/_borealis/site-workers/worker-1/remote-desktop/vnc`) || PathPrefix(`/_borealis/site-workers/worker-1/remote-desktop/vnc/`))",
 	} {
 		if !strings.Contains(content, expected) {
 			t.Fatalf("route yaml missing %q:\n%s", expected, content)
