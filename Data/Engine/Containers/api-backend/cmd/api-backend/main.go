@@ -157,7 +157,7 @@ func main() {
 	registerAuthRoutes(mux, auth, fallback)
 	registerAegisRoutes(mux, auth)
 	registerBackupRoutes(mux, auth)
-	if err := registerAgentTokenRoutes(mux, auth, operatorRealtime); err != nil {
+	if err := registerAgentTokenRoutes(mux, auth, operatorRealtime, cfg.EngineSecretPath); err != nil {
 		log.Fatalf("failed to initialise Agent token routes: %v", err)
 	}
 	if err := registerAgentVPNRuntimeRoutes(mux, auth, vpnRuntime, vncRuntime); err != nil {

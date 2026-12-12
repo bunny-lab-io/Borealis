@@ -40,7 +40,7 @@ import requests
 
 from Data.Engine import database
 from Data.Engine.config import ENGINE_SECRET_PATH, initialise_engine_logger, load_runtime_config
-from Data.Engine.identity_consumer import acquire_identity_consumer
+from Data.Engine.identity_consumer import acquire_identity_consumer, require_worker_signing_masks
 from Data.Engine.db import dbapi as sqlite3
 from Data.Engine.services.ansible import EngineAnsibleRunner
 
@@ -355,7 +355,9 @@ def _lanes_with_agent_sockets(lanes: list[str], connected_device_count: int, onl
 def main() -> None:
     global _identity_consumer_fd
     secret_path = os.path.expanduser(os.environ.get("BOREALIS_ENGINE_SECRET_PATH") or str(ENGINE_SECRET_PATH))
-    _identity_consumer_fd = acquire_identity_consumer(os.path.dirname(os.path.abspath(secret_path)))
+    identity_root = os.path.dirname(os.path.abspath(secret_path))
+    _identity_consumer_fd = acquire_identity_consumer(identity_root)
+    require_worker_signing_masks(identity_root)
     settings = load_runtime_config()
     logger = initialise_engine_logger(settings, name="borealis.site_worker")
     secret = str(settings.secret_key or "")

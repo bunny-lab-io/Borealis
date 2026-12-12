@@ -324,6 +324,45 @@ func TestBorealisOperatorScaleKnownWorkloadBounds(t *testing.T) {
 	}
 }
 
+func TestWorkerSigningMountUpgrade(t *testing.T) {
+	o := borealisOperator{namespace: "borealis"}
+	manifest := o.siteWorkerPodManifest("test", "test", "10.43.0.2", 1, "Site", "site", schedulerK3sSiteWorkerGUID(1), "fixture", "small", borealisOperatorResourceProfile{}, 56001, 61001)
+	// Decode as the Kubernetes client does for the inventory response.
+	var pod map[string]any
+	if err := json.Unmarshal([]byte(mustJSON(manifest)), &pod); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := func() map[string]any { return summarizeBorealisSiteWorkerPod(pod) }
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	t.Setenv("BOREALIS_STAGED_SITE_WORKER_IMAGE", "candidate")
+	if snapshot()["worker_signing_keys_hidden"] != true || workerNeedsSigningMountUpgrade(snapshot(), "candidate") {
+		t.Fatal("current worker unnecessarily retired")
+	}
+	spec := nestedMap(pod, "spec")
+	container := spec["containers"].([]any)[0].(map[string]any)
+	mounts := container["volumeMounts"].([]any)
+	container["volumeMounts"] = append(mounts, map[string]any{"name": "api-secrets", "mountPath": "/alias", "readOnly": true})
+	if snapshot()["worker_signing_keys_hidden"] != false {
+		t.Fatal("additional identity mount accepted")
+	}
+	container["volumeMounts"] = mounts
+	for _, raw := range mounts {
+		m := raw.(map[string]any)
+		if m["name"] == "worker-signing-mask" {
+			m["readOnly"] = false
+			break
+		}
+	}
+	legacy := snapshot()
+	if legacy["worker_signing_keys_hidden"] != false || workerNeedsSigningMountUpgrade(legacy, "incumbent") || !workerNeedsSigningMountUpgrade(legacy, "candidate") {
+		t.Fatal("expected legacy mount retirement only after cluster promotion")
+	}
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "0")
+	if !workerNeedsSigningMountUpgrade(legacy, "candidate") || workerNeedsSigningMountUpgrade(map[string]any{}, "candidate") {
+		t.Fatal("expected standalone retirement only on current native inventory")
+	}
+}
+
 func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
 	for _, mode := range []string{"0", "1"} {
 		t.Run(mode, func(t *testing.T) {
@@ -335,7 +374,12 @@ func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
 				t.Fatal("unexpected Kubernetes API credentials")
 			}
 			var projections, mounts int
+			masks := map[string]bool{}
+			maskVolume := false
 			for _, v := range spec["volumes"].([]map[string]any) {
+				if v["name"] == "worker-signing-mask" {
+					maskVolume = mustJSON(v["emptyDir"]) == `{"medium":"Memory","sizeLimit":"1Mi"}`
+				}
 				if v["projected"] != nil {
 					projections++
 					if v["name"] != "worker-vip-identity" || mustJSON(v["projected"]) != `{"defaultMode":288,"sources":[{"serviceAccountToken":{"audience":"borealis-site-worker-vip","expirationSeconds":600,"path":"token"}}]}` {
@@ -346,6 +390,12 @@ func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
 			for _, kind := range []string{"containers", "initContainers"} {
 				for _, container := range spec[kind].([]map[string]any) {
 					for _, mount := range container["volumeMounts"].([]map[string]any) {
+						if mount["name"] == "worker-signing-mask" {
+							if kind != "containers" || mount["readOnly"] != true {
+								t.Fatal("invalid signing mask")
+							}
+							masks[cleanText(mount["mountPath"])] = true
+						}
 						if mount["name"] == "worker-vip-identity" {
 							mounts++
 							if kind != "containers" || container["name"] != "site-worker" || mount["readOnly"] != true || mount["mountPath"] != "/var/run/borealis/worker-vip-identity" {
@@ -354,6 +404,10 @@ func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
 						}
 					}
 				}
+			}
+			const secrets = "/opt/Borealis/Engine/Services/api-backend/secrets/"
+			if !maskVolume || len(masks) != 2 || !masks[secrets+"Auth_Tokens"] || !masks[secrets+"Certificates/Code-Signing"] {
+				t.Fatal("private signing paths exposed")
 			}
 			want := 0
 			if mode == "1" {

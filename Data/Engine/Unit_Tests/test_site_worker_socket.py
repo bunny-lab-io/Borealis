@@ -5,6 +5,7 @@ import hmac
 import io
 import json
 import logging
+import os
 import queue
 import socket
 import sys
@@ -13,6 +14,7 @@ import time
 import types
 from pathlib import Path
 
+import jwt
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -40,6 +42,7 @@ AGENT_ID = f"{AGENT_HOSTNAME}_{AGENT_GUID}_SYSTEM"
 
 @pytest.fixture(autouse=True)
 def _isolated_runtime_files(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOREALIS_ENGINE_SECRET_PATH", str(tmp_path / "engine_secret.txt"))
     monkeypatch.setattr(worker_socket.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_ROUTE_FILE_WRITES", "0")
 
@@ -142,8 +145,12 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active")
     factory = _db_factory(db_path)
     _initialize(factory)
     owner = seed_worker(factory, site=site_id, worker="22222222-2222-4222-8222-222222222222")
-    service = jwt_service.load_service()
-    token = service.issue_access_token(AGENT_GUID.upper(), fingerprint, 1)
+    signer = Ed25519PrivateKey.generate()
+    (Path(os.environ["BOREALIS_ENGINE_SECRET_PATH"]).parent / "worker-jwt.pub").write_bytes(signer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    issued = int(time.time())
+    token = jwt.encode({"sub": "device:" + AGENT_GUID.upper(), "guid": AGENT_GUID.upper(),
+                        "ssl_key_fingerprint": fingerprint, "token_version": 1,
+                        "iat": issued, "nbf": issued, "exp": issued + 900}, signer, algorithm="EdDSA")
     runtime = SiteWorkerSocketRuntime(
         worker_guid="22222222-2222-4222-8222-222222222222",
         site_id=site_id,
@@ -160,7 +167,29 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active")
         pod_uid=owner.pod_uid,
         node_name=owner.node_name,
     )
+    runtime.test_issuer = types.SimpleNamespace(issue_claims=lambda claims: jwt.encode(claims, signer, algorithm="EdDSA"))
     return runtime, token
+
+
+def test_worker_token_verifier_uses_only_public_key(tmp_path, monkeypatch):
+    monkeypatch.setenv("BOREALIS_ENGINE_SECRET_PATH", str(tmp_path / "engine_secret.txt"))
+    with pytest.raises(FileNotFoundError):
+        jwt_service.load_verifier()
+    signer = Ed25519PrivateKey.generate()
+    verifier_path = tmp_path / "worker-jwt.pub"
+    verifier_path.write_bytes(signer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
+    verifier = jwt_service.load_verifier()
+    now = int(time.time())
+    claims = {"sub": "remote-op:unit", "iat": now, "exp": now + 60, "aud": "unit-audience"}
+    assert verifier.decode(jwt.encode(claims, signer, algorithm="EdDSA"), audience="unit-audience") == claims
+    with pytest.raises(jwt.InvalidSignatureError):
+        verifier.decode(jwt.encode(claims, Ed25519PrivateKey.generate(), algorithm="EdDSA"), audience="unit-audience")
+    with pytest.raises(jwt.InvalidAudienceError):
+        verifier.decode(jwt.encode(claims, signer, algorithm="EdDSA"), audience="other")
+    assert not hasattr(verifier, "issue_claims")
+    verifier_path.write_bytes(b"invalid")
+    with pytest.raises(ValueError):
+        jwt_service.load_verifier()
 
 
 def _registered_agent(runtime, token, *, version=1, file_version=None, helper_contexts=()):
@@ -803,7 +832,7 @@ def _issue_shell_token(
     worker_guid: str = "22222222-2222-4222-8222-222222222222",
 ) -> str:
     issued = issue_remote_op_session(
-        runtime.jwt_service,
+        runtime.test_issuer,
         user={"username": "unit", "role": "Admin"},
         device={
             "guid": AGENT_GUID,
@@ -826,7 +855,7 @@ def _issue_remote_desktop_token(
     worker_guid: str = "22222222-2222-4222-8222-222222222222",
 ) -> str:
     issued = issue_remote_op_session(
-        runtime.jwt_service,
+        runtime.test_issuer,
         user={"username": "unit", "role": "Admin"},
         device={
             "guid": AGENT_GUID,

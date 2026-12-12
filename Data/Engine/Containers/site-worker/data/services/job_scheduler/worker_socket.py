@@ -412,7 +412,7 @@ class SiteWorkerSocketRuntime:
             ping_timeout=60,
         )
         self.registry = AgentSocketRegistry(self.socketio, logger.getChild("agent_registry"))
-        self.jwt_service = jwt_service_module.load_service()
+        self.jwt_service = jwt_service_module.load_verifier()
         try:
             guacamole_ttl_seconds = int(os.environ.get("BOREALIS_VNC_SESSION_TTL_SECONDS") or "120")
         except Exception:

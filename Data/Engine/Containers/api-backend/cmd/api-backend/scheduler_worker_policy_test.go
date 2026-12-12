@@ -74,7 +74,7 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 	t.Run("route follows verified Pod readiness", testSchedulerWorkerReadiness)
 	t.Run("release handoff preserves only the admitted healthy worker", testSchedulerOldWorkerImage)
 
-	for _, mode := range []string{"initial inventory failure", "periodic inventory failure", "legacy retirement failure", "terminal retirement failure", "image retirement failure", "route retirement failure", "missing service retirement failure", "late retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "Service cleanup failure", "delayed Service cleanup recovery", "candidate", "unknown candidate", "terminating", "unrelated site terminating", "duplicate GUID", "confirmed absence", "completed rotation"} {
+	for _, mode := range []string{"initial inventory failure", "periodic inventory failure", "legacy retirement failure", "terminal retirement failure", "image retirement failure", "signing mount retirement failure", "route retirement failure", "missing service retirement failure", "late retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "Service cleanup failure", "delayed Service cleanup recovery", "candidate", "unknown candidate", "terminating", "unrelated site terminating", "duplicate GUID", "confirmed absence", "completed rotation"} {
 		t.Run(mode, func(t *testing.T) {
 			m, ctx, insert := schedulerOwnershipFixture(t)
 			t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", t.TempDir())
@@ -162,6 +162,8 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 						worker["kubernetes_phase"] = "Failed"
 					case "image retirement failure", "late retirement failure":
 						worker["configured_image"] = "old-image"
+					case "signing mount retirement failure":
+						worker["worker_signing_keys_hidden"] = false
 					case "route retirement failure":
 						worker["network_mode"] = "host-loopback"
 					case "missing service retirement failure":

@@ -1869,18 +1869,22 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			}
 			continue
 		}
-		imageOK, err := m.reconcileWorkerImage(ctx, snapshot, desiredImage)
-		if err != nil {
+		retireReason := ""
+		if workerNeedsSigningMountUpgrade(snapshot, desiredImage) {
+			retireReason = "worker_signing_mount_upgrade"
+		} else if imageOK, err := m.reconcileWorkerImage(ctx, snapshot, desiredImage); err != nil {
 			return err
+		} else if !imageOK {
+			retireReason = "stale_image"
 		}
-		if !imageOK {
+		if retireReason != "" {
 			if onlyRefresh {
 				continue
 			}
-			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stale_image"); err != nil {
+			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, retireReason); err != nil {
 				return fmt.Errorf("retire stale site-worker %s: %w", workerGUID, err)
 			} else {
-				log.Printf("retired stale K3s site-worker pod=%s worker_guid=%s image=%s desired=%s", containerName, workerGUID, cleanText(snapshot["configured_image"]), desiredImage)
+				log.Printf("retired stale K3s site-worker pod=%s worker_guid=%s reason=%s image=%s desired=%s", containerName, workerGUID, retireReason, cleanText(snapshot["configured_image"]), desiredImage)
 			}
 			if err := m.stopWorker(ctx, workerGUID, schedulerWorkerStatusLost); err != nil {
 				return err
@@ -3136,6 +3140,17 @@ func fnv32(value string) uint32 {
 		hash *= 16777619
 	}
 	return hash
+}
+
+// Cluster rollout promotes the staged worker image only after the new operators
+// and schedulers are ready. Preserve the serving worker until that handoff.
+func workerNeedsSigningMountUpgrade(snapshot map[string]any, desired string) bool {
+	hidden, observed := snapshot["worker_signing_keys_hidden"].(bool)
+	if clusterWorkerRoutesEnabled() {
+		staged := os.Getenv("BOREALIS_STAGED_SITE_WORKER_IMAGE")
+		return staged != "" && staged == desired && !hidden
+	}
+	return observed && !hidden
 }
 
 // A rolling release can change launch policy while a worker is serving a site.

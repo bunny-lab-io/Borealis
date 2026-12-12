@@ -36,3 +36,14 @@ def acquire_identity_consumer(root: str) -> int:
     except BaseException:
         os.close(fd)
         raise
+
+
+def require_worker_signing_masks(root: str) -> None:
+    """Reject an older Pod layout before starting a worker that needs public-only custody."""
+    for relative in ("Auth_Tokens", "Certificates/Code-Signing"):
+        directory = os.path.join(root, relative)
+        if not os.path.ismount(directory) or not os.statvfs(directory).f_flag & os.ST_RDONLY:
+            raise RuntimeError("Site Worker requires read-only signing directory masks; replace its Pod")
+        with os.scandir(directory) as entries:
+            if next(entries, None) is not None:
+                raise RuntimeError("Site Worker signing directory mask must be empty")

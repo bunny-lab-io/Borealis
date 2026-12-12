@@ -1441,6 +1441,10 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 						{"name": "api-cache", "mountPath": filepath.Join(apiRoot, "cache")},
 						{"name": "api-config", "mountPath": filepath.Join(apiRoot, "config"), "readOnly": true},
 						{"name": "api-secrets", "mountPath": filepath.Join(apiRoot, "secrets"), "readOnly": true},
+						// Keep the original directory inode for the worker's recovery lock.
+						// These nested read-only mounts hide both private signing directories.
+						{"name": "worker-signing-mask", "mountPath": filepath.Join(apiRoot, "secrets", "Auth_Tokens"), "readOnly": true},
+						{"name": "worker-signing-mask", "mountPath": filepath.Join(apiRoot, "secrets", "Certificates", "Code-Signing"), "readOnly": true},
 					},
 				},
 			},
@@ -1456,6 +1460,7 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 				borealisOperatorHostPathVolume("api-cache", filepath.Join(apiRoot, "cache"), "DirectoryOrCreate"),
 				borealisOperatorHostPathVolume("api-config", filepath.Join(apiRoot, "config"), "Directory"),
 				borealisOperatorHostPathVolume("api-secrets", filepath.Join(apiRoot, "secrets"), "Directory"),
+				{"name": "worker-signing-mask", "emptyDir": map[string]any{"medium": "Memory", "sizeLimit": "1Mi"}},
 				borealisOperatorHostPathVolume("host-localtime", "/etc/localtime", "File"),
 				borealisOperatorHostPathVolume("host-zoneinfo", "/usr/share/zoneinfo", "Directory"),
 			},
@@ -1614,6 +1619,7 @@ func summarizeBorealisSiteWorkerPod(pod map[string]any) map[string]any {
 	nativeImage := kubernetesPodContainerImage(spec, "site-worker")
 	launchImage := cleanText(annotations["borealis.io/image-ref"])
 	summary["configured_image"] = firstText(nativeImage, launchImage)
+	summary["worker_signing_keys_hidden"] = workerPodMasksSigningKeys(spec)
 	summary["operator_launch_image"] = ""
 	if nativeImage != "" && nativeImage == launchImage && labels["app.kubernetes.io/managed-by"] == "borealis-operator" {
 		summary["operator_launch_image"] = nativeImage
@@ -1628,6 +1634,53 @@ func summarizeBorealisSiteWorkerPod(pod map[string]any) map[string]any {
 	summary["docker_state"] = phase
 	summary["lifecycle_owner"] = "borealis-operator"
 	return summary
+}
+
+// Read the admitted Pod spec. Image labels cannot describe an incumbent's mounts.
+func workerPodMasksSigningKeys(spec map[string]any) bool {
+	root := filepath.Join(envDefault("BOREALIS_PROJECT_ROOT", "/opt/Borealis"), "Engine", "Services", "api-backend", "secrets")
+	var maskVolume, secretVolume bool
+	for _, raw := range schedulerAnyList(spec["volumes"]) {
+		v := mapStringAny(raw)
+		if v["name"] == "worker-signing-mask" {
+			maskVolume = nestedMap(v, "emptyDir")["medium"] == "Memory"
+		}
+		host := cleanText(nestedMap(v, "hostPath")["path"])
+		if host != "" {
+			host = filepath.Clean(host)
+			if host == root && v["name"] == "api-secrets" {
+				secretVolume = true
+			} else if host == root || strings.HasPrefix(host, root+"/") || strings.HasPrefix(root+"/", strings.TrimSuffix(host, "/")+"/") {
+				return false
+			}
+		}
+	}
+	var parent, tokens, signing bool
+	for _, kind := range []string{"containers", "initContainers", "ephemeralContainers"} {
+		for _, raw := range schedulerAnyList(spec[kind]) {
+			c := mapStringAny(raw)
+			for _, rawMount := range schedulerAnyList(c["volumeMounts"]) {
+				m := mapStringAny(rawMount)
+				if m["name"] != "api-secrets" && m["name"] != "worker-signing-mask" {
+					continue
+				}
+				if kind != "containers" || c["name"] != "site-worker" || m["readOnly"] != true || m["subPath"] != nil || m["subPathExpr"] != nil {
+					return false
+				}
+				switch {
+				case m["name"] == "api-secrets" && m["mountPath"] == root:
+					parent = true
+				case m["name"] == "worker-signing-mask" && m["mountPath"] == filepath.Join(root, "Auth_Tokens"):
+					tokens = true
+				case m["name"] == "worker-signing-mask" && m["mountPath"] == filepath.Join(root, "Certificates", "Code-Signing"):
+					signing = true
+				default:
+					return false
+				}
+			}
+		}
+	}
+	return secretVolume && maskVolume && parent && tokens && signing
 }
 
 func summarizeBorealisSiteWorkerService(service map[string]any) map[string]any {

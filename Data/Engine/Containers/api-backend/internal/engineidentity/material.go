@@ -19,11 +19,12 @@ import (
 )
 
 const (
-	MaxEnvelopeBytes = 16 * 1024
-	EngineSecretPath = "engine_secret.txt"
-	AgentJWTPath     = "Auth_Tokens/borealis-jwt-ed25519.key"
-	ScriptKeyPath    = "Certificates/Code-Signing/borealis-script-ed25519.key"
-	ScriptPublicPath = "Certificates/Code-Signing/borealis-script-ed25519.pub"
+	MaxEnvelopeBytes   = 16 * 1024
+	EngineSecretPath   = "engine_secret.txt"
+	WorkerVerifierFile = "worker-jwt.pub"
+	AgentJWTPath       = "Auth_Tokens/borealis-jwt-ed25519.key"
+	ScriptKeyPath      = "Certificates/Code-Signing/borealis-script-ed25519.key"
+	ScriptPublicPath   = "Certificates/Code-Signing/borealis-script-ed25519.pub"
 )
 
 var canonicalUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
