@@ -115,7 +115,7 @@ Operator-requested updates perform install-equivalent repair even when installed
     - Bulk `Update Agent` posts selected Agent GUIDs to `/api/devices/agent-maintenance` with `action=update_now`, which creates `agent_maintenance` scheduled-job history and site-worker work items.
     - Canonical Agent Updates URL is `?tab=remote_ops&view=agent_updates`; `operation_id` deep-links one operation and is removed when operator leaves that workspace.
     - Agent update progress emits `agent_update_progress_changed` through Go SSE. UI refetches on matching device events and retains active/idle polling fallback.
-    - `GET /api/devices` enriches device rows by fetching each visible site worker's `/agents` snapshot once, then matching system sockets by hostname, Agent ID, or GUID.
+    - `GET /api/devices` enriches device rows by fetching each visible site worker's `/agents` snapshot once with an Engine-signed, ten-second inventory token for that site and worker. Clustered requests also name the published Pod UID. The Engine checks the returned site and worker before matching system sockets by hostname, Agent ID, or GUID.
     - Site List drilldowns use `/devices?site=<site_id>&status=<connected|disconnected|offline>`; Device List normalizes those status tokens to `Connected`, `Disconnected`, or `Offline`.
     - Heartbeat-only online state without a confirmed Agent socket renders as `Disconnected`, not `Connected`.
     - Device Summary Agent Health merges the Agent-reported Engine Socket role into `API Websocket Connection` and the Agent-reported WireGuard role into `Secure Tunnel`; those two signals do not repeat under `Roles`.

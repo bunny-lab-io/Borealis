@@ -2585,3 +2585,29 @@ def test_scheduled_activity_reporting_follows_device_assignment(tmp_path, monkey
             assert conn.execute("SELECT status FROM activity_history WHERE id=?", (activity,)).fetchone()[0] == "Running"
     finally:
         agent.disconnect()
+
+
+def test_worker_inventory_authorization_tracks_pod_replacement(tmp_path):
+    signer = Ed25519PrivateKey.generate()
+    runtime, token = _runtime(tmp_path, signer=signer)
+    api = runtime.app.test_client()
+    issued = int(time.time())
+    claims = {"aud": "borealis-worker-inventory", "sub": runtime.worker_guid, "site_id": runtime.site_id,
+              "pod_uid": runtime.admission.pod_uid, "iat": issued, "exp": issued + 10}
+
+    def snapshot(values):
+        token = jwt.encode(values, signer, algorithm="EdDSA")
+        return api.get("/agents", headers={"Authorization": "Bearer " + token})
+
+    response = snapshot(claims)
+    assert response.status_code == 200
+    assert response.get_json() == {"worker_guid": runtime.worker_guid, "site_id": runtime.site_id, "agents": {}}
+    agent = _registered_agent(runtime, token)
+    try:
+        current = snapshot(claims).get_json()["agents"][AGENT_ID]
+        assert current == {"agent_id": AGENT_ID, "hostname": AGENT_HOSTNAME.lower(), "guid": AGENT_GUID, "service_mode": "system"}
+    finally:
+        agent.disconnect()
+    assert snapshot({**claims, "pod_uid": "replaced"}).status_code == 403
+    assert snapshot({**claims, "site_id": runtime.site_id + 1}).status_code == 403
+    assert api.get("/agents").status_code == 401

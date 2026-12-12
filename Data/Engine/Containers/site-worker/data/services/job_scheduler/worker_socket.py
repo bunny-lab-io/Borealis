@@ -476,7 +476,23 @@ class SiteWorkerSocketRuntime:
 
         @self.app.route("/agents", methods=["GET"])
         def _agents():
-            return jsonify({"agents": self.registry.snapshot(), "worker_guid": self.worker_guid, "site_id": self.site_id})
+            try:
+                claims = self.jwt_service.decode(_bearer_token(), audience="borealis-worker-inventory")
+            except jwt.InvalidTokenError:
+                return jsonify({"error": "unauthorized"}), 401
+            if (claims.get("sub") != self.worker_guid or type(claims.get("site_id")) is not int
+                    or claims["site_id"] != self.site_id or type(claims.get("pod_uid")) is not str
+                    or type(claims.get("iat")) is not int or type(claims.get("exp")) is not int
+                    or not 0 < claims["exp"] - claims["iat"] <= 10):
+                return jsonify({"error": "worker_mismatch"}), 403
+            if claims["pod_uid"] or os.path.isdir("/var/run/borealis/worker-vip-identity"):
+                if not claims["pod_uid"] or claims["pod_uid"] != self.admission.pod_uid:
+                    return jsonify({"error": "worker_mismatch"}), 403
+            agents = {
+                agent_id: {key: entry[key] for key in ("agent_id", "hostname", "guid", "service_mode")}
+                for agent_id, entry in self.registry.snapshot().items()
+            }
+            return jsonify({"agents": agents, "worker_guid": self.worker_guid, "site_id": self.site_id})
 
         @self.app.post("/remote-ops/recovery/agent-reachability")
         def _recovery_agent_reachability():

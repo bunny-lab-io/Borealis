@@ -76,14 +76,15 @@ type postgresOperatorStore struct {
 }
 
 type authService struct {
-	verifier      *tokenVerifier
-	store         operatorStore
-	bootstrapGate operatorAuthGate
-	aegis         authSecretService
-	aegisTLSMu    sync.Mutex
-	aegisTLS      *aegisClusterTLSReloader
-	devMode       *goDevModeManager
-	timeout       time.Duration
+	workerInventorySigner *agentJWTSigner
+	verifier              *tokenVerifier
+	store                 operatorStore
+	bootstrapGate         operatorAuthGate
+	aegis                 authSecretService
+	aegisTLSMu            sync.Mutex
+	aegisTLS              *aegisClusterTLSReloader
+	devMode               *goDevModeManager
+	timeout               time.Duration
 }
 
 type operatorAuthGate interface {

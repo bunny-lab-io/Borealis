@@ -94,7 +94,8 @@ func servingWorkerRoute(ctx context.Context, db clusterAutomaticRecoveryReader, 
 			&route.Generation, &container, &placement, &desktop); err != nil {
 			return nil, err
 		}
-		if !nativeWorkerRoutePlacement(placement, route.WorkerGUID, route.SiteID, container, route.Generation) {
+		route.podUID = nativeWorkerRoutePodUID(placement, route.WorkerGUID, route.SiteID, container, route.Generation)
+		if route.podUID == "" {
 			continue
 		}
 		if _, err := standbyWorkerRoute(route.WorkerGUID, route.SiteID, route.RoutePathPrefix, route.UpstreamScheme, route.UpstreamHost, route.UpstreamPort, desktop); err == nil {
@@ -155,7 +156,7 @@ func reconcileStandbyRouteFiles(ctx context.Context, tx *sql.Tx, publish bool) (
 		if err := rows.Scan(&guid, &site, &path, &scheme, &host, &port, &desktop, &container, &generation, &placement); err != nil {
 			return false, err
 		}
-		if !nativeWorkerRoutePlacement(placement, guid, site, container, generation) {
+		if nativeWorkerRoutePodUID(placement, guid, site, container, generation) == "" {
 			continue
 		}
 		route, err := standbyWorkerRoute(guid, site, path, scheme, host, port, desktop)
@@ -203,7 +204,7 @@ func reconcileStandbyRouteFiles(ctx context.Context, tx *sql.Tx, publish bool) (
 
 // A worker heartbeat can restore the active flag but cannot attest native Pod
 // placement. Only the scheduler binds its observation to this route generation.
-func nativeWorkerRoutePlacement(raw sql.NullString, guid string, site int64, container string, generation int64) bool {
+func nativeWorkerRoutePodUID(raw sql.NullString, guid string, site int64, container string, generation int64) string {
 	var p struct {
 		Version    int    `json:"version"`
 		WorkerGUID string `json:"worker_guid"`
@@ -214,11 +215,14 @@ func nativeWorkerRoutePlacement(raw sql.NullString, guid string, site int64, con
 		Node       string `json:"node_name"`
 		Rank       *int   `json:"profile_rank"`
 	}
-	return raw.Valid && json.Unmarshal([]byte(raw.String), &p) == nil &&
+	if raw.Valid && json.Unmarshal([]byte(raw.String), &p) == nil &&
 		p.Version == 1 && p.WorkerGUID == guid && site > 0 && p.SiteID == site &&
 		guid == schedulerK3sSiteWorkerGUID(site) && generation > 0 && p.Generation == generation &&
 		p.PodName == container && schedulerPlacementName(container) && clusterUUIDRE.MatchString(p.PodUID) &&
-		schedulerPlacementName(p.Node) && p.Rank != nil && *p.Rank >= 0 && *p.Rank <= 3
+		schedulerPlacementName(p.Node) && p.Rank != nil && *p.Rank >= 0 && *p.Rank <= 3 {
+		return p.PodUID
+	}
+	return ""
 }
 
 func standbyWorkerRoute(guid string, site int64, path, scheme, host string, port int64, desktop sql.NullString) (schedulerRoute, error) {
