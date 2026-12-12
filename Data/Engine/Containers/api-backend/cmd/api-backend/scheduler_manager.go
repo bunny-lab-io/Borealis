@@ -1837,7 +1837,8 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		containerName := firstText(cleanText(snapshot["container_name"]), cleanText(snapshot["name"]), "site-worker-"+workerGUID)
 		expectedWorkerGUID := schedulerK3sSiteWorkerGUID(siteID)
 		serviceHost, clusterIPMigrationReason := schedulerK3sSiteWorkerServiceHost(snapshot)
-		ready := boolFromAny(snapshot["ready"]) && cleanText(snapshot["kubernetes_phase"]) == "Running" && cleanText(snapshot["deletion_timestamp"]) == ""
+		needsSigningMountUpgrade := workerNeedsSigningMountUpgrade(snapshot, desiredImage)
+		ready := !needsSigningMountUpgrade && boolFromAny(snapshot["ready"]) && cleanText(snapshot["kubernetes_phase"]) == "Running" && cleanText(snapshot["deletion_timestamp"]) == ""
 		if !ready && clusterWorkerRoutesEnabled() {
 			if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
 				return err
@@ -1870,7 +1871,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			continue
 		}
 		retireReason := ""
-		if workerNeedsSigningMountUpgrade(snapshot, desiredImage) {
+		if needsSigningMountUpgrade {
 			retireReason = "worker_signing_mount_upgrade"
 		} else if imageOK, err := m.reconcileWorkerImage(ctx, snapshot, desiredImage); err != nil {
 			return err
@@ -1882,7 +1883,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 				continue
 			}
 			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, retireReason); err != nil {
-				return fmt.Errorf("retire stale site-worker %s: %w", workerGUID, err)
+				return fmt.Errorf("retire stale site-worker %s (%s): %w", workerGUID, retireReason, err)
 			} else {
 				log.Printf("retired stale K3s site-worker pod=%s worker_guid=%s reason=%s image=%s desired=%s", containerName, workerGUID, retireReason, cleanText(snapshot["configured_image"]), desiredImage)
 			}

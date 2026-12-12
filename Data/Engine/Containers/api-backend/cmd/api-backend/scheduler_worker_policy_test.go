@@ -369,6 +369,23 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 	check(false)
 	reconcile(true, false)
 	check(true)
+	// Promotion withdraws the incumbent even if its Pod stays Ready and native
+	// retirement fails. A retry must preserve both generation and accounting.
+	t.Setenv("BOREALIS_STAGED_SITE_WORKER_IMAGE", os.Getenv("BOREALIS_SITE_WORKER_IMAGE"))
+	snapshot["worker_signing_keys_hidden"] = false
+	current.Store(copyMap(snapshot))
+	generation := check(true)
+	for i := 0; i < 2; i++ {
+		if err := m.reconcileK3sSiteWorkers(owner); err == nil || !strings.Contains(err.Error(), "worker_signing_mount_upgrade") {
+			t.Fatalf("expected signing mount retirement failure, got %v", err)
+		}
+		if check(false) != generation+1 {
+			t.Fatal("legacy worker eligibility did not withdraw exactly once")
+		}
+	}
+	snapshot["worker_signing_keys_hidden"] = true
+	reconcile(true, false)
+	check(true)
 	snapshot["kubernetes_phase"], snapshot["ready"] = "Failed", false
 	current.Store(copyMap(snapshot))
 	if err := m.reconcileK3sSiteWorkers(owner); err == nil || !strings.Contains(err.Error(), "retire terminal site-worker") {
