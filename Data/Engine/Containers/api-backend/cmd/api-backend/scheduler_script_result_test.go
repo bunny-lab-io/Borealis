@@ -87,3 +87,68 @@ func TestSchedulerPostgresScriptResults(t *testing.T) {
 		t.Fatal("lost playbook result", reason, err)
 	}
 }
+
+func TestSchedulerPostgresHistoryTakeover(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	db := m.store.db
+	old := schedulerTestOwner(t, m, ctx, "history-old/"+newClusterUUID())
+	job := schedulerReviewJob(t, m, ctx)
+	t.Setenv("BOREALIS_JOB_HISTORY_DAYS", "1")
+	// Use a cutoff near the epoch to keep unrelated modern test history intact.
+	const now = 86410
+	addRun := func(status string, started int) int64 {
+		t.Helper()
+		var id int64
+		if err := db.QueryRowContext(ctx, `INSERT INTO engine.scheduled_job_runs(job_id,status,started_ts) VALUES($1,$2,$3) RETURNING id`, job, status, started).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	addActivity := func(run int64, metadata string) int64 {
+		t.Helper()
+		var id int64
+		if err := db.QueryRowContext(ctx, `INSERT INTO engine.activity_history(hostname,script_path,script_name,script_type,ran_at,status,metadata_json) VALUES('fixture','fixture','fixture','shell',1,'Running',$1) RETURNING id`, metadata).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if _, err := db.ExecContext(ctx, `DELETE FROM engine.activity_history WHERE id=$1`, id); err != nil {
+				t.Error(err)
+			}
+		})
+		if _, err := db.ExecContext(ctx, `INSERT INTO engine.scheduled_job_run_activity(run_id,activity_id,component_kind) VALUES($1,$2,'script')`, run, id); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	pending := addRun("Running", 1)
+	unresolved := addRun("Timed Out", 1)
+	waiting := addActivity(unresolved, `{"worker_operation":{"version":1}}`)
+	expired := addRun("Success", 1)
+	fresh := addRun("Failed", now)
+	if _, err := db.ExecContext(ctx, `UPDATE engine.cluster_application_leases SET expires_at=0 WHERE name='scheduler-leader'`); err != nil {
+		t.Fatal(err)
+	}
+	leader := schedulerTestOwner(t, m, ctx, "history-new/"+newClusterUUID())
+	if err := m.reconcileScheduledTerminalActivities(old, now); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatalf("former scheduler updated activity: %v", err)
+	}
+	if err := m.purgeOldScheduledRuns(old, now); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatalf("former scheduler removed history: %v", err)
+	}
+	if err := m.reconcileScheduledTerminalActivities(leader, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.purgeOldScheduledRuns(leader, now); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[int64]bool{pending: true, unresolved: true, expired: false, fresh: true} {
+		var exists bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.scheduled_job_runs WHERE id=$1)`, id).Scan(&exists); err != nil || exists != want {
+			t.Fatalf("run %d exists=%v want=%v err=%v", id, exists, want, err)
+		}
+	}
+	var status string
+	if err := db.QueryRowContext(ctx, `SELECT h.status FROM engine.scheduled_job_run_activity l JOIN engine.activity_history h ON h.id=l.activity_id WHERE l.run_id=$1 AND l.activity_id=$2`, unresolved, waiting).Scan(&status); err != nil || status != "Timed Out" {
+		t.Fatalf("retained activity status=%q err=%v", status, err)
+	}
+}

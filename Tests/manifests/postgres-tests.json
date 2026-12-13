@@ -121,6 +121,7 @@
       "TestSchedulerPostgresOwnershipFences",
       "TestSchedulerPostgresReadOnlyHealthcheck",
       "TestSchedulerPostgresPatchResultAcknowledgementAtomic",
+      "TestSchedulerPostgresHistoryTakeover",
       "TestSchedulerPostgresScriptResults"
     ],
     [

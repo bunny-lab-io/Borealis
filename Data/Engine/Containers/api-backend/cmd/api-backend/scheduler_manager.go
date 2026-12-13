@@ -2310,12 +2310,15 @@ func scheduledRunTimeoutSeconds(expiration string, componentKind string, orphanT
 }
 
 func (m *goSchedulerManager) reconcileScheduledTerminalActivities(ctx context.Context, now int64) error {
-	conn, err := m.store.db.Conn(ctx)
+	tx, err := m.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errors.Join(errOperatorStoreDown, err)
 	}
-	defer conn.Close()
-	_, err = conn.ExecContext(ctx, `
+	defer rollbackQuietly(tx)
+	if _, err := requireSchedulerLeadership(ctx, tx); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `
 		UPDATE engine.activity_history AS h
 		   SET status=r.status,
 		       stderr=CASE
@@ -2330,7 +2333,10 @@ func (m *goSchedulerManager) reconcileScheduledTerminalActivities(ctx context.Co
 		   AND LOWER(COALESCE(h.status, '')) IN ('queued','running','pending','created','started','in_progress')
 		   AND LOWER(COALESCE(r.status, '')) IN ('success','warning','failed','expired','timed out','skipped')
 	`, now, now)
-	return err
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func settleScheduledRun(ctx context.Context, conn *sql.Conn, runID, now int64, message string) error {
@@ -2413,6 +2419,10 @@ func settleScheduledRun(ctx context.Context, conn *sql.Conn, runID, now int64, m
 	return tx.Commit()
 }
 
+// Older terminal records may have only their start or schedule time.
+const expiredScheduledHistory = `lower(status) IN ('success','warning','failed','expired','timed out','skipped')
+	AND COALESCE(finished_ts,started_ts,scheduled_ts,0) < $1`
+
 func (m *goSchedulerManager) purgeOldScheduledRuns(ctx context.Context, now int64) error {
 	retentionDays := envInt("BOREALIS_JOB_HISTORY_DAYS", defaultScheduledRunHistoryDays, 1, 3650)
 	cutoff := now - int64(retentionDays*86400)
@@ -2421,44 +2431,59 @@ func (m *goSchedulerManager) purgeOldScheduledRuns(ctx context.Context, now int6
 		return errors.Join(errOperatorStoreDown, err)
 	}
 	defer conn.Close()
-	rows, err := conn.QueryContext(ctx, `SELECT id FROM engine.scheduled_job_runs WHERE COALESCE(finished_ts, started_ts, scheduled_ts, 0) < $1`, cutoff)
+	rows, err := conn.QueryContext(ctx, `SELECT id FROM engine.scheduled_job_runs WHERE `+expiredScheduledHistory+` ORDER BY id`, cutoff)
 	if err != nil {
 		return err
 	}
-	ids := []int64{}
+	var ids []int64
 	for rows.Next() {
-		var id sql.NullInt64
+		var id int64
 		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
+			rows.Close()
 			return err
 		}
-		if id.Valid {
-			ids = append(ids, id.Int64)
-		}
+		ids = append(ids, id)
 	}
-	if err := rows.Close(); err != nil {
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
 		return err
 	}
-	if len(ids) == 0 {
-		return nil
+	for _, id := range ids {
+		if err := purgeExpiredScheduledRun(ctx, conn, id, cutoff); err != nil && !errors.Is(err, errWorkerOperationActivityRetained) {
+			return err
+		}
 	}
+	return nil
+}
+
+func purgeExpiredScheduledRun(ctx context.Context, conn *sql.Conn, id, cutoff int64) error {
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer rollbackQuietly(tx)
-	activityIDs, err := scheduledActivityIDsForRunIDs(ctx, tx, ids)
+	if _, err := requireSchedulerLeadership(ctx, tx); err != nil {
+		return err
+	}
+	var lockedID int64
+	err = tx.QueryRowContext(ctx, `SELECT id FROM engine.scheduled_job_runs WHERE `+expiredScheduledHistory+` AND id=$2 FOR UPDATE`, cutoff, id).Scan(&lockedID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	activityIDs, err := scheduledActivityIDsForRunIDs(ctx, tx, []int64{lockedID})
 	if err != nil {
 		return err
 	}
 	for _, statement := range []string{
-		`DELETE FROM engine.scheduled_job_run_activity WHERE run_id = ANY($1)`,
-		`DELETE FROM engine.scheduled_job_run_targets WHERE run_id = ANY($1)`,
-		`DELETE FROM engine.scheduled_job_onboarding_target_events WHERE run_id = ANY($1)`,
-		`DELETE FROM engine.scheduled_job_onboarding_targets WHERE run_id = ANY($1)`,
-		`DELETE FROM engine.scheduled_job_runs WHERE id = ANY($1)`,
+		`DELETE FROM engine.scheduled_job_run_activity WHERE run_id=$1`,
+		`DELETE FROM engine.scheduled_job_run_targets WHERE run_id=$1`,
+		`DELETE FROM engine.scheduled_job_onboarding_target_events WHERE run_id=$1`,
+		`DELETE FROM engine.scheduled_job_onboarding_targets WHERE run_id=$1`,
+		`DELETE FROM engine.scheduled_job_runs WHERE id=$1`,
 	} {
-		if _, err := tx.ExecContext(ctx, statement, pq.Array(ids)); err != nil {
+		if _, err := tx.ExecContext(ctx, statement, lockedID); err != nil {
 			return err
 		}
 	}
