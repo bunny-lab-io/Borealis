@@ -269,16 +269,20 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 			resultErr = errors.Join(resultErr, err)
 		}
 	}()
-	if s.step == originalDrainPersisted || s.step == survivingEdgeVerified {
+	if s.step == originalDrainPersisted {
 		check = "verify_returning_api_and_storage"
-		if s.step == survivingEdgeVerified {
-			check = "verify_returning_engine_agent_path"
-		}
 		op := clusterControllerOperation{ID: id, Kind: "node_maintenance", TargetNodeID: s.record.NodeID, Attempt: s.record.Attempt, CurrentStep: s.step}
 		node := clusterControllerNode{ID: s.record.NodeID, Name: s.record.NodeName}
 		return runner.verifyMaintenanceArtifact(ctx, op, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout))
 	}
-	if s.step == originalAPIStorageVerified {
+	// Sample the current incident at the same five-second cadence as ready
+	// and role soaks. Failed observations reset the window immediately.
+	if s.step == survivingEdgeVerified && c.returnSoak.incident == id && c.returnSoak.attempt == s.record.Attempt {
+		if since := c.now().Sub(c.returnSoak.last); since >= 0 && since < 5*time.Second {
+			return nil
+		}
+	}
+	if s.step == originalAPIStorageVerified || s.step == survivingEdgeVerified {
 		kube, responses := scopedRecoveryKubeReader(runner.kube)
 		machine, err := originalRecoveryMachine(ctx, c.store.db, s.record)
 		if err != nil {
@@ -331,6 +335,21 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		check = "recheck_original_cohort_and_drain_after_edge"
 		if err := verify(); err != nil {
 			return err
+		}
+		if s.step == survivingEdgeVerified {
+			check = "verify_returning_engine_health_window"
+			if c.lastSharedArtifactError != "" {
+				return originalRepairCheck("original shared storage has not recovered its healthy replicas")
+			}
+			op := clusterControllerOperation{ID: id, Kind: "node_maintenance", TargetNodeID: s.record.NodeID, Attempt: s.record.Attempt, CurrentStep: s.step}
+			node := clusterControllerNode{ID: s.record.NodeID, Name: s.record.NodeName}
+			// Use a fresh bounded request after witnessing the VIP renewal.
+			probeCtx, stop := context.WithTimeout(parent, clusterControllerLeaseAcquireTimeout)
+			defer stop()
+			if err := runner.verifyMaintenanceArtifact(probeCtx, op, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout)); err != nil {
+				return err
+			}
+			return c.observeAutomaticReturn(probeCtx, s, owner)
 		}
 		return c.commitAutomaticNodeObservation(ctx, s, survivingEdgeVerified, "", owner, time.Since(started))
 	}
@@ -468,8 +487,26 @@ func settleSupersededAutomaticIncident(ctx context.Context, tx *sql.Tx, op clust
 	if !vipScopeUUID(id) {
 		return nil
 	}
+	completion := "operator_recovery_completed"
+	message := "The approved recovery operation completed for this Engine."
+	var automatic, deferred bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operation_events WHERE operation_id=$1
+		AND event_type='original_return_soak_completed' AND details_json::jsonb->>'restore_operation'=$2),
+		COALESCE((SELECT details_json::jsonb->>'agent_check'=$3 FROM engine.cluster_operation_events WHERE operation_id=$1
+		AND event_type='original_return_soak_completed' AND details_json::jsonb->>'restore_operation'=$2 ORDER BY id DESC LIMIT 1),false)`,
+		id, op.ID, recoveryAgentsOfflineEvent).Scan(&automatic, &deferred); err != nil {
+		return err
+	}
+	if automatic {
+		completion = "automatic_recovery_completed"
+		message = "The original Engine passed its recovery checks and automatically resumed normal placement."
+		if deferred {
+			completion = originalDeferredAgentCheck
+			message = "The original Engine resumed normal placement. Device traffic will be checked when an Agent reconnects."
+		}
+	}
 	var cluster string
-	err := tx.QueryRowContext(ctx, `UPDATE engine.cluster_operations o SET state='succeeded', current_step='operator_recovery_completed',
+	err := tx.QueryRowContext(ctx, `UPDATE engine.cluster_operations o SET state='succeeded', current_step=$15,
         finished_at=$4,updated_at=$4,error_text=NULL FROM engine.cluster_state c
         WHERE c.id=1 AND c.active_operation_id=$1 AND o.id=$2 AND o.target_node_id=$3 AND o.kind='node_maintenance'
         AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
@@ -477,14 +514,14 @@ func settleSupersededAutomaticIncident(ctx context.Context, tx *sql.Tx, op clust
         AND o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'=c.cluster_id
         AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
           AND e.event_type=o.current_step AND (e.details_json::jsonb->'host_action_dispatched'='false'::jsonb OR e.details_json::jsonb->'terminal_execution_fenced'='true'::jsonb))
-        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep, originalAPIStorageVerified, survivingEdgeVerified).Scan(&cluster)
+        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep, originalAPIStorageVerified, survivingEdgeVerified, completion).Scan(&cluster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return insertClusterEvent(ctx, tx, id, "", cluster, "operator_recovery_completed", "succeeded", "The approved recovery operation completed for this Engine.",
+	return insertClusterEvent(ctx, tx, id, "", cluster, completion, "succeeded", message,
 		map[string]any{"operator_operation": op.ID, "node_id": target, "kind": op.Kind}, now)
 }
 

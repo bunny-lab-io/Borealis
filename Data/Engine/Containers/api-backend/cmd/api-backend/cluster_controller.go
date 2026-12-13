@@ -151,6 +151,9 @@ type clusterController struct {
 	lastDNSCheck               time.Time
 	lastDNSError               string
 	lastIsolationError         string
+	returnSoak                 automaticReturnSoak
+	lastDeferredAgentCheck     time.Time
+	lastDeferredAgentError     string
 }
 
 type clusterControllerLeaseGuard struct {
@@ -421,9 +424,15 @@ func (c *clusterController) healthServer() *http.Server {
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 }
 
-func (c *clusterController) runOnce(ctx context.Context) error {
+func (c *clusterController) runOnce(ctx context.Context) (result error) {
+	defer func() {
+		if result != nil {
+			c.returnSoak = automaticReturnSoak{}
+		}
+	}()
 	owned, err := c.acquireLease(ctx)
 	if err != nil || !owned {
+		c.returnSoak = automaticReturnSoak{}
 		controllerErr := c.discardSourceStage()
 		return errors.Join(err, controllerErr)
 	}
@@ -465,15 +474,27 @@ func (c *clusterController) runOnce(ctx context.Context) error {
 		case incident != "":
 			maintenanceErr = c.reconcileAutomaticNodeIsolation(runCtx, runner, incident)
 		default:
+			c.returnSoak = automaticReturnSoak{}
 			maintenanceErr = c.reconcileAutomaticIsolation(runCtx, runner, suspect)
 		}
 		if maintenanceErr != nil {
+			c.returnSoak = automaticReturnSoak{}
 			if message := maintenanceErr.Error(); message != c.lastIsolationError {
 				log.Printf("automatic Engine maintenance pending: %s", message)
 				c.lastIsolationError = message
 			}
 		} else {
 			c.lastIsolationError = ""
+		}
+		if incident == "" && suspect == "" && c.now().Sub(c.lastDeferredAgentCheck) >= 30*time.Second {
+			c.lastDeferredAgentCheck = c.now()
+			err := c.confirmDeferredAgentPaths(runCtx, runner)
+			if err != nil && err.Error() != c.lastDeferredAgentError {
+				c.lastDeferredAgentError = err.Error()
+				log.Printf("post-return Agent confirmation pending: %v", err)
+			} else if err == nil {
+				c.lastDeferredAgentError = ""
+			}
 		}
 		if recovered, recoveryErr := c.reconcileLostHMRNode(runCtx, runner); recoveryErr != nil || recovered {
 			return recoveryErr

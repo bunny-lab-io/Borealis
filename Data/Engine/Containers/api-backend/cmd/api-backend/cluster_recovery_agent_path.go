@@ -19,6 +19,7 @@ import (
 
 const recoveryAgentPathEvent = "original_agent_path_verified"
 const recoveryAgentsOfflineEvent = "original_agent_path_deferred"
+const originalDeferredAgentCheck = "awaiting_post_return_agent"
 
 type recoveryAgentTarget struct {
 	GUID        string `json:"device_guid"`

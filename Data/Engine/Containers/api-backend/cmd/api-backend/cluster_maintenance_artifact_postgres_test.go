@@ -76,9 +76,9 @@ func TestMaintenanceArtifactPostgresRestore(t *testing.T) {
 }
 
 type artifactFixtureFaults struct {
-	digest, revoke, interrupt, unready, wrongMachine, drainChanged atomic.Bool
-	agentFingerprint                                               string
-	wrongAgentKey                                                  atomic.Bool
+	digest, revoke, interrupt, unready, wrongMachine, drainChanged, returnedActive atomic.Bool
+	agentFingerprint                                                               string
+	wrongAgentKey                                                                  atomic.Bool
 }
 
 func maintenanceArtifactServers(t *testing.T, f automaticRecoveryPostgresFixture, a clusterRecoveryArtifactAuthority) (*kubernetesClusterStepRunner, clusterControllerNode, *http.Client, *artifactFixtureFaults) {
@@ -102,7 +102,7 @@ func maintenanceArtifactServers(t *testing.T, f automaticRecoveryPostgresFixture
 			http.NotFound(w, r)
 			return
 		}
-		if r.URL.Path == "/api/v1/nodes/"+a.Node.NodeName && (fault.wrongMachine.Load() || fault.drainChanged.Load()) {
+		if r.URL.Path == "/api/v1/nodes/"+a.Node.NodeName && (fault.wrongMachine.Load() || fault.drainChanged.Load() || fault.returnedActive.Load()) {
 			// Change only this response. The next tick can observe the restored node.
 			var changed map[string]any
 			raw, _ := json.Marshal(object)
@@ -112,6 +112,9 @@ func maintenanceArtifactServers(t *testing.T, f automaticRecoveryPostgresFixture
 			}
 			if fault.wrongMachine.Load() {
 				clusterSSHStorageMap(clusterSSHStorageMap(changed, "status"), "nodeInfo")["machineID"] = "b30b45008a83495b882f8bb05d41335c"
+			}
+			if fault.returnedActive.Load() {
+				clusterSSHStorageMap(clusterSSHStorageMap(changed, "metadata"), "labels")["borealis.io/application-state"] = "active"
 			}
 			if fault.drainChanged.Load() {
 				clusterSSHStorageMap(clusterSSHStorageMap(changed, "metadata"), "labels")["borealis.io/edge-eligible"] = "true"
@@ -236,7 +239,7 @@ func exerciseReturningAPIStorage(t *testing.T, f automaticRecoveryPostgresFixtur
 	}
 }
 
-func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgresFixture, incident clusterAutomaticRecoveryRecord) {
+func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgresFixture, incident clusterAutomaticRecoveryRecord, owner string, verifyExit bool) {
 	t.Helper()
 	c := f.c.controller
 	db := c.store.db
@@ -316,5 +319,50 @@ func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgre
 	var state string
 	if err := db.QueryRowContext(f.ctx, `SELECT application_state FROM engine.cluster_nodes WHERE id=$1`, node.ID).Scan(&state); err != nil || state != "drained" {
 		t.Fatalf("agent check changed placement: state=%q err=%v", state, err)
+	}
+	if !verifyExit {
+		return
+	}
+	// No enrolled device is reachable when this member finishes recovery.
+	f.exec(t, `UPDATE engine.devices SET last_seen=0 WHERE guid=$1`, guid)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
+		t.Fatal(err)
+	}
+	exerciseAutomaticExit(t, f, incident, owner)
+	c.now = time.Now
+	child, ok, err := c.claimOperation(f.ctx)
+	if err != nil || !ok || child.Payload["supersedes_automatic_incident"] != incident.OperationID {
+		t.Fatal("restore handoff", ok, err)
+	}
+	if err := c.completeOperation(f.ctx, child, nil); err != nil {
+		t.Fatal(err)
+	}
+	op.CurrentStep = originalDeferredAgentCheck
+	readState := func() string {
+		t.Helper()
+		var step string
+		if err := db.QueryRowContext(f.ctx, `SELECT current_step FROM engine.cluster_operations WHERE id=$1`, op.ID).Scan(&step); err != nil {
+			t.Fatal(err)
+		}
+		return step
+	}
+	if step := readState(); step != originalDeferredAgentCheck {
+		t.Fatal("missing deferred check", step)
+	}
+	fault.returnedActive.Store(true)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil || readState() != originalDeferredAgentCheck {
+		t.Fatal("offline device changed completed restore", err)
+	}
+	f.exec(t, `UPDATE engine.devices SET last_seen=floor(extract(epoch from clock_timestamp()))::bigint WHERE guid=$1`, guid)
+	fault.wrongAgentKey.Store(true)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil || readState() != originalDeferredAgentCheck {
+		t.Fatal("invalid reconnect proof consumed deferred check", err)
+	}
+	fault.wrongAgentKey.Store(false)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil || readState() != "automatic_recovery_completed" {
+		t.Fatal("valid reconnect failed to complete original incident", err)
+	}
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
+		t.Fatal("completed deferred check retained authority")
 	}
 }

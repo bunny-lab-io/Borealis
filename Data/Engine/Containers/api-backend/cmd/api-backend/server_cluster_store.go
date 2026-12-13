@@ -369,12 +369,25 @@ func (s *postgresOperatorStore) createClusterOperation(ctx context.Context, acto
 		return nil, err
 	}
 	defer tx.Rollback()
+	queued, err := queueClusterOperation(ctx, tx, actor, mutation)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return queued, nil
+}
+
+// Automatic return uses the normal admission, audit and outbox transaction
+// after locking and rechecking the exact incident that owns the drain.
+func queueClusterOperation(ctx context.Context, tx *sql.Tx, actor string, mutation clusterMutation) (map[string]any, error) {
 	var enabled int64
 	var activeSize int64
 	var activeOperationID string
 	var clusterID string
 	var clusterStatus, hmrState, hmrNodeID, baselineRelease, baselineSHA, configJSON string
-	err = tx.QueryRowContext(ctx, `SELECT enabled, active_size, COALESCE(active_operation_id,''), cluster_id, status, hmr_state, COALESCE(hmr_node_id,''), COALESCE(baseline_release,''), COALESCE(baseline_sha,''), config_json FROM engine.cluster_state WHERE id=1 FOR UPDATE`).Scan(&enabled, &activeSize, &activeOperationID, &clusterID, &clusterStatus, &hmrState, &hmrNodeID, &baselineRelease, &baselineSHA, &configJSON)
+	err := tx.QueryRowContext(ctx, `SELECT enabled, active_size, COALESCE(active_operation_id,''), cluster_id, status, hmr_state, COALESCE(hmr_node_id,''), COALESCE(baseline_release,''), COALESCE(baseline_sha,''), config_json FROM engine.cluster_state WHERE id=1 FOR UPDATE`).Scan(&enabled, &activeSize, &activeOperationID, &clusterID, &clusterStatus, &hmrState, &hmrNodeID, &baselineRelease, &baselineSHA, &configJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		if mutation.Kind != "cluster_enable" {
 			return nil, fmt.Errorf("%w: cluster is not enabled", errClusterConflict)
@@ -727,9 +740,6 @@ func (s *postgresOperatorStore) createClusterOperation(ctx context.Context, acto
 		return nil, err
 	}
 	if err := insertClusterOutbox(ctx, tx, "cluster_operation_changed", map[string]any{"operation_id": operationID, "kind": mutation.Kind, "state": "queued"}, now); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return map[string]any{"operation_id": operationID, "kind": mutation.Kind, "state": "queued", "current_step": "preflight", "target_node_id": nilIfEmpty(mutation.TargetNodeID), "target_release": nilIfEmpty(mutation.TargetRelease), "target_sha": nilIfEmpty(mutation.TargetSHA)}, nil

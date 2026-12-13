@@ -64,16 +64,26 @@ func readRecoveryArtifactAuthority(ctx context.Context, db clusterAutomaticRecov
 	FROM engine.cluster_state c
 	JOIN engine.cluster_application_leases l ON l.name=$1 AND l.holder=$2
 	JOIN engine.cluster_operations o ON o.id=$3
-	JOIN engine.cluster_nodes n ON n.id=o.target_node_id AND n.membership_state='Active' AND n.application_state='drained'
+	JOIN engine.cluster_nodes n ON n.id=o.target_node_id AND n.membership_state='Active'
 	LEFT JOIN engine.cluster_operation_events e ON e.operation_id=c.config_json::jsonb->>'current_admission_operation_id'
 		AND e.cluster_id=c.cluster_id AND e.event_type='membership_admitted'
 	WHERE c.id=1 AND c.enabled=1 AND c.hmr_state='inactive'
 	AND o.target_node_id=$4 AND o.attempt=$5 AND o.kind='node_maintenance'
-	AND ((o.id=c.active_operation_id AND o.state='running' AND o.payload_json::jsonb->>'action'='exit'
+	AND ((n.application_state='drained' AND o.id=c.active_operation_id AND o.state='running' AND o.payload_json::jsonb->>'action'='exit'
 	      AND o.current_step IN ('node:'||n.id||':minimum_ready_soak','node:'||n.id||':minimum_role_soak'))
-	     OR (c.active_operation_id IS NULL AND o.state='waiting' AND o.current_step IN ($6,$7)))
+	     OR (n.application_state='drained' AND c.active_operation_id IS NULL AND o.state='waiting' AND o.current_step IN ($6,$7))
+	     OR (n.application_state='active' AND COALESCE(n.drain_reason,'')='' AND c.active_operation_id IS NULL AND o.state='succeeded' AND o.current_step=$8
+	         AND o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'=c.config_json::jsonb->>'current_admission_operation_id'
+	         AND o.payload_json::jsonb#>>'{automatic_recovery,node_uid}' IS NOT NULL
+	         AND EXISTS(SELECT 1 FROM engine.cluster_operation_events done JOIN engine.cluster_operations child
+	             ON child.id=done.details_json::jsonb->>'operator_operation' AND child.state='succeeded' AND child.kind='node_maintenance'
+	             AND child.target_node_id=n.id AND child.payload_json::jsonb->>'supersedes_automatic_incident'=o.id
+	             AND child.payload_json::jsonb->>'action'='exit'
+	             WHERE done.cluster_id=c.cluster_id AND done.operation_id=o.id AND done.event_type=$8)
+	         AND NOT EXISTS(SELECT 1 FROM engine.cluster_operations newer WHERE newer.target_node_id=n.id AND newer.kind='node_maintenance'
+	              AND newer.payload_json::jsonb ? 'automatic_recovery' AND (newer.created_at,newer.id)>(o.created_at,o.id))))
 	AND l.expires_at>floor(extract(epoch FROM clock_timestamp()))::bigint`,
-		clusterControllerLeaseName, holder, operationID, nodeID, attempt, originalDrainPersisted, survivingEdgeVerified).Scan(&revision, &s.ClusterID, &activeSize, &desiredSize, &step, &s.AdmissionID, &originPresent, &markerPresent, &marker, &origin, &status, &recorded, &roster)
+		clusterControllerLeaseName, holder, operationID, nodeID, attempt, originalDrainPersisted, survivingEdgeVerified, originalDeferredAgentCheck).Scan(&revision, &s.ClusterID, &activeSize, &desiredSize, &step, &s.AdmissionID, &originPresent, &markerPresent, &marker, &origin, &status, &recorded, &roster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return authority, fmt.Errorf("shared-storage check requires the current restore and controller lease: %w", errClusterConflict)
 	}
@@ -83,7 +93,7 @@ func readRecoveryArtifactAuthority(ctx context.Context, db clusterAutomaticRecov
 		}
 		return authority, fmt.Errorf("could not read shared-storage restore authority: %w", errClusterUnavailable)
 	}
-	if step != originalDrainPersisted && step != survivingEdgeVerified && !markerPresent && status == "" && recorded == "" && (!originPresent || (activeSize != 3 && s.AdmissionID == "")) {
+	if step != originalDeferredAgentCheck && step != originalDrainPersisted && step != survivingEdgeVerified && !markerPresent && status == "" && recorded == "" && (!originPresent || (activeSize != 3 && s.AdmissionID == "")) {
 		return authority, errLegacyArtifactRestore
 	}
 	if !originPresent || !markerPresent || !vipScopeUUID(marker) || marker != s.AdmissionID || status != "required" ||
@@ -115,11 +125,29 @@ func readRecoveryArtifactAuthority(ctx context.Context, db clusterAutomaticRecov
 		return authority, fmt.Errorf("original member identity unavailable for shared-storage check: %w", errClusterConflict)
 	}
 	authority.Node = member
+	if step == originalDeferredAgentCheck {
+		var payload string
+		if err := db.QueryRowContext(ctx, `SELECT payload_json FROM engine.cluster_operations WHERE id=$1`, operationID).Scan(&payload); err != nil {
+			return authority, err
+		}
+		record, err := parseClusterAutomaticRecovery(parseClusterJSON(payload))
+		var stored struct {
+			Host originalHostRepair `json:"original_host_repair"`
+		}
+		if err != nil || record.OperationID != operationID || record.AdmissionID != s.AdmissionID || record.ClusterID != s.ClusterID ||
+			record.NodeUID != member.NodeUID || record.KubeSystemUID != member.KubeSystemUID || record.NodeID != nodeID || record.Attempt != attempt ||
+			json.Unmarshal([]byte(payload), &stored) != nil || !stored.Host.valid(record) || stored.Host.JobUID == "" ||
+			!textInSet(stored.Host.Outcome, "joined_drained", "founding_native_drain") {
+			return authority, errClusterConflict
+		}
+		authority.Original, authority.Revision = stored.Host.Request, revision
+	}
 	return authority, nil
 }
 
 func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Context, op clusterControllerOperation, node clusterControllerNode, client *http.Client) error {
-	agentCheck := op.CurrentStep == survivingEdgeVerified
+	postReturn := op.CurrentStep == originalDeferredAgentCheck
+	agentCheck := op.CurrentStep == survivingEdgeVerified || postReturn
 	automatic := op.CurrentStep == originalDrainPersisted || agentCheck
 	if op.Kind != "node_maintenance" || (!automatic && cleanText(op.Payload["action"]) != "exit") {
 		return nil
@@ -132,7 +160,7 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 	if agentCheck {
 		var err error
 		agent, err = selectRecoveryAgent(ctx, r.db, "")
-		if err != nil {
+		if err != nil || (postReturn && agent == nil) {
 			return err
 		}
 	}
@@ -242,6 +270,12 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 		}
 		details["controller"], details["node_uid"], details["volume_uid"] = r.controllerHolder, authority.Node.NodeUID, authority.PVUID
 		details["host_action_dispatched"], details["terminal_execution_fenced"] = false, true
+	}
+	if postReturn {
+		if _, err := tx.ExecContext(timeout, `UPDATE engine.cluster_operations SET current_step='automatic_recovery_completed',updated_at=$2 WHERE id=$1 AND current_step=$3`, op.ID, now, originalDeferredAgentCheck); err != nil {
+			return err
+		}
+		event, state, message = "post_return_agent_path_verified", "succeeded", "The recovered Engine verified fresh signed traffic from an enrolled Agent after devices returned."
 	}
 	if agentCheck {
 		// A previous proof can suppress a duplicate audit entry only after

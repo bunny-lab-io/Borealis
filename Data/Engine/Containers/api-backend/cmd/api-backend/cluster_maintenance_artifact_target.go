@@ -75,12 +75,17 @@ func readMaintenanceArtifactTarget(ctx context.Context, get func(context.Context
 		return zero, err
 	}
 	nodeStatus := clusterSSHStorageMap(node, "status")
-	if a.Step == originalDrainPersisted || a.Step == survivingEdgeVerified {
+	if a.Step == originalDrainPersisted || a.Step == survivingEdgeVerified || a.Step == originalDeferredAgentCheck {
 		machine := clusterSSHStorageText(clusterSSHStorageMap(nodeStatus, "nodeInfo"), "machineID")
 		if a.Original.MachineBinding(machine) != a.Original.MachineDigest {
 			return zero, originalRepairCheck("returning Ubuntu installation differs from the original Engine")
 		}
-		if !automaticNodeWithdrawn(clusterSSHStorageMap(node, "metadata"), a.Original.Operation) {
+		meta := clusterSSHStorageMap(node, "metadata")
+		if a.Step == originalDeferredAgentCheck {
+			if clusterSSHStorageMap(meta, "labels")["borealis.io/application-state"] != "active" {
+				return zero, originalRepairCheck("returned Engine is not active")
+			}
+		} else if !automaticNodeWithdrawn(meta, a.Original.Operation) {
 			return zero, originalRepairCheck("original Engine placement or drain changed after startup repair and requires inspection")
 		}
 	}
