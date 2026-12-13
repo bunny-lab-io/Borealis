@@ -75,6 +75,7 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 	t.Run("power loss fences device control before retirement", testEvictedWorkerFence)
 	t.Run("worker observation commits with route", testWorkerObservationCommit)
 	t.Run("release handoff preserves only the admitted healthy worker", testSchedulerOldWorkerImage)
+	t.Run("completed release retires idle previous worker gracefully", testIdlePreviousWorker)
 
 	for _, mode := range []string{"initial inventory failure", "periodic inventory failure", "legacy retirement failure", "terminal retirement failure", "image retirement failure", "signing mount retirement failure", "route retirement failure", "missing service retirement failure", "late retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "Service cleanup failure", "delayed Service cleanup recovery", "candidate", "unknown candidate", "terminating", "unrelated site terminating", "duplicate GUID", "confirmed absence", "completed rotation"} {
 		t.Run(mode, func(t *testing.T) {
@@ -661,4 +662,101 @@ func testWorkerObservationCommit(t *testing.T) {
 		}
 	})
 
+}
+
+func testIdlePreviousWorker(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "1")
+	old := "docker.io/borealis-engine/site-worker@sha256:" + strings.Repeat("c", 64)
+	next := "docker.io/borealis-engine/site-worker@sha256:" + strings.Repeat("d", 64)
+	t.Setenv("BOREALIS_SITE_WORKER_IMAGE", next)
+	t.Setenv("BOREALIS_STAGED_SITE_WORKER_IMAGE", next)
+	t.Setenv("BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", old)
+	t.Setenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", "")
+	const site int64 = 8192668
+	s := schedulerAdmissionSnapshot(site)
+	guid := schedulerK3sSiteWorkerGUID(site)
+	for key, value := range schedulerWorkerPolicySnapshot(site, guid) {
+		s[key] = value
+	}
+	s["name"] = siteWorkerPodNameForSite(site)
+	s["ready"], s["kubernetes_phase"], s["configured_image"] = true, "Running", old
+	s["operator_launch_image"], s["worker_signing_keys_hidden"] = old, true
+	uid := cleanText(s["uid"])
+	owner := schedulerTestOwner(t, m, ctx, "idle-rotation/"+newClusterUUID())
+	defer m.store.db.ExecContext(ctx, "DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1", guid)
+	defer m.store.db.ExecContext(ctx, "DELETE FROM engine.job_scheduler_workers WHERE worker_guid=$1", guid)
+	meta := schedulerWorkerRouteMetadataForHost(guid, "10.43.2.8", 60022, 61012, "borealis-operator")
+	meta[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(s)
+	if err := m.upsertWorker(owner, guid, cleanText(s["name"]), site, schedulerWorkerObservation{status: schedulerWorkerStatusRunning, phase: "Running"}, 60022, meta); err != nil {
+		t.Fatal(err)
+	}
+	charge := map[string]any{"job_id": 91, "site_id": site, "route_generation": 1, "pod_uid": uid, "node_name": s["node_name"], "kind": "quick_job_run", "agent_guid": "A82D1DE4-B6CE-4848-B30E-E0B9EAA10F11"}
+	setCharge := func(pod string) {
+		t.Helper()
+		charge["pod_uid"] = pod
+		ledger := mustJSON(map[string]any{"version": 1, "operations": map[string]any{strings.Repeat("b", 32): charge}})
+		if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_admission}',$2::jsonb)::text WHERE worker_guid=$1`, guid, ledger); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.store.db.ExecContext(ctx, "UPDATE engine.job_scheduler_workers SET claimed_count=1 WHERE worker_guid=$1", guid); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setCharge(uid)
+	if retire, err := m.withdrawIdlePreviousWorker(owner, s, next); err != nil || retire {
+		t.Fatal("busy original worker retired", retire, err)
+	}
+	// A previous incarnation's uncertain receipt remains charged after this otherwise idle Pod rotates.
+	setCharge(newClusterUUID())
+	wrong := copyMap(s)
+	wrong["uid"] = newClusterUUID()
+	if retire, err := m.withdrawIdlePreviousWorker(owner, wrong, next); err != nil || retire {
+		t.Fatal("different incarnation retired", retire, err)
+	}
+	t.Setenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", old)
+	if retire, err := m.withdrawIdlePreviousWorker(owner, s, next); err != nil || retire {
+		t.Fatal("equivalent image caused a needless rotation", retire, err)
+	}
+	t.Setenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", "")
+	if retire, err := m.withdrawIdlePreviousWorker(ctx, s, next); err == nil || retire {
+		t.Fatal("standby could rotate a worker", retire, err)
+	}
+	// A busy Pod can survive more than one promotion. Its admitted UID and
+	// Operator-attested launch image still identify the worker to retire.
+	t.Setenv("BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", next)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req borealisOperatorCommandRequest
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid Operator request")
+			w.WriteHeader(400)
+			return
+		}
+		switch req.Verb {
+		case "ListSiteWorkers":
+			writeJSON(w, 200, map[string]any{"ok": true, "verb": req.Verb, "result": map[string]any{"workers": []any{s}}})
+		case "RetireSiteWorker":
+			if req.Params["reason"] != "stale_image" || req.Params["expected_pod_uid"] != uid || req.Params["worker_guid"] != guid {
+				t.Error("graceful retirement not bound to previous Pod")
+			}
+			requests.Add(1)
+			http.Error(w, "response lost", http.StatusServiceUnavailable)
+		default:
+			t.Error("unexpected command while previous worker still present", req.Verb)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	m.operator = &borealisOperatorClient{baseURL: server.URL, token: "fixture", httpClient: server.Client()}
+	for i := int32(1); i <= 2; i++ {
+		if err := m.reconcileK3sSiteWorkers(owner); !errors.Is(err, errSchedulerWorkerTerminating) || requests.Load() != i {
+			t.Fatal("reconcile did not retry graceful exact-UID retirement", requests.Load(), err)
+		}
+	}
+	var fenced bool
+	if err := m.store.db.QueryRowContext(ctx, `SELECT generation=2 AND metadata_json::jsonb->>'fenced_worker_pod_uid'=$2 AND metadata_json::jsonb->'worker_placement'='null'::jsonb AND metadata_json::jsonb->'worker_replacement_pending'='true'::jsonb AND (SELECT count(*) FROM jsonb_each(metadata_json::jsonb#>'{worker_admission,operations}'))=1 FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid, uid).Scan(&fenced); err != nil || !fenced {
+		t.Fatal("withdrawal lost the original charge or changed generation twice", fenced, err)
+	}
 }

@@ -1918,6 +1918,20 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			}
 			continue
 		}
+		if !onlyRefresh {
+			rotating, err := m.withdrawIdlePreviousWorker(ctx, snapshot, desiredImage)
+			if err != nil {
+				return err
+			}
+			if rotating {
+				// Use ordinary grace and the exact Pod UID. An interrupted
+				// deletion is retried, and replacement waits for native absence.
+				_, err := client.retireSiteWorker(ctx, workerGUID, "stale_image", cleanText(snapshot["uid"]))
+				onlyRefresh = true
+				inventoryErr = errors.Join(inventoryErr, errSchedulerWorkerTerminating, err)
+				continue
+			}
+		}
 		imageOK, err := m.reconcileWorkerImage(ctx, snapshot, desiredImage)
 		if err != nil {
 			return err

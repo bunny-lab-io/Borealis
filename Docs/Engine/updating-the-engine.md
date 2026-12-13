@@ -4,6 +4,8 @@ Use this page when moving an existing standalone Borealis Engine host to exact s
 !!! warning "Clustered Engines"
     Do not run host-by-host `git pull` or direct production deploy on clustered Engine. Use **Admin > Cluster Management > Updates** so Borealis pins immutable release SHA, drains one node, transfers roles, validates candidate, and restores service before moving to next node. See [Managing Engine Clusters](managing-engine-clusters.md).
 
+After a clustered update changes the Site Worker software, a worker finishes its current work before Borealis replaces it. Agents reconnect to the new worker automatically. You can follow the move on the **Nodes** tab in **Cluster Management**.
+
 !!! info "Expected path"
     Run these commands from Engine host. Choose release version explicitly and keep same network mode used during install. Standalone bootstrap verifies selected identity but does not choose version for operator; Cluster Management separately limits cluster choices to compatible same-or-newer releases.
 

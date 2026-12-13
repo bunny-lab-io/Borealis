@@ -20,8 +20,72 @@ const workerReplacementPendingKey = "worker_replacement_pending"
 // incumbent and candidate OCI filesystems and process configuration. It is
 // usable for retirement only; launch authorization stays release-specific.
 func equivalentWorkerForRetirement(image string) bool {
+	return immutableSiteWorkerImage(image) && image == os.Getenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE")
+}
+
+func immutableSiteWorkerImage(image string) bool {
 	digest, worker := strings.CutPrefix(strings.TrimPrefix(image, "docker.io/"), "borealis-engine/site-worker@")
-	return worker && clusterBootstrapDigestPattern.MatchString(digest) && image == os.Getenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE")
+	return worker && clusterBootstrapDigestPattern.MatchString(digest)
+}
+
+// Once the release hands launch authority to the new schedulers, gracefully
+// replace the previous image on a reachable worker. Serialize the idle check
+// and dispatch withdrawal with admission. Older Pods' receipts stay intact.
+func (m *goSchedulerManager) withdrawIdlePreviousWorker(ctx context.Context, snapshot map[string]any, desired string) (bool, error) {
+	image := cleanText(snapshot["configured_image"])
+	if !clusterWorkerRoutesEnabled() || image == desired || !immutableSiteWorkerImage(image) || !immutableSiteWorkerImage(desired) ||
+		desired != os.Getenv("BOREALIS_STAGED_SITE_WORKER_IMAGE") ||
+		snapshot["operator_launch_image"] != image || equivalentWorkerForRetirement(image) || snapshot["worker_signing_keys_hidden"] != true ||
+		snapshot["ready"] != true || snapshot["kubernetes_phase"] != "Running" || cleanText(snapshot["deletion_timestamp"]) != "" {
+		return false, nil
+	}
+	placement := schedulerWorkerPlacement(snapshot)
+	if placement == nil || snapshot["name"] != siteWorkerPodNameForSite(schedulerPlacementSiteID(snapshot["site_id"])) {
+		return false, nil
+	}
+	tx, err := m.beginWorkerRouteMutation(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer rollbackQuietly(tx)
+	guid, uid := cleanText(snapshot["worker_guid"]), cleanText(snapshot["uid"])
+	var raw string
+	var count int64
+	var busy, withdrawn bool
+	err = tx.QueryRowContext(ctx, `SELECT r.metadata_json,w.claimed_count,
+        EXISTS (SELECT 1 FROM jsonb_each(r.metadata_json::jsonb#>'{worker_admission,operations}') item WHERE item.value->>'pod_uid'=$5),
+        r.metadata_json::jsonb->'worker_placement'='null'::jsonb
+        FROM engine.job_scheduler_worker_routes r JOIN engine.job_scheduler_workers w USING(worker_guid,site_id)
+        WHERE r.worker_guid=$1 AND r.site_id=$2 AND r.container_name=$3 AND r.status='active'
+        AND ((r.metadata_json::jsonb->'worker_placement')=($4::jsonb || jsonb_build_object('route_generation',r.generation))
+           OR (r.metadata_json::jsonb->'worker_placement'='null'::jsonb AND r.metadata_json::jsonb->>'fenced_worker_pod_uid'=$5
+              AND r.metadata_json::jsonb->'worker_replacement_pending'='true'::jsonb))
+        AND NOT EXISTS (SELECT 1 FROM engine.job_scheduler_worker_routes other WHERE other.site_id=r.site_id AND other.worker_guid<>r.worker_guid AND other.status='active')
+        FOR UPDATE OF r,w`, guid, placement["site_id"], snapshot["name"], mustJSON(placement), uid).Scan(&raw, &count, &busy, &withdrawn)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if busy || !evictedWorkerChargesSafe(raw, count) {
+		return false, nil
+	}
+	if !withdrawn {
+		_, err = tx.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes
+            SET metadata_json=(metadata_json::jsonb || jsonb_build_object('worker_placement',NULL,'fenced_worker_pod_uid',$2::text,'worker_replacement_pending',true))::text,
+            generation=generation+1,updated_at=EXTRACT(EPOCH FROM clock_timestamp())::bigint WHERE worker_guid=$1`, guid, uid)
+		if err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	if !withdrawn {
+		log.Printf("idle Site Worker withdrawn for release update site=%v pod_uid=%s", placement["site_id"], uid)
+	}
+	return true, nil
 }
 
 // Taint eviction identifies a candidate. The durable SQL fence below revokes
