@@ -1277,8 +1277,9 @@ class SiteWorkerSocketRuntime:
                     "site_id": self.site_id,
                 },
                 timeout=5.0,
+                allow_redirects=False,
             )
-            if response.status_code >= 400:
+            if not 200 <= response.status_code < 300:
                 self._log(
                     "remote_desktop_session_event_failed event={0} session_id={1} status={2}".format(
                         event or "-",

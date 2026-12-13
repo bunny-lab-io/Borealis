@@ -1128,6 +1128,23 @@ def validate_postgres(objects: list[tuple[Path, dict]]) -> None:
         fail("postgres-db PVC lost Borealis Longhorn StorageClass")
 
 
+def validate_scheduler_credential_key(objects: list[tuple[Path, dict]]) -> None:
+    key = "BOREALIS_OPERATOR_SECRET"
+    secrets = {obj["metadata"]["name"]: obj.get("data", {}) for _, obj in objects if obj.get("kind") == "Secret"}
+    expected = secrets.get("borealis-operator-auth", {}).get(key)
+    worker = secrets.get("borealis-site-worker-runtime-env")
+    if not expected or worker is None or key in worker:
+        fail("scheduler credential proof key must exist on the operator and stay out of the Site Worker runtime Secret")
+    for _, obj in objects:
+        name = obj["metadata"]["name"]
+        if obj.get("kind") != "Deployment" or name not in {"job-scheduler", "api-backend"}:
+            continue
+        container = next((item for item in pod_spec(obj)["containers"] if item["name"] == name), {})
+        sources = [item.get("secretRef", {}).get("name") for item in container.get("envFrom", [])]
+        if not any(secrets.get(source, {}).get(key) == expected for source in sources):
+            fail(f"{name} must receive the Engine key for scheduler credential lookups")
+
+
 def validate_cluster_schema_job(objects: list[tuple[Path, dict]]) -> None:
     jobs = [
         obj
@@ -1208,6 +1225,7 @@ def validate(objects: list[tuple[Path, dict]]) -> None:
     if seen_workloads != required:
         fail(f"rendered workload set drifted: missing={sorted(required - seen_workloads)}, extra={sorted(seen_workloads - required)}")
     validate_postgres(objects)
+    validate_scheduler_credential_key(objects)
     validate_cluster_schema_job(objects)
     print(f"K3S POLICY PASS: {len(objects)} rendered objects satisfy namespace, RBAC, token, privilege, hostPath, network, Service, probe, and storage policies")
 

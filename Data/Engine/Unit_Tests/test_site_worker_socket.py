@@ -170,6 +170,22 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active",
     return runtime, token
 
 
+def test_vnc_session_event_stays_on_configured_engine(tmp_path, monkeypatch):
+    runtime, _ = _runtime(tmp_path)
+    warnings = []
+
+    def respond(url, *, headers, json, timeout, allow_redirects):
+        assert url == "http://127.0.0.1:5000/api/internal/vnc/session-event"
+        assert allow_redirects is False
+        assert headers[INTERNAL_TOKEN_HEADER] == internal_token(runtime.internal_secret)
+        return types.SimpleNamespace(status_code=307)
+
+    monkeypatch.setattr(worker_socket.requests, "post", respond)
+    monkeypatch.setattr(runtime, "_log", lambda message, level: warnings.append((message, level)))
+    runtime._notify_vnc_session_event(event="closed", agent_id=AGENT_ID, session_id="session", participant_id="caller")
+    assert warnings == [("remote_desktop_session_event_failed event=closed session_id=session status=307", "WARNING")]
+
+
 def test_worker_token_verifier_uses_only_public_key(tmp_path, monkeypatch):
     monkeypatch.setenv("BOREALIS_ENGINE_SECRET_PATH", str(tmp_path / "engine_secret.txt"))
     with pytest.raises(FileNotFoundError):
