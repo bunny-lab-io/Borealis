@@ -113,7 +113,7 @@ func TestSchedulerWorkerAdmissionPostgresCustody(t *testing.T) {
 			// A single connection proves worker upsert releases its connection before
 			// route registration opens another; no callback relies on spare capacity.
 			m.store.db.SetMaxOpenConns(1)
-			if err := m.upsertWorker(ctx, guid, "site-worker-fixture", site, schedulerWorkerStatusRunning, nil, nil, 8123, metadata()); err != nil {
+			if err := m.upsertWorker(ctx, guid, "site-worker-fixture", site, schedulerWorkerObservation{status: schedulerWorkerStatusRunning}, 8123, metadata()); err != nil {
 				t.Fatal(err)
 			}
 			m.store.db.SetMaxOpenConns(5)
@@ -171,7 +171,7 @@ func TestSchedulerWorkerAdmissionPostgresCustody(t *testing.T) {
 				if mode == "lost status retains charge" {
 					return m.stopWorker(ctx, guid, schedulerWorkerStatusLost)
 				}
-				return m.upsertWorker(ctx, guid, "site-worker-fixture", site, schedulerWorkerStatusRunning, nil, nil, 8123, metadata())
+				return m.upsertWorker(ctx, guid, "site-worker-fixture", site, schedulerWorkerObservation{status: schedulerWorkerStatusRunning}, 8123, metadata())
 			}
 			if strings.HasPrefix(mode, "concurrent") {
 				blocker, err := m.store.db.BeginTx(ctx, nil)

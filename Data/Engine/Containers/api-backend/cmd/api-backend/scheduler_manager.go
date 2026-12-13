@@ -396,11 +396,11 @@ func (m *goSchedulerManager) ensureTables(ctx context.Context) error {
 }
 
 func (m *goSchedulerManager) heartbeatManager(ctx context.Context) error {
-	return m.upsertWorker(ctx, "job-scheduler", envDefault("BOREALIS_JOB_SCHEDULER_CONTAINER_NAME", "borealis-engine-job-scheduler"), 0, schedulerWorkerStatusRunning, []string{"scheduled_tick", "worker_reconcile", "service_action"}, []map[string]any{{
+	return m.upsertWorker(ctx, "job-scheduler", envDefault("BOREALIS_JOB_SCHEDULER_CONTAINER_NAME", "borealis-engine-job-scheduler"), 0, schedulerWorkerObservation{status: schedulerWorkerStatusRunning, lanes: []string{"scheduled_tick", "worker_reconcile", "service_action"}, taskLinks: []map[string]any{{
 		"kind":  "manager",
 		"label": "Job Scheduler Manager",
 		"path":  "/server-info",
-	}}, 0, nil)
+	}}}, 0, nil)
 }
 
 func (m *goSchedulerManager) tickOnce(ctx context.Context) error {
@@ -1701,7 +1701,7 @@ func (m *goSchedulerManager) spawnSiteWorker(ctx context.Context, siteID int64) 
 }
 
 func (m *goSchedulerManager) spawnK3sSiteWorker(ctx context.Context, siteID int64, siteName string, workerGUID string, containerName string, remoteOpsPort int64, remoteDesktopPort int64) error {
-	if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, schedulerWorkerStatusStarting, []string{}, nil, 0, map[string]any{
+	if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, schedulerWorkerObservation{status: schedulerWorkerStatusStarting, lanes: []string{}}, 0, map[string]any{
 		"lifecycle_owner": "borealis-operator",
 		"route_kind":      "site_worker",
 		"worker_guid":     workerGUID,
@@ -1734,8 +1734,8 @@ func (m *goSchedulerManager) spawnK3sSiteWorker(ctx context.Context, siteID int6
 	host := firstText(cleanText(pod["service_cluster_ip"]), cleanText(schedulerAnyMap(result["service"])["cluster_ip"]), cleanText(pod["remote_ops_host"]), cleanText(result["remote_ops_host"]))
 	metadata := schedulerWorkerRouteMetadataForHost(workerGUID, host, remoteOpsPort, remoteDesktopPort, "borealis-operator")
 	if host != "" {
-		if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, schedulerWorkerStatusStarting, []string{}, nil, remoteOpsPort, metadata); err != nil {
-			_, _ = client.retireSiteWorker(ctx, workerGUID, "scheduler_db_update_failed")
+		if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, schedulerWorkerObservation{status: schedulerWorkerStatusStarting, lanes: []string{}}, remoteOpsPort, metadata); err != nil {
+			// A new leader may have adopted this Pod. Fresh inventory reconciles the launch.
 			return err
 		}
 	}
@@ -1933,10 +1933,8 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		if serviceHost != "" {
 			upstreamPort = remoteOpsPort
 		}
-		if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, status, nil, nil, upstreamPort, metadata); err != nil {
-			return err
-		}
-		if err := m.updateWorkerDockerState(ctx, workerGUID, cleanText(snapshot["kubernetes_phase"]), coerceInt64Ptr(snapshot["exit_code"])); err != nil {
+		observation := schedulerWorkerObservation{status: status, phase: cleanText(snapshot["kubernetes_phase"]), exitCode: coerceInt64Ptr(snapshot["exit_code"])}
+		if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, observation, upstreamPort, metadata); err != nil {
 			return err
 		}
 	}
@@ -1957,19 +1955,36 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 	return m.pruneOrphanSiteWorkerRouteFiles(ctx)
 }
 
-func (m *goSchedulerManager) upsertWorker(ctx context.Context, workerGUID, containerName string, siteID int64, status string, lanes []string, taskLinks []map[string]any, upstreamPort int64, routeMetadata map[string]any) error {
-	conn, err := m.store.db.Conn(ctx)
+type schedulerWorkerObservation struct {
+	status    string
+	lanes     []string
+	taskLinks []map[string]any
+	phase     string
+	exitCode  *int64
+}
+
+func (m *goSchedulerManager) upsertWorker(ctx context.Context, workerGUID, containerName string, siteID int64, state schedulerWorkerObservation, upstreamPort int64, metadata map[string]any) error {
+	tx, err := m.beginWorkerRouteMutation(ctx)
 	if err != nil {
-		return errors.Join(errOperatorStoreDown, err)
+		return err
 	}
+	defer rollbackQuietly(tx)
 	now := time.Now().Unix()
-	lanesJSON := mustJSON(lanes)
-	linksJSON := mustJSON(taskLinks)
-	_, err = conn.ExecContext(ctx, `
+	var route schedulerRoute
+	var retiredFiles []string
+	if siteID > 0 && upstreamPort > 0 {
+		// Admission and worker heartbeats lock routes before the worker row.
+		route = schedulerBuildRoute(workerGUID, containerName, siteID, upstreamPort, metadata)
+		retiredFiles, err = saveSchedulerWorkerRoute(ctx, tx, &route, now)
+		if err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO engine.job_scheduler_workers(
 			worker_guid, container_name, site_id, status, started_at, last_seen_at,
-			current_lanes_json, claimed_count, task_links_json, created_at, updated_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,0,$8,$9,$10)
+			current_lanes_json, claimed_count, task_links_json, created_at, updated_at, docker_state, exit_code
+		) VALUES ($1,$2,$3,$4,$5,$5,$6,0,$7,$5,$5,NULLIF($8,''),$9)
 		ON CONFLICT (worker_guid) DO UPDATE SET
 			container_name=EXCLUDED.container_name,
 			site_id=EXCLUDED.site_id,
@@ -1977,53 +1992,41 @@ func (m *goSchedulerManager) upsertWorker(ctx context.Context, workerGUID, conta
 			last_seen_at=EXCLUDED.last_seen_at,
 			current_lanes_json=EXCLUDED.current_lanes_json,
 			task_links_json=EXCLUDED.task_links_json,
+			docker_state=COALESCE(EXCLUDED.docker_state,job_scheduler_workers.docker_state),
+			exit_code=CASE WHEN EXCLUDED.docker_state IS NULL THEN job_scheduler_workers.exit_code ELSE EXCLUDED.exit_code END,
 			updated_at=EXCLUDED.updated_at
-	`, workerGUID, containerName, siteID, status, now, now, lanesJSON, linksJSON, now, now)
-	closeErr := conn.Close()
-	if err != nil || closeErr != nil {
-		return errors.Join(err, closeErr)
+	`, workerGUID, containerName, siteID, state.status, now, mustJSON(state.lanes), mustJSON(state.taskLinks), state.phase, state.exitCode)
+	if err != nil {
+		return err
 	}
-	if siteID > 0 && upstreamPort > 0 {
-		return m.upsertWorkerRoute(ctx, workerGUID, containerName, siteID, upstreamPort, routeMetadata)
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if route.WorkerGUID != "" && !clusterWorkerRoutesEnabled() {
+		schedulerRemoveRouteFiles(retiredFiles)
+		return schedulerWriteRouteFile(route)
 	}
 	return nil
 }
 
-func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, containerName string, siteID int64, upstreamPort int64, metadata map[string]any) error {
-	route := schedulerBuildRoute(workerGUID, containerName, siteID, upstreamPort, metadata)
-	conn, err := m.store.db.Conn(ctx)
-	if err != nil {
-		return errors.Join(errOperatorStoreDown, err)
-	}
-	defer conn.Close()
-	now := time.Now().Unix()
-	tx, err := conn.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer rollbackQuietly(tx)
-	clusterRoutes := clusterWorkerRoutesEnabled()
-	if clusterRoutes {
-		if _, err := requireSchedulerLeadership(ctx, tx); err != nil {
-			return err
-		}
-	}
+func saveSchedulerWorkerRoute(ctx context.Context, tx *sql.Tx, route *schedulerRoute, now int64) ([]string, error) {
+	workerGUID, siteID := route.WorkerGUID, route.SiteID
 	// Lock the existing site cohort in one order before any same-site retirement.
 	locked, err := tx.QueryContext(ctx, `SELECT worker_guid FROM engine.job_scheduler_worker_routes WHERE site_id=$1 ORDER BY worker_guid FOR UPDATE`, siteID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for locked.Next() {
 		var ignored string
 		if err := locked.Scan(&ignored); err != nil {
 			locked.Close()
-			return err
+			return nil, err
 		}
 	}
 	lockErr := locked.Err()
 	closeErr := locked.Close()
 	if lockErr != nil || closeErr != nil {
-		return errors.Join(lockErr, closeErr)
+		return nil, errors.Join(lockErr, closeErr)
 	}
 	inserted, err := tx.ExecContext(ctx, `INSERT INTO engine.job_scheduler_worker_routes(
 		worker_guid,site_id,container_name,route_name,route_path_prefix,route_file_path,
@@ -2032,11 +2035,11 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 		route.WorkerGUID, route.SiteID, route.ContainerName, route.RouteName, route.RoutePath,
 		route.RouteFilePath, route.UpstreamScheme, route.UpstreamHost, route.UpstreamPort, route.Status, now)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	created, err := inserted.RowsAffected()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var previous, oldContainer, oldHost, oldStatus string
 	var generation, oldSite, oldPort int64
@@ -2044,7 +2047,7 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 		FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1 FOR UPDATE`, workerGUID).
 		Scan(&previous, &generation, &oldContainer, &oldSite, &oldHost, &oldPort, &oldStatus)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if created == 1 {
 		generation = 0
@@ -2052,7 +2055,7 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 	changed := oldContainer != route.ContainerName || oldSite != route.SiteID || oldHost != route.UpstreamHost || oldPort != route.UpstreamPort || oldStatus != route.Status
 	route.Metadata, generation, err = schedulerMergeAdmissionMetadata(previous, route.Metadata, generation, changed)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	retiredFiles := []string{}
 	rows, err := tx.QueryContext(ctx, `
@@ -2063,20 +2066,20 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 		   AND worker_guid<>$3
 	`, siteID, schedulerRouteStatusActive, workerGUID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for rows.Next() {
 		var path sql.NullString
 		if err := rows.Scan(&path); err != nil {
 			_ = rows.Close()
-			return err
+			return nil, err
 		}
 		if path.Valid {
 			retiredFiles = append(retiredFiles, path.String)
 		}
 	}
 	if err := rows.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE engine.job_scheduler_worker_routes
@@ -2085,7 +2088,7 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 		   AND status=$5
 		   AND worker_guid<>$6
 	`, schedulerRouteStatusRetired, now, now, siteID, schedulerRouteStatusActive, workerGUID); err != nil {
-		return err
+		return nil, err
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO engine.job_scheduler_worker_routes(
@@ -2107,19 +2110,9 @@ func (m *goSchedulerManager) upsertWorkerRoute(ctx context.Context, workerGUID, 
 			generation=EXCLUDED.generation,
 			updated_at=EXCLUDED.updated_at
 	`, route.WorkerGUID, route.SiteID, route.ContainerName, route.RouteName, route.RoutePath, route.RouteFilePath, route.UpstreamScheme, route.UpstreamHost, route.UpstreamPort, route.Status, mustJSON(route.Metadata), now, now, generation); err != nil {
-		return err
+		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	if err := conn.Close(); err != nil {
-		return err
-	}
-	if clusterRoutes {
-		return nil
-	}
-	schedulerRemoveRouteFiles(retiredFiles)
-	return schedulerWriteRouteFile(route)
+	return retiredFiles, nil
 }
 
 func (m *goSchedulerManager) stopWorker(ctx context.Context, workerGUID, status string) error {
@@ -2151,20 +2144,6 @@ func (m *goSchedulerManager) stopWorker(ctx context.Context, workerGUID, status 
 		return err
 	}
 	return finishWorkerRouteRetirement(tx, routeFiles)
-}
-
-func (m *goSchedulerManager) updateWorkerDockerState(ctx context.Context, workerGUID, dockerState string, exitCode *int64) error {
-	conn, err := m.store.db.Conn(ctx)
-	if err != nil {
-		return errors.Join(errOperatorStoreDown, err)
-	}
-	defer conn.Close()
-	_, err = conn.ExecContext(ctx, `
-		UPDATE engine.job_scheduler_workers
-		   SET docker_state=$1, exit_code=$2, updated_at=$3
-		 WHERE worker_guid=$4
-	`, nullIfEmpty(dockerState), exitCode, time.Now().Unix(), workerGUID)
-	return err
 }
 
 func (m *goSchedulerManager) markMissingWorkersLost(ctx context.Context, live []string) error {

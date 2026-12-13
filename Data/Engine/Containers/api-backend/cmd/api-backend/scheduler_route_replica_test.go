@@ -11,6 +11,28 @@ import (
 	"time"
 )
 
+func seedSchedulerWorkerRoute(t *testing.T, m *goSchedulerManager, ctx context.Context, guid, name string, siteID, port int64, meta map[string]any) error {
+	t.Helper()
+	route := schedulerBuildRoute(guid, name, siteID, port, meta)
+	tx, err := m.beginWorkerRouteMutation(ctx)
+	if err != nil {
+		return err
+	}
+	defer rollbackQuietly(tx)
+	files, err := saveSchedulerWorkerRoute(ctx, tx, &route, time.Now().Unix())
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if clusterWorkerRoutesEnabled() {
+		return nil
+	}
+	schedulerRemoveRouteFiles(files)
+	return schedulerWriteRouteFile(route)
+}
+
 func TestStandbyWorkerRouteRejectsInvalidDestinations(t *testing.T) {
 	guid := schedulerK3sSiteWorkerGUID(1)
 	path := schedulerDefaultRouteRoot + "/" + guid
@@ -45,7 +67,7 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	snapshot := schedulerAdmissionSnapshot(site)
 	snapshot["name"] = siteWorkerPodNameForSite(site)
 	meta[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(snapshot)
-	if err := m.upsertWorkerRoute(ctx, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
+	if err := seedSchedulerWorkerRoute(t, m, ctx, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
 		t.Fatal(err)
 	}
 	want, err := os.ReadFile(filepath.Join(leader, name))
@@ -108,7 +130,7 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	secondMeta := schedulerWorkerRouteMetadataForHost(secondGUID, "10.43.21.5", 58433, 61013, "borealis-operator")
 	secondMeta[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(secondSnapshot)
 	owner := schedulerTestOwner(t, m, ctx, "drain/"+newClusterUUID())
-	if err := m.upsertWorkerRoute(owner, secondGUID, siteWorkerPodNameForSite(secondSite), secondSite, 58433, secondMeta); err != nil {
+	if err := seedSchedulerWorkerRoute(t, m, owner, secondGUID, siteWorkerPodNameForSite(secondSite), secondSite, 58433, secondMeta); err != nil {
 		t.Fatal(err)
 	}
 	secondPath := filepath.Join(edge, "site-worker-"+secondGUID+".yml")
@@ -171,7 +193,7 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	if got, err := os.ReadFile(secondPath); err != nil || string(healthy) != string(got) {
 		t.Fatal("invalid route affected another site", err)
 	}
-	if err := m.upsertWorkerRoute(owner, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
+	if err := seedSchedulerWorkerRoute(t, m, owner, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
 		t.Fatal(err)
 	}
 	checkAssignment(true)
@@ -224,7 +246,7 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	}
 	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", leader)
 	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
-	if err := m.upsertWorkerRoute(ctx, guid, siteWorkerPodNameForSite(site), site, 58432, meta); !errors.Is(err, errSchedulerOwnershipLost) {
+	if err := seedSchedulerWorkerRoute(t, m, ctx, guid, siteWorkerPodNameForSite(site), site, 58432, meta); !errors.Is(err, errSchedulerOwnershipLost) {
 		t.Fatalf("unowned update: %v", err)
 	}
 	for _, retire := range []func() error{
@@ -237,7 +259,7 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 			t.Fatalf("unowned retirement: %v", err)
 		}
 	}
-	if err := m.upsertWorkerRoute(owner, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
+	if err := seedSchedulerWorkerRoute(t, m, owner, guid, siteWorkerPodNameForSite(site), site, 58432, meta); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", edge)

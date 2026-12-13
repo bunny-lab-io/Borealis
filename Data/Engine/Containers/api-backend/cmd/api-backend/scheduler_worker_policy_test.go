@@ -72,6 +72,7 @@ func TestSchedulerWorkerInventoryPreservesAgentRotation(t *testing.T) {
 
 func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) {
 	t.Run("route follows verified Pod readiness", testSchedulerWorkerReadiness)
+	t.Run("worker observation commits with route", testWorkerObservationCommit)
 	t.Run("release handoff preserves only the admitted healthy worker", testSchedulerOldWorkerImage)
 
 	for _, mode := range []string{"initial inventory failure", "periodic inventory failure", "legacy retirement failure", "terminal retirement failure", "image retirement failure", "signing mount retirement failure", "route retirement failure", "missing service retirement failure", "late retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "Service cleanup failure", "delayed Service cleanup recovery", "candidate", "unknown candidate", "terminating", "unrelated site terminating", "duplicate GUID", "confirmed absence", "completed rotation"} {
@@ -95,7 +96,7 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 			for i, id := range []int64{site, missingSite, previousSite} {
 				name := "original-" + guids[i]
 				metadata := schedulerWorkerRouteMetadataForHost(guids[i], "10.43.0.20", 8123, 8124, "borealis-operator")
-				if err := m.upsertWorker(ctx, guids[i], name, id, schedulerWorkerStatusRunning, []string{"scheduled_job"}, []map[string]any{{"preserve": "old work"}}, 8123, metadata); err != nil {
+				if err := m.upsertWorker(ctx, guids[i], name, id, schedulerWorkerObservation{status: schedulerWorkerStatusRunning, lanes: []string{"scheduled_job"}, taskLinks: []map[string]any{{"preserve": "old work"}}}, 8123, metadata); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -402,7 +403,7 @@ func testSchedulerWorkerReadiness(t *testing.T) {
 	secondGUID := cleanText(second["worker_guid"])
 	secondMeta := schedulerWorkerRouteMetadataForHost(secondGUID, "10.43.2.8", 60022, 61012, "borealis-operator")
 	secondMeta[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(second)
-	if err := m.upsertWorkerRoute(owner, secondGUID, cleanText(second["name"]), secondSite, 60022, secondMeta); err != nil {
+	if err := seedSchedulerWorkerRoute(t, m, owner, secondGUID, cleanText(second["name"]), secondSite, 60022, secondMeta); err != nil {
 		t.Fatal(err)
 	}
 	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, secondGUID)
@@ -469,7 +470,7 @@ func testSchedulerOldWorkerImage(t *testing.T) {
 	metadata[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(s)
 	owner := schedulerTestOwner(t, m, ctx, "handoff/"+newClusterUUID())
 	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid)
-	if err := m.upsertWorkerRoute(owner, guid, siteWorkerPodNameForSite(site), site, 60022, metadata); err != nil {
+	if err := seedSchedulerWorkerRoute(t, m, owner, guid, siteWorkerPodNameForSite(site), site, 60022, metadata); err != nil {
 		t.Fatal(err)
 	}
 	check(target, true)
@@ -570,4 +571,89 @@ func testSchedulerWorkerAcceptedCreateLostResponse(t *testing.T) {
 	if launches != 1 || work() != before {
 		t.Fatal("lost response caused replacement or rewrote original work")
 	}
+}
+
+func testWorkerObservationCommit(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	const site int64 = 8192617
+	guid := schedulerK3sSiteWorkerGUID(site)
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_workers WHERE worker_guid=$1`, guid)
+	defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, guid)
+	old := schedulerTestOwner(t, m, ctx, "worker-old/"+newClusterUUID())
+	observe := func(owner context.Context, state schedulerWorkerObservation, port int64) error {
+		metadata := schedulerWorkerRouteMetadataForHost(guid, "10.43.2.19", port, 61234, "borealis-operator")
+		return m.upsertWorker(owner, guid, siteWorkerPodNameForSite(site), site, state, port, metadata)
+	}
+	code := int64(7)
+	starting := schedulerWorkerObservation{status: schedulerWorkerStatusStarting, phase: "Pending", exitCode: &code}
+	if err := observe(old, starting, 60012); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.cluster_application_leases SET expires_at=0 WHERE name='scheduler-leader'`); err != nil {
+		t.Fatal(err)
+	}
+	current := schedulerTestOwner(t, m, ctx, "worker-new/"+newClusterUUID())
+	running := schedulerWorkerObservation{status: schedulerWorkerStatusRunning, phase: "Running"}
+	for _, port := range []int64{0, 60013} {
+		if err := observe(old, running, port); !errors.Is(err, errSchedulerOwnershipLost) {
+			t.Fatalf("stale observation at port %d: %v", port, err)
+		}
+	}
+	// Force the worker-row write to fail after the new route has been staged.
+	invalid := running
+	invalid.status = "invalid\x00status"
+	if err := observe(current, invalid, 60013); err == nil {
+		t.Fatal("accepted an invalid worker row")
+	}
+	check := func(want schedulerWorkerObservation, port int64) {
+		t.Helper()
+		var status, phase string
+		var exit *int64
+		var gotPort int64
+		err := m.store.db.QueryRowContext(ctx, `SELECT w.status,w.docker_state,w.exit_code,r.upstream_port
+            FROM engine.job_scheduler_workers w JOIN engine.job_scheduler_worker_routes r USING(worker_guid) WHERE w.worker_guid=$1`, guid).Scan(&status, &phase, &exit, &gotPort)
+		if err != nil || status != want.status || phase != want.phase || gotPort != port || (exit == nil) != (want.exitCode == nil) || (exit != nil && *exit != *want.exitCode) {
+			t.Fatalf("worker status=%s phase=%s exit=%v route port=%d err=%v", status, phase, exit, gotPort, err)
+		}
+	}
+	check(starting, 60012)
+	if err := observe(current, running, 60013); err != nil {
+		t.Fatal(err)
+	}
+	check(running, 60013)
+	t.Run("successful launch across lease loss", func(t *testing.T) {
+		const nextSite = site + 1
+		nextGUID := schedulerK3sSiteWorkerGUID(nextSite)
+		defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_workers WHERE worker_guid=$1`, nextGUID)
+		defer m.store.db.ExecContext(ctx, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, nextGUID)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var request borealisOperatorCommandRequest
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Verb != "LaunchSiteWorker" {
+				t.Errorf("unexpected operator command %q: %v", request.Verb, err)
+				http.Error(w, "unexpected", http.StatusBadRequest)
+				return
+			}
+			if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.cluster_application_leases SET expires_at=0 WHERE name='scheduler-leader'`); err != nil {
+				t.Error(err)
+				http.Error(w, "fixture unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "verb": request.Verb, "result": map[string]any{"service": map[string]any{"cluster_ip": "10.43.2.8"}}})
+		}))
+		defer server.Close()
+		m.operator = &borealisOperatorClient{baseURL: server.URL, token: "fixture-token", httpClient: server.Client()}
+		err := m.spawnK3sSiteWorker(current, nextSite, "fixture", nextGUID, siteWorkerPodNameForSite(nextSite), 60022, 61012)
+		if !errors.Is(err, errSchedulerOwnershipLost) {
+			t.Fatalf("expected loss after launch, got %v", err)
+		}
+		var status string
+		var routes int
+		err = m.store.db.QueryRowContext(ctx, `SELECT status,(SELECT count(*) FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1)
+            FROM engine.job_scheduler_workers WHERE worker_guid=$1`, nextGUID).Scan(&status, &routes)
+		if err != nil || status != schedulerWorkerStatusStarting || routes != 0 {
+			t.Fatalf("launch status=%q routes=%d: %v", status, routes, err)
+		}
+	})
+
 }
