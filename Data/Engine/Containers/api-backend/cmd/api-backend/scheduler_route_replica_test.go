@@ -153,6 +153,53 @@ func TestSchedulerPostgresStandbyRouteSyncAfterPrimaryLoss(t *testing.T) {
 	}
 }
 
+// An election failure must not leave this Engine routing to a retired worker
+// when it can still read the committed placement from PostgreSQL.
+func TestSchedulerPostgresRoutesDuringElectionFailure(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	unavailable, err := sql.Open("postgres", os.Getenv("BOREALIS_TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unavailable.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.leaseTransport = unavailable
+	dir := t.TempDir()
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", dir)
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "true")
+	t.Setenv("BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "true")
+	stale := filepath.Join(dir, "site-worker-"+newClusterUUID()+".yml")
+	if err := os.WriteFile(stale, []byte("retired worker"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- m.run(runCtx) }()
+	defer func() {
+		cancel()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Error("scheduler did not stop")
+		}
+	}()
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		_, err := os.Stat(stale)
+		if errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("retired route still present during failed election: %v", err)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	m, ctx, _ := schedulerOwnershipFixture(t)
 	t.Run("future one-time job waits for its scheduled minute", func(t *testing.T) {

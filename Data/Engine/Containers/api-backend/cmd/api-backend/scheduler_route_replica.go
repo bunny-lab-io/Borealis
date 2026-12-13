@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func clusterWorkerRoutesEnabled() bool {
@@ -117,6 +119,26 @@ func servingWorkerRoute(ctx context.Context, db clusterAutomaticRecoveryReader, 
 		}
 	}
 	return nil, rows.Err()
+}
+
+// Every serving Engine applies the elected scheduler's committed routes even
+// while its own election or job processing is waiting on the previous primary.
+func (m *goSchedulerManager) runClusterWorkerRouteReplica(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err := m.syncClusterWorkerRoutes(attempt)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("site-worker route sync failed: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // A serving standby may materialize committed routes in its own edge directory.

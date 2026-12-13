@@ -154,8 +154,15 @@ func (m *goSchedulerManager) run(ctx context.Context) error {
 		return nil
 	}
 	log.Printf("Go job-scheduler manager starting")
-	replicateRoutes := clusterWorkerRoutesEnabled()
-	var nextRouteSync time.Time
+	if clusterWorkerRoutesEnabled() {
+		routeCtx, stopRoutes := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			m.runClusterWorkerRouteReplica(routeCtx)
+		}()
+		defer func() { stopRoutes(); <-done }()
+	}
 	for ctx.Err() == nil {
 		holder := firstText(strings.TrimSpace(os.Getenv("HOSTNAME")), "job-scheduler") + "/" + newClusterUUID()
 		confirmed := time.Now()
@@ -174,14 +181,6 @@ func (m *goSchedulerManager) run(ctx context.Context) error {
 			guard.Close()
 		} else if err != nil {
 			log.Printf("job-scheduler leadership unavailable: %v", err)
-		} else if replicateRoutes && !time.Now().Before(nextRouteSync) {
-			syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			err := m.syncClusterWorkerRoutes(syncCtx)
-			cancel()
-			if err != nil && ctx.Err() == nil {
-				log.Printf("standby site-worker route sync failed: %v", err)
-			}
-			nextRouteSync = time.Now().Add(5 * time.Second)
 		}
 		select {
 		case <-ctx.Done():
@@ -203,7 +202,6 @@ func (m *goSchedulerManager) runLeader(ctx context.Context) error {
 		workersObserved = true
 	}
 	nextReconcile := int64(0)
-	var nextRouteSync time.Time
 	reconcileInterval := int64(envInt("BOREALIS_SITE_WORKER_RECONCILE_SECONDS", 30, 10, 3600))
 	historySeconds := schedulerWorkerHistorySeconds()
 	ticker := time.NewTicker(2 * time.Second)
@@ -243,14 +241,6 @@ func (m *goSchedulerManager) runLeader(ctx context.Context) error {
 			}
 			nextTick = nextScheduledMinute(time.Unix(now, 0))
 			minuteTimer.Reset(time.Until(nextTick))
-		}
-		if clusterWorkerRoutesEnabled() && !time.Now().Before(nextRouteSync) {
-			syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			if err := m.syncClusterWorkerRoutes(syncCtx); err != nil && ctx.Err() == nil {
-				log.Printf("site-worker route sync failed: %v", err)
-			}
-			cancel()
-			nextRouteSync = time.Now().Add(5 * time.Second)
 		}
 		if clusterWorkerRoutesEnabled() {
 			if err := m.processAgentResults(ctx); err != nil {

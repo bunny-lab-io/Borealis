@@ -90,6 +90,7 @@
       "TestSchedulerWorkerAdmissionPostgresCustody",
       "TestSchedulerPostgresStandbyRouteSyncAfterPrimaryLoss",
       "TestSchedulerPostgresDisconnectedScriptDeferral",
+      "TestSchedulerPostgresRoutesDuringElectionFailure",
       "TestSchedulerPostgresStandbyWorkerRouteSync",
       "TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership",
       "TestVPNSessionStorePostgresReplicaConvergence"
