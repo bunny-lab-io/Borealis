@@ -161,6 +161,7 @@
     [
       "TestClusterAdmissionPostgresScopedHistoryAndResume",
       "TestClusterAutomaticRecoveryDatabasePostgresAuthority",
+      "TestRecoveryDatabaseWriterMatchesAdmission",
       "TestClusterExistingIdentityPostgresReservation",
       "TestClusterOperationSoakPostgresLockWaitExpiry",
       "TestClusterReleaseIdentityPostgresQueueAndRetry",
