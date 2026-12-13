@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/base64"
@@ -1555,12 +1556,14 @@ func workflowInternalJSON(ctx context.Context, auth *authService, method string,
 	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var reader io.Reader
+	var raw []byte
 	if body != nil {
-		raw, err := json.Marshal(body)
+		var err error
+		raw, err = json.Marshal(body)
 		if err != nil {
 			return nil, err
 		}
-		reader = strings.NewReader(string(raw))
+		reader = bytes.NewReader(raw)
 	}
 	target := strings.TrimRight(envDefault("BOREALIS_INTERNAL_API_BASE_URL", "http://127.0.0.1:5000"), "/") + path
 	req, err := http.NewRequestWithContext(requestCtx, method, target, reader)
@@ -1572,7 +1575,11 @@ func workflowInternalJSON(ctx context.Context, auth *authService, method string,
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := http.DefaultClient.Do(req)
+	client, err := schedulerEngineClient(req, raw, http.DefaultClient)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -1582,7 +1589,7 @@ func workflowInternalJSON(ctx context.Context, auth *authService, method string,
 	if payload == nil {
 		payload = map[string]any{}
 	}
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode >= 300 {
 		return payload, fmt.Errorf("internal API %s returned %d: %s", path, resp.StatusCode, firstText(cleanText(payload["message"]), cleanText(payload["error"])))
 	}
 	return payload, nil

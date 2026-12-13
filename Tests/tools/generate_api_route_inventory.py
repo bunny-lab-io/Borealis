@@ -149,6 +149,11 @@ def classify(pattern: str) -> tuple[str, str]:
         return "health", "none"
     if route_path.startswith("/v1/"):
         return "operator", "operator-hmac"
+    if route_path in {
+        "/api/internal/job-scheduler/work-items", "/api/internal/job-scheduler/workflow/start",
+        "/api/internal/job-scheduler/host-service-event", "/api/internal/job-scheduler/vpn-prepare",
+    }:
+        return "internal-scheduler", "internal-hmac-and-body-bound-engine-command-proof"
     if route_path in {"/api/internal/job-scheduler/credential/", "/api/internal/job-scheduler/service-account/"}:
         return "internal-scheduler", "internal-hmac-and-expiring-engine-credential-proof"
     if route_path.startswith("/api/internal/"):

@@ -280,7 +280,7 @@ func internalWorkflowStartHandler(auth *authService) http.HandlerFunc {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}

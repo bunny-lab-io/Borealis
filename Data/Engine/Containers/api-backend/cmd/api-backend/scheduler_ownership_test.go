@@ -313,11 +313,12 @@ func TestSchedulerPostgresWorkflowDispatchRetainsIdentity(t *testing.T) {
 }
 
 func testSchedulerPostgresWorkflowDispatchIdentity(t *testing.T) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge")
 	m, ctx, insert := schedulerOwnershipFixture(t)
 	owner := schedulerTestOwner(t, m, ctx, "scheduler-workflow/"+newClusterUUID())
 	var received map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/internal/job-scheduler/workflow/start" || r.Header.Get(internalTokenHeader) != goInternalToken([]byte("test-secret")) {
+		if r.URL.Path != "/api/internal/job-scheduler/workflow/start" || r.Header.Get(internalTokenHeader) != goInternalToken([]byte("test-secret")) || !validSchedulerEngineProof(r, time.Now()) {
 			t.Error("unexpected workflow dispatch boundary")
 		}
 		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {

@@ -220,7 +220,7 @@
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
     "line": 29,
     "class": "internal-scheduler",
-    "authentication": "internal-hmac",
+    "authentication": "internal-hmac-and-body-bound-engine-command-proof",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
     "test_exemption": null
   },
@@ -265,7 +265,7 @@
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
     "line": 31,
     "class": "internal-scheduler",
-    "authentication": "internal-hmac",
+    "authentication": "internal-hmac-and-body-bound-engine-command-proof",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
     "test_exemption": null
   },
@@ -283,7 +283,7 @@
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
     "line": 32,
     "class": "internal-scheduler",
-    "authentication": "internal-hmac",
+    "authentication": "internal-hmac-and-body-bound-engine-command-proof",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
     "test_exemption": null
   },
@@ -292,7 +292,7 @@
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
     "line": 33,
     "class": "internal-scheduler",
-    "authentication": "internal-hmac",
+    "authentication": "internal-hmac-and-body-bound-engine-command-proof",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
     "test_exemption": null
   },

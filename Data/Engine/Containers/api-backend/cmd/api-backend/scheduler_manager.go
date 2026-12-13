@@ -2531,8 +2531,10 @@ func (m *goSchedulerManager) internalJSON(ctx context.Context, method string, pa
 	requestCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var reader io.Reader
+	var raw []byte
 	if body != nil {
-		raw, err := json.Marshal(body)
+		var err error
+		raw, err = json.Marshal(body)
 		if err != nil {
 			return nil, err
 		}
@@ -2557,15 +2559,9 @@ func (m *goSchedulerManager) internalJSON(ctx context.Context, method string, pa
 		requestClient.Timeout = 0
 		client = &requestClient
 	}
-	if strings.HasPrefix(path, "/api/internal/job-scheduler/credential/") || strings.HasPrefix(path, "/api/internal/job-scheduler/service-account/") {
-		proof := schedulerCredentialProof(req, strconv.FormatInt(time.Now().Add(schedulerCredentialLifetime).Unix(), 10))
-		if proof == "" {
-			return nil, errors.New("scheduler credential authorization unavailable")
-		}
-		req.Header.Set(schedulerCredentialHeader, proof)
-		restricted := *client
-		restricted.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-		client = &restricted
+	client, err = schedulerEngineClient(req, raw, client)
+	if err != nil {
+		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {

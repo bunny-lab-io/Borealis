@@ -61,7 +61,7 @@ func internalSchedulerCredentialHandler(auth *authService) http.HandlerFunc {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) || !validSchedulerCredentialProof(r, time.Now()) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -109,7 +109,7 @@ func internalSchedulerServiceAccountHandler(auth *authService) http.HandlerFunc 
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) || !validSchedulerCredentialProof(r, time.Now()) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -289,7 +289,7 @@ func internalSchedulerWorkItemsHandler(auth *authService) http.HandlerFunc {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -333,20 +333,49 @@ func internalSchedulerWorkItemErrorStatus(err error) int {
 const schedulerCredentialHeader = "X-Borealis-Scheduler-Credential-Proof"
 const schedulerCredentialLifetime = 30 * time.Second
 
-// The Operator bridge secret is available on the Engines and excluded from
-// Site Worker configuration. Bind its proof to one lookup and expiry so the
-// scheduler never sends the Operator management credential to the API.
-func schedulerCredentialProof(r *http.Request, expires string) string {
+// Keep the GET wire format for mixed-version credential readers. Commands
+// use a separate signature domain and cover the exact serialized body.
+func schedulerEngineProof(r *http.Request, expires string, body []byte) string {
 	key := strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET"))
 	if key == "" {
 		return ""
 	}
+	domain := "borealis/scheduler/credential-read/v1"
+	if r.Method == http.MethodPost {
+		domain = "borealis/scheduler/command/v1"
+	}
 	mac := hmac.New(sha256.New, []byte(key))
-	mac.Write([]byte("borealis/scheduler/credential-read/v1\x00" + expires + "\x00" + r.Method + "\x00" + r.URL.RequestURI()))
+	mac.Write([]byte(domain + "\x00" + expires + "\x00" + r.Method + "\x00" + r.URL.RequestURI()))
+	if r.Method == http.MethodPost {
+		sum := sha256.Sum256(body)
+		mac.Write([]byte{0})
+		mac.Write(sum[:])
+	}
 	return expires + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func validSchedulerCredentialProof(r *http.Request, now time.Time) bool {
+// Both the workflow executor and the elected scheduler use this private API.
+func schedulerEngineClient(req *http.Request, body []byte, client *http.Client) (*http.Client, error) {
+	switch req.URL.Path {
+	case "/api/internal/job-scheduler/work-items", "/api/internal/job-scheduler/workflow/start",
+		"/api/internal/job-scheduler/host-service-event", "/api/internal/job-scheduler/vpn-prepare":
+	default:
+		if !strings.HasPrefix(req.URL.Path, "/api/internal/job-scheduler/credential/") &&
+			!strings.HasPrefix(req.URL.Path, "/api/internal/job-scheduler/service-account/") {
+			return client, nil
+		}
+	}
+	proof := schedulerEngineProof(req, strconv.FormatInt(time.Now().Add(schedulerCredentialLifetime).Unix(), 10), body)
+	if proof == "" {
+		return nil, errors.New("scheduler Engine authorization unavailable")
+	}
+	req.Header.Set(schedulerCredentialHeader, proof)
+	restricted := *client
+	restricted.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &restricted, nil
+}
+
+func validSchedulerEngineProof(r *http.Request, now time.Time) bool {
 	proof := r.Header.Get(schedulerCredentialHeader)
 	if len(proof) > 80 {
 		return false
@@ -356,7 +385,20 @@ func validSchedulerCredentialProof(r *http.Request, now time.Time) bool {
 	if !ok || err != nil || at <= now.Unix() || at > now.Add(schedulerCredentialLifetime).Unix() {
 		return false
 	}
-	expected := schedulerCredentialProof(r, expires)
+	var body []byte
+	if r.Method == http.MethodPost {
+		const limit = 2 << 20
+		if r.Body == nil || r.ContentLength > limit {
+			return false
+		}
+		body, err = io.ReadAll(io.LimitReader(r.Body, limit+1))
+		_ = r.Body.Close()
+		if err != nil || len(body) > limit {
+			return false
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	expected := schedulerEngineProof(r, expires, body)
 	return expected != "" && hmac.Equal([]byte(expected), []byte(proof))
 }
 
@@ -387,7 +429,7 @@ func internalSchedulerHostServiceEventHandler(auth *authService) http.HandlerFun
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -463,7 +505,7 @@ func internalSchedulerVPNPrepareHandler(auth *authService, vpnRuntime *vpnTunnel
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
