@@ -4268,6 +4268,8 @@ $(k3s_timezone_env_entries)
               value: "${site_worker_image_allowlist}"
             - name: BOREALIS_PROJECT_ROOT
               value: "${ENGINE_HOST_ROOT}"
+            - name: BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME
+              value: "${BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME}"
             - name: BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME
               value: "${BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME}"
             - name: BOREALIS_SITE_WORKER_RUNTIME_CONFIG_HASH

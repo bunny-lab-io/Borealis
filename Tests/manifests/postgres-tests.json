@@ -30,6 +30,7 @@
       "TestClusterSSHPreparedAdmissionStorePostgresLockWait",
       "TestClusterSSHQualificationPostgresOriginalBudgetOnReclaim",
       "TestClusterSSHSourceBrokerPostgresSystemWorkloads",
+      "TestSchedulerPostgresAgentResultHandoff",
       "TestSchedulerPatchPolicyEnforcementPostgresPredecessor"
     ],
     [

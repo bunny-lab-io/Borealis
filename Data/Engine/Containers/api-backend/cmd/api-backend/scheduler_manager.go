@@ -244,6 +244,11 @@ func (m *goSchedulerManager) runLeader(ctx context.Context) error {
 			cancel()
 			nextRouteSync = time.Now().Add(5 * time.Second)
 		}
+		if clusterWorkerRoutesEnabled() {
+			if err := m.processAgentResults(ctx); err != nil {
+				log.Printf("scheduler Agent result settlement deferred: %v", err)
+			}
+		}
 		if err := m.processServiceAction(ctx); err != nil {
 			log.Printf("failed to process service action queue: %v", err)
 		}

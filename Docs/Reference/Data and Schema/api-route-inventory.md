@@ -29,6 +29,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `/api/directory/providers/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/directory.go:85` |
 | `/api/directory/sites` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/directory.go:86` |
 | `/api/github/token` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/credentials.go:55` |
+| `/api/internal/job-scheduler/agent-result` | `internal-scheduler` | `pod-bound-worker-token-and-scheduler-assignment` | `Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go:34` |
 | `/api/internal/job-scheduler/credential/` | `internal-scheduler` | `internal-hmac-and-expiring-engine-credential-proof` | `Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go:24` |
 | `/api/internal/job-scheduler/host-service-event` | `internal-scheduler` | `internal-hmac-and-body-bound-engine-command-proof` | `Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go:29` |
 | `/api/internal/job-scheduler/online-hosts` | `internal-scheduler` | `internal-hmac` | `Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go:26` |
@@ -46,7 +47,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `/api/scheduled_jobs` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/scheduled_jobs.go:134` |
 | `/api/scheduled_jobs/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/scheduled_jobs.go:135` |
 | `/api/server/ansible-runner-settings` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_settings.go:21` |
-| `/api/server/k3s/operator` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:2326` |
+| `/api/server/k3s/operator` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:2334` |
 | `/api/server/logs` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_logs.go:24` |
 | `/api/server/logs/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_logs.go:25` |
 | `/api/server/overview` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_overview.go:53` |

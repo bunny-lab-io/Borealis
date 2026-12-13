@@ -29,6 +29,7 @@ from Data.Engine.auth import device_purge_state, jwt_service as jwt_service_modu
 from Data.Engine.auth.guid_utils import normalize_guid
 from Data.Engine.config import WIREGUARD_ENGINE_VIRTUAL_IP, WIREGUARD_PEER_NETWORK
 from Data.Engine.db import dbapi as sqlite3
+from .worker_result import report_agent_result
 from .worker_admission import AdmissionError, WorkerAdmission, wire_operation, _object
 from Data.Engine.services.remote_files.transfers import (
     FILE_TRANSFER_SESSION_TTL_SECONDS,
@@ -2058,7 +2059,18 @@ class SiteWorkerSocketRuntime:
             context = data.get("context")
             if isinstance(context, dict) and "worker_operation" in context:
                 try:
-                    ack = self.admission.complete(data, agent_guid=self._receipt_agent_guid(), _terminal_guard=self._file_transfer_terminal_guard)
+                    agent_guid = self._receipt_agent_guid()
+                    cluster_receipt = os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1" or os.path.isdir("/var/run/borealis/worker-vip-identity")
+                    if cluster_receipt:
+                        with self._registration_lock:
+                            generation = self._registered_generations.get(request.sid)
+                        ack = report_agent_result(data, self.site_id, self.admission.pod_uid, generation, agent_guid)
+                        if ack is not None:
+                            return ack
+                    ack = self.admission.complete(
+                        data, agent_guid=agent_guid, _terminal_guard=self._file_transfer_terminal_guard,
+                        _report_guard=self._locked_operation_specific_result if cluster_receipt else None,
+                    )
                     self._mark_file_transfer_committed(data)
                 except Exception:
                     self.logger.warning("tracked worker receipt rejected", exc_info=True)
@@ -2301,7 +2313,8 @@ class SiteWorkerSocketRuntime:
                 return str(agent.get("guid") or "").upper()
         raise AdmissionError("worker_receipt_agent_unregistered")
 
-    def _locked_activity_metadata(self, conn, job_id: int, context: Optional[dict], *, progress: bool) -> dict:
+    def _locked_agent_activity(self, conn, job_id: int):
+        generation = None
         agent = next((entry for entry in self.registry.snapshot().values() if entry["sid"] == request.sid), None)
         if not agent:
             raise AdmissionError("worker_receipt_required")
@@ -2327,6 +2340,17 @@ class SiteWorkerSocketRuntime:
         if row is None or _normalize_device_security_status(row[1]) not in {"active", "online"}:
             raise AdmissionError("worker_receipt_required")
         metadata = _object(row[0] or "{}")
+        return metadata, generation
+
+    def _locked_operation_specific_result(self, conn, job_id):
+        metadata, _ = self._locked_agent_activity(conn, job_id)
+        operation = metadata.get("worker_operation")
+        if not isinstance(operation, dict) or operation.get("site_id") != self.site_id or operation.get("kind") == "quick_job_run":
+            raise AdmissionError("worker_receipt_unbound")
+        return metadata
+
+    def _locked_activity_metadata(self, conn, job_id: int, context: Optional[dict], *, progress: bool) -> dict:
+        metadata, generation = self._locked_agent_activity(conn, job_id)
         reserved = metadata.get("worker_operation")
         if reserved is None:
             if (context and "worker_operation" in context) or "worker_operation" in metadata:

@@ -401,12 +401,19 @@ func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
 			if spec["automountServiceAccountToken"] != false || spec["serviceAccountName"] != nil {
 				t.Fatal("unexpected Kubernetes API credentials")
 			}
-			var projections, mounts int
+			var projections, mounts, caVolumes, caMounts int
 			masks := map[string]bool{}
 			maskVolume := false
 			for _, v := range spec["volumes"].([]map[string]any) {
 				if v["name"] == "worker-signing-mask" {
 					maskVolume = mustJSON(v["emptyDir"]) == `{"medium":"Memory","sizeLimit":"1Mi"}`
+				}
+				if v["name"] == "worker-edge-ca" {
+					caVolumes++
+					config := v["secret"].(map[string]any)
+					if config["secretName"] != "borealis-local-edge-serving" || mustJSON(config["items"]) != `[{"key":"ca.crt","path":"ca.crt"}]` {
+						t.Fatal("worker includes non-CA edge material")
+					}
 				}
 				if v["projected"] != nil {
 					projections++
@@ -423,6 +430,12 @@ func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
 								t.Fatal("invalid signing mask")
 							}
 							masks[cleanText(mount["mountPath"])] = true
+						}
+						if mount["name"] == "worker-edge-ca" {
+							caMounts++
+							if kind != "containers" || container["name"] != "site-worker" || mount["readOnly"] != true || mount["mountPath"] != "/var/run/borealis/worker-edge-ca" {
+								t.Fatal("unexpected worker CA mount")
+							}
 						}
 						if mount["name"] == "worker-vip-identity" {
 							mounts++
@@ -441,7 +454,7 @@ func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
 			if mode == "1" {
 				want = 1
 			}
-			if projections != want || mounts != want {
+			if projections != want || mounts != want || caVolumes != want || caMounts != want {
 				t.Fatalf("mode %s has %d projections and %d mounts", mode, projections, mounts)
 			}
 		})

@@ -31,12 +31,12 @@ func workerOperationActivityDeletionAllowed(activityID int64, raw string) bool {
 	return valid
 }
 
-type schedulerCommittedReceipt struct {
+type schedulerReceiptBinding struct {
 	kind, agent, token, digest string
 }
 
 // A nil receipt with valid=true identifies an activity from the untracked path.
-func committedWorkerReceipt(activityID int64, raw string) (*schedulerCommittedReceipt, bool) {
+func committedWorkerReceipt(activityID int64, raw string) (*schedulerReceiptBinding, bool) {
 	if strings.TrimSpace(raw) == "" {
 		raw = "{}"
 	}
@@ -49,46 +49,103 @@ func committedWorkerReceipt(activityID int64, raw string) (*schedulerCommittedRe
 		return nil, true
 	}
 	operation, err := schedulerAdmissionMetadata(string(value))
-	if err != nil || (len(operation) != 11 && len(operation) != 12) || string(operation["version"]) != "1" {
+	if err != nil {
 		return nil, false
 	}
-	text := func(key string) string {
-		var value string
-		_ = json.Unmarshal(operation[key], &value)
-		return value
-	}
-	for _, key := range []string{"job_id", "site_id", "route_generation"} {
-		value, err := strconv.ParseInt(string(operation[key]), 10, 64)
-		if err != nil || value <= 0 || value > (1<<53)-1 || strconv.FormatInt(value, 10) != string(operation[key]) {
-			return nil, false
-		}
-		if key == "job_id" && value != activityID {
-			return nil, false
-		}
-	}
-	var agent *string
-	if json.Unmarshal(operation["agent_guid"], &agent) != nil || agent == nil || (*agent != "" && normalizeCanonicalGUID(*agent) != *agent) {
+	receipt, valid := grantedWorkerReceipt(activityID, operation)
+	if !valid || receipt.digest == "" {
 		return nil, false
 	}
+	return receipt, true
+}
+
+// Granted and committed operations share their original identity and grant.
+// A committed operation additionally carries the canonical terminal digest.
+func grantedWorkerReceipt(activityID int64, operation map[string]json.RawMessage) (*schedulerReceiptBinding, bool) {
+	fields := 10
+	digest := ""
+	if raw, ok := operation["receipt_sha256"]; ok {
+		fields++
+		if json.Unmarshal(raw, &digest) != nil || !schedulerWorkerOperationDigest.MatchString(digest) || digest == strings.Repeat("0", 64) {
+			return nil, false
+		}
+	}
+	if string(operation["version"]) != "1" {
+		return nil, false
+	}
+	ref, valid := parseWorkerCharge(operation)
+	if !valid || ref.Job != activityID {
+		return nil, false
+	}
+	agent := ref.Agent
 	grant, granted := operation["grant_nonce"]
-	if *agent == "" {
-		if granted || len(operation) != 11 {
+	if agent == "" {
+		if granted || len(operation) != fields {
 			return nil, false
 		}
 	} else {
 		var nonce string
-		if !granted || len(operation) != 12 || json.Unmarshal(grant, &nonce) != nil || !schedulerWorkerOperationToken.MatchString(nonce) {
+		if !granted || len(operation) != fields+1 || json.Unmarshal(grant, &nonce) != nil || !schedulerWorkerOperationToken.MatchString(nonce) {
 			return nil, false
 		}
 	}
-	valid := schedulerWorkerOperationToken.MatchString(text("token")) &&
-		clusterUUIDRE.MatchString(text("worker_guid")) && clusterUUIDRE.MatchString(text("pod_uid")) &&
-		schedulerPlacementName(text("node_name")) && schedulerWorkerOperationKind.MatchString(text("kind")) &&
-		schedulerWorkerOperationDigest.MatchString(text("receipt_sha256")) && text("receipt_sha256") != strings.Repeat("0", 64)
-	if !valid {
+	var token, worker string
+	if json.Unmarshal(operation["token"], &token) != nil || !schedulerWorkerOperationToken.MatchString(token) ||
+		json.Unmarshal(operation["worker_guid"], &worker) != nil || !clusterUUIDRE.MatchString(worker) {
 		return nil, false
 	}
-	return &schedulerCommittedReceipt{text("kind"), *agent, text("token"), text("receipt_sha256")}, true
+	return &schedulerReceiptBinding{ref.Kind, agent, token, digest}, true
+}
+
+// The ledger and activity both retain the same seven identity fields. Their
+// enclosing objects have different key sets.
+type workerCharge struct {
+	Job         int64
+	Kind, Agent string
+}
+
+func parseWorkerCharge(fields map[string]json.RawMessage) (workerCharge, bool) {
+	var ref workerCharge
+	for _, key := range []string{"job_id", "site_id", "route_generation"} {
+		raw := string(fields[key])
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || n < 1 || n > (1<<53)-1 || strconv.FormatInt(n, 10) != raw {
+			return ref, false
+		}
+		if key == "job_id" {
+			ref.Job = n
+		}
+	}
+	var pod, node string
+	var agent *string
+	if json.Unmarshal(fields["pod_uid"], &pod) != nil || !clusterUUIDRE.MatchString(pod) ||
+		json.Unmarshal(fields["node_name"], &node) != nil || !schedulerPlacementName(node) ||
+		json.Unmarshal(fields["kind"], &ref.Kind) != nil || !schedulerWorkerOperationKind.MatchString(ref.Kind) ||
+		json.Unmarshal(fields["agent_guid"], &agent) != nil || agent == nil || (*agent != "" && normalizeCanonicalGUID(*agent) != *agent) {
+		return ref, false
+	}
+	ref.Agent = *agent
+	return ref, true
+}
+
+func validWorkerChargeLedger(raw json.RawMessage) bool {
+	var ledger map[string]json.RawMessage
+	if json.Unmarshal(raw, &ledger) != nil || len(ledger) != 2 || string(ledger["version"]) != "1" {
+		return false
+	}
+	var refs map[string]map[string]json.RawMessage
+	if json.Unmarshal(ledger["operations"], &refs) != nil || refs == nil {
+		return false
+	}
+	for token, ref := range refs {
+		if len(ref) != 7 || !schedulerWorkerOperationToken.MatchString(token) {
+			return false
+		}
+		if _, ok := parseWorkerCharge(ref); !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // Ordinary activity writers may change progress/status, but only the terminal
@@ -217,7 +274,7 @@ func schedulerAdmissionEmpty(raw string) bool {
 }
 
 // Route locks serialize with Python admission/completion (node advisory lock ->
-// route -> worker). Go never changes the ledger. Incoming callers cannot create
+// route -> worker). Route publication preserves the ledger. Incoming callers cannot create
 // or clear it; its original node/incarnation survives replacement and retirement.
 func schedulerMergeAdmissionMetadata(previous string, incoming map[string]any, generation int64, changed bool) (map[string]any, int64, error) {
 	old, err := schedulerAdmissionMetadata(previous)
@@ -308,6 +365,15 @@ func (m *goSchedulerManager) pruneWorkerAdmissionHistory(ctx context.Context, re
 		WHERE status IN ($1,$2) AND COALESCE(stopped_at,updated_at,last_seen_at)<$3
 		AND claimed_count=0 AND NOT EXISTS (SELECT 1 FROM engine.job_scheduler_worker_routes r WHERE r.worker_guid=w.worker_guid)`, schedulerWorkerStatusStopped, schedulerWorkerStatusLost, cutoff); err != nil {
 		return err
+	}
+	// The activity retains the original grant or committed digest. An Agent
+	// retries an unacknowledged result even after its temporary relay row expires.
+	if clusterWorkerRoutesEnabled() {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM engine.job_scheduler_work_items WHERE kind=$1 AND
+            ((status=$2 AND finished_at<$4) OR (status=$3 AND attempt_count>=3 AND updated_at<$4))`,
+			agentResultKind, agentResultCommitted, agentResultPending, cutoff); err != nil {
+			return err
+		}
 	}
 	return finishWorkerRouteRetirement(tx, files)
 }

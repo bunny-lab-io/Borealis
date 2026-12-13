@@ -1495,6 +1495,14 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 			}}},
 		})
 		worker := spec["containers"].([]map[string]any)[0]
+		env := worker["env"].([]map[string]any)
+		env = append(env, map[string]any{"name": "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "value": "1"}, map[string]any{"name": "BOREALIS_CLUSTER_EDGE_VIP", "value": os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")})
+		for _, key := range []string{"BOREALIS_PUBLIC_HOSTNAME", "BOREALIS_ENGINE_NETWORK_MODE"} {
+			env = append(env, map[string]any{"name": key, "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": envDefault("BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME", "borealis-api-backend-runtime-env"), "key": key}}})
+		}
+		worker["env"] = env
+		spec["volumes"] = append(spec["volumes"].([]map[string]any), map[string]any{"name": "worker-edge-ca", "secret": map[string]any{"secretName": "borealis-local-edge-serving", "optional": true, "defaultMode": 0440, "items": []map[string]any{{"key": "ca.crt", "path": "ca.crt"}}}})
+		worker["volumeMounts"] = append(worker["volumeMounts"].([]map[string]any), map[string]any{"name": "worker-edge-ca", "mountPath": "/var/run/borealis/worker-edge-ca", "readOnly": true})
 		worker["volumeMounts"] = append(worker["volumeMounts"].([]map[string]any), map[string]any{
 			"name": "worker-vip-identity", "mountPath": "/var/run/borealis/worker-vip-identity", "readOnly": true,
 		})

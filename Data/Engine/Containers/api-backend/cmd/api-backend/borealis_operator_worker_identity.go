@@ -21,12 +21,16 @@ type workerIdentityReview struct {
 }
 
 func (r workerIdentityReview) validTokenWindow(now int64) bool {
+	return r.tokenExpiry(now) > 0
+}
+
+func (r workerIdentityReview) tokenExpiry(now int64) int64 {
 	if len(r.Token) > 16384 {
-		return false
+		return 0
 	}
 	parts := strings.Split(r.Token, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[2] == "" {
-		return false
+		return 0
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
 	var claims struct {
@@ -34,14 +38,20 @@ func (r workerIdentityReview) validTokenWindow(now int64) bool {
 		Issued   int64    `json:"iat"`
 		Expires  int64    `json:"exp"`
 	}
-	return err == nil && json.Unmarshal(payload, &claims) == nil && slices.Equal(claims.Audience, []string{workerIdentityAudience}) &&
-		claims.Issued > 0 && claims.Issued <= now && claims.Expires > now && claims.Expires-claims.Issued <= 600
+	if err != nil || json.Unmarshal(payload, &claims) != nil || !slices.Equal(claims.Audience, []string{workerIdentityAudience}) ||
+		claims.Issued <= 0 || claims.Issued > now || claims.Expires <= now || claims.Expires-claims.Issued > 600 {
+		return 0
+	}
+	return claims.Expires
 }
 
 // The caller supplies the Pod UID from its current placement. Kubernetes checks
 // the signature and revocation. A separate Pod read catches a terminating worker
 // even during the API server's bound-token deletion grace interval.
 func (o *borealisOperator) verifySiteWorkerIdentity(ctx context.Context, params map[string]any) (map[string]any, int, error) {
+	if sealed, ok := params["sealed"].(string); ok && len(params) == 1 {
+		return o.sealedWorkerReview(ctx, sealed)
+	}
 	var req workerIdentityReview
 	if !clusterWorkerRoutesEnabled() || o.namespace != "borealis" {
 		return nil, http.StatusConflict, errors.New("cluster worker verification unavailable")

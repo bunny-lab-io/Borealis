@@ -670,6 +670,8 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         calls: list[tuple[tuple[str, ...], str | None]] = []
 
         def fake_load(resource: str) -> dict | None:
+            if resource == "borealiscluster.engine.borealis.io/borealis":
+                return {"spec": {"clusterVIP": "192.168.1.10"}}
             if resource == "deployment/borealis-operator-engine-01":
                 active = deployment(stale_image)
                 active["spec"]["selector"]["matchLabels"]["borealis.io/node-workload"] = "true"
@@ -710,6 +712,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             for item in manifest["spec"]["template"]["spec"]["containers"][0]["env"]
         }
         self.assertEqual(environment["BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST"], current_image)
+        self.assertEqual(environment["BOREALIS_CLUSTER_EDGE_VIP"], "192.168.1.10")
 
     def test_webui_candidate_drops_hmr_development_runtime_state(self) -> None:
         development_volumes = [
@@ -818,6 +821,8 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         calls: list[tuple[tuple[str, ...], str | None]] = []
 
         def fake_load(resource: str) -> dict | None:
+            if resource == "borealiscluster.engine.borealis.io/borealis":
+                return {"spec": {"clusterVIP": "192.168.1.10"}}
             if resource.endswith("-candidate"):
                 return candidate
             if resource == "deployment/borealis-operator-engine-01":

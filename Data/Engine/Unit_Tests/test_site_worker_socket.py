@@ -170,6 +170,81 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active",
     return runtime, token
 
 
+def test_cluster_result_uses_verified_vip_without_worker_sql(tmp_path, monkeypatch):
+    import ssl
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from Data.Engine.services.job_scheduler import worker_result
+
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    runtime, login = _runtime(tmp_path)
+    agent = _registered_agent(runtime, login)
+    monkeypatch.setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+    monkeypatch.setenv("BOREALIS_CLUSTER_EDGE_VIP", "127.0.0.1")
+    monkeypatch.setenv("BOREALIS_PUBLIC_HOSTNAME", "result.test")
+    monkeypatch.setenv("BOREALIS_ENGINE_NETWORK_MODE", "local")
+    cert, key = tmp_path / "edge.pem", tmp_path / "edge.key"
+    subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-nodes", "-days", "1", "-subj", "/CN=result.test", "-addext", "subjectAltName=DNS:result.test",
+                    "-out", str(cert), "-keyout", str(key)], check=True, capture_output=True)
+    monkeypatch.setattr(worker_result, "_CA_FILE", str(cert))
+    token_file = tmp_path / "projected-token"
+    monkeypatch.setattr(worker_result, "_TOKEN_FILE", token_file)
+    operation = {"token": "1" * 32, "version": 1}
+    receipt = {"context": {"worker_operation": operation}, "job_id": 11, "status": "Completed", "stdout": "done", "stderr": ""}
+    ack = {"status": "committed", "worker_operation": operation, "job_id": 11}
+    responses = [(202, {"status": "pending"}), (307, {}), (200, {**ack, "job_id": 12}), (200, ack)]
+    received = []
+
+    class VIP(BaseHTTPRequestHandler):
+        def do_POST(self):
+            received.append((self.path, self.headers["Host"], self.headers["Authorization"],
+                             json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            status, reply = responses.pop(0)
+            self.send_response(status)
+            if status == 307:
+                self.send_header("Location", "/unexpected")
+            self.end_headers()
+            self.wfile.write(json.dumps(reply).encode())
+
+        def log_message(self, *_):
+            pass
+
+    pool = worker_result.HTTPSConnectionPool
+    def local_port(vip, port, **kwargs):
+        assert vip == "127.0.0.1" and port == 443
+        return pool(vip, server.server_port, **kwargs)
+    monkeypatch.setattr(worker_result, "HTTPSConnectionPool", local_port)
+    with ThreadingHTTPServer(("127.0.0.1", 0), VIP) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with monkeypatch.context() as patch:
+                def unavailable(*_):
+                    pytest.fail("worker opened a result database connection")
+                patch.setattr(runtime.admission, "db_factory", unavailable)
+                patch.setattr(runtime, "db_conn_factory", unavailable)
+                rejected = {"error": "worker_receipt_uncommitted"}
+                for n, expected in enumerate(({"status": "pending"}, rejected, rejected, ack)):
+                    token_file.write_text("fixture-" + str(n))
+                    assert agent.emit("quick_job_result", receipt, callback=True) == expected
+                monkeypatch.setenv("BOREALIS_PUBLIC_HOSTNAME", "wrong.test")
+                assert agent.emit("quick_job_result", receipt, callback=True) == rejected
+        finally:
+            server.shutdown()
+            thread.join()
+            agent.disconnect()
+    assert len(received) == 4
+    for n, (path, host, bearer, body) in enumerate(received):
+        assert (path, host, bearer) == ("/api/internal/job-scheduler/agent-result", "result.test", "Bearer fixture-" + str(n))
+        assert body == {"agent_guid": AGENT_GUID, "pod_uid": runtime.admission.pod_uid, "site_id": runtime.site_id,
+                        "generation": 1, "job_id": 11, "token": operation["token"], "status": "Completed", "stdout": "done", "stderr": ""}
+
+
 def test_vnc_session_event_stays_on_configured_engine(tmp_path, monkeypatch):
     runtime, _ = _runtime(tmp_path)
     warnings = []

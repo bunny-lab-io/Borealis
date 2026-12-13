@@ -207,6 +207,15 @@
     "test_exemption": null
   },
   {
+    "pattern": "/api/internal/job-scheduler/agent-result",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
+    "line": 34,
+    "class": "internal-scheduler",
+    "authentication": "pod-bound-worker-token-and-scheduler-assignment",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/scheduler_agent_result_test.go",
+    "test_exemption": null
+  },
+  {
     "pattern": "/api/internal/job-scheduler/credential/",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
     "line": 24,
@@ -362,7 +371,7 @@
   {
     "pattern": "/api/server/k3s/operator",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go",
-    "line": 2326,
+    "line": 2334,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator_test.go",

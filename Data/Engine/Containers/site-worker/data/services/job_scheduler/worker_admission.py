@@ -462,7 +462,7 @@ class WorkerAdmission:
         finally:
             cur.close()
 
-    def complete(self, receipt: Mapping[str, Any], *, agent_guid: str, _local: bool = False, _terminal_guard: Callable | None = None) -> dict:
+    def complete(self, receipt: Mapping[str, Any], *, agent_guid: str, _local: bool = False, _terminal_guard: Callable | None = None, _report_guard: Callable | None = None) -> dict:
         if not isinstance(receipt, dict) or not _integer(receipt.get("job_id")) or receipt.get("status") not in _TERMINAL or not isinstance(receipt.get("context"), dict):
             raise AdmissionError("worker_receipt_invalid")
         operation = wire_operation(receipt["context"].get("worker_operation"))
@@ -498,16 +498,21 @@ class WorkerAdmission:
         if "receipt_sha256" in expected:
             if expected["receipt_sha256"] != digest:
                 raise AdmissionError("worker_receipt_conflict")
-            return ack
-        if _terminal_guard is not None:
+            if _report_guard is None:
+                return ack
+        elif _terminal_guard is not None:
             _terminal_guard(expected)
         elif expected["kind"] in {"file_transfer_upload", "file_transfer_download"}:
             raise AdmissionError("worker_file_transfer_custody_missing")
         conn = self.db_factory()
         try:
             self._begin(conn, expected["node_name"])
-            row = self._route(conn, worker, lock=True)
-            _, activity = self._activity(conn, receipt["job_id"], lock=True)
+            if _report_guard is not None:
+                activity = _report_guard(conn, receipt["job_id"])
+                row = None
+            else:
+                row = self._route(conn, worker, lock=True)
+                _, activity = self._activity(conn, receipt["job_id"], lock=True)
             current = _binding(activity)
             original = {key:value for key,value in expected.items() if key != "receipt_sha256"}
             if not isinstance(current, dict) or {key:value for key,value in current.items() if key != "receipt_sha256"} != original:
@@ -517,6 +522,8 @@ class WorkerAdmission:
                     raise AdmissionError("worker_receipt_conflict")
                 conn.commit()
                 return ack
+            if row is None:
+                row = self._route(conn, worker, lock=True)
             metadata = row[3]
             ledger = admission_ledger(metadata)
             ref = ledger["operations"].get(operation["token"])

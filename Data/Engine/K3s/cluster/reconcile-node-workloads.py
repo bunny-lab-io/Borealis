@@ -672,6 +672,7 @@ def reconcile_one(
         set_container_environment(containers[0], SITE_WORKER_IMAGE_ENV[base], worker_image_policy(base, images, incumbent))
     if base == "borealis-operator":
         set_container_environment(containers[0], "BOREALIS_LEGACY_WORKER_LOGIN_IMAGE", legacy_login_image)
+        set_container_environment(containers[0], "BOREALIS_CLUSTER_EDGE_VIP", cluster_virtual_ip())
     if base in ("api-backend", "borealis-operator", "job-scheduler"):
         set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
     if base == "job-scheduler":
@@ -973,6 +974,7 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
             raise RuntimeError(f"restage the Local HTTPS candidate for {base} before promotion")
     if base == "borealis-operator":
         set_container_environment(containers[0], "BOREALIS_LEGACY_WORKER_LOGIN_IMAGE", legacy_login_image)
+        set_container_environment(containers[0], "BOREALIS_CLUSTER_EDGE_VIP", cluster_virtual_ip())
     if base in ("api-backend", "borealis-operator", "job-scheduler"):
         containers = ((template.get("spec") or {}).get("containers") or [])
         if not containers:
