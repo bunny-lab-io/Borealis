@@ -725,6 +725,9 @@ def validate_kube_vip_contract() -> None:
             fail(f"{name} must contain one kube-vip container")
         container = containers[0]
         env = {entry.get("name"): entry.get("value") for entry in container.get("env") or []}
+        if (pod.get("hostNetwork") is not True or env.get("KUBERNETES_SERVICE_HOST") != "127.0.0.1"
+                or env.get("KUBERNETES_SERVICE_PORT") != "6443"):
+            fail(f"{name} must renew the existing lease through its local K3s API")
         if "vip_address" in env:
             fail(f"{name} uses deprecated vip_address instead of kube-vip v1.1 address")
         if "health_check_port" in env:

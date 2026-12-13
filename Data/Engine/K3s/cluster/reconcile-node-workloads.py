@@ -1120,6 +1120,29 @@ def reconcile_cnpg_operator_failover() -> None:
     kubectl(*target, "rollout", "status", resource, "--timeout=5m")
 
 
+def reconcile_local_vip_api() -> None:
+    resource = "daemonset/kube-vip-borealis-cluster"
+    namespace = ("-n", "kube-system")
+    daemonset = json.loads(kubectl(*namespace, "get", resource, "-o", "json"))
+    pod = daemonset["spec"]["template"]["spec"]
+    containers = pod["containers"]
+    if (pod.get("hostNetwork") is not True or pod.get("serviceAccountName") != "kube-vip-borealis"
+            or pod.get("nodeSelector", {}).get("borealis.io/control-plane-eligible") != "true"
+            or len(containers) != 1 or containers[0]["name"] != "kube-vip"):
+        raise RuntimeError("Expected the host-networked Borealis control-plane kube-vip DaemonSet")
+    endpoint = {"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": "6443"}
+    desired = [{"name": key, "value": value} for key, value in endpoint.items()]
+    existing = [entry for entry in containers[0].get("env", []) if entry.get("name") in endpoint]
+    if existing:
+        if len(existing) != len(desired) or not all(entry in existing for entry in desired):
+            raise RuntimeError("Unexpected Kubernetes API endpoint in the kube-vip DaemonSet")
+    else:
+        patch = {"metadata": {"resourceVersion": daemonset["metadata"]["resourceVersion"]},
+                 "spec": {"template": {"spec": {"containers": [{"name": "kube-vip", "env": desired}]}}}}
+        kubectl(*namespace, "patch", resource, "--type=strategic", "-p", json.dumps(patch))
+    kubectl(*namespace, "rollout", "status", resource, "--timeout=3m")
+
+
 def reconcile_route_image(image: str) -> None:
     # This DaemonSet is shared across members. A rolling update can reach
     # this point while other nodes still depend on the previous image.
@@ -1250,6 +1273,7 @@ def main() -> int:
     if ("borealis-cluster-controller" in selected_bases and (args.initialize or args.promote_candidate)
             and not (args.candidate or args.admission)):
         reconcile_cnpg_operator_failover()
+        reconcile_local_vip_api()
     if args.verify_running_images:
         verify_running_images(node, selected_bases, images)
     if not args.candidate and not args.admission and incumbent and set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases):

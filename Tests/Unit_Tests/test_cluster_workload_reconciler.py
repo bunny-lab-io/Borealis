@@ -66,6 +66,44 @@ def patched_generic_deployment(container_name: str, image: str, revision: str) -
 
 
 class ClusterWorkloadReconcilerTests(unittest.TestCase):
+    def test_vip_lease_endpoint_migrates_legacy_manifest_once(self):
+        container = {"name": "kube-vip", "env": [{"name": "vip_arp", "value": "true"}]}
+        pod = {"containers": [container], "serviceAccountName": "kube-vip-borealis", "hostNetwork": True,
+               "nodeSelector": {"borealis.io/control-plane-eligible": "true"}}
+        daemonset = {"metadata": {"resourceVersion": "71"}, "spec": {"template": {"spec": pod}}}
+        patch_count = 0
+
+        def command(*args):
+            nonlocal patch_count
+            self.assertEqual(args[:2], ("-n", "kube-system"))
+            self.assertIn("daemonset/kube-vip-borealis-cluster", args)
+            if args[2] == "get":
+                return json.dumps(daemonset)
+            if args[2] == "patch":
+                self.assertIn("--type=strategic", args)
+                patch = json.loads(args[-1])
+                self.assertEqual(patch["metadata"], {"resourceVersion": "71"})
+                target, = patch["spec"]["template"]["spec"]["containers"]
+                self.assertEqual(target["name"], "kube-vip")
+                self.assertEqual(target["env"], [{"name": "KUBERNETES_SERVICE_HOST", "value": "127.0.0.1"},
+                                                 {"name": "KUBERNETES_SERVICE_PORT", "value": "6443"}])
+                container["env"].extend(target["env"])
+                patch_count += 1
+            else:
+                self.assertEqual(args[2:4], ("rollout", "status"))
+            return ""
+
+        with mock.patch.object(MODULE, "kubectl", side_effect=command):
+            MODULE.reconcile_local_vip_api()
+            MODULE.reconcile_local_vip_api()
+            container["env"][-1]["value"] = "443"
+            with self.assertRaisesRegex(RuntimeError, "Unexpected Kubernetes API endpoint"):
+                MODULE.reconcile_local_vip_api()
+            pod["hostNetwork"] = False
+            with self.assertRaisesRegex(RuntimeError, "host-networked"):
+                MODULE.reconcile_local_vip_api()
+        self.assertEqual(patch_count, 1)
+
     def test_cnpg_operator_node_loss_policy_is_idempotent_and_retains_other_tolerations(self):
         other = {"key": "dedicated", "operator": "Exists", "effect": "NoSchedule"}
         spec = {"tolerations": [other]}

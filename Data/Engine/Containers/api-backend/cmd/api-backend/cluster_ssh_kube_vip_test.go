@@ -49,8 +49,23 @@ func sshKubeVIPEnv(f *sshStorageFixture, name string) map[string]any {
 }
 
 func TestClusterSSHKubeVIPSourceConfiguration(t *testing.T) {
+	localEndpoint := func(host, port string) func(*sshStorageFixture) {
+		return func(f *sshStorageFixture) {
+			c := sshKubeVIPContainer(f)
+			env := append(c["env"].([]any), map[string]any{"name": "KUBERNETES_SERVICE_HOST", "value": host})
+			if port != "" {
+				env = append(env, map[string]any{"name": "KUBERNETES_SERVICE_PORT", "value": port})
+			}
+			c["env"] = env
+		}
+	}
+
 	cases := map[string]func(*sshStorageFixture){
-		"reviewed index": func(f *sshStorageFixture) {},
+		"local Engine API":           localEndpoint("127.0.0.1", "6443"),
+		"partial local Engine API":   localEndpoint("127.0.0.1", ""),
+		"foreign Engine API":         localEndpoint("192.0.2.1", "6443"),
+		"unexpected Engine API port": localEndpoint("127.0.0.1", "443"),
+		"reviewed index":             func(f *sshStorageFixture) {},
 		"reviewed platform": func(f *sshStorageFixture) {
 			sshKubeVIPContainer(f)["image"] = clusterSSHKubeVIPRepository + "@" + sshKubeVIPPin().ManifestDigest
 			sshKubeVIPRuntimeFixture(f)
@@ -141,7 +156,7 @@ func TestClusterSSHKubeVIPSourceConfiguration(t *testing.T) {
 			f := newSSHStorageFixture(t, false)
 			mutate(f)
 			v, err := observeClusterSSHStorage(context.Background(), f.a.Source, f.get)
-			good := name == "reviewed index" || name == "reviewed platform" || name == "defaulted field API"
+			good := name == "local Engine API" || name == "reviewed index" || name == "reviewed platform" || name == "defaulted field API"
 			if good {
 				if err != nil || v.Requirements.KubeVIP.Image != sshKubeVIPContainer(f)["image"] {
 					t.Fatalf("reviewed input rejected: %v", err)

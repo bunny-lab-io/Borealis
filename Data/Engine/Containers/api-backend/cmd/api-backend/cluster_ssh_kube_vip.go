@@ -80,10 +80,16 @@ func observeClusterSSHKubeVIP(read func(string) (map[string]any, error), readLis
 		return fail()
 	}
 	env, ok := container["env"].([]any)
-	if !ok || len(env) != 15 {
+	if !ok || (len(env) != 15 && len(env) != 17) {
 		return fail()
 	}
 	wanted := map[string]string{"vip_arp": "true", "port": "6443", "vip_subnet": "32", "cp_namespace": "kube-system", "vip_leaderelection": "true", "vip_leasename": "borealis-cluster-vip", "vip_leaseduration": "10", "vip_renewdeadline": "5", "vip_retryperiod": "2", "cp_enable": "true", "svc_enable": "false", "prometheus_server": ":2112"}
+	// Older installations use the Kubernetes Service address. The new manifest
+	// overrides both parts of that endpoint with the local control plane.
+	if len(env) == 17 {
+		wanted["KUBERNETES_SERVICE_HOST"] = "127.0.0.1"
+		wanted["KUBERNETES_SERVICE_PORT"] = "6443"
+	}
 	resources, ok := clusterSSHKubeVIPResourcePlan(object)
 	if !ok {
 		return fail()
