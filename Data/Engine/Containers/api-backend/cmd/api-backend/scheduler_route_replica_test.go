@@ -88,6 +88,27 @@ func pendingWorkerScriptCheck(t *testing.T, m *goSchedulerManager, ctx context.C
 
 func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	m, ctx, _ := schedulerOwnershipFixture(t)
+	t.Run("future one-time job waits for its scheduled minute", func(t *testing.T) {
+		jobID := schedulerReviewJob(t, m, ctx)
+		due := time.Date(2026, 12, 12, 18, 3, 0, 0, time.UTC).Unix()
+		for _, minute := range []int64{due - 120, due - 60, due} {
+			got, err := m.resolveOccurrenceForTick(ctx, jobID, "once", &due, nil, minute)
+			if err != nil || (minute < due && got != nil) || (minute == due && (got == nil || *got != due)) {
+				t.Fatalf("minute %d: occurrence %v for due %d, err %v", minute, got, due, err)
+			}
+		}
+	})
+	// A failed target lookup must leave the run eligible for a later tick.
+	// Genuine legacy runs without target rows retain their original site-zero behavior.
+	missing, err := m.siteTargetRowsForRun(ctx, -1)
+	if err != nil || len(missing) != 1 || missing[0] == nil {
+		t.Fatalf("legacy run with no target rows: %v, %v", missing, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if sites, err := m.siteTargetRowsForRun(canceled, -1); err == nil || sites != nil {
+		t.Fatalf("failed target read was accepted as an unassigned run: %v, %v", sites, err)
+	}
 	leader, edge := t.TempDir(), t.TempDir()
 	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", leader)
 	site := int64(8215911)

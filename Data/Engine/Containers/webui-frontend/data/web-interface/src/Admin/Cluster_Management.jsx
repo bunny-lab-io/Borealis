@@ -25,6 +25,8 @@ import {
 import {
   BuildCircleRounded as MaintenanceIcon,
   ContentCopyRounded as CopyIcon,
+  ExpandMoreRounded as ExpandWorkersIcon,
+  ChevronRightRounded as ShowWorkersIcon,
   DashboardRounded as OverviewIcon,
   DeleteSweepRounded as RemoveIcon,
   DnsRounded as NodesIcon,
@@ -40,6 +42,7 @@ import {
 } from "@mui/icons-material";
 import { AgGridReact } from "ag-grid-react";
 import { AllCommunityModule, ModuleRegistry, themeQuartz } from "ag-grid-community";
+import GridDetailRow from "../GridDetailRow.jsx";
 import PageBodyFrame from "../PageBodyFrame.jsx";
 import ClusterSSHInspection from "./Cluster_SSH_Inspection.jsx";
 import ClusterSSHOnboarding, { validSSHInspectionID } from "./Cluster_SSH_Onboarding.jsx";
@@ -263,7 +266,7 @@ const GRID_INLINE_STYLE = {
   "--ag-row-border-color": "rgba(125,183,255,0.14)",
   "--ag-border-radius": "8px",
 };
-const NODE_AUTO_SIZE_COLUMNS = ["node-status", "node", "engine-version", "ip-address", "database", "probes"];
+const NODE_AUTO_SIZE_COLUMNS = ["node-status", "node", "site-workers", "engine-version", "ip-address", "database", "probes"];
 const OPERATION_AUTO_SIZE_COLUMNS = ["operation-node", "operation-status", "operation", "timestamp"];
 const CLUSTER_EVENT_PAGE_SIZE = 500;
 const NODE_REPORT_STALE_MS = 300_000;
@@ -871,7 +874,81 @@ function OperationDetailsCell({ data }) {
   );
 }
 
-function ClusterGrid({ rowData, columnDefs, autoSizeColumnIds, getRowId, onCellContextMenu, rowSelection, emptyMessage = "No cluster records" }) {
+const WORKER_DETAIL_COLUMNS = [
+  { field: "site", headerName: "Site", flex: 2, minWidth: 140 },
+  { field: "devices", headerName: "Active Devices", flex: 1, minWidth: 110, valueFormatter: ({ value }) => value ?? "—" },
+  { field: "state", headerName: "Worker Status", flex: 1, minWidth: 120 },
+  { field: "pod", headerName: "Pod", flex: 2, minWidth: 160 },
+  { field: "restarts", headerName: "Restarts", flex: 1, minWidth: 90, valueFormatter: ({ value }) => value ?? "—" },
+];
+
+export function clusterWorkerPlacement(workers) {
+  const byNode = new Map();
+  let complete = true;
+  for (const worker of workers) {
+    if (!(Number(worker.site_id) > 0) || !["starting", "running", "idle"].includes(worker.status)) continue;
+    if (!worker.node_name) {
+      complete = false;
+      continue;
+    }
+    const rows = byNode.get(worker.node_name) || [];
+    const sockets = worker.task_links?.find((link) => link.kind === "agent_sockets");
+    const count = worker.connected_device_count ?? sockets?.count ?? (Array.isArray(worker.task_links) ? 0 : null);
+    rows.push({
+      id: worker.worker_guid || worker.container_name,
+      site: worker.site_name || `Site ${worker.site_id}`,
+      devices: worker.ready === true && Number.isSafeInteger(count) && count >= 0 ? count : null,
+      state: worker.ready ? "Ready" : worker.kubernetes_phase || worker.status,
+      pod: worker.container_name || "—",
+      restarts: worker.restart_count ?? null,
+    });
+    byNode.set(worker.node_name, rows);
+  }
+  for (const rows of byNode.values()) rows.sort((a, b) => a.site.localeCompare(b.site));
+  return { byNode, complete };
+}
+
+function useNodeWorkerPlacement(enabled) {
+  const [placement, setPlacement] = useState(null);
+  useEffect(() => {
+    if (!enabled) {
+      setPlacement(null);
+      return undefined;
+    }
+    const abort = new AbortController();
+    let timer;
+    async function refreshWorkers() {
+      try {
+        const response = await fetch("/api/server/workers?history_seconds=0", { credentials: "include", cache: "no-store", signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]) });
+        if (!response.ok) throw new Error("Worker inventory unavailable");
+        const payload = await response.json();
+        if (!Array.isArray(payload?.workers)) throw new Error("Worker inventory unavailable");
+        if (!abort.signal.aborted) setPlacement(clusterWorkerPlacement(payload.workers));
+      } catch {
+        if (!abort.signal.aborted) setPlacement(null);
+      } finally {
+        if (!abort.signal.aborted) timer = window.setTimeout(refreshWorkers, 10000);
+      }
+    }
+    void refreshWorkers();
+    return () => { abort.abort(); window.clearTimeout(timer); };
+  }, [enabled]);
+  return placement;
+}
+
+function NodeWorkerDetail({ data }) {
+  return <GridDetailRow rowData={data.workers} columnDefs={WORKER_DETAIL_COLUMNS} theme={clusterGridTheme} />;
+}
+
+function keepWorkerDetailWithNode({ nodes }) {
+  const index = nodes.findIndex((row) => row.data?.workerDetail);
+  if (index < 0) return;
+  const [detail] = nodes.splice(index, 1);
+  const parent = nodes.findIndex((row) => row.data?.id === detail.data.id);
+  if (parent >= 0) nodes.splice(parent + 1, 0, detail);
+}
+
+function ClusterGrid({ rowData, columnDefs, autoSizeColumnIds, getRowId, onCellContextMenu, rowSelection, detailOptions, emptyMessage = "No cluster records" }) {
   const gridApiRef = useRef(null);
   const autoSizeColumns = useCallback(() => {
     if (!gridApiRef.current || !rowData.length || !autoSizeColumnIds.length) return;
@@ -906,9 +983,10 @@ function ClusterGrid({ rowData, columnDefs, autoSizeColumnIds, getRowId, onCellC
         pagination
         paginationPageSize={20}
         paginationPageSizeSelector={[20, 50, 100]}
+        {...detailOptions}
         rowHeight={44}
         headerHeight={44}
-        animateRows
+        animateRows={!detailOptions}
         onGridReady={(params) => {
           gridApiRef.current = params.api;
           autoSizeColumns();
@@ -954,6 +1032,8 @@ export default function ClusterManagement() {
     defaultKey: "overview",
     allowedKeys: TAB_KEYS,
   });
+  const workerPlacement = useNodeWorkerPlacement(tab === "nodes");
+  const [expandedWorkerNode, setExpandedWorkerNode] = useState(null);
   const [error, setError] = useState(loaderData?.initialError || "");
   const [busy, setBusy] = useState(false);
   const [dialog, setDialog] = useState(null);
@@ -1300,6 +1380,9 @@ export default function ClusterManagement() {
           .filter((task) => task.timeline).sort((left, right) => Number(right.timeline.current.timestamp) - Number(left.timeline.current.timestamp))[0];
         return {
           ...node,
+          workers: workerPlacement?.byNode.get(node.node_name) || [],
+          placementComplete: workerPlacement?.complete,
+          workerCount: workerPlacement?.byNode.get(node.node_name)?.length ?? (workerPlacement?.complete ? 0 : null),
           statusLabel: clusterNodeStatusLabel(node),
           currentTask,
           databaseStatus: clusterNodeDatabaseStatus(node, cluster?.leaders?.postgres_primary, database, activeMemberCount),
@@ -1310,8 +1393,14 @@ export default function ClusterManagement() {
         };
       });
     },
-    [cluster?.leaders?.postgres_primary, database, nodes, operations, operationRows, snapshotReceivedAt, snapshotUnavailable, versionClock]
+    [cluster?.leaders?.postgres_primary, database, nodes, operations, operationRows, workerPlacement, snapshotReceivedAt, snapshotUnavailable, versionClock]
   );
+
+  const visibleNodeRows = useMemo(() => nodeRows.flatMap((node) => (
+    node.id === expandedWorkerNode && node.workerCount > 0
+      ? [node, { ...node, workerDetail: true }]
+      : [node]
+  )), [nodeRows, expandedWorkerNode]);
 
   const closeNodeActionMenu = useCallback(() => {
     setNodeActionMenu({ open: false, top: 0, left: 0, node: null });
@@ -1411,6 +1500,20 @@ export default function ClusterManagement() {
       cellClass: "auto-col-tight",
     },
     {
+      colId: "site-workers", field: "workerCount", headerName: "Site Workers", minWidth: 125,
+      cellClass: "auto-col-tight",
+      cellRenderer: ({ data, value }) => {
+        if (value == null) return <span title="Worker placement unavailable">—</span>;
+        if (!value) return "0";
+        const expanded = expandedWorkerNode === data.id;
+        return <Button size="small" aria-expanded={expanded} aria-label={`Site Workers on ${data.node_name}: ${value}`}
+          startIcon={expanded ? <ExpandWorkersIcon /> : <ShowWorkersIcon />}
+          onClick={(event) => { event.stopPropagation(); setExpandedWorkerNode((id) => id === data.id ? null : data.id); }}>
+          {data.placementComplete ? value : `≥${value}`}
+        </Button>;
+      },
+    },
+    {
       colId: "engine-version",
       field: "engineVersion",
       headerName: "Engine Version",
@@ -1475,7 +1578,7 @@ export default function ClusterManagement() {
       width: 96,
       tooltip: (node) => `${valueLabel(node?.node_name, "Node")} Actions`,
     }),
-  ], [openNodeActionMenu, setTab]);
+  ], [expandedWorkerNode, openNodeActionMenu, setTab]);
 
   const operationColumnDefs = useMemo(() => [
     {
@@ -1643,11 +1746,17 @@ export default function ClusterManagement() {
 
         {tab === "nodes" ? (
           <ClusterGrid
-            rowData={nodeRows}
+            rowData={visibleNodeRows}
             columnDefs={nodeColumnDefs}
             autoSizeColumnIds={NODE_AUTO_SIZE_COLUMNS}
-            getRowId={(params) => params?.data?.id || params?.data?.node_name}
-            rowSelection={{ mode: "singleRow", checkboxes: false, headerCheckbox: false, enableClickSelection: true }}
+            getRowId={({ data }) => data.workerDetail ? `workers:${data.id}:${data.workers.length}` : data.id || data.node_name}
+            detailOptions={{
+              isFullWidthRow: ({ rowNode }) => Boolean(rowNode.data?.workerDetail),
+              fullWidthCellRenderer: NodeWorkerDetail,
+              getRowHeight: ({ data }) => data?.workerDetail ? 32 + 42 * Math.min(data.workers.length, 8) : undefined,
+              postSortRows: keepWorkerDetailWithNode,
+            }}
+            rowSelection={{ mode: "singleRow", checkboxes: false, headerCheckbox: false, enableClickSelection: true, isRowSelectable: (row) => !row.data?.workerDetail }}
             onCellContextMenu={(params) => openNodeActionMenu(params?.event, params?.data, params?.node)}
             emptyMessage="Borealis Cluster Management Not Enabled on this Node"
           />

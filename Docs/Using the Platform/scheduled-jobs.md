@@ -26,6 +26,8 @@ Patch policies also create scheduled jobs, but operators configure them from `Au
 
 Common schedule types include immediate, once, every 5/10/15/30 minutes, hourly, daily, weekly, monthly, and yearly.
 
+The scheduler checks for due jobs at the start of each minute. For example, a job saved at 6:01 PM for 6:03 PM first becomes eligible at 6:03 PM. If its device or Site Worker is unavailable, a pending script is checked again on subsequent minute ticks until its configured expiration. Actual start time depends on connectivity and queue capacity.
+
 Scheduled wall-clock times use the Engine host timezone. If the Engine host is configured for `America/Denver`, a daily job set for `12:00 AM` runs at midnight in that timezone even when an operator browser or API client is in another timezone.
 
 ## Read Results

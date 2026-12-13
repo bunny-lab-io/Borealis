@@ -19,6 +19,8 @@ Start with one healthy standalone Engine and add two clean Ubuntu hosts through 
 3. Once the VIP is reachable, direct incoming traffic to it. Verify HTTPS through the Engine FQDN and Agent WireGuard forwarding. If you installed an untagged development baseline, promote the verified development candidate before submitting the pair. A published qualification RC supplies its own onboarding artifacts. [Validate ingress](#validate-the-outer-proxy)
 4. On the original Engine, select **Inspect Engine Hosts**, verify both SSH fingerprints, review capacity and approve the pair. Follow **Cluster Events** through preparation, consecutive joins and application admission. Verify Healthy 3/3, database replication, storage placement and five continuous healthy minutes. [Paired onboarding](#inspect-and-approve-both-joining-hosts)
 
+In **Cluster Management → Nodes**, select a **Site Workers** count to see that Engine’s sites, connected Agents, worker status, Pod names and restart counts. Opening another Engine closes the previous detail. A dash means the current count is unavailable.
+
 ### Before installing the first Engine
 
 Only **Enterprise Clustered** can enable a new cluster. Provide at least **16 vCPUs and 46.86 GB of guest-visible RAM per Engine**. Homelab and Small Business are standalone profiles. Joining hosts inherit the first Engine’s tuning and must pass capacity checks against their available resources.
@@ -1007,7 +1009,7 @@ Joining nodes use the original cluster’s Longhorn settings. The V1 timeout tak
 
 ### Scheduler Recovery
 
-A scheduled Agent script waits while its Site Worker has no serving route, even if the device is still reporting inventory. Once a worker is available, the scheduler can dispatch the pending script. Its configured offline expiration still applies while it waits.
+A scheduled Agent script waits while its Site Worker has no serving route, even if the device is still reporting inventory. Before scheduling, the clustered scheduler refreshes worker placement. If it cannot read the target site, it leaves the job for a later tick. Once a worker is available, the scheduler can dispatch the pending script. Its configured offline expiration still applies while it waits.
 
 Scheduler ownership expires independently of script, Ansible, patch-install, and Agent-maintenance execution limits. After a scheduler loss, healthy ownership can recover queued work without waiting for a long-running job's execution timeout.
 

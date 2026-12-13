@@ -9,6 +9,7 @@ import ClusterManagement, {
   buildClusterOperationDetails,
   clusterReleaseOptionsAtOrAboveBaseline,
   clusterOperationNodeLabel,
+  clusterWorkerPlacement,
   clusterNodeDatabaseStatus,
   clusterNodeRolesPresentation,
   clusterNodeStatusLabel,
@@ -127,6 +128,41 @@ async function openNodeActions(nodeName = "engine-1") {
 }
 
 describe("Cluster Management", () => {
+  it("opens a single Engine worker detail and counts connected Agents from worker sockets", async () => {
+    const worker = (node, site, id, connected) => ({
+      node_name: node, site_name: site, site_id: id, worker_guid: `worker-${id}`,
+      container_name: `site-worker-${id}`, status: "running", ready: true,
+      site_online_device_count: 99, task_links: [{ kind: "agent_sockets", count: connected }],
+    });
+    const workers = [worker("engine-1", "First Site", 1, 2), worker("engine-2", "Second Site", 2, 7)];
+    vi.stubGlobal("fetch", vi.fn(async (url) => ({ ok: true, json: async () => String(url).startsWith("/api/server/workers?") ? { workers } : {} })));
+    renderClusterManagement();
+    fireEvent.click(screen.getByRole("tab", { name: "Nodes" }));
+    const first = await screen.findByRole("button", { name: "Site Workers on engine-1: 1" });
+    fireEvent.click(first);
+    expect(await screen.findByText("First Site")).toBeTruthy();
+    expect(screen.getByText("Active Devices")).toBeTruthy();
+    expect(screen.queryByText("99")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Site Workers on engine-2: 1" }));
+    expect(await screen.findByText("Second Site")).toBeTruthy();
+    expect(screen.queryByText("First Site")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Site Workers on engine-2: 1" }));
+    await waitFor(() => expect(screen.queryByText("Second Site")).toBeNull());
+  });
+
+  it("distinguishes missing placement, zero connected devices and missing worker telemetry", () => {
+    const base = { status: "running", site_id: 1, worker_guid: "w1", node_name: "engine-1", ready: true };
+    const placement = clusterWorkerPlacement([
+      { ...base, task_links: [], site_online_device_count: 10 },
+      { ...base, site_id: 2, worker_guid: "w2", ready: false, task_links: [{ kind: "agent_sockets", count: 3 }] },
+      { ...base, node_name: null, worker_guid: "w3" },
+      { ...base, status: "stopped", worker_guid: "old" },
+      { ...base, site_id: 0, worker_guid: "manager" },
+    ]);
+    expect(placement.complete).toBe(false);
+    expect(placement.byNode.get("engine-1").map(({ devices }) => devices)).toEqual([0, null]);
+  });
+
   afterEach(() => {
     cleanup();
     state.enabled = true;

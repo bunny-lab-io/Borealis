@@ -193,19 +193,23 @@ func (m *goSchedulerManager) run(ctx context.Context) error {
 }
 
 func (m *goSchedulerManager) runLeader(ctx context.Context) error {
+	// Leadership may change between minutes. Resume scheduled work at the
+	// next wall-clock boundary while continuing normal reconciliation.
+	nextTick := nextScheduledMinute(time.Now())
 	workersObserved := false
 	if err := m.reconcileSiteWorkers(ctx); err != nil {
 		log.Printf("site-worker leadership reconcile failed: %v", err)
 	} else {
 		workersObserved = true
 	}
-	nextTick := int64(0)
 	nextReconcile := int64(0)
 	var nextRouteSync time.Time
 	reconcileInterval := int64(envInt("BOREALIS_SITE_WORKER_RECONCILE_SECONDS", 30, 10, 3600))
 	historySeconds := schedulerWorkerHistorySeconds()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
+	minuteTimer := time.NewTimer(time.Until(nextTick))
+	defer minuteTimer.Stop()
 
 	for {
 		select {
@@ -213,18 +217,15 @@ func (m *goSchedulerManager) runLeader(ctx context.Context) error {
 			log.Printf("Go job-scheduler manager shutdown requested")
 			return nil
 		case <-ticker.C:
+		case <-minuteTimer.C:
 		}
 		now := time.Now().Unix()
 		if err := m.heartbeatManager(ctx); err != nil {
 			log.Printf("job-scheduler manager heartbeat failed: %v", err)
 		}
-		if now >= nextTick {
-			if err := m.tickOnce(ctx); err != nil {
-				log.Printf("scheduled tick failed: %v", err)
-			}
-			nextTick = now + maxInt64(60-(now%60), 5)
-		}
-		refreshWorkers := now >= nextReconcile
+		tickDue := now >= nextTick.Unix()
+		// Read current worker placement before scheduling the minute's jobs.
+		refreshWorkers := now >= nextReconcile || (tickDue && clusterWorkerRoutesEnabled())
 		if refreshWorkers {
 			nextReconcile = now + reconcileInterval
 		}
@@ -235,6 +236,13 @@ func (m *goSchedulerManager) runLeader(ctx context.Context) error {
 		workersObserved, workerErr = m.reconcileSiteWorkerLifecycle(ctx, refreshWorkers, workersObserved, historySeconds)
 		if workerErr != nil {
 			log.Printf("site-worker lifecycle unavailable: %v", workerErr)
+		}
+		if tickDue {
+			if err := m.tickOnce(ctx, now); err != nil {
+				log.Printf("scheduled tick failed: %v", err)
+			}
+			nextTick = nextScheduledMinute(time.Unix(now, 0))
+			minuteTimer.Reset(time.Until(nextTick))
 		}
 		if clusterWorkerRoutesEnabled() && !time.Now().Before(nextRouteSync) {
 			syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -408,8 +416,11 @@ func (m *goSchedulerManager) heartbeatManager(ctx context.Context) error {
 	}}}, 0, nil)
 }
 
-func (m *goSchedulerManager) tickOnce(ctx context.Context) error {
-	now := time.Now().Unix()
+func nextScheduledMinute(now time.Time) time.Time {
+	return now.Truncate(time.Minute).Add(time.Minute)
+}
+
+func (m *goSchedulerManager) tickOnce(ctx context.Context, now int64) error {
 	if err := m.reconcileRunningScheduledRuns(ctx, now); err != nil {
 		log.Printf("scheduled run reconciliation failed: %v", err)
 	}
@@ -578,7 +589,11 @@ func (m *goSchedulerManager) processScheduledJobTick(ctx context.Context, profil
 		}
 		if sharedAnsible && boolInt64(run.SharedExecution) {
 			componentIndex := int(nullInt(run.ComponentIndex))
-			for siteID, targetRows := range m.siteTargetRowsForRun(ctx, runID) {
+			sites, err := m.siteTargetRowsForRun(ctx, runID)
+			if err != nil {
+				return err
+			}
+			for siteID, targetRows := range sites {
 				if _, err := m.enqueueWorkItem(ctx, schedulerKindScheduledRun, map[string]any{
 					"job_id":              jobID,
 					"run_id":              runID,
@@ -607,7 +622,11 @@ func (m *goSchedulerManager) processScheduledJobTick(ctx context.Context, profil
 		waitReason := "Device offline"
 		var siteID int64
 		if dispatchReady {
-			for candidate := range m.siteTargetRowsForRun(ctx, runID) {
+			sites, err := m.siteTargetRowsForRun(ctx, runID)
+			if err != nil {
+				return err
+			}
+			for candidate := range sites {
 				siteID = candidate
 				break
 			}
@@ -709,7 +728,11 @@ func (m *goSchedulerManager) processPatchInstallTick(ctx context.Context, profil
 		}
 		if online[strings.ToLower(host)] {
 			siteID := int64(0)
-			for candidate := range m.siteTargetRowsForRun(ctx, runID) {
+			sites, err := m.siteTargetRowsForRun(ctx, runID)
+			if err != nil {
+				return err
+			}
+			for candidate := range sites {
 				siteID = candidate
 				break
 			}
@@ -2497,22 +2520,17 @@ func purgeExpiredScheduledRun(ctx context.Context, conn *sql.Conn, id, cutoff in
 	return tx.Commit()
 }
 
-func (m *goSchedulerManager) siteTargetRowsForRun(ctx context.Context, runID int64) map[int64][]int64 {
-	conn, err := m.store.db.Conn(ctx)
+func (m *goSchedulerManager) siteTargetRowsForRun(ctx context.Context, runID int64) (map[int64][]int64, error) {
+	rows, err := m.store.db.QueryContext(ctx, `SELECT id, site_id FROM engine.scheduled_job_run_targets WHERE run_id=$1 ORDER BY id ASC`, runID)
 	if err != nil {
-		return map[int64][]int64{0: {}}
-	}
-	defer conn.Close()
-	rows, err := conn.QueryContext(ctx, `SELECT id, site_id FROM engine.scheduled_job_run_targets WHERE run_id=$1 ORDER BY id ASC`, runID)
-	if err != nil {
-		return map[int64][]int64{0: {}}
+		return nil, err
 	}
 	defer rows.Close()
 	grouped := map[int64][]int64{}
 	for rows.Next() {
 		var id, siteID sql.NullInt64
 		if err := rows.Scan(&id, &siteID); err != nil {
-			continue
+			return nil, err
 		}
 		key := int64(0)
 		if siteID.Valid && siteID.Int64 > 0 {
@@ -2524,10 +2542,13 @@ func (m *goSchedulerManager) siteTargetRowsForRun(ctx context.Context, runID int
 			grouped[key] = []int64{}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if len(grouped) == 0 {
 		grouped[0] = []int64{}
 	}
-	return grouped
+	return grouped, nil
 }
 
 func (m *goSchedulerManager) markScheduledRunExpired(ctx context.Context, runID, now int64, errorText string) error {

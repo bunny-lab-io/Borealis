@@ -23,6 +23,20 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func TestSchedulerWallClockMinute(t *testing.T) {
+	due := time.Date(2026, 12, 12, 18, 3, 0, 0, time.UTC)
+	for _, test := range []struct{ now, want time.Time }{
+		{due.Add(-2 * time.Minute), due.Add(-time.Minute)},
+		{due.Add(-time.Nanosecond), due},
+		{due, due.Add(time.Minute)},
+		{due.Add(18 * time.Second), due.Add(time.Minute)},
+	} {
+		if got := nextScheduledMinute(test.now); !got.Equal(test.want) {
+			t.Errorf("next tick after %v = %v, want %v", test.now, got, test.want)
+		}
+	}
+}
+
 func TestSchedulerCandidateCannotAcquireLeadership(t *testing.T) {
 	t.Setenv("BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "false")
 	if schedulerLeadershipEligible() {
