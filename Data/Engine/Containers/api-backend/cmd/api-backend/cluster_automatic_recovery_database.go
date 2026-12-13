@@ -12,6 +12,30 @@ import (
 	"time"
 )
 
+// Older admission events have no database identity. They can retain their
+// previous edge checkpoint, but cannot establish original-writer evidence.
+func verifyAdmittedDatabaseWriter(ctx context.Context, tx *sql.Tx, r clusterAutomaticRecoveryRecord) (bool, error) {
+	var recorded, matches bool
+	err := tx.QueryRowContext(ctx, `WITH admission AS (
+		SELECT (SELECT details_json::jsonb FROM engine.cluster_operation_events
+			WHERE operation_id=$1 AND cluster_id=$2 AND event_type='membership_admitted') AS evidence
+	) SELECT evidence ? 'postgres_system_identifier',
+		COALESCE(jsonb_typeof(evidence->'postgres_system_identifier')='string'
+			AND evidence->>'postgres_system_identifier'=p.system_identifier::text
+			AND NOT pg_catalog.pg_is_in_recovery(),false)
+	FROM admission CROSS JOIN pg_catalog.pg_control_system() p`, r.AdmissionID, r.ClusterID).Scan(&recorded, &matches)
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		return false, originalRepairCheck("original PostgreSQL admission or current writer identity unavailable")
+	}
+	if recorded && !matches {
+		return false, originalRepairCheck("current PostgreSQL writer does not confirm the original admission database")
+	}
+	return recorded && matches, nil
+}
+
 // Original-controller provenance must supply this binding before observation.
 // No current-name discovery constructor exists. Promotion, Pod replacement or
 // container restart requires separately authorized provenance, never rebinding.

@@ -11,6 +11,51 @@ import (
 	"time"
 )
 
+func TestRecoveryDatabaseWriterMatchesAdmission(t *testing.T) {
+	f := newAutomaticRecoveryPostgresFixture(t)
+	r := f.reserve(t)
+	for _, tc := range []struct {
+		name, field    string
+		want, rejected bool
+	}{
+		{"earlier admission", "NULL", false, false},
+		{"same writer system", "to_jsonb((SELECT system_identifier::text FROM pg_catalog.pg_control_system()))", true, false},
+		{"different writer system", "to_jsonb('wrong-system'::text)", false, true},
+		{"invalid stored type", "to_jsonb(123)", false, true},
+		{"explicit null", "'null'::jsonb", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx, err := f.c.controller.store.db.BeginTx(f.ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if tc.field != "NULL" {
+				_, err = tx.ExecContext(f.ctx, `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{postgres_system_identifier}',`+tc.field+`)::text WHERE operation_id=$1 AND event_type='membership_admitted'`, r.AdmissionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			verified, err := verifyAdmittedDatabaseWriter(f.ctx, tx, r)
+			if verified != tc.want || (err != nil) != tc.rejected {
+				t.Fatalf("verified=%t, error=%v", verified, err)
+			}
+		})
+	}
+	t.Run("admission gone", func(t *testing.T) {
+		tx, err := f.c.controller.store.db.BeginTx(f.ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		r.AdmissionID = newClusterUUID()
+		if verified, err := verifyAdmittedDatabaseWriter(f.ctx, tx, r); verified || err == nil {
+			t.Fatal("missing original admission was treated as legacy evidence")
+		}
+	})
+
+}
+
 func TestClusterAutomaticRecoveryDatabasePostgresAuthority(t *testing.T) {
 	for _, mode := range []string{"partial health", "real SQL no replicas", "SQL cancellation", "native forbidden", "replica drift", "Pod drift", "holder before", "holder after", "expiry after", "member after", "member origin mismatch", "missing CNPG provenance", "pool mismatch", "namespace mismatch", "cancelled during SQL", "concurrent", "authority history reset", "store failure session reset", "missing observer session"} {
 		t.Run(mode, func(t *testing.T) {

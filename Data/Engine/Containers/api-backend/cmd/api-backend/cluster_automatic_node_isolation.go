@@ -199,6 +199,11 @@ func (c *clusterController) commitAutomaticNodeObservation(ctx context.Context, 
 	}
 	details := map[string]any{"node_id": expected.record.NodeID, "node_uid": expected.record.NodeUID, "controller": c.holder, "attempt": expected.record.Attempt, "node_resource_version": revision, "host_action_dispatched": false}
 	if next == survivingEdgeVerified {
+		verified, err := verifyAdmittedDatabaseWriter(ctx, tx, expected.record)
+		if err != nil {
+			return err
+		}
+		details["original_database_writer_verified"] = verified
 		delete(details, "node_resource_version")
 		details["vip_owner"] = owner
 		details["elapsed_ms"] = elapsed.Milliseconds()

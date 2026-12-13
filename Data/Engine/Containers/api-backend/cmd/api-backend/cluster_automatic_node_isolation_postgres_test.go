@@ -392,11 +392,19 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 							if followed != 0 {
 								t.Fatal("followed WireGuard redirect")
 							}
+							f.exec(t, `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{postgres_system_identifier}',to_jsonb('changed-writer'::text))::text WHERE operation_id=$1 AND event_type='membership_admitted'`, r.AdmissionID)
+							if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil {
+								t.Fatal("accepted a different PostgreSQL database")
+							}
+							if step, active := state(); step != originalAPIStorageVerified || active != "" {
+								t.Fatal("changed writer advanced the incident", step, active)
+							}
+							f.exec(t, `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{postgres_system_identifier}',to_jsonb((SELECT system_identifier::text FROM pg_catalog.pg_control_system())))::text WHERE operation_id=$1 AND event_type='membership_admitted'`, r.AdmissionID)
 							if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
 								t.Fatal(err)
 							}
 							var count int
-							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'vip_owner'=$3 AND (details_json::jsonb->>'elapsed_ms')::bigint>0`, r.OperationID, survivingEdgeVerified, edgeOwner).Scan(&count); err != nil || count != 1 {
+							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'vip_owner'=$3 AND details_json::jsonb->>'original_database_writer_verified'='true' AND (details_json::jsonb->>'elapsed_ms')::bigint>0`, r.OperationID, survivingEdgeVerified, edgeOwner).Scan(&count); err != nil || count != 1 {
 								t.Fatal(count, err)
 							}
 							exerciseReturningAgentAfterOffline(t, f, r)

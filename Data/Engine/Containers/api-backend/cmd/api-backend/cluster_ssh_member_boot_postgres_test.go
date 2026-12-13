@@ -24,6 +24,12 @@ func TestClusterSSHAdmittedMemberBootPostgres(t *testing.T) {
 	if err := f.c.finishClusterSSHPreparedAdmission(ctx, f.op, original, proof); err != nil {
 		t.Fatal("commit exact admission", err)
 	}
+	var matchesOriginalDB bool
+	if err := f.c.store.db.QueryRowContext(ctx, `SELECT details_json::jsonb->>'postgres_system_identifier'=system_identifier::text
+		FROM engine.cluster_operation_events CROSS JOIN pg_catalog.pg_control_system()
+		WHERE operation_id=$1 AND event_type='membership_admitted'`, f.op.ID).Scan(&matchesOriginalDB); err != nil || !matchesOriginalDB {
+		t.Fatal("original admission must retain the writable PostgreSQL system identity", err)
+	}
 	op, found, err := f.c.claimOperation(ctx)
 	if err != nil || !found || op.CurrentStep != clusterActivateMemberBoot {
 		t.Fatal("claim post-admission boot", op.CurrentStep, err)

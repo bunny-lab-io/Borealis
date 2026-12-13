@@ -96,6 +96,13 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 			durableIDs[target.Binding.TargetID] = durableID
 		}
 		if bootRequired {
+			// Retain the writer identity in the original admission transaction.
+			// CNPG promotion changes the primary, but preserves this identifier.
+			var systemID string
+			if err := tx.QueryRowContext(ctx, `SELECT system_identifier::text FROM pg_catalog.pg_control_system() WHERE NOT pg_catalog.pg_is_in_recovery()`).Scan(&systemID); err != nil || systemID != original.queue.databaseSystemID {
+				return fmt.Errorf("original PostgreSQL writer identity changed before admission: %w", errClusterConflict)
+			}
+			details["postgres_system_identifier"] = systemID
 			encoded, err := encodeClusterSSHAdmittedMembers(operation, original, observed, durableIDs)
 			if err != nil {
 				return err
