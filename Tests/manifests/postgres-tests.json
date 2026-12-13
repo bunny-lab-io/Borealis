@@ -93,6 +93,7 @@
       "TestSchedulerPostgresRoutesDuringElectionFailure",
       "TestSchedulerPostgresStandbyWorkerRouteSync",
       "TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership",
+      "TestVPNPeerReconciliationPostgresAfterPrimaryLoss",
       "TestVPNSessionStorePostgresReplicaConvergence"
     ],
     [

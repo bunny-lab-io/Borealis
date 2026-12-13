@@ -638,13 +638,12 @@ func (s *vpnTunnelService) sharedSessions(ctx context.Context) []*vpnSession {
 	return sessions
 }
 
-func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, peers []vpnPeerLease) error {
+func confirmPersistentPeerHealth(ctx context.Context, db *sql.DB, peers []vpnPeerLease) error {
 	if len(peers) == 0 {
 		return nil
 	}
 	now := time.Now().UTC()
 	cutoff := now.Add(-15 * time.Second).Format(time.RFC3339Nano)
-	db := vpnDB(s.auth)
 	if db == nil {
 		return nil
 	}

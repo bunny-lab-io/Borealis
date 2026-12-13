@@ -141,18 +141,26 @@ func clusterWireGuardEnabled() bool {
 	return strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")) != ""
 }
 
-func (s *vpnTunnelService) startClusterPeerReconciler(ctx context.Context) {
+func (s *vpnTunnelService) startClusterPeerReconciler(ctx context.Context, cfg gatewayConfig) error {
 	edgeVIP := net.ParseIP(cleanText(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")))
 	if s == nil || !s.persistent || vpnDB(s.auth) == nil || edgeVIP == nil || edgeVIP.To4() == nil || !edgeVIP.IsPrivate() {
-		return
+		return nil
+	}
+	// A powered-off primary can leave a TCP connection half-open indefinitely.
+	// This single observer reuses the same deadline-bound transport as the scheduler.
+	cfg.DBMaxOpenConns, cfg.DBMaxIdleConns = 1, 1
+	db, err := openPostgresPool(cfg, true)
+	if err != nil {
+		return err
 	}
 	go func() {
+		defer db.Close()
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
 		lastFailure := ""
 		for {
 			reconcileCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := s.reconcilePersistentPeers(reconcileCtx)
+			err := s.reconcilePersistentPeers(reconcileCtx, db)
 			cancel()
 			if err != nil {
 				message := err.Error()
@@ -171,6 +179,7 @@ func (s *vpnTunnelService) startClusterPeerReconciler(ctx context.Context) {
 			}
 		}
 	}()
+	return nil
 }
 
 // The session, address lease and public key together identify a live peer.
@@ -178,12 +187,10 @@ type vpnPeerLease struct {
 	agentID, virtualIP, publicKey, tunnelID string
 }
 
-func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
+func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context, db *sql.DB) error {
 	if s == nil || s.wg == nil {
 		return errors.New("wireguard_unavailable")
 	}
-	s.loadLeases(ctx)
-	db := vpnDB(s.auth)
 	if db == nil {
 		return errors.New("wireguard peer store unavailable")
 	}
@@ -240,7 +247,7 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 			confirmedPeers = append(confirmedPeers, record)
 		}
 	}
-	return s.confirmPersistentPeerHealth(ctx, confirmedPeers)
+	return confirmPersistentPeerHealth(ctx, db, confirmedPeers)
 }
 
 func parsePrefixEnv(name string, fallback string) netip.Prefix {

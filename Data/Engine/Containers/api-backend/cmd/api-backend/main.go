@@ -207,7 +207,9 @@ func main() {
 	stopExistingIdentityInspection := func() {}
 	stopExistingIdentityRecovery := func() {}
 	if apiBackgroundLoopsEnabled() {
-		vpnRuntime.startClusterPeerReconciler(rootCtx)
+		if err := vpnRuntime.startClusterPeerReconciler(rootCtx, cfg); err != nil {
+			log.Fatal("cluster WireGuard peer database configuration is unavailable")
+		}
 		startGoWatchdogRuntime(rootCtx, auth, operatorRealtime)
 		startServerLogRetentionRuntime(rootCtx)
 		stopSSHInspections = startClusterSSHInspectionRuntime(rootCtx, auth)

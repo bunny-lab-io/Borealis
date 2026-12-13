@@ -19,12 +19,14 @@ import (
 // blackhole, including the driver's separate cancellation connection, while
 // retaining real PostgreSQL protocol, authentication and query execution.
 type postgresBlackholeProxy struct {
-	listener net.Listener
-	accepted chan struct{}
-	blocked  atomic.Bool
-	mu       sync.Mutex
-	sockets  []net.Conn
-	workers  sync.WaitGroup
+	listener   net.Listener
+	accepted   chan struct{}
+	firstDrop  chan struct{}
+	notifyDrop sync.Once
+	blocked    atomic.Bool
+	mu         sync.Mutex
+	sockets    []net.Conn
+	workers    sync.WaitGroup
 }
 
 func newPostgresBlackholeProxy(t *testing.T, target string) *postgresBlackholeProxy {
@@ -33,7 +35,7 @@ func newPostgresBlackholeProxy(t *testing.T, target string) *postgresBlackholePr
 	if err != nil {
 		t.Fatal(err)
 	}
-	proxy := &postgresBlackholeProxy{listener: listener, accepted: make(chan struct{})}
+	proxy := &postgresBlackholeProxy{listener: listener, accepted: make(chan struct{}), firstDrop: make(chan struct{})}
 	proxy.workers.Add(1)
 	go func() {
 		defer proxy.workers.Done()
@@ -65,7 +67,9 @@ func newPostgresBlackholeProxy(t *testing.T, target string) *postgresBlackholePr
 				buffer := make([]byte, 32*1024)
 				for {
 					n, err := src.Read(buffer)
-					if n > 0 && !proxy.blocked.Load() {
+					if n > 0 && proxy.blocked.Load() {
+						proxy.notifyDrop.Do(func() { close(proxy.firstDrop) })
+					} else if n > 0 {
 						if _, writeErr := io.Copy(dst, bytes.NewReader(buffer[:n])); writeErr != nil {
 							return
 						}
