@@ -84,7 +84,7 @@
           "reference": "ghcr.io/kube-vip/kube-vip@sha256:c12498086c5ef3cb121c5b7f9aa755c14bd938ed4f6303da739eb0a0e9ca3410"
         }
       ],
-      "manifest_sha256": "472fe596f9f0c11123149ba1884420887b0341981dec21e951f3753dd5f66757"
+      "manifest_sha256": "66ff290d19e1d9a19f7e18486593d37ed2627d970bff5e9c38972e89e4242292"
     },
     {
       "component": "longhorn",
