@@ -313,7 +313,9 @@ def _ensure_ansible_runner_tables(engine_harness: EngineTestHarness) -> None:
                 ran_at INTEGER,
                 status TEXT,
                 stdout TEXT,
-                stderr TEXT
+                stderr TEXT,
+                finished_at INTEGER,
+                updated_at INTEGER
             )
             """
         )
@@ -495,9 +497,8 @@ def test_runner_normalizes_eventlet_wrapped_timeout_exceptions(
     finally:
         conn.close()
 
-    assert run_row[0] == RUN_STATUS_TIMED_OUT
-    assert run_row[1].startswith("Ansible playbook execution exceeded 900 seconds and was terminated.")
-    assert "timed out after 1 seconds" not in run_row[1]
+    assert run_row[0] == "Running"
+    assert not run_row[1]
     assert activity_row[0] == RUN_STATUS_TIMED_OUT
     assert activity_row[1].startswith("Ansible playbook execution exceeded 900 seconds and was terminated.")
     assert "timed out after 1 seconds" not in activity_row[1]
@@ -656,5 +657,5 @@ def test_runner_kills_process_group_on_timeout(
 
     assert popen_kwargs["start_new_session"] is True
     assert killpg_calls == [(fake_process.pid, signal.SIGTERM)]
-    assert run_row[0] == RUN_STATUS_TIMED_OUT
-    assert run_row[1].startswith("Ansible playbook execution exceeded 900 seconds and was terminated.")
+    assert run_row[0] == "Running"
+    assert not run_row[1]

@@ -2246,7 +2246,7 @@ func (m *goSchedulerManager) reconcileRunningScheduledRuns(ctx context.Context, 
 		SELECT r.id, r.started_ts, j.expiration, r.component_kind,
             EXISTS (SELECT 1 FROM engine.scheduled_job_run_activity l
                     JOIN engine.activity_history h ON h.id=l.activity_id
-                    WHERE l.run_id=r.id AND l.component_kind='script' AND h.finished_at IS NOT NULL)
+                    WHERE l.run_id=r.id AND l.component_kind IN ('script','ansible') AND h.finished_at IS NOT NULL)
 		  FROM engine.scheduled_job_runs r
 		  JOIN engine.scheduled_jobs j ON j.id = r.job_id
 		 WHERE r.status IN ($1,$2)
@@ -2264,8 +2264,8 @@ func (m *goSchedulerManager) reconcileRunningScheduledRuns(ctx context.Context, 
 		var id int64
 		var started sql.NullInt64
 		var expiration, componentKind sql.NullString
-		var hasFinishedScript bool
-		if err := rows.Scan(&id, &started, &expiration, &componentKind, &hasFinishedScript); err != nil {
+		var hasFinishedActivity bool
+		if err := rows.Scan(&id, &started, &expiration, &componentKind, &hasFinishedActivity); err != nil {
 			rows.Close()
 			return err
 		}
@@ -2277,7 +2277,7 @@ func (m *goSchedulerManager) reconcileRunningScheduledRuns(ctx context.Context, 
 		if started.Valid && seconds != nil && started.Int64+*seconds <= now {
 			candidate.timeoutMessage = fmt.Sprintf("Scheduled run timed out after %s without Agent completion.", durationForOperator(*seconds))
 		}
-		if hasFinishedScript || candidate.timeoutMessage != "" {
+		if hasFinishedActivity || candidate.timeoutMessage != "" {
 			candidates = append(candidates, candidate)
 		}
 	}
@@ -2358,12 +2358,16 @@ func settleScheduledRun(ctx context.Context, conn *sql.Conn, runID, now int64, m
 	if current != scheduledStatusRunning && current != scheduledStatusEstablishingConnection {
 		return nil
 	}
-	result, finished, err := scheduledScriptResult(ctx, tx, runID)
+	result, finished, err := scheduledActivityResult(ctx, tx, runID)
 	if err != nil {
 		return err
 	}
 	if result != "" {
-		_, err = tx.ExecContext(ctx, `UPDATE engine.scheduled_job_runs SET status=$1,finished_ts=$2,updated_at=$3 WHERE id=$4`, result, finished, now, runID)
+		_, err = tx.ExecContext(ctx, `UPDATE engine.scheduled_job_runs SET status=$1,finished_ts=$2,updated_at=$3,
+			error=COALESCE((SELECT left(COALESCE(NULLIF(trim(h.stderr),''),NULLIF(trim(h.stdout),''),'Ansible playbook execution failed'),512)
+			  FROM engine.scheduled_job_run_activity l JOIN engine.activity_history h ON h.id=l.activity_id
+			  WHERE l.run_id=$4 AND l.component_kind='ansible' AND h.status=$1 AND $1 IN ('Failed','Timed Out','Warning')
+			  ORDER BY h.finished_at DESC,h.id LIMIT 1),error) WHERE id=$4`, result, finished, now, runID)
 		if err != nil {
 			return err
 		}

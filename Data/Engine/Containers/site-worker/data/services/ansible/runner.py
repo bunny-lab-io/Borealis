@@ -723,41 +723,19 @@ class EngineAnsibleRunner:
         run_id: str,
         hostname: str,
         activity_id: Optional[int],
-        scheduled_run_id: Optional[int],
         status: str,
         stdout_text: str,
         stderr_text: str,
         finished_ts: int,
         recap_payload: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        error_text = ""
-        if status != RUN_STATUS_SUCCESS:
-            error_text = (stderr_text or stdout_text or "Ansible playbook execution failed").strip()
         conn = self._conn()
         try:
             cur = conn.cursor()
             if activity_id is not None:
                 cur.execute(
-                    "UPDATE activity_history SET status=?, stdout=?, stderr=? WHERE id=?",
-                    (status, stdout_text, stderr_text, int(activity_id)),
-                )
-            if scheduled_run_id is not None:
-                cur.execute(
-                    """
-                    UPDATE scheduled_job_runs
-                       SET status=?,
-                           finished_ts=?,
-                           updated_at=?,
-                           error=?
-                     WHERE id=?
-                    """,
-                    (
-                        status,
-                        int(finished_ts),
-                        int(finished_ts),
-                        error_text[:512],
-                        int(scheduled_run_id),
-                    ),
+                    "UPDATE activity_history SET status=?, stdout=?, stderr=?, finished_at=?, updated_at=? WHERE id=?",
+                    (status, stdout_text, stderr_text, finished_ts, finished_ts, int(activity_id)),
                 )
             cur.execute(
                 """
@@ -969,7 +947,6 @@ class EngineAnsibleRunner:
                 run_id=run_id,
                 hostname=hostname,
                 activity_id=activity_id,
-                scheduled_run_id=effective_run_row_id,
                 status=status,
                 stdout_text=stdout_text,
                 stderr_text=stderr_text,

@@ -64,4 +64,14 @@ func TestSchedulerPostgresScriptResults(t *testing.T) {
 	assertStatus("Failed")
 	exec(`UPDATE engine.activity_history SET status='Success' WHERE id=$1`, second)
 	assertStatus("Failed")
+	// The playbook worker commits the activity and recap, then may disappear.
+	// Only the elected scheduler can settle the linked run and retain its error.
+	exec(`UPDATE engine.scheduled_job_runs SET status='Running',finished_ts=NULL,error=NULL WHERE id=$1`, run)
+	exec(`UPDATE engine.scheduled_job_run_activity SET component_kind='ansible' WHERE run_id=$1`, run)
+	exec(`UPDATE engine.activity_history SET status='Timed Out',stderr='playbook timed out',metadata_json='{}' WHERE id=$1`, second)
+	assertStatus("Timed Out")
+	var reason string
+	if err := db.QueryRowContext(ctx, `SELECT error FROM engine.scheduled_job_runs WHERE id=$1`, run).Scan(&reason); err != nil || reason != "playbook timed out" {
+		t.Fatal("lost playbook result", reason, err)
+	}
 }

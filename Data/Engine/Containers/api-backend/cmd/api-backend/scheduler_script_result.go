@@ -8,7 +8,7 @@ import (
 // The scheduler creates each link before dispatch. Socket-supplied run IDs
 // never select a run. Lock activities in ID order so a concurrent receipt and
 // an expiration have a single order even if the original worker has gone away.
-func scheduledScriptResult(ctx context.Context, tx *sql.Tx, runID int64) (string, int64, error) {
+func scheduledActivityResult(ctx context.Context, tx *sql.Tx, runID int64) (string, int64, error) {
 	rows, err := tx.QueryContext(ctx, `
         SELECT l.component_kind,h.id,h.status,h.finished_at,h.metadata_json
         FROM engine.scheduled_job_run_activity l
@@ -20,7 +20,7 @@ func scheduledScriptResult(ctx context.Context, tx *sql.Tx, runID int64) (string
 	defer rows.Close()
 	result := scheduledStatusSkipped
 	var finished int64
-	hasScript := false
+	hasComponent := false
 	for rows.Next() {
 		var kind, status, metadata sql.NullString
 		var id int64
@@ -31,12 +31,10 @@ func scheduledScriptResult(ctx context.Context, tx *sql.Tx, runID int64) (string
 		if !at.Valid || at.Int64 <= 0 {
 			return "", 0, nil
 		}
-		if kind.String == "script" {
-			hasScript = true
-			if !workerOperationActivityDeletionAllowed(id, metadata.String) {
-				return "", 0, nil
-			}
+		if (kind.String != "script" && kind.String != "ansible") || !workerOperationActivityDeletionAllowed(id, metadata.String) {
+			return "", 0, nil
 		}
+		hasComponent = true
 		switch normalizeActivityStatus(status.String, "") {
 		case scheduledStatusFailed:
 			result = scheduledStatusFailed
@@ -63,7 +61,7 @@ func scheduledScriptResult(ctx context.Context, tx *sql.Tx, runID int64) (string
 	if err := rows.Err(); err != nil {
 		return "", 0, err
 	}
-	if !hasScript {
+	if !hasComponent {
 		return "", 0, nil
 	}
 	// Another queued component can still add its first activity link.

@@ -88,7 +88,7 @@ Sites can launch local-network onboarding jobs that appear in Scheduled Jobs. Th
 
     ### Runtime behavior
 
-    The scheduler links script activities to their run before dispatch. Its reconciliation pass reads those links, checks terminal receipts for tracked activities, and waits for all linked activities and pending dispatches before recording the run result. Socket event payloads cannot select a run to update.
+    The scheduler links script and Ansible activities to their run before dispatch. The Ansible worker records output, finish time and play recap in one transaction. Failed and timed-out playbooks retain their error when the scheduler settles the run. Its reconciliation pass reads those links, checks terminal receipts for tracked activities, and waits for all linked activities and pending dispatches before recording the run result. Socket event payloads cannot select a run to update.
 
     - `job-scheduler` owns scheduled ticks, queue leases, service-action queueing, and K3s site-worker reconciliation. K3s workload/site-worker lifecycle goes through `borealis-operator`; WireGuard reconcile goes through the mounted tunnel control socket. Docker/Compose helper execution is retired after Stage 11.
     - Quick Job creation stores Assembly `domain` and `domainLabel` beside Assembly GUID in scheduled component JSON. Scheduled Job source badges use current catalog provenance first, saved component provenance second, and `Unknown` only when neither source exists; missing provenance must never imply `User-Created`.
