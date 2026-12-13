@@ -119,6 +119,7 @@
       "TestSchedulerPatchPolicyEnforcementPostgresRollback",
       "TestSchedulerPostgresMaintenanceAcknowledgementAtomic",
       "TestSchedulerPostgresOwnershipFences",
+      "TestSchedulerPostgresReadOnlyHealthcheck",
       "TestSchedulerPostgresPatchResultAcknowledgementAtomic",
       "TestSchedulerPostgresScriptResults"
     ],

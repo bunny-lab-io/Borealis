@@ -116,25 +116,20 @@ func runGoJobSchedulerHealthcheck(ctx context.Context, cfg gatewayConfig) error 
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect scheduler drain marker: %w", err)
 	}
-	store, closeStore, err := openOperatorStore(cfg)
+	// Opening the application store bootstraps schema. A Kubernetes probe
+	// must also work on a read-only connection and leave an empty DB alone.
+	db, err := openPostgresPool(cfg, false)
 	if err != nil {
 		return err
 	}
-	defer closeStore()
-	pgStore, ok := store.(*postgresOperatorStore)
-	if !ok {
-		return errors.New("postgres store required")
-	}
-	manager := &goSchedulerManager{
-		cfg:   cfg,
-		store: pgStore,
-	}
-	if err := manager.ensureTables(ctx); err != nil {
-		return err
-	}
-	pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer db.Close()
+	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return pgStore.db.PingContext(pingCtx)
+	_, err = db.ExecContext(probeCtx, `SELECT q.id,w.worker_guid,r.generation,s.service_key
+		FROM engine.job_scheduler_work_items q, engine.job_scheduler_workers w,
+		     engine.job_scheduler_worker_routes r, engine.job_scheduler_service_snapshots s
+		LIMIT 0`)
+	return err
 }
 
 func schedulerWorkerHistorySeconds() int {

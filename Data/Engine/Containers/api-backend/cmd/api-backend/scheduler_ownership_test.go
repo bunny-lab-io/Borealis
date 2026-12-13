@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"testing"
@@ -606,5 +607,23 @@ func testSchedulerPostgresUnknownOutcomePreservesExecution(t *testing.T, termina
 	}
 	if runStatus != terminalStatus || activityStatus != terminalStatus || runError != "definitive result" || activityError != "definitive result" {
 		t.Fatalf("reconciliation changed definitive result: run=%s/%s activity=%s/%s", runStatus, runError, activityStatus, activityError)
+	}
+}
+
+func TestSchedulerPostgresReadOnlyHealthcheck(t *testing.T) {
+	dsn := os.Getenv("BOREALIS_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("BOREALIS_TEST_DATABASE_URL not configured")
+	}
+	dbURL, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	params := dbURL.Query()
+	params.Set("default_transaction_read_only", "on")
+	dbURL.RawQuery = params.Encode()
+	cfg := gatewayConfig{DatabaseURL: dbURL.String(), DBSSLMode: "disable", DBConnectTimeout: 2 * time.Second}
+	if err := runGoJobSchedulerHealthcheck(context.Background(), cfg); err != nil {
+		t.Fatalf("scheduler probe on read-only database: %v", err)
 	}
 }
