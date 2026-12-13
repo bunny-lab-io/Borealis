@@ -217,7 +217,8 @@ def test_cluster_result_uses_verified_vip_without_worker_sql(tmp_path, monkeypat
         return pool(vip, server.server_port, **kwargs)
     monkeypatch.setattr(worker_result, "HTTPSConnectionPool", local_port)
     with ThreadingHTTPServer(("127.0.0.1", 0), VIP) as server:
-        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(cert, key)
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
