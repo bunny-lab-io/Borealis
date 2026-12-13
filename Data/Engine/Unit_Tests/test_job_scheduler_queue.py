@@ -905,6 +905,7 @@ def test_worker_restarts_idle_interval_after_scheduler_outage(monkeypatch):
     monkeypatch.setenv("BOREALIS_SITE_WORKER_IDLE_TTL_SECONDS", "300")
     monkeypatch.setattr(site_worker, "acquire_identity_consumer", Mock())
     monkeypatch.setattr(site_worker, "require_worker_signing_masks", Mock())
+    monkeypatch.setattr(site_worker, "read_worker_internal_token", Mock(return_value="fixture"))
     monkeypatch.setattr(site_worker, "load_runtime_config", Mock(return_value=Mock(secret_key="fixture", database_url="fixture")))
     monkeypatch.setattr(site_worker, "initialise_engine_logger", Mock())
     monkeypatch.setattr(site_worker, "_db_factory", lambda url: open_heartbeat_db)

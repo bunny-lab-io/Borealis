@@ -1476,6 +1476,14 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 			},
 		},
 	}
+	// A file subPath preserves the parent directory inode used for identity fencing.
+	// Only an explicitly identified pre-upgrade image still loads the login key.
+	if legacy := os.Getenv("BOREALIS_LEGACY_WORKER_LOGIN_IMAGE"); legacy == "" || imageRef != legacy {
+		worker := manifest["spec"].(map[string]any)["containers"].([]map[string]any)[0]
+		worker["volumeMounts"] = append(worker["volumeMounts"].([]map[string]any), map[string]any{
+			"name": "api-secrets", "subPath": "worker-internal.token", "mountPath": filepath.Join(apiRoot, "secrets", "engine_secret.txt"), "readOnly": true,
+		})
+	}
 	if clusterWorkerRoutesEnabled() {
 		// Only the Site Worker receives this audience-bound identity. Keep the
 		// normal Kubernetes API token out of the Pod and its init container.
@@ -1665,7 +1673,7 @@ func workerPodMasksSigningKeys(spec map[string]any) bool {
 			}
 		}
 	}
-	var parent, tokens, signing bool
+	var parent, tokens, signing, loginMasked bool
 	for _, kind := range []string{"containers", "initContainers", "ephemeralContainers"} {
 		for _, raw := range schedulerAnyList(spec[kind]) {
 			c := mapStringAny(raw)
@@ -1674,8 +1682,15 @@ func workerPodMasksSigningKeys(spec map[string]any) bool {
 				if m["name"] != "api-secrets" && m["name"] != "worker-signing-mask" {
 					continue
 				}
-				if kind != "containers" || c["name"] != "site-worker" || m["readOnly"] != true || m["subPath"] != nil || m["subPathExpr"] != nil {
+				if kind != "containers" || c["name"] != "site-worker" || m["readOnly"] != true || m["subPathExpr"] != nil {
 					return false
+				}
+				if m["subPath"] != nil {
+					if m["name"] != "api-secrets" || m["subPath"] != "worker-internal.token" || m["mountPath"] != filepath.Join(root, "engine_secret.txt") {
+						return false
+					}
+					loginMasked = true
+					continue
 				}
 				switch {
 				case m["name"] == "api-secrets" && m["mountPath"] == root:
@@ -1690,7 +1705,7 @@ func workerPodMasksSigningKeys(spec map[string]any) bool {
 			}
 		}
 	}
-	return secretVolume && maskVolume && parent && tokens && signing
+	return secretVolume && maskVolume && parent && tokens && signing && loginMasked
 }
 
 func summarizeBorealisSiteWorkerService(service map[string]any) map[string]any {

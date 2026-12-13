@@ -50,3 +50,24 @@ func TestWorkerVerifierMatchesConcurrentEngineSigners(t *testing.T) {
 		t.Fatal("overwrote an empty existing signing key")
 	}
 }
+
+func TestWorkerBearerPreservesInternalProtocol(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, engineidentity.WorkerInternalTokenFile)
+	for _, key := range []string{"first Engine test key", "second Engine test key"} {
+		if err := publishWorkerInternalToken(root, []byte(key)); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Lstat(path)
+		if err != nil || info.Mode().Perm() != 0600 {
+			t.Fatal("invalid private file", err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || string(data) != goInternalToken([]byte(key)) {
+			t.Fatal("internal credential mismatch", err)
+		}
+	}
+	if err := publishWorkerInternalToken(root, nil); err == nil {
+		t.Fatal("empty Engine secret accepted")
+	}
+}

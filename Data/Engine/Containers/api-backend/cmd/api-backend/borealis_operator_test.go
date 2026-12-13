@@ -363,6 +363,34 @@ func TestWorkerSigningMountUpgrade(t *testing.T) {
 	}
 }
 
+func TestWorkerLoginMaskIsBoundToExactImageAndFile(t *testing.T) {
+	t.Setenv("BOREALIS_LEGACY_WORKER_LOGIN_IMAGE", "old-release")
+	o := borealisOperator{namespace: "borealis"}
+	for _, image := range []string{"old-release", "new-release"} {
+		manifest := o.siteWorkerPodManifest("site-worker-site-1", "svc", "10.43.0.2", 1, "Site", "site", schedulerK3sSiteWorkerGUID(1), image, "small", borealisOperatorResourceProfile{}, 56001, 61001)
+		var pod map[string]any
+		if err := json.Unmarshal([]byte(mustJSON(manifest)), &pod); err != nil {
+			t.Fatal(err)
+		}
+		spec := nestedMap(pod, "spec")
+		if workerPodMasksSigningKeys(spec) != (image == "new-release") {
+			t.Fatalf("unexpected login mask for %s", image)
+		}
+		if image == "new-release" {
+			worker := spec["containers"].([]any)[0].(map[string]any)
+			for _, raw := range worker["volumeMounts"].([]any) {
+				mount := raw.(map[string]any)
+				if mount["subPath"] == "worker-internal.token" {
+					mount["subPath"] = "engine_secret.txt"
+				}
+			}
+			if workerPodMasksSigningKeys(spec) {
+				t.Fatal("mount that exposes the login key passed inspection")
+			}
+		}
+	}
+}
+
 func TestBorealisOperatorWorkerVIPIdentity(t *testing.T) {
 	for _, mode := range []string{"0", "1"} {
 		t.Run(mode, func(t *testing.T) {

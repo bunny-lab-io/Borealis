@@ -469,6 +469,27 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 self.assertEqual(patched, expected if mode == "ready" else
                                  expected[1:] if mode == "interrupted handoff" else [])
 
+    def test_only_recognized_legacy_image_gets_the_original_worker_mount(self):
+        image = "borealis-engine/site-worker:sha-" + "a" * 12
+        labels = {"io.borealis.service": "site-worker"}
+        report = {"status": {"repoTags": ["docker.io/" + image]},
+                  "info": {"imageSpec": {"config": {"Labels": labels}}}}
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=lambda *args, **kw: mock.Mock(stdout=json.dumps(report))):
+            self.assertEqual(MODULE.legacy_worker_login_image(image), image)
+            labels["io.borealis.worker-auth"] = "derived-token-v1"
+            self.assertEqual(MODULE.legacy_worker_login_image(image), "")
+            labels["io.borealis.worker-auth"] = "unknown"
+            with self.assertRaises(RuntimeError):
+                MODULE.legacy_worker_login_image(image)
+            del labels["io.borealis.worker-auth"]
+            labels["io.borealis.service"] = "api-backend"
+            with self.assertRaises(RuntimeError):
+                MODULE.legacy_worker_login_image(image)
+            labels["io.borealis.service"] = "site-worker"
+            report["status"]["repoTags"] = []
+            with self.assertRaises(RuntimeError):
+                MODULE.legacy_worker_login_image(image)
+
     def test_worker_image_checks_containerd_even_when_kubelet_truncates_its_image_list(self):
         digest = "sha256:" + "a" * 64
         repo = "docker.io/borealis-engine/site-worker"
@@ -518,7 +539,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             return ""
         argv = ["reconcile", "--node", node, "--revision", revision, "--promote-candidate",
                 "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
-        with mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
+        with mock.patch.object(MODULE, "legacy_worker_login_image", side_effect=lambda image: image), mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
                 mock.patch.object(MODULE, "load_json", side_effect=deployments.get), \
                 mock.patch.object(MODULE, "kubectl", side_effect=kubectl), \
                 mock.patch.object(MODULE, "advance_worker_image", side_effect=[MODULE.WorkerRolloutPending("terminating"), None]) as advance, \
@@ -553,7 +574,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         argv = ["reconcile", "--node", "engine-02", "--revision", revision, "--admission",
                 "--candidate", "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
         for missing in (False, True):
-            with self.subTest(missing=missing), mock.patch.object(MODULE.sys, "argv", argv), \
+            with self.subTest(missing=missing), mock.patch.object(MODULE, "legacy_worker_login_image", return_value=old), mock.patch.object(MODULE.sys, "argv", argv), \
                     mock.patch.object(MODULE, "load_images", return_value={"site-worker": target}), \
                     mock.patch.object(MODULE, "current_worker_images", return_value=(old, old)), \
                     mock.patch.object(MODULE, "local_image_digest", side_effect=[None, RuntimeError("missing")] if missing else [None, None]) as inspect, \
@@ -570,6 +591,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                     for call in render.call_args_list:
                         self.assertEqual(call.args[4]["site-worker"], old)
                         self.assertEqual(call.kwargs["incumbent"], old)
+                        self.assertEqual(call.kwargs["legacy_login_image"], old)
                 self.assertEqual(inspect.call_args_list, [mock.call(target), mock.call(old)])
                 finish.assert_not_called()
 
@@ -590,14 +612,15 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             if "borealiscluster/borealis" in args:
                 return json.dumps({"spec": {"activeSize": 1}})
             return json.dumps({"spec": {"replicas": 1}})
-        def reconcile(base, service, node, rev, selected, candidate, *, network, incumbent, previous):
+        def reconcile(base, service, node, rev, selected, candidate, *, network, incumbent, previous, legacy_login_image):
+            self.assertEqual(legacy_login_image, "")
             self.assertEqual(previous, old)
             self.assertEqual(incumbent, images["site-worker"])
             self.assertEqual(sum("wait" in call for call in calls), 2)
             return base
         argv = ["reconcile", "--node", "engine-01", "--revision", revision, "--initialize",
                 "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
-        with mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
+        with mock.patch.object(MODULE, "legacy_worker_login_image", side_effect=lambda image: image), mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
                 mock.patch.object(MODULE, "kubectl", side_effect=kubectl), \
                 mock.patch.object(MODULE, "reconcile_one", side_effect=reconcile), \
                 mock.patch.object(MODULE, "finish_worker_rollout") as finish:

@@ -191,10 +191,19 @@ func writeJournal(root *os.Root, journal installationJournal) error {
 func backupName(index int) string { return fmt.Sprintf("previous-%d.bin", index) }
 
 // Workers hold the same directory fence as other consumers. Remove the derived
-// public key durably before replacing or restoring identity. The next API
-// startup republishes it from the committed private key under its shared fence.
-func invalidateWorkerVerifier(root *os.Root) error {
-	if err := root.Remove(WorkerVerifierFile); errors.Is(err, os.ErrNotExist) {
+// worker file before replacing or restoring its source key. The next API startup
+// republishes it from the committed identity under its shared fence.
+func invalidateWorkerDerivative(root *os.Root, identityFile string) error {
+	var name string
+	switch identityFile {
+	case EngineSecretPath:
+		name = WorkerInternalTokenFile
+	case AgentJWTPath:
+		name = WorkerVerifierFile
+	default:
+		return nil
+	}
+	if err := root.Remove(name); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
@@ -230,10 +239,8 @@ func restoreIdentity(root, backup *os.Root, journal installationJournal, quiesce
 		if err := quiesced(); err != nil {
 			return errors.New("identity rollback requires stopped target consumers; retain private journal")
 		}
-		if name == AgentJWTPath {
-			if err := invalidateWorkerVerifier(root); err != nil {
-				return err
-			}
+		if err := invalidateWorkerDerivative(root, name); err != nil {
+			return err
 		}
 		if err := checkIdentityPath(root, name); err != nil {
 			return err
@@ -408,10 +415,8 @@ func (install Installation) Install(material *Material) (state string, resultErr
 		if err := install.Quiesced(); err != nil {
 			return "", errors.New("identity installation requires stopped target consumers")
 		}
-		if name == AgentJWTPath {
-			if err := invalidateWorkerVerifier(root); err != nil {
-				return "", err
-			}
+		if err := invalidateWorkerDerivative(root, name); err != nil {
+			return "", err
 		}
 		if err := atomicPrivateFile(root, name, files[name], fileRecord{UID: install.UID, GID: install.GID, Mode: 0o600}); err != nil {
 			return "", err

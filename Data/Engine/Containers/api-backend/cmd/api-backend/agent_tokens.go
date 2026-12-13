@@ -84,8 +84,8 @@ func registerAgentTokenRoutes(mux *http.ServeMux, auth *authService, broadcaster
 	if err != nil {
 		return fmt.Errorf("failed to initialise agent JWT signer: %w", err)
 	}
-	if err := publishWorkerJWTVerifier(filepath.Dir(engineSecretPath), signer); err != nil {
-		return fmt.Errorf("cannot publish Site Worker verification key: %w", err)
+	if err := publishWorkerCredentials(filepath.Dir(engineSecretPath), signer, auth.verifier.secret); err != nil {
+		return fmt.Errorf("cannot publish Site Worker credentials: %w", err)
 	}
 	auth.workerInventorySigner = signer
 	registerRecoveryArtifactRead(mux, auth, signer)

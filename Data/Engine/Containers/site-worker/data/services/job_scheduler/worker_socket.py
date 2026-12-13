@@ -77,7 +77,7 @@ from Data.Engine.services.RemoteDesktop.rfb_probe import (
     wait_for_vnc_auth_ready,
 )
 from Data.Engine.services.RemoteDesktop.vnc_proxy import VncProxyServer
-from Data.Engine.services.job_scheduler.security import INTERNAL_TOKEN_HEADER, internal_token, validate_internal_token
+from Data.Engine.services.job_scheduler.security import INTERNAL_TOKEN_HEADER, matches_internal_token
 
 _EVENTLET_PREPATCH_ENV = "BOREALIS_SITE_WORKER_EVENTLET_PREPATCHED"
 
@@ -362,7 +362,7 @@ class SiteWorkerSocketRuntime:
         port: int,
         guacamole_host: str = "127.0.0.1",
         guacamole_port: int = 0,
-        internal_secret: str = "",
+        internal_bearer: str = "",
         internal_api_base_url: str = "",
         db_conn_factory: Callable[[], sqlite3.Connection],
         logger: logging.Logger,
@@ -378,7 +378,7 @@ class SiteWorkerSocketRuntime:
         self.port = int(port or 0)
         self.guacamole_host = str(guacamole_host or self.host or "127.0.0.1")
         self.guacamole_port = int(guacamole_port or 0)
-        self.internal_secret = str(internal_secret or os.environ.get("BOREALIS_ENGINE_SECRET") or "")
+        self.internal_bearer = internal_bearer
         self.internal_api_base_url = str(
             internal_api_base_url or os.environ.get("BOREALIS_INTERNAL_API_BASE_URL") or "http://127.0.0.1:5000"
         ).rstrip("/")
@@ -671,7 +671,7 @@ class SiteWorkerSocketRuntime:
             return jsonify({"queued": True, "run_id": run_id, "worker_guid": self.worker_guid}), 200
 
     def _require_internal_request(self) -> Optional[tuple[Dict[str, Any], int]]:
-        if validate_internal_token(self.internal_secret, request.headers.get(INTERNAL_TOKEN_HEADER)):
+        if matches_internal_token(self.internal_bearer, request.headers.get(INTERNAL_TOKEN_HEADER)):
             return None
         self._log(
             "remote_desktop_internal_rejected remote={0}".format(_remote_addr() or "-"),
@@ -1261,12 +1261,12 @@ class SiteWorkerSocketRuntime:
         participant_id: str,
         reason: str = "",
     ) -> None:
-        if not self.internal_secret or not self.internal_api_base_url:
+        if not self.internal_bearer or not self.internal_api_base_url:
             return
         try:
             response = requests.post(
                 f"{self.internal_api_base_url}/api/internal/vnc/session-event",
-                headers={INTERNAL_TOKEN_HEADER: internal_token(self.internal_secret)},
+                headers={INTERNAL_TOKEN_HEADER: self.internal_bearer},
                 json={
                     "event": str(event or "").strip(),
                     "agent_id": str(agent_id or "").strip(),

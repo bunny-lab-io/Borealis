@@ -47,3 +47,7 @@ def require_worker_signing_masks(root: str) -> None:
         with os.scandir(directory) as entries:
             if next(entries, None) is not None:
                 raise RuntimeError("Site Worker signing directory mask must be empty")
+    login_path = os.path.join(root, "engine_secret.txt")
+    if (not os.path.samefile(login_path, os.path.join(root, "worker-internal.token"))
+            or not os.statvfs(login_path).f_flag & os.ST_RDONLY):
+        raise RuntimeError("Site Worker requires the read-only login key mask; replace its Pod")

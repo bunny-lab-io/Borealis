@@ -52,7 +52,7 @@ from .queue import (
     site_worker_remote_ops_port,
     stop_worker,
 )
-from .security import INTERNAL_TOKEN_HEADER, internal_token
+from .security import INTERNAL_TOKEN_HEADER, read_worker_internal_token
 from .worker_admission import WorkerAdmission
 from .worker_socket import SiteWorkerSocketRuntime
 
@@ -238,12 +238,8 @@ def _api_base_url() -> str:
     return str(os.environ.get("BOREALIS_INTERNAL_API_BASE_URL") or "http://127.0.0.1:5000").rstrip("/")
 
 
-def _headers(secret: str) -> Dict[str, str]:
-    return {INTERNAL_TOKEN_HEADER: internal_token(secret)}
-
-
-def _get_internal(secret: str, path: str, *, timeout: float = 15.0) -> Dict[str, Any]:
-    with requests.get(f"{_api_base_url()}{path}", headers=_headers(secret), timeout=timeout, allow_redirects=False) as response:
+def _get_internal(token: str, path: str, *, timeout: float = 15.0) -> Dict[str, Any]:
+    with requests.get(f"{_api_base_url()}{path}", headers={INTERNAL_TOKEN_HEADER: token}, timeout=timeout, allow_redirects=False) as response:
         if response.status_code != 200:
             raise requests.HTTPError(f"Scheduler lookup returned HTTP {response.status_code}")
         payload = response.json()
@@ -298,13 +294,13 @@ def _agent_online_window_seconds() -> int:
         return 300
 
 
-def _online_site_device_count(secret: str, *, site_id: int, window_seconds: Optional[int] = None) -> Optional[int]:
+def _online_site_device_count(token: str, *, site_id: int, window_seconds: Optional[int] = None) -> Optional[int]:
     if site_id <= 0:
         return None
     window = int(window_seconds or _agent_online_window_seconds())
     try:
         payload = _get_internal(
-            secret,
+            token,
             f"/api/internal/job-scheduler/online-sites?site_id={site_id}&window_seconds={window}",
             timeout=10.0,
         )
@@ -359,9 +355,9 @@ def main() -> None:
     identity_root = os.path.dirname(os.path.abspath(secret_path))
     _identity_consumer_fd = acquire_identity_consumer(identity_root)
     require_worker_signing_masks(identity_root)
-    settings = load_runtime_config()
+    token = read_worker_internal_token(identity_root)
+    settings = load_runtime_config(load_session_key=False)
     logger = initialise_engine_logger(settings, name="borealis.site_worker")
-    secret = str(settings.secret_key or "")
     db_factory = _db_factory(settings.database_url)
     worker_guid = str(os.environ.get("BOREALIS_SITE_WORKER_GUID") or "").strip()
     site_id = int(str(os.environ.get("BOREALIS_SITE_WORKER_SITE_ID") or "0").strip() or "0")
@@ -394,7 +390,7 @@ def main() -> None:
         shell_port=settings.wireguard_shell_port,
         guacamole_host=remote_ops_bind_host,
         guacamole_port=remote_desktop_port,
-        internal_secret=settings.secret_key,
+        internal_bearer=token,
         internal_api_base_url=_api_base_url(),
         db_conn_factory=db_factory,
         logger=logger.getChild("remote_ops"),
@@ -439,7 +435,7 @@ def main() -> None:
                 agent_device_count = socket_runtime.registered_device_count()
             except Exception:
                 agent_device_count = None
-            online_device_total = 0 if agent_device_count else _online_site_device_count(secret, site_id=site_id)
+            online_device_total = 0 if agent_device_count else _online_site_device_count(token, site_id=site_id)
             confirmed_idle = agent_device_count == 0 and online_device_total == 0
             if not confirmed_idle:
                 idle_since = None

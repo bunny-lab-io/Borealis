@@ -80,9 +80,11 @@ func requireInventory(t *testing.T, path string, expected map[string]fileRecord)
 func TestIdentityChangeInvalidatesWorkerVerifier(t *testing.T) {
 	for _, rollback := range []bool{false, true} {
 		install, _, after := installationFixture(t, false)
-		path := filepath.Join(install.Root, WorkerVerifierFile)
-		if err := os.WriteFile(path, []byte("previous public key"), 0600); err != nil {
-			t.Fatal(err)
+		derived := []string{WorkerVerifierFile, WorkerInternalTokenFile}
+		for _, name := range derived {
+			if err := os.WriteFile(filepath.Join(install.Root, name), []byte("obsolete fixture"), 0600); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if rollback {
 			calls := 0
@@ -98,8 +100,10 @@ func TestIdentityChangeInvalidatesWorkerVerifier(t *testing.T) {
 		if (err != nil) != rollback {
 			t.Fatal("unexpected installation outcome", err)
 		}
-		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Fatal("obsolete worker verifier remains", err)
+		for _, name := range derived {
+			if _, err := os.Lstat(filepath.Join(install.Root, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("obsolete worker identity file remains", name, err)
+			}
 		}
 	}
 }

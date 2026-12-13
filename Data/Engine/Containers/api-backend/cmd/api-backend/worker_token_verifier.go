@@ -6,27 +6,55 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 
 	"borealis/api-backend/internal/engineidentity"
 	"golang.org/x/sys/unix"
 )
 
+func publishWorkerCredentials(root string, signer *agentJWTSigner, engineSecret []byte) error {
+	if err := publishWorkerJWTVerifier(root, signer); err != nil {
+		return err
+	}
+	return publishWorkerInternalToken(root, engineSecret)
+}
+
 // The worker holds its recovery lock on the parent directory. The operator
 // masks its private key subdirectories and leaves this public file visible.
 func publishWorkerJWTVerifier(identityRoot string, signer *agentJWTSigner) error {
-	path := filepath.Join(identityRoot, engineidentity.WorkerVerifierFile)
+	return publishWorkerIdentityFile(filepath.Join(identityRoot, engineidentity.WorkerVerifierFile), signer.privateKey.Public().(ed25519.PublicKey))
+}
+
+func publishWorkerInternalToken(identityRoot string, secret []byte) error {
+	token := goInternalToken(secret)
+	if token == "" {
+		return errors.New("missing Engine credential for worker authentication")
+	}
+	return publishWorkerIdentityFile(filepath.Join(identityRoot, engineidentity.WorkerInternalTokenFile), []byte(token))
+}
+
+func publishWorkerIdentityFile(path string, data []byte) error {
 	info, err := os.Lstat(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) {
+		// A Kubernetes subPath pins the inode. Concurrent API startups that
+		// derive identical bytes must keep the first published file.
+		if err := publishTokenFile(path, data, true); !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		info, err = os.Lstat(path)
+	}
+	if err != nil {
 		return err
 	}
-	if err == nil && !info.Mode().IsRegular() {
-		return errors.New("invalid worker verification key file")
+	if !info.Mode().IsRegular() || info.Sys().(*syscall.Stat_t).Nlink != 1 {
+		return errors.New("invalid worker identity file")
 	}
-	key := signer.privateKey.Public().(ed25519.PublicKey)
-	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, key) {
-		return nil
+	if info.Mode().Perm() == 0600 && info.Size() == int64(len(data)) {
+		if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+			return nil
+		}
 	}
-	return publishTokenFile(path, key, false)
+	return publishTokenFile(path, data, false)
 }
 
 // Publish complete bytes in one filesystem operation. A newly generated

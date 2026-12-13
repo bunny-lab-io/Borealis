@@ -158,7 +158,7 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active",
         shell_port=47002,
         guacamole_host="127.0.0.1",
         guacamole_port=61001,
-        internal_secret="unit-internal-secret",
+        internal_bearer=internal_token("unit-internal-secret"),
         internal_api_base_url="http://127.0.0.1:5000",
         db_conn_factory=_db_factory(db_path),
         logger=logging.getLogger("test.site_worker_socket"),
@@ -177,7 +177,7 @@ def test_vnc_session_event_stays_on_configured_engine(tmp_path, monkeypatch):
     def respond(url, *, headers, json, timeout, allow_redirects):
         assert url == "http://127.0.0.1:5000/api/internal/vnc/session-event"
         assert allow_redirects is False
-        assert headers[INTERNAL_TOKEN_HEADER] == internal_token(runtime.internal_secret)
+        assert headers[INTERNAL_TOKEN_HEADER] == internal_token("unit-internal-secret")
         return types.SimpleNamespace(status_code=307)
 
     monkeypatch.setattr(worker_socket.requests, "post", respond)
@@ -2541,7 +2541,7 @@ def test_worker_rdp_readiness_uncertainty_retains_charge(tmp_path, monkeypatch, 
 def test_recovery_probe_requires_registered_system_agent_and_current_site(tmp_path, monkeypatch):
     signer = Ed25519PrivateKey.generate()
     runtime, token = _runtime(tmp_path, signer=signer)
-    runtime.internal_secret = ""
+    runtime.internal_bearer = ""
     agent = _registered_agent(runtime, token)
     sid = runtime.registry.snapshot()[AGENT_ID]["sid"]
     generation = runtime.admission.current_generation()

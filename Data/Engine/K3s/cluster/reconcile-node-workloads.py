@@ -350,6 +350,29 @@ def local_image_digest(image: str) -> str:
     raise RuntimeError(f"local containerd does not have the verified image {image}")
 
 
+def legacy_worker_login_image(image: str) -> str:
+    """Only a verified, already selected legacy worker needs the previous mount layout."""
+    staged_site_worker_image({"site-worker": image})
+    try:
+        result = subprocess.run(["k3s", "crictl", "inspecti", "-o", "json", image],
+                                text=True, capture_output=True, timeout=30, check=True)
+        observed = json.loads(result.stdout)
+        status = observed["status"]
+        references = (status.get("repoTags") or []) + (status.get("repoDigests") or [])
+        labels = observed["info"]["imageSpec"]["config"]["Labels"]
+        if (image.removeprefix("docker.io/") not in {ref.removeprefix("docker.io/") for ref in references}
+                or labels["io.borealis.service"] != "site-worker"):
+            raise ValueError("unexpected image identity")
+        if "io.borealis.worker-auth" not in labels:
+            return image
+        protocol = labels["io.borealis.worker-auth"]
+        if protocol == "derived-token-v1":
+            return ""
+        raise ValueError("unknown Site Worker credential format")
+    except (KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"cannot verify the incumbent Site Worker credential format for {image}") from exc
+
+
 def worker_env(obj: dict, base: str, *, pod: bool = False) -> str:
     spec = obj["spec"] if pod else obj["spec"]["template"]["spec"]
     key = SITE_WORKER_IMAGE_ENV[base]
@@ -568,7 +591,7 @@ def clean_metadata(
 
 def reconcile_one(
     base: str, service: str, node: str, revision: str, images: dict[str, str], candidate: bool,
-    *, network: bytes | None = None, incumbent: str | None = None, previous: str | None = None,
+    *, network: bytes | None = None, incumbent: str | None = None, previous: str | None = None, legacy_login_image: str = "",
 ) -> str:
     active_name = deployment_name(base, node)
     name = candidate_deployment_name(base, node) if candidate else active_name
@@ -647,6 +670,8 @@ def reconcile_one(
     if base in SITE_WORKER_IMAGE_ENV:
         # The standalone template can name a host-local build unavailable on joined nodes.
         set_container_environment(containers[0], SITE_WORKER_IMAGE_ENV[base], worker_image_policy(base, images, incumbent))
+    if base == "borealis-operator":
+        set_container_environment(containers[0], "BOREALIS_LEGACY_WORKER_LOGIN_IMAGE", legacy_login_image)
     if base in ("api-backend", "borealis-operator", "job-scheduler"):
         set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
     if base == "job-scheduler":
@@ -865,7 +890,7 @@ def promoted_template_hash(active: dict, base: str) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def promote_one(base: str, node: str, expected_revision: str, images: dict[str, str], *, network: bytes | None = None, incumbent: str | None = None) -> str:
+def promote_one(base: str, node: str, expected_revision: str, images: dict[str, str], *, network: bytes | None = None, incumbent: str | None = None, legacy_login_image: str = "") -> str:
     active_name = deployment_name(base, node)
     candidate_name = candidate_deployment_name(base, node)
     candidate = load_json(f"deployment/{candidate_name}")
@@ -946,6 +971,8 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
         mount_local_tls(desired, base)
         if desired != template["spec"]:
             raise RuntimeError(f"restage the Local HTTPS candidate for {base} before promotion")
+    if base == "borealis-operator":
+        set_container_environment(containers[0], "BOREALIS_LEGACY_WORKER_LOGIN_IMAGE", legacy_login_image)
     if base in ("api-backend", "borealis-operator", "job-scheduler"):
         containers = ((template.get("spec") or {}).get("containers") or [])
         if not containers:
@@ -1111,6 +1138,9 @@ def main() -> int:
     if set(selected_bases).intersection(SITE_WORKER_IMAGE_ENV):
         local_image_digest(staged_site_worker_image(images))
         incumbent, previous = current_worker_images(revision, images, args.initialize and set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases))
+    legacy_login_image = ""
+    if "borealis-operator" in selected_bases and incumbent and (args.admission or incumbent != staged_site_worker_image(images)):
+        legacy_login_image = legacy_worker_login_image(incumbent)
     if args.admission and incumbent:
         # Admission extends the current release. The original scheduler keeps
         # selecting its existing immutable image while the new voters join.
@@ -1137,9 +1167,9 @@ def main() -> int:
                     kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{base}", "--timeout=5m")
                     stopped_generic_host_workloads.append((base, replicas))
             if args.promote_candidate:
-                reconciled.append(promote_one(base, node, revision, images, network=network, incumbent=incumbent))
+                reconciled.append(promote_one(base, node, revision, images, network=network, incumbent=incumbent, legacy_login_image=legacy_login_image))
             else:
-                reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate, network=network, incumbent=incumbent, previous=previous))
+                reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate, network=network, incumbent=incumbent, previous=previous, legacy_login_image=legacy_login_image))
     except Exception:
         for base, replicas in reversed(stopped_generic_host_workloads):
             active_name = deployment_name(base, node)
