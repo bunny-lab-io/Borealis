@@ -54,6 +54,38 @@ func TestStandbyWorkerRouteRejectsInvalidDestinations(t *testing.T) {
 	}
 }
 
+// Exercise the normal scheduler tick with a fresh device heartbeat, across
+// withdrawal and readmission of the original site's serving route.
+func pendingWorkerScriptCheck(t *testing.T, m *goSchedulerManager, ctx context.Context, site int64, expiration string) func(int64, string, int) {
+	t.Helper()
+	jobID := schedulerReviewJob(t, m, ctx)
+	now := schedulerFloorMinute(time.Now().Unix())
+	host := "route-outage-agent"
+	job := scheduledJobRow{
+		Expiration:     sql.NullString{String: expiration, Valid: true},
+		ID:             sql.NullInt64{Int64: jobID, Valid: true},
+		ComponentsJSON: sql.NullString{String: `[{"kind":"script","name":"hostname"}]`, Valid: true},
+		ScheduleType:   sql.NullString{String: "immediately", Valid: true},
+	}
+	if err := m.store.recordScheduledGeneralSnapshot(ctx, jobID, now, []*scheduledResolvedTarget{{Hostname: host, SiteID: &site}}, now); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		m.store.db.ExecContext(context.Background(), `DELETE FROM engine.job_scheduler_work_items WHERE job_id=$1`, jobID)
+	})
+	return func(elapsed int64, want string, count int) {
+		t.Helper()
+		if err := m.processScheduledJobTick(ctx, operatorProfile{Role: "Admin"}, job, now+elapsed, schedulerFloorMinute(now+elapsed), map[string]bool{host: true}); err != nil {
+			t.Fatal(err)
+		}
+		var status string
+		var work int
+		if err := m.store.db.QueryRowContext(ctx, `SELECT r.status, (SELECT count(*) FROM engine.job_scheduler_work_items WHERE run_id=r.id) FROM engine.scheduled_job_runs r WHERE job_id=$1`, jobID).Scan(&status, &work); err != nil || status != want || work != count {
+			t.Fatalf("scheduled script after route observation: status=%s work=%d want %s/%d: %v", status, work, want, count, err)
+		}
+	}
+}
+
 func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 	m, ctx, _ := schedulerOwnershipFixture(t)
 	leader, edge := t.TempDir(), t.TempDir()
@@ -111,11 +143,18 @@ func TestSchedulerPostgresStandbyWorkerRouteSync(t *testing.T) {
 			t.Fatalf("withdrawn worker route remains: %v", err)
 		}
 	}
+	checkScript := pendingWorkerScriptCheck(t, m, ctx, site, "no_expire")
+	checkExpired := pendingWorkerScriptCheck(t, m, ctx, site, "1m")
+	checkScript(0, scheduledStatusPending, 0)
+	checkExpired(60, scheduledStatusExpired, 0)
 	checkAssignment(false)
 	sync()
 	absent()
 	removeNode := seedAdmissionPeer(t, m.store, ctx, "engine-one", "192.0.2.71")
 	t.Cleanup(removeNode)
+	checkScript(70, scheduledStatusPending, 1)
+	checkScript(80, scheduledStatusPending, 1)
+	checkExpired(80, scheduledStatusExpired, 0)
 	checkAssignment(true)
 	sync()
 	check()

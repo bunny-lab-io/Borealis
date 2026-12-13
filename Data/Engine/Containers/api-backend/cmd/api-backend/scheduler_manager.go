@@ -554,6 +554,7 @@ func (m *goSchedulerManager) processScheduledJobTick(ctx context.Context, profil
 		}
 	}
 	expSeconds := schedulerParseExpiration(nullString(job.Expiration))
+	servingSites := make(map[int64]bool)
 	for _, run := range runs {
 		if scheduledTerminalStatus(nullString(run.Status)) || scheduledActiveStatus(nullString(run.Status)) {
 			continue
@@ -602,12 +603,31 @@ func (m *goSchedulerManager) processScheduledJobTick(ctx context.Context, profil
 		if host == "" {
 			continue
 		}
-		if online[strings.ToLower(host)] {
-			siteID := int64(0)
+		dispatchReady := online[strings.ToLower(host)]
+		waitReason := "Device offline"
+		var siteID int64
+		if dispatchReady {
 			for candidate := range m.siteTargetRowsForRun(ctx, runID) {
 				siteID = candidate
 				break
 			}
+			// An Agent can continue reporting inventory through the VIP while its
+			// worker is unavailable. Keep an undispatched script pending in that gap.
+			if siteID > 0 && len(buckets.Script) > 0 && clusterWorkerRoutesEnabled() {
+				serving, checked := servingSites[siteID]
+				if !checked {
+					route, err := servingWorkerRoute(ctx, m.store.db, &siteID)
+					if err != nil {
+						return err
+					}
+					serving = route != nil
+					servingSites[siteID] = serving
+				}
+				dispatchReady = serving
+				waitReason = "Site Worker unavailable"
+			}
+		}
+		if dispatchReady {
 			componentIndex := any(nil)
 			if individualAnsible && run.ComponentIndex.Valid {
 				componentIndex = run.ComponentIndex.Int64
@@ -630,7 +650,7 @@ func (m *goSchedulerManager) processScheduledJobTick(ctx context.Context, profil
 			continue
 		}
 		if expSeconds != nil && *occurrence+*expSeconds <= now {
-			if err := m.markScheduledRunExpired(ctx, runID, now, "Device offline"); err != nil {
+			if err := m.markScheduledRunExpired(ctx, runID, now, waitReason); err != nil {
 				return err
 			}
 		}

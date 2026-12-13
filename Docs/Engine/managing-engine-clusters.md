@@ -1006,6 +1006,8 @@ Joining nodes use the original cluster’s Longhorn settings. The V1 timeout tak
 
 ### Scheduler Recovery
 
+A scheduled Agent script waits while its Site Worker has no serving route, even if the device is still reporting inventory. Once a worker is available, the scheduler can dispatch the pending script. Its configured offline expiration still applies while it waits.
+
 Scheduler ownership expires independently of script, Ansible, patch-install, and Agent-maintenance execution limits. After a scheduler loss, healthy ownership can recover queued work without waiting for a long-running job's execution timeout.
 
 If a run reports `execution outcome unknown`, inspect its retained activity, workflow, or Agent operation result before retrying manually. Borealis does not automatically resend work whose dispatch may already have reached its destination. The queue records the uncertainty while the remote execution keeps its existing result and timeout path.
