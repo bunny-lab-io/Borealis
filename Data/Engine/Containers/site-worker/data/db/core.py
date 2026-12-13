@@ -10,13 +10,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Optional
 
 from sqlalchemy import create_engine, event
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 
 
 DEFAULT_ENGINE_SCHEMA = "engine"
@@ -76,6 +77,12 @@ class DatabaseManager:
                 "connect_timeout": max(1, int(settings.connect_timeout or 1)),
                 "sslmode": str(settings.sslmode or "prefer"),
             }
+            if (os.environ.get("BOREALIS_SITE_WORKER_GUID")
+                    and os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1"
+                    and "tcp_user_timeout" not in make_url(normalized_url).query):
+                # A pooled connection can outlive its writer after guest power loss.
+                # Bound unacknowledged TCP data without limiting healthy SQL queries.
+                engine_kwargs["connect_args"]["tcp_user_timeout"] = 10_000
         self._engine = create_engine(
             normalized_url,
             **engine_kwargs,

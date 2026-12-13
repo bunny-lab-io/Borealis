@@ -1841,7 +1841,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     Scheduler reads of stored credentials and device service accounts require an additional Engine-only proof bound to the exact request and a 30-second expiration. The scheduler rejects redirects on these reads. Site Workers do not receive the Operator bridge secret used for this proof.
 
-    A clustered Site Worker running Eventlet uses Psycopg’s select-based wait for established database connections. This lets the worker continue serving liveness requests and socket traffic while a database operation waits for the writer. Operations requiring database authorization still wait for their original checks. [Worker database follow-up #553](https://github.com/bunny-lab-io/Borealis/issues/553)
+    A clustered Site Worker running Eventlet uses Psycopg’s select-based wait for established database connections. This lets the worker continue serving liveness requests and socket traffic while a database operation waits for the writer. Operations requiring database authorization still wait for their original checks. On clustered workers the PostgreSQL client defaults to a ten-second timeout for unacknowledged TCP data. A connection to a powered-off writer can then fail and the pool can open a fresh connection to the promoted writer. An explicitly configured database URL timeout takes precedence. [Worker database follow-up #553](https://github.com/bunny-lab-io/Borealis/issues/553)
 
     A worker starts its idle timer only after both its socket registry and the scheduler report no devices. An unavailable count resets the interval. The worker checks the scheduler before opening its heartbeat database connection and rejects redirects on that authenticated request.
 

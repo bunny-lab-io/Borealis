@@ -51,6 +51,35 @@ def _service_log(_service: str, _message: str, scope=None, *, level: str = "INFO
     return None
 
 
+@pytest.mark.parametrize(
+    ("worker_guid", "cluster_routes", "query", "expected"),
+    [
+        ("worker", "1", "", 10_000),
+        ("worker", "1", "?tcp_user_timeout=3000", "3000"),
+        ("worker", "0", "", None),
+        ("", "1", "", None),
+    ],
+)
+def test_worker_postgres_unacknowledged_data_timeout(monkeypatch, worker_guid, cluster_routes, query, expected):
+    from sqlalchemy import event
+    from Data.Engine.db.core import DatabaseManager, DatabaseSettings
+
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_GUID", worker_guid)
+    monkeypatch.setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", cluster_routes)
+    manager = DatabaseManager(DatabaseSettings(url="postgresql://localhost/test" + query))
+    observed = {}
+
+    @event.listens_for(manager.engine, "do_connect")
+    def capture_parameters(dialect, record, args, params):
+        observed.update(params)
+        raise RuntimeError("observed driver parameters")
+
+    with pytest.raises(RuntimeError, match="observed driver parameters"):
+        manager.raw_connection()
+    assert observed.get("tcp_user_timeout") == expected
+    manager.engine.dispose()
+
+
 def test_cluster_worker_postgres_wait_serves_other_greenlets(monkeypatch) -> None:
     # Start the real worker import sequence in isolation. Psycopg selects its
     # wait implementation at import time, before the first database checkout.
