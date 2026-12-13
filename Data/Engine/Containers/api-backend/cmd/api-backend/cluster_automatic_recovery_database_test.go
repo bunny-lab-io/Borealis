@@ -57,6 +57,31 @@ func automaticRecoveryDatabaseFixture() (clusterAutomaticRecoveryDatabaseBinding
 	return b, objects, rows
 }
 
+func TestRecoveryDatabaseEligibilityListIncludesPrimary(t *testing.T) {
+	for _, tc := range []struct {
+		policy string
+		ready  bool
+	}{
+		{`ANY 1 ("borealis-postgres-1","borealis-postgres-2","borealis-postgres-3")`, true},
+		{`ANY 1 (borealis-postgres-3, borealis-postgres-1, borealis-postgres-2)`, true},
+		{`ANY 1 (borealis-postgres-1,borealis-postgres-2)`, false},
+		{`ANY 1 (borealis-postgres-1,borealis-postgres-2,borealis-postgres-2)`, false},
+		{`ANY 1 (borealis-postgres-1,borealis-postgres-2,borealis-postgres-4)`, false},
+		{`ANY 1 (borealis-postgres-1,borealis-postgres-2,borealis-postgres-3,*)`, false},
+		{`ANY 0 (borealis-postgres-1,borealis-postgres-2,borealis-postgres-3)`, false},
+	} {
+		t.Run(tc.policy, func(t *testing.T) {
+			binding, _, rows := automaticRecoveryDatabaseFixture()
+			for i := range rows {
+				rows[i].Standbys.String = tc.policy
+			}
+			if got := recoveryDatabaseReplication(binding, rows); got != tc.ready {
+				t.Errorf("replication ready = %t, want %t", got, tc.ready)
+			}
+		})
+	}
+}
+
 func TestClusterAutomaticRecoveryDatabaseReplication(t *testing.T) {
 	for _, mode := range []string{"healthy", "reordered", "equal WAL", "asynchronous peer", "no rows", "missing", "extra", "duplicate", "foreign empty address", "address drift", "server drift", "standby server", "commit off", "policy wildcard", "policy priority", "policy number", "policy duplicate", "policy missing quote", "policy oversized", "policy null", "policy foreign", "all async", "priority sync", "priority potential", "reply future", "reply null", "unknown sync", "not streaming", "missing address", "missing app", "missing state", "missing sync", "missing point", "missing flush", "behind WAL", "zero WAL", "bad WAL", "row point drift", "row policy drift", "binding missing UID", "binding repeated node", "binding repeated IP", "binding changed target", "binding changed primary"} {
 		t.Run(mode, func(t *testing.T) {

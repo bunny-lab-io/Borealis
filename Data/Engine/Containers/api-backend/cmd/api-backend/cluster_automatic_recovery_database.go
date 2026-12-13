@@ -122,7 +122,7 @@ func readClusterAutomaticRecoveryDatabaseSQL(ctx context.Context, db *sql.DB) ([
 }
 
 var recoveryDatabaseLSN = regexp.MustCompile(`^[0-9A-F]{1,8}/[0-9A-F]{1,8}$`)
-var recoveryDatabaseStandbys = regexp.MustCompile(`^ANY[ \t]+1[ \t]*\([ \t]*("?borealis-postgres-[1-9][0-9]{0,8}"?)[ \t]*,[ \t]*("?borealis-postgres-[1-9][0-9]{0,8}"?)[ \t]*\)$`)
+var recoveryDatabaseStandbys = regexp.MustCompile(`^ANY[ \t]+1[ \t]*\(([^()]*)\)$`)
 
 func recoveryDatabaseWAL(raw sql.NullString) (uint64, bool) {
 	if !raw.Valid || !recoveryDatabaseLSN.MatchString(raw.String) {
@@ -154,19 +154,25 @@ func recoveryDatabaseReplication(b clusterAutomaticRecoveryDatabaseBinding, rows
 		return false
 	}
 	policy := recoveryDatabaseStandbys.FindStringSubmatch(first.Standbys.String)
-	if len(policy) != 3 {
+	if policy == nil {
 		return false
 	}
 	policyNames := map[string]bool{}
-	for _, raw := range policy[1:] {
-		if strings.HasPrefix(raw, `"`) != strings.HasSuffix(raw, `"`) {
-			return false
+	for _, raw := range strings.Split(policy[1], ",") {
+		name := strings.Trim(raw, " \t")
+		if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+			name = name[1 : len(name)-1]
 		}
-		name := strings.Trim(raw, `"`)
-		if replicas[name] == "" || policyNames[name] {
+		if (replicas[name] == "" && name != b.PrimaryPod) || policyNames[name] {
 			return false
 		}
 		policyNames[name] = true
+	}
+	// CNPG may retain the current primary in the eligibility list across
+	// promotion. Only the two separately observed standby senders count.
+	delete(policyNames, b.PrimaryPod)
+	if len(policyNames) != len(replicas) {
+		return false
 	}
 	seen := map[string]bool{}
 	synchronous := false
