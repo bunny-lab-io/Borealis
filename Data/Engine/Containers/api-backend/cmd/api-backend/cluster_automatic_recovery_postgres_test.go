@@ -22,7 +22,9 @@ type automaticRecoveryPostgresFixture struct {
 
 func newAutomaticRecoveryPostgresFixture(t *testing.T) automaticRecoveryPostgresFixture {
 	t.Helper()
-	store, ctx, clusterID, _ := clusterAdmissionFixture(t)
+	// One recovery scenario performs several separately bounded lease-renewal,
+	// health and fencing checks before exercising the final SQL settlement.
+	store, ctx, clusterID, _ := clusterAdmissionFixtureWithTimeout(t, 45*time.Second)
 	store.db.SetMaxOpenConns(1)
 	t.Cleanup(seedAdmissionPeer(t, store, ctx, "admission-test-02", "192.168.90.11"))
 	t.Cleanup(seedAdmissionPeer(t, store, ctx, "admission-test-03", "192.168.90.12"))
