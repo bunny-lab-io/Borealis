@@ -88,6 +88,7 @@
       "TestClusterSSHSourceBrokerPostgresCSIControllers",
       "TestSchedulerPatchPolicyEnforcementPostgresScope",
       "TestSchedulerWorkerAdmissionPostgresCustody",
+      "TestSchedulerPostgresStandbyRouteSyncAfterPrimaryLoss",
       "TestSchedulerPostgresStandbyWorkerRouteSync",
       "TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership",
       "TestVPNSessionStorePostgresReplicaConvergence"

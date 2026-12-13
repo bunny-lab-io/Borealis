@@ -126,8 +126,10 @@ func (m *goSchedulerManager) syncClusterWorkerRoutes(ctx context.Context) error 
 	// Most passes are unchanged and need no write lock. Before changing a file,
 	// reread under a short shared table lock so a concurrent retirement, new
 	// route or address change cannot invalidate the decision during publication.
+	// Route publication is control-plane work. A previous primary can stop
+	// answering even the initial BEGIN on an already-open socket.
 	for _, publish := range []bool{false, true} {
-		tx, err := m.store.db.BeginTx(ctx, nil)
+		tx, err := m.ownershipPool().BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}

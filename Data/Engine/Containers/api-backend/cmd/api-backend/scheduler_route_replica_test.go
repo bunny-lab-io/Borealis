@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,6 +84,72 @@ func pendingWorkerScriptCheck(t *testing.T, m *goSchedulerManager, ctx context.C
 		if err := m.store.db.QueryRowContext(ctx, `SELECT r.status, (SELECT count(*) FROM engine.job_scheduler_work_items WHERE run_id=r.id) FROM engine.scheduled_job_runs r WHERE job_id=$1`, jobID).Scan(&status, &work); err != nil || status != want || work != count {
 			t.Fatalf("scheduled script after route observation: status=%s work=%d want %s/%d: %v", status, work, want, count, err)
 		}
+	}
+}
+
+// A standby can retain a database connection to the lost primary even after
+// the new primary is writable. The failed observation must leave its route
+// intact, return on deadline, and permit the next pass to withdraw the route.
+func TestSchedulerPostgresStandbyRouteSyncAfterPrimaryLoss(t *testing.T) {
+	dsn := os.Getenv("BOREALIS_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("BOREALIS_TEST_DATABASE_URL not configured")
+	}
+	_, ctx, _ := schedulerOwnershipFixture(t)
+	endpoint, err := url.Parse(dsn)
+	if err != nil || endpoint.Host == "" {
+		t.Fatal("expected a PostgreSQL TCP URL")
+	}
+	proxy := newPostgresBlackholeProxy(t, endpoint.Host)
+	endpoint.Host = proxy.listener.Addr().String()
+	cfg := gatewayConfig{DatabaseURL: endpoint.String(), DBConnectTimeout: time.Second, DBMaxOpenConns: 1, DBMaxIdleConns: 1}
+	pool := func(control bool) *sql.DB {
+		db, err := openPostgresPool(cfg, control)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if err := db.PingContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	m := &goSchedulerManager{store: &postgresOperatorStore{db: pool(false)}, ownershipDB: pool(true)}
+	dir := t.TempDir()
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", dir)
+	path := filepath.Join(dir, "site-worker-"+newClusterUUID()+".yml")
+	if err := os.WriteFile(path, []byte("previous route"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	proxy.blocked.Store(true)
+	attempt, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- m.syncClusterWorkerRoutes(attempt) }()
+	select {
+	case err := <-done:
+		if err == nil || attempt.Err() != context.DeadlineExceeded {
+			t.Fatalf("expected expired route observation, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		// Release the disconnected test sockets even with an unbounded driver.
+		proxy.mu.Lock()
+		for _, conn := range proxy.sockets {
+			_ = conn.Close()
+		}
+		proxy.mu.Unlock()
+		t.Fatal("standby route observation outlived its database deadline")
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "previous route" {
+		t.Fatalf("incomplete observation changed route: %v", err)
+	}
+	proxy.blocked.Store(false)
+	if err := m.syncClusterWorkerRoutes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retired route survived successful reconciliation: %v", err)
 	}
 }
 
