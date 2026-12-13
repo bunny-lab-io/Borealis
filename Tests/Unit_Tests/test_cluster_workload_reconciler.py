@@ -575,7 +575,10 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             self.assertEqual(MODULE.main(), 0)
             self.assertEqual(advance.call_args_list, [mock.call(revision, images, old)] * 2)
             sleep.assert_called_once()
-            self.assertFalse(any("apply" in c or "scale" in c or "delete" in c for c in calls))
+            binding = ("apply", "--server-side", "--field-manager=borealis-engine", "-f",
+                       str(MODULE_PATH.with_name("worker-identity-review.yaml")))
+            self.assertEqual(calls[0], binding)
+            self.assertFalse(any("apply" in c or "scale" in c or "delete" in c for c in calls[1:]))
             # Replay may change only the worker image selection, never role eligibility.
             env = pods[0]["spec"]["containers"][0]["env"]
             env.append({"name": "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "value": "true"})

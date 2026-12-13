@@ -1143,6 +1143,11 @@ def main() -> int:
     reconciled = []
     selected = {value for value in (args.service or DEPLOYMENT_SERVICES.values())}
     selected_bases = [base for base, service in DEPLOYMENT_SERVICES.items() if service in selected]
+    if "borealis-operator" in selected_bases and args.promote_candidate and not args.admission:
+        # Existing clusters can predate bound Site Worker identities. Install the
+        # same narrow permission used at bootstrap before activating the new roles.
+        binding = pathlib.Path(__file__).with_name("worker-identity-review.yaml")
+        kubectl("apply", "--server-side", "--field-manager=borealis-engine", "-f", str(binding))
     if "api-backend" in selected_bases:
         ensure_aegis_trust_bundle()
     initialize_edge = args.initialize and not args.candidate and not args.promote_candidate and "traefik-edge" in selected_bases
