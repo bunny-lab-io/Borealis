@@ -154,11 +154,3 @@ func readAssignedAgent(ctx context.Context, signer ed25519.PrivateKey, client *h
 	}
 	return &proof, nil
 }
-
-func recoveryAgentEventExists(ctx context.Context, db clusterAutomaticRecoveryReader, op clusterControllerOperation, event string) (bool, error) {
-	var exists bool
-	err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2
-        AND details_json::jsonb->>'attempt'=$3 AND details_json::jsonb->>'node_id'=$4
-        AND ($2<>$5 OR (details_json::jsonb->>'volume_uid' IS NOT NULL AND details_json::jsonb->>'pod_uid' IS NOT NULL)))`, op.ID, event, strconv.FormatInt(op.Attempt, 10), op.TargetNodeID, recoveryAgentsOfflineEvent).Scan(&exists)
-	return exists, err
-}

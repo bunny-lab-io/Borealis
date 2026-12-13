@@ -298,6 +298,21 @@ func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgre
 	if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'device_guid'=$3 AND details_json::jsonb->>'worker_guid'=$4`, op.ID, recoveryAgentPathEvent, guid, worker).Scan(&events); err != nil || events != 1 {
 		t.Fatalf("confirmed return evidence: count=%d err=%v", events, err)
 	}
+	// The incident and device remain the same while a replacement worker
+	// receives a new route generation. The old proof cannot qualify that path.
+	placement["route_generation"] = 2
+	f.exec(t, `UPDATE engine.job_scheduler_worker_routes SET generation=2,metadata_json=$2 WHERE worker_guid=$1`, worker, marshalClusterJSON(map[string]any{schedulerWorkerPlacementKey: placement}))
+	fault.wrongAgentKey.Store(true)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
+		t.Fatal("prior worker proof hid an invalid signature after reassignment")
+	}
+	fault.wrongAgentKey.Store(false)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'route_generation'='2'`, op.ID, recoveryAgentPathEvent).Scan(&events); err != nil || events != 1 {
+		t.Fatal("replacement worker proof missing", events, err)
+	}
 	var state string
 	if err := db.QueryRowContext(f.ctx, `SELECT application_state FROM engine.cluster_nodes WHERE id=$1`, node.ID).Scan(&state); err != nil || state != "drained" {
 		t.Fatalf("agent check changed placement: state=%q err=%v", state, err)

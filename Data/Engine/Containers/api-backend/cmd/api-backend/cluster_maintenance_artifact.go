@@ -130,19 +130,10 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 	start := time.Now()
 	var agent *recoveryAgentTarget
 	if agentCheck {
-		verified, err := recoveryAgentEventExists(ctx, r.db, op, recoveryAgentPathEvent)
-		if err != nil || verified {
-			return err
-		}
+		var err error
 		agent, err = selectRecoveryAgent(ctx, r.db, "")
 		if err != nil {
 			return err
-		}
-		if agent == nil {
-			deferred, err := recoveryAgentEventExists(ctx, r.db, op, recoveryAgentsOfflineEvent)
-			if err != nil || deferred {
-				return err
-			}
 		}
 	}
 	authority, err := readRecoveryArtifactAuthority(ctx, r.db, r.controllerHolder, op.ID, op.Attempt, node.ID)
@@ -233,13 +224,8 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 		if err != nil || selected == nil || *selected != *agent {
 			return originalRepairCheck("Agent assignment changed during the returning Engine check")
 		}
-		exists, err := recoveryAgentEventExists(timeout, tx, op, recoveryAgentPathEvent)
-		if err != nil || exists {
-			return err
-		}
 		event, state, message = recoveryAgentPathEvent, "waiting", "The returning Engine reached an enrolled Agent through its current Site Worker and verified a fresh signed response."
-		details["device_guid"], details["worker_guid"], details["route_generation"] = agent.GUID, agent.Worker, agent.Generation
-		details["node_uid"], details["controller"], details["request_id"] = authority.Node.NodeUID, r.controllerHolder, request.ID
+		details["request_id"] = request.ID
 	} else if agentCheck {
 		selected, err := selectRecoveryAgent(timeout, tx, "")
 		if err != nil {
@@ -248,12 +234,7 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 		if selected != nil {
 			return originalRepairCheck("an Agent returned during the shared-storage check")
 		}
-		exists, err := recoveryAgentEventExists(timeout, tx, op, recoveryAgentsOfflineEvent)
-		if err != nil || exists {
-			return err
-		}
 		event, state, message = recoveryAgentsOfflineEvent, "waiting", "The returning Engine passed its API and shared-storage checks. Device traffic will be checked when an Agent returns."
-		details["node_uid"], details["volume_uid"], details["controller"] = authority.Node.NodeUID, authority.PVUID, r.controllerHolder
 	} else if automatic {
 		event, state, message = originalAPIStorageVerified, "waiting", "The original Engine passed API startup, liveness and readiness checks and read the expected shared file. Placement and roles remain drained."
 		if _, err := tx.ExecContext(timeout, `UPDATE engine.cluster_operations SET current_step=$2,updated_at=$3,error_text=NULL WHERE id=$1`, op.ID, event, now); err != nil {
@@ -261,6 +242,26 @@ func (r *kubernetesClusterStepRunner) verifyMaintenanceArtifact(ctx context.Cont
 		}
 		details["controller"], details["node_uid"], details["volume_uid"] = r.controllerHolder, authority.Node.NodeUID, authority.PVUID
 		details["host_action_dispatched"], details["terminal_execution_fenced"] = false, true
+	}
+	if agentCheck {
+		// A previous proof can suppress a duplicate audit entry only after
+		// the current Pod, shared file and current Agent path passed again.
+		scope := map[string]any{"attempt": op.Attempt, "node_id": node.ID, "node_uid": authority.Node.NodeUID,
+			"pod_uid": target.PodUID, "volume_uid": authority.PVUID, "controller": r.controllerHolder}
+		if agent != nil {
+			scope["device_guid"], scope["worker_guid"], scope["route_generation"] = agent.GUID, agent.Worker, agent.Generation
+			scope["fingerprint"], scope["site_id"] = agent.Fingerprint, agent.Site
+		}
+		for key, value := range scope {
+			details[key] = value
+		}
+		var duplicate bool
+		err := tx.QueryRowContext(timeout, `SELECT coalesce((SELECT event_type=$2 AND details_json::jsonb @> $3::jsonb
+			FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type IN ($4,$5)
+			ORDER BY id DESC LIMIT 1), false)`, op.ID, event, marshalClusterJSON(scope), recoveryAgentPathEvent, recoveryAgentsOfflineEvent).Scan(&duplicate)
+		if err != nil || duplicate {
+			return err
+		}
 	}
 	err = insertClusterEvent(timeout, tx, op.ID, "", authority.Node.ClusterID, event, state, message, details, now)
 	if err != nil {
