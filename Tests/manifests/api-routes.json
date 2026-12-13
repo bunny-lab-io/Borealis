@@ -209,59 +209,14 @@
   {
     "pattern": "/api/internal/job-scheduler/credential/",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
-    "line": 22,
+    "line": 24,
     "class": "internal-scheduler",
-    "authentication": "internal-hmac",
+    "authentication": "internal-hmac-and-expiring-engine-credential-proof",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
     "test_exemption": null
   },
   {
     "pattern": "/api/internal/job-scheduler/host-service-event",
-    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
-    "line": 27,
-    "class": "internal-scheduler",
-    "authentication": "internal-hmac",
-    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
-    "test_exemption": null
-  },
-  {
-    "pattern": "/api/internal/job-scheduler/online-hosts",
-    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
-    "line": 24,
-    "class": "internal-scheduler",
-    "authentication": "internal-hmac",
-    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
-    "test_exemption": null
-  },
-  {
-    "pattern": "/api/internal/job-scheduler/online-sites",
-    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
-    "line": 25,
-    "class": "internal-scheduler",
-    "authentication": "internal-hmac",
-    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
-    "test_exemption": null
-  },
-  {
-    "pattern": "/api/internal/job-scheduler/public-base-url",
-    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
-    "line": 26,
-    "class": "internal-scheduler",
-    "authentication": "internal-hmac",
-    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
-    "test_exemption": null
-  },
-  {
-    "pattern": "/api/internal/job-scheduler/service-account/",
-    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
-    "line": 23,
-    "class": "internal-scheduler",
-    "authentication": "internal-hmac",
-    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
-    "test_exemption": null
-  },
-  {
-    "pattern": "/api/internal/job-scheduler/vpn-prepare",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
     "line": 29,
     "class": "internal-scheduler",
@@ -270,7 +225,25 @@
     "test_exemption": null
   },
   {
-    "pattern": "/api/internal/job-scheduler/vpn-sessions",
+    "pattern": "/api/internal/job-scheduler/online-hosts",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
+    "line": 26,
+    "class": "internal-scheduler",
+    "authentication": "internal-hmac",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
+    "test_exemption": null
+  },
+  {
+    "pattern": "/api/internal/job-scheduler/online-sites",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
+    "line": 27,
+    "class": "internal-scheduler",
+    "authentication": "internal-hmac",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
+    "test_exemption": null
+  },
+  {
+    "pattern": "/api/internal/job-scheduler/public-base-url",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
     "line": 28,
     "class": "internal-scheduler",
@@ -279,7 +252,25 @@
     "test_exemption": null
   },
   {
-    "pattern": "/api/internal/job-scheduler/work-items",
+    "pattern": "/api/internal/job-scheduler/service-account/",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
+    "line": 25,
+    "class": "internal-scheduler",
+    "authentication": "internal-hmac-and-expiring-engine-credential-proof",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
+    "test_exemption": null
+  },
+  {
+    "pattern": "/api/internal/job-scheduler/vpn-prepare",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
+    "line": 31,
+    "class": "internal-scheduler",
+    "authentication": "internal-hmac",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
+    "test_exemption": null
+  },
+  {
+    "pattern": "/api/internal/job-scheduler/vpn-sessions",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
     "line": 30,
     "class": "internal-scheduler",
@@ -288,9 +279,18 @@
     "test_exemption": null
   },
   {
+    "pattern": "/api/internal/job-scheduler/work-items",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
+    "line": 32,
+    "class": "internal-scheduler",
+    "authentication": "internal-hmac",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",
+    "test_exemption": null
+  },
+  {
     "pattern": "/api/internal/job-scheduler/workflow/start",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
-    "line": 31,
+    "line": 33,
     "class": "internal-scheduler",
     "authentication": "internal-hmac",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler_test.go",

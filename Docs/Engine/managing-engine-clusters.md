@@ -1798,6 +1798,10 @@ Before upgrading from a release without this ownership protocol, let active work
 
     ### Worker lifecycle uncertainty
 
+    Scheduler reads of stored credentials and device service accounts require an additional Engine-only proof bound to the exact request and a 30-second expiration. The scheduler rejects redirects on these reads. Site Workers do not receive the Operator bridge secret used for this proof.
+
+    A worker starts its idle timer only after both its socket registry and the scheduler report no devices. An unavailable count resets the interval. The worker checks the scheduler before opening its heartbeat database connection and rejects redirects on that authenticated request.
+
     Scheduler worker maintenance requires a successful complete operator inventory. Failed initial/periodic reads suspend only worker lost-state/history/spawn maintenance until a later successful observation; unrelated scheduler execution keeps its existing ownership fences. Failed retirement cannot mark the worker Lost or authorize replacement. Duplicate site/GUID, any Agent-candidate label, malformed or terminating inventory blocks reconciliation before destructive selection. Successful completed rotation retains its original GUID and may have a different Pod name.
 
     Operator lifecycle reads reject malformed/ambiguous/trailing/oversized JSON and incomplete lists. Launch checks both site and GUID across managed Pods/Services. New primary Pod and Service names are both `site-worker-site-<SiteID>`, derived from the positive immutable site ID. Service CREATE reserves the name before Pod CREATE; a conflict or lost acknowledgement cannot authorize another name or cleanup. Using the same immutable Pod name also closes the retirement/recreation gap: if an old delayed Pod CREATE resumes after its Service was retired and recreated, it cannot coexist with another primary Pod for that site. Exact HTTP fixtures cover concurrent renamed-site/different-GUID requests and this UID-bound retirement interleave.

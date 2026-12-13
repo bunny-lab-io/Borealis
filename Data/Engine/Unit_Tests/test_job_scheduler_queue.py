@@ -857,3 +857,69 @@ def test_requeue_work_item_preserves_attempt_count_and_clears_lease(tmp_path: Pa
         assert int(row[9]) >= int(row[10])
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    ({"site_online_device_counts": {}}, 0),
+    ({"site_online_device_counts": {"7": 4}}, 4),
+    ({}, None),
+    ({"site_online_device_counts": {"8": 4}}, None),
+    ({"site_online_device_counts": {"7": -1}}, None),
+    ({"site_online_device_counts": {"7": True}}, None),
+])
+def test_worker_idle_requires_valid_site_count(monkeypatch, payload, expected):
+    monkeypatch.setattr(site_worker, "_get_internal", lambda *a, **kw: payload)
+    assert site_worker._online_site_device_count("fixture", site_id=7) == expected
+
+
+def test_worker_restarts_idle_interval_after_scheduler_outage(monkeypatch):
+    from unittest.mock import Mock
+
+    clock = iter([1000, 1301, 1304, 1605])
+    now = [next(clock)]
+    borrowed = []
+    observations = []
+    lookups = []
+    runtime = Mock(native_worker=False)
+    runtime.registered_device_count.return_value = 0
+
+    def open_heartbeat_db():
+        assert not borrowed
+        conn = Mock()
+        borrowed.append(conn)
+        conn.close.side_effect = borrowed.clear
+        return conn
+
+    def get_count(url, *, headers, timeout, allow_redirects):
+        assert not borrowed
+        assert not allow_redirects
+        lookups.append(now[0])
+        response = Mock()
+        response.status_code = 307 if now[0] == 1301 else 200
+        response.json.return_value = {"site_online_device_counts": {}}
+        from contextlib import nullcontext
+        return nullcontext(response)
+
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_GUID", "fixture")
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SITE_ID", "7")
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_IDLE_TTL_SECONDS", "300")
+    monkeypatch.setattr(site_worker, "acquire_identity_consumer", Mock())
+    monkeypatch.setattr(site_worker, "require_worker_signing_masks", Mock())
+    monkeypatch.setattr(site_worker, "load_runtime_config", Mock(return_value=Mock(secret_key="fixture", database_url="fixture")))
+    monkeypatch.setattr(site_worker, "initialise_engine_logger", Mock())
+    monkeypatch.setattr(site_worker, "_db_factory", lambda url: open_heartbeat_db)
+    monkeypatch.setattr(site_worker, "SiteWorkerSocketRuntime", Mock(return_value=runtime))
+    monkeypatch.setattr(site_worker, "_attach_ansible_runner", Mock())
+    monkeypatch.setattr(site_worker, "register_worker", Mock())
+    monkeypatch.setattr(site_worker, "_stop_worker_quietly", Mock())
+    monkeypatch.setattr(site_worker, "_now_ts", lambda: now[0])
+    monkeypatch.setattr(site_worker.time, "sleep", lambda seconds: now.__setitem__(0, next(clock)))
+    monkeypatch.setattr(site_worker.requests, "get", get_count)
+    monkeypatch.setattr(site_worker, "_commit_worker_heartbeat",
+                        lambda *args, **kw: observations.append((kw["status"], kw["idle_since"])))
+
+    site_worker.main()
+    assert lookups == [1000, 1301, 1304, 1605]
+    assert observations == [(WORKER_STATUS_IDLE, 1000), (WORKER_STATUS_RUNNING, None),
+                            (WORKER_STATUS_IDLE, 1304), (WORKER_STATUS_IDLE, 1304)]
+    assert not borrowed

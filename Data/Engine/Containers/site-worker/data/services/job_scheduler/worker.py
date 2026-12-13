@@ -243,10 +243,11 @@ def _headers(secret: str) -> Dict[str, str]:
 
 
 def _get_internal(secret: str, path: str, *, timeout: float = 15.0) -> Dict[str, Any]:
-    response = requests.get(f"{_api_base_url()}{path}", headers=_headers(secret), timeout=timeout)
-    response.raise_for_status()
-    payload = response.json()
-    return dict(payload or {}) if isinstance(payload, Mapping) else {}
+    with requests.get(f"{_api_base_url()}{path}", headers=_headers(secret), timeout=timeout, allow_redirects=False) as response:
+        if response.status_code != 200:
+            raise requests.HTTPError(f"Scheduler lookup returned HTTP {response.status_code}")
+        payload = response.json()
+    return dict(payload) if isinstance(payload, Mapping) else {}
 
 
 def _service_log(logger):
@@ -297,23 +298,24 @@ def _agent_online_window_seconds() -> int:
         return 300
 
 
-def _online_site_device_count(secret: str, *, site_id: int, window_seconds: Optional[int] = None) -> int:
-    if int(site_id or 0) <= 0:
-        return 0
+def _online_site_device_count(secret: str, *, site_id: int, window_seconds: Optional[int] = None) -> Optional[int]:
+    if site_id <= 0:
+        return None
     window = int(window_seconds or _agent_online_window_seconds())
     try:
         payload = _get_internal(
             secret,
-            f"/api/internal/job-scheduler/online-sites?site_id={int(site_id)}&window_seconds={window}",
+            f"/api/internal/job-scheduler/online-sites?site_id={site_id}&window_seconds={window}",
             timeout=10.0,
         )
-    except Exception:
-        return 0
-    counts = payload.get("site_online_device_counts") if isinstance(payload.get("site_online_device_counts"), Mapping) else {}
-    try:
-        return max(0, int(counts.get(str(int(site_id))) or 0))
-    except Exception:
-        return 0
+    except (requests.RequestException, ValueError):
+        return None
+    counts = payload.get("site_online_device_counts")
+    if not isinstance(counts, Mapping) or any(key != str(site_id) for key in counts):
+        return None
+    # The scheduler omits sites with zero online devices from a successful response.
+    count = counts.get(str(site_id), 0)
+    return count if type(count) is int and count >= 0 else None
 
 
 def _agent_socket_task_links(connected_device_count: int) -> list[Dict[str, Any]]:
@@ -429,20 +431,20 @@ def main() -> None:
             conn.close()
     idle_since = None
 
-    def connected_device_count() -> int:
-        try:
-            return socket_runtime.registered_device_count()
-        except Exception:
-            return 0
-
-    def online_device_count(_conn: sqlite3.Connection) -> int:
-        return _online_site_device_count(secret, site_id=site_id)
-
     exit_reason = "shutdown"
     try:
         while True:
             socket_runtime.reconcile_agent_connections()
-            agent_device_count = connected_device_count()
+            try:
+                agent_device_count = socket_runtime.registered_device_count()
+            except Exception:
+                agent_device_count = None
+            online_device_total = 0 if agent_device_count else _online_site_device_count(secret, site_id=site_id)
+            confirmed_idle = agent_device_count == 0 and online_device_total == 0
+            if not confirmed_idle:
+                idle_since = None
+            elif idle_since is None:
+                idle_since = _now_ts()
             try:
                 conn = db_factory()
             except Exception as exc:
@@ -456,19 +458,14 @@ def main() -> None:
                     continue
                 raise
             try:
-                online_device_total = online_device_count(conn) if agent_device_count <= 0 else 0
-                if agent_device_count > 0 or online_device_total > 0:
-                    idle_since = None
-                elif idle_since is None:
-                    idle_since = _now_ts()
                 _commit_worker_heartbeat(
                     logger,
                     conn,
                     worker_guid=worker_guid,
-                    status=WORKER_STATUS_RUNNING if (agent_device_count > 0 or online_device_total > 0) else WORKER_STATUS_IDLE,
-                    lanes=_lanes_with_agent_sockets([], agent_device_count, online_device_total),
-                    task_links=_agent_socket_task_links(agent_device_count) + _agent_online_task_links(online_device_total),
-                    idle_since=None if online_device_total > 0 else idle_since,
+                    status=WORKER_STATUS_IDLE if confirmed_idle else WORKER_STATUS_RUNNING,
+                    lanes=_lanes_with_agent_sockets([], agent_device_count or 0, online_device_total or 0),
+                    task_links=_agent_socket_task_links(agent_device_count or 0) + _agent_online_task_links(online_device_total or 0),
+                    idle_since=idle_since,
                     # Active ownership belongs to durable admission, not
                     # connected-device heartbeat or idle status.
                     claimed_count=None,

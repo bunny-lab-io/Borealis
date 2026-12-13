@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -59,7 +61,7 @@ func internalSchedulerCredentialHandler(auth *authService) http.HandlerFunc {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerCredentialProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -107,7 +109,7 @@ func internalSchedulerServiceAccountHandler(auth *authService) http.HandlerFunc 
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerCredentialProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -326,6 +328,36 @@ func internalSchedulerWorkItemErrorStatus(err error) int {
 		return http.StatusBadRequest
 	}
 	return http.StatusInternalServerError
+}
+
+const schedulerCredentialHeader = "X-Borealis-Scheduler-Credential-Proof"
+const schedulerCredentialLifetime = 30 * time.Second
+
+// The Operator bridge secret is available on the Engines and excluded from
+// Site Worker configuration. Bind its proof to one lookup and expiry so the
+// scheduler never sends the Operator management credential to the API.
+func schedulerCredentialProof(r *http.Request, expires string) string {
+	key := strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET"))
+	if key == "" {
+		return ""
+	}
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte("borealis/scheduler/credential-read/v1\x00" + expires + "\x00" + r.Method + "\x00" + r.URL.RequestURI()))
+	return expires + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func validSchedulerCredentialProof(r *http.Request, now time.Time) bool {
+	proof := r.Header.Get(schedulerCredentialHeader)
+	if len(proof) > 80 {
+		return false
+	}
+	expires, _, ok := strings.Cut(proof, ".")
+	at, err := strconv.ParseInt(expires, 10, 64)
+	if !ok || err != nil || at <= now.Unix() || at > now.Add(schedulerCredentialLifetime).Unix() {
+		return false
+	}
+	expected := schedulerCredentialProof(r, expires)
+	return expected != "" && hmac.Equal([]byte(expected), []byte(proof))
 }
 
 func validInternalSchedulerRequest(auth *authService, r *http.Request) bool {

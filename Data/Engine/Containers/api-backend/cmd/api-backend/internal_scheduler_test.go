@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -149,6 +150,8 @@ func TestInternalSchedulerCredentialReturnsDecryptedPayload(t *testing.T) {
 
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/internal/job-scheduler/credential/42", nil)
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge-secret")
+	request.Header.Set(schedulerCredentialHeader, schedulerCredentialProof(request, strconv.FormatInt(time.Now().Add(schedulerCredentialLifetime).Unix(), 10)))
 	request.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
 	mux.ServeHTTP(recorder, request)
 
@@ -185,6 +188,8 @@ func TestInternalSchedulerServiceAccountReturnsPayload(t *testing.T) {
 
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/internal/job-scheduler/service-account/agent-01", nil)
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge-secret")
+	request.Header.Set(schedulerCredentialHeader, schedulerCredentialProof(request, strconv.FormatInt(time.Now().Add(schedulerCredentialLifetime).Unix(), 10)))
 	request.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
 	mux.ServeHTTP(recorder, request)
 
@@ -283,6 +288,8 @@ func TestInternalSchedulerCredentialMapsResetRequired(t *testing.T) {
 
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/api/internal/job-scheduler/credential/42", nil)
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge-secret")
+	request.Header.Set(schedulerCredentialHeader, schedulerCredentialProof(request, strconv.FormatInt(time.Now().Add(schedulerCredentialLifetime).Unix(), 10)))
 	request.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
 	mux.ServeHTTP(recorder, request)
 
@@ -600,5 +607,63 @@ func TestInternalSchedulerVPNSessionsReturnsRuntimeSnapshot(t *testing.T) {
 	row := sessions["LAB-01_SYSTEM"].(map[string]any)
 	if row["agent_id"] != "LAB-01_SYSTEM" || row["tunnel_id"] != "tunnel-1" || row["transport_ready"] != true {
 		t.Fatalf("unexpected vpn session payload %#v", row)
+	}
+}
+
+func TestInternalSchedulerCredentialProofScope(t *testing.T) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-scheduler-bridge")
+	now := time.Unix(1700000010, 0)
+	path := "/api/internal/job-scheduler/credential/42"
+	request := httptest.NewRequest(http.MethodGet, path, nil)
+	token := schedulerCredentialProof(request, strconv.FormatInt(now.Add(schedulerCredentialLifetime).Unix(), 10))
+	request.Header.Set(schedulerCredentialHeader, token)
+	if !validSchedulerCredentialProof(request, now) {
+		t.Fatal("current lookup proof rejected")
+	}
+	for _, other := range []string{"/api/internal/job-scheduler/credential/41", "/api/internal/job-scheduler/service-account/42", path + "?extra=1"} {
+		changed := httptest.NewRequest(http.MethodGet, other, nil)
+		changed.Header.Set(schedulerCredentialHeader, token)
+		if validSchedulerCredentialProof(changed, now) {
+			t.Fatal("proof authorized a different lookup")
+		}
+	}
+	if validSchedulerCredentialProof(request, now.Add(schedulerCredentialLifetime)) || validSchedulerCredentialProof(request, now.Add(-time.Minute)) {
+		t.Fatal("proof accepted outside its validity window")
+	}
+	auth := testInternalSchedulerAuth()
+	mux := http.NewServeMux()
+	registerInternalSchedulerRoutes(mux, auth, nil, http.NotFoundHandler())
+	for _, url := range []string{path, "/api/internal/job-scheduler/service-account/agent-01"} {
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		req.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("worker credential alone returned %d", w.Code)
+		}
+	}
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "")
+	if validSchedulerCredentialProof(request, now) {
+		t.Fatal("proof accepted without Engine key")
+	}
+}
+
+func TestSchedulerCredentialLookupRefusesRedirect(t *testing.T) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-scheduler-bridge")
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("request left the configured API") }))
+	defer destination.Close()
+	for _, path := range []string{"/api/internal/job-scheduler/credential/42", "/api/internal/job-scheduler/service-account/agent-01"} {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !validSchedulerCredentialProof(r, time.Now()) {
+				t.Error("scheduler did not sign the exact request")
+			}
+			http.Redirect(w, r, destination.URL, http.StatusTemporaryRedirect)
+		}))
+		m := goSchedulerManager{apiBase: server.URL, httpClient: server.Client(), secret: []byte("fixture")}
+		_, err := m.internalJSON(context.Background(), http.MethodGet, path, nil, time.Second)
+		server.Close()
+		if err == nil {
+			t.Fatal("redirect accepted as a credential response")
+		}
 	}
 }
