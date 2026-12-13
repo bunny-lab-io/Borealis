@@ -19,6 +19,7 @@ type originalRepairAPIFixture struct {
 }
 
 func (h *originalRepairAPIFixture) serve(t *testing.T, w http.ResponseWriter, req *http.Request, r clusterAutomaticRecoveryRecord, mode string) bool {
+	unapplied := mode == "host three unapplied" || mode == "host retry succeeds"
 	write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	switch {
 	case req.URL.Path == repairOperationPath(r.OperationID):
@@ -71,7 +72,7 @@ func (h *originalRepairAPIFixture) serve(t *testing.T, w http.ResponseWriter, re
 		if h.complete {
 			h.job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
 		}
-		if h.failed && mode == "host three unapplied" && !h.request.VerifyOnly {
+		if h.failed && unapplied && !h.request.VerifyOnly {
 			h.job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
 		} else if h.failed {
 			h.job["status"] = map[string]any{"failed": 1, "conditions": []any{map[string]any{"type": "Failed", "status": "True"}}}
@@ -80,11 +81,11 @@ func (h *originalRepairAPIFixture) serve(t *testing.T, w http.ResponseWriter, re
 		return true
 	case req.URL.Path == "/api/v1/namespaces/borealis/pods":
 		outcome := "joined_drained"
-		if (mode == "host three unapplied" || mode == "host three unconfirmed deliveries") && h.request.VerifyOnly {
+		if (unapplied || mode == "host three unconfirmed deliveries") && h.request.VerifyOnly {
 			outcome = "joined_needs_drain"
 		}
 		check := ""
-		attemptedFailure := mode == "host three unapplied" && h.failed && !h.request.VerifyOnly
+		attemptedFailure := unapplied && h.failed && !h.request.VerifyOnly
 		if attemptedFailure {
 			outcome = "startup_attempt_unconfirmed"
 			check = "startup_file_replace"
@@ -124,7 +125,7 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 		t.Fatal("bind Job", err)
 	}
 	lostDelivery := mode == "host crash before publication" || mode == "host three unconfirmed deliveries"
-	if mode == "host three preflight failures" || mode == "host three unapplied" || mode == "host ambiguous readback" || lostDelivery {
+	if mode == "host three preflight failures" || mode == "host three unapplied" || mode == "host retry succeeds" || mode == "host ambiguous readback" || lostDelivery {
 		for cycle := 0; cycle < 3; cycle++ {
 			if mode != "host three preflight failures" {
 				mu.Lock()
@@ -153,6 +154,23 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 				} else if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil {
 					t.Fatal("expected lost grant reply")
 				}
+			}
+			if mode == "host retry succeeds" && cycle == 1 {
+				mu.Lock()
+				h.complete = true
+				mu.Unlock()
+				if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
+					t.Fatal("retry completion", err)
+				}
+				saved, err := readAutomaticMaintenance(f.ctx, c.store.db, c.holder, r.OperationID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if saved.step != originalDrainPersisted || saved.active != "" || saved.host.Outcome != "joined_drained" ||
+					saved.host.Unapplied != 1 || saved.host.ConfirmedHostAttempts != 2 || h.submissions != 3 || h.grantWrites != 2 {
+					t.Fatal("expected failed repair, read-only verification, then successful repair", saved.step, saved.host.Outcome, saved.host.Unapplied, saved.host.ConfirmedHostAttempts, h.submissions, h.grantWrites)
+				}
+				return
 			}
 			mu.Lock()
 			h.failed = true
