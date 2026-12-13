@@ -1374,7 +1374,7 @@ func (m *goSchedulerManager) runSiteWorkerRecreate(ctx context.Context, action m
 	if err != nil {
 		return err
 	}
-	if _, err := client.retireSiteWorker(ctx, workerGUID, "recreate"); err != nil {
+	if _, err := client.retireSiteWorker(ctx, workerGUID, "recreate", ""); err != nil {
 		return err
 	}
 	log.Printf("site-worker recreate retired K3s pod=%s worker_guid=%s", containerName, workerGUID)
@@ -1854,7 +1854,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			continue
 		}
 		if expectedWorkerGUID != "" && workerGUID != expectedWorkerGUID {
-			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stable_site_worker_guid_migration"); err != nil {
+			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stable_site_worker_guid_migration", cleanText(snapshot["uid"])); err != nil {
 				return fmt.Errorf("retire legacy site-worker %s: %w", workerGUID, err)
 			} else {
 				log.Printf("retired K3s site-worker with legacy guid pod=%s worker_guid=%s expected_worker_guid=%s", containerName, workerGUID, expectedWorkerGUID)
@@ -1866,7 +1866,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		}
 		if schedulerK3sSiteWorkerTerminal(snapshot) {
 			phase := cleanText(snapshot["kubernetes_phase"])
-			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "terminal_phase"); err != nil {
+			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "terminal_phase", cleanText(snapshot["uid"])); err != nil {
 				return fmt.Errorf("retire terminal site-worker %s: %w", workerGUID, err)
 			} else {
 				log.Printf("retired terminal K3s site-worker pod=%s worker_guid=%s phase=%s", containerName, workerGUID, phase)
@@ -1884,7 +1884,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			if onlyRefresh {
 				continue
 			}
-			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stale_image"); err != nil {
+			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "stale_image", cleanText(snapshot["uid"])); err != nil {
 				return fmt.Errorf("retire stale site-worker %s: %w", workerGUID, err)
 			} else {
 				log.Printf("retired stale K3s site-worker pod=%s worker_guid=%s image=%s desired=%s", containerName, workerGUID, cleanText(snapshot["configured_image"]), desiredImage)
@@ -1895,7 +1895,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			continue
 		}
 		if clusterIPMigrationReason == "cluster_ip_route_migration" {
-			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "cluster_ip_route_migration"); err != nil {
+			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "cluster_ip_route_migration", cleanText(snapshot["uid"])); err != nil {
 				return fmt.Errorf("retire host-loopback site-worker %s: %w", workerGUID, err)
 			} else {
 				log.Printf("retired host-loopback K3s site-worker pod=%s worker_guid=%s for ClusterIP route migration", containerName, workerGUID)
@@ -1906,7 +1906,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 			continue
 		}
 		if clusterIPMigrationReason == "cluster_ip_service_missing" {
-			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "cluster_ip_service_missing"); err != nil {
+			if err := retireSchedulerSiteWorker(ctx, client, siteID, workerGUID, "cluster_ip_service_missing", cleanText(snapshot["uid"])); err != nil {
 				return fmt.Errorf("retire site-worker missing service %s: %w", workerGUID, err)
 			} else {
 				log.Printf("retired K3s site-worker missing ClusterIP service pod=%s worker_guid=%s", containerName, workerGUID)

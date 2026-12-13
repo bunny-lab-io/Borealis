@@ -77,7 +77,7 @@ func (m *goSchedulerManager) retireWorkersWithSigningKeys(ctx context.Context, c
 			result = errors.Join(result, fmt.Errorf("worker_signing_mount_upgrade %s: missing valid Pod UID", guid))
 			continue
 		}
-		_, err := client.command(ctx, "RetireSiteWorker", map[string]any{"worker_guid": guid, "reason": "worker_signing_mount_upgrade", "expected_pod_uid": uid})
+		_, err := client.retireSiteWorker(ctx, guid, "worker_signing_mount_upgrade", uid)
 		if err != nil {
 			result = errors.Join(result, fmt.Errorf("worker_signing_mount_upgrade %s: %w", guid, err))
 		}
@@ -88,8 +88,8 @@ func (m *goSchedulerManager) retireWorkersWithSigningKeys(ctx context.Context, c
 // DELETE acknowledgement is not native absence. A failed or still-present
 // retirement retains SQL ownership; the next periodic inventory can reconcile
 // an independently observed disappearance without launching through uncertainty.
-func retireSchedulerSiteWorker(ctx context.Context, client *borealisOperatorClient, siteID int64, guid, reason string) error {
-	if _, err := client.retireSiteWorker(ctx, guid, reason); err != nil {
+func retireSchedulerSiteWorker(ctx context.Context, client *borealisOperatorClient, siteID int64, guid, reason, observedUID string) error {
+	if _, err := client.retireSiteWorker(ctx, guid, reason, observedUID); err != nil {
 		return err
 	}
 	snapshots, err := client.listSiteWorkers(ctx)
@@ -149,7 +149,7 @@ func (m *goSchedulerManager) retireMissingSchedulerWorkers(ctx context.Context, 
 		}
 	}
 	for _, worker := range missing {
-		if err := retireSchedulerSiteWorker(ctx, client, worker.site, worker.guid, "missing_pod_cleanup"); err != nil {
+		if err := retireSchedulerSiteWorker(ctx, client, worker.site, worker.guid, "missing_pod_cleanup", ""); err != nil {
 			return err
 		}
 	}

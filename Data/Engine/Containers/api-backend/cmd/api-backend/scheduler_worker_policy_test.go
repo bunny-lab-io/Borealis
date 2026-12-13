@@ -158,6 +158,7 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 						return
 					}
 					worker := schedulerWorkerPolicySnapshot(site, guid)
+					worker["uid"] = "1a974525-5b1a-44eb-99d8-d6cd26296c47"
 					switch mode {
 					case "terminal retirement failure", "delete acknowledgement only", "post-delete inventory failure", "replacement during deletion", "confirmed absence":
 						worker["kubernetes_phase"] = "Failed"
@@ -199,6 +200,9 @@ func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) 
 					}
 					result["workers"] = workers
 				case "RetireSiteWorker":
+					if req.Params["reason"] == "terminal_phase" && req.Params["expected_pod_uid"] != "1a974525-5b1a-44eb-99d8-d6cd26296c47" {
+						t.Error("scheduler did not bind retirement to the observed terminal Pod")
+					}
 					retired = true
 					if strings.Contains(mode, "retirement failure") || strings.Contains(mode, "Service cleanup") && !cleanupAllowed {
 						http.Error(w, "fixture retirement uncertain", http.StatusServiceUnavailable)

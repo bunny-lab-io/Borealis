@@ -1030,12 +1030,14 @@ func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing
 	defer server.Close()
 
 	operator := borealisOperatorTestClient(server)
-	for _, uid := range []string{"", newClusterUUID()} {
-		_, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{
-			WorkerGUID: "worker-safe", Reason: "worker_signing_mount_upgrade", ExpectedPodUID: uid,
-		})
-		if status != http.StatusConflict || err == nil || len(deleted) != 0 {
-			t.Fatal("stale upgrade request touched a successor", err)
+	for _, reason := range []string{"worker_signing_mount_upgrade", "terminal_phase", "stale_image", "stable_site_worker_guid_migration", "cluster_ip_route_migration", "cluster_ip_service_missing"} {
+		for _, uid := range []string{"", newClusterUUID()} {
+			_, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{
+				WorkerGUID: "worker-safe", Reason: reason, ExpectedPodUID: uid,
+			})
+			if status != http.StatusConflict || err == nil || len(deleted) != 0 {
+				t.Fatalf("%s with changed or absent Pod UID touched a successor: status=%d deletes=%v", reason, status, deleted)
+			}
 		}
 	}
 	payload, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{WorkerGUID: "worker-safe", Reason: "worker_signing_mount_upgrade", ExpectedPodUID: podUID})

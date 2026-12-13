@@ -653,9 +653,14 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 	if err != nil {
 		return nil, http.StatusBadGateway, err
 	}
-	if req.Reason == "worker_signing_mount_upgrade" {
-		if !vipScopeUUID(req.ExpectedPodUID) || len(pods) != 1 || nestedMap(pods[0], "metadata")["uid"] != req.ExpectedPodUID ||
-			workerPodMasksSigningKeys(nestedMap(pods[0], "spec")) {
+	// The site GUID survives a worker replacement. Bind each observation-based
+	// retirement to the Pod the scheduler saw before deleting any resource.
+	switch req.Reason {
+	case "terminal_phase", "stale_image", "stable_site_worker_guid_migration", "cluster_ip_route_migration", "cluster_ip_service_missing", "worker_signing_mount_upgrade":
+		if !vipScopeUUID(req.ExpectedPodUID) || len(pods) != 1 || nestedMap(pods[0], "metadata")["uid"] != req.ExpectedPodUID {
+			return nil, http.StatusConflict, errors.New("observed Site Worker Pod changed before retirement")
+		}
+		if req.Reason == "worker_signing_mount_upgrade" && workerPodMasksSigningKeys(nestedMap(pods[0], "spec")) {
 			return nil, http.StatusConflict, errors.New("expected legacy Site Worker Pod is no longer present")
 		}
 	}
@@ -2301,11 +2306,12 @@ func (c *borealisOperatorClient) launchSiteWorker(ctx context.Context, req borea
 	})
 }
 
-func (c *borealisOperatorClient) retireSiteWorker(ctx context.Context, workerGUID string, reason string) (map[string]any, error) {
-	return c.command(ctx, "RetireSiteWorker", map[string]any{
-		"worker_guid": workerGUID,
-		"reason":      reason,
-	})
+func (c *borealisOperatorClient) retireSiteWorker(ctx context.Context, workerGUID, reason, observedUID string) (map[string]any, error) {
+	args := map[string]any{"worker_guid": workerGUID, "reason": reason}
+	if observedUID != "" {
+		args["expected_pod_uid"] = observedUID
+	}
+	return c.command(ctx, "RetireSiteWorker", args)
 }
 
 func (c *borealisOperatorClient) startPostRestoreRefresh(ctx context.Context) (map[string]any, error) {
