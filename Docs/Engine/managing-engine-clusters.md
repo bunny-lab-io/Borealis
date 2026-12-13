@@ -19,7 +19,7 @@ Start with one healthy standalone Engine and add two clean Ubuntu hosts through 
 3. Once the VIP is reachable, direct incoming traffic to it. Verify HTTPS through the Engine FQDN and Agent WireGuard forwarding. If you installed an untagged development baseline, promote the verified development candidate before submitting the pair. A published qualification RC supplies its own onboarding artifacts. [Validate ingress](#validate-the-outer-proxy)
 4. On the original Engine, select **Inspect Engine Hosts**, verify both SSH fingerprints, review capacity and approve the pair. Follow **Cluster Events** through preparation, consecutive joins and application admission. Verify Healthy 3/3, database replication, storage placement and five continuous healthy minutes. [Paired onboarding](#inspect-and-approve-both-joining-hosts)
 
-In **Cluster Management → Nodes**, select a **Site Workers** count to see that Engine’s sites, connected Agents, worker status, Pod names and restart counts. Opening another Engine closes the previous detail. A dash means the current count is unavailable.
+In **Cluster Management → Nodes**, select a **Site Workers** count to see that Engine’s sites, connected Agents, worker status, Pod names and restart counts. Opening another Engine closes the previous detail. A dash means the current count is unavailable. A worker being removed shows **Terminating** with a dash for active devices until its replacement reports connections.
 
 ### Before installing the first Engine
 

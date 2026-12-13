@@ -898,7 +898,7 @@ export function clusterWorkerPlacement(workers) {
       id: worker.worker_guid || worker.container_name,
       site: worker.site_name || `Site ${worker.site_id}`,
       devices: worker.ready === true && Number.isSafeInteger(count) && count >= 0 ? count : null,
-      state: worker.ready ? "Ready" : worker.kubernetes_phase || worker.status,
+      state: worker.ready ? "Ready" : worker.docker_state === "Terminating" ? "Terminating" : worker.kubernetes_phase || worker.status,
       pod: worker.container_name || "—",
       restarts: worker.restart_count ?? null,
     });

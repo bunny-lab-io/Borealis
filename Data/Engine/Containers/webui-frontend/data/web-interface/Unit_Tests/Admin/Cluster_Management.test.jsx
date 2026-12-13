@@ -155,12 +155,14 @@ describe("Cluster Management", () => {
     const placement = clusterWorkerPlacement([
       { ...base, task_links: [], site_online_device_count: 10 },
       { ...base, site_id: 2, worker_guid: "w2", ready: false, task_links: [{ kind: "agent_sockets", count: 3 }] },
+      { ...base, site_id: 3, worker_guid: "draining", ready: false, docker_state: "Terminating", kubernetes_phase: "Running", connected_device_count: 2 },
       { ...base, node_name: null, worker_guid: "w3" },
       { ...base, status: "stopped", worker_guid: "old" },
       { ...base, site_id: 0, worker_guid: "manager" },
     ]);
     expect(placement.complete).toBe(false);
-    expect(placement.byNode.get("engine-1").map(({ devices }) => devices)).toEqual([0, null]);
+    expect(placement.byNode.get("engine-1").map(({ devices }) => devices)).toEqual([0, null, null]);
+    expect(placement.byNode.get("engine-1")[2].state).toBe("Terminating");
   });
 
   afterEach(() => {
