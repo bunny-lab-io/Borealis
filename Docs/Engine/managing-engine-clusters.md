@@ -1017,6 +1017,24 @@ If an Engine loses power, the remaining Engines can move its Site Worker after t
 * Kubernetes VolumeSnapshot data sources are namespace-scoped.  Keep the validation cluster in the same namespace with unique Services and PVCs, verify restored data without changing production, and remove only the validation resources after recording evidence.
 * The Aegis key remains memory-only.  An all-cold restart requires operator unlock.
 
+### Check quorum when the WebUI is unreachable
+
+Sign in to a surviving Engine and run these read-only checks at its console. They work through local K3s and etcd even when the shared VIP has no owner.
+
+```bash
+sudo k3s kubectl --request-timeout=5s get --raw=/readyz/etcd
+curl --noproxy '*' --fail --silent --show-error --max-time 3 http://127.0.0.1:2381/metrics |
+  awk '$1 == "etcd_server_has_leader" { print $1, $2 }'
+```
+
+A healthy Engine reports `ok` and `etcd_server_has_leader 1`. A value of `0` means that this Engine currently sees no etcd leader. A timeout or an empty result leaves its local status unknown. When two of the three Engines have lost power, restore power to an original member and repeat both checks. A successful check confirms local control-plane recovery. Then sign in through the VIP and verify a fresh device operation.
+
+For a past interruption, the local K3s journal can confirm when this Engine lost visibility of the leader. Limit the search to the incident window. For example, to show the most recent matching message in the last ten minutes:
+
+```bash
+sudo journalctl -u k3s --since '10 minutes ago' --grep 'etcdserver: no leader' -n 1 --no-pager
+```
+
 ### Recover after a storage interruption
 
 Check the backing storage and let Longhorn reconcile the original engine and replicas. Wait for the serving volume to attach healthy and verify its actual filesystem mount, PostgreSQL read/write access and database identity before resuming operations. An ext4 journal abort or emergency read-only mount requires an integrity assessment. Preserve the affected disk and the last verified recovery point before repairs.
