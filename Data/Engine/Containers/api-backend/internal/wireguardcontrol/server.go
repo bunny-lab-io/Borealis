@@ -457,7 +457,7 @@ func writeBaseConfig(cfg Config, privateKey string) (string, error) {
 	if err := ensurePrivateDirectory(configRoot); err != nil {
 		return "", err
 	}
-	configPath := filepath.Join(configRoot, "borealis-wg.conf")
+	configPath := filepath.Join(configRoot, cfg.Interface+".conf")
 	handle, err := os.CreateTemp(configRoot, ".borealis-wg.*")
 	if err != nil {
 		return "", err
@@ -548,7 +548,7 @@ func configuredPeerNetwork(cfg Config) string {
 }
 
 func withdraw(ctx context.Context, cfg Config) Result {
-	configPath := filepath.Join(cfg.ServiceRoot, "config", "borealis-wg.conf")
+	configPath := filepath.Join(cfg.ServiceRoot, "config", firstText(cfg.Interface, "borealis-wg")+".conf")
 	if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
 		return Result{}
 	} else if err != nil {
@@ -765,7 +765,8 @@ func reconcileEdgeOwnership(ctx context.Context, cfg Config) {
 	defer ticker.Stop()
 	lastFailure := ""
 	for {
-		if err := reconcileRuntime(ctx, cfg, false); err != nil {
+		// A failed takeover can leave the interface present before its route or firewall is ready.
+		if err := reconcileRuntime(ctx, cfg, lastFailure != ""); err != nil {
 			message := err.Error()
 			if message != lastFailure {
 				logMessage(cfg, "WireGuard ownership reconciliation pending: "+message)

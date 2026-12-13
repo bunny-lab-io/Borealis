@@ -32,7 +32,6 @@ const (
 	defaultWireGuardEngineIP    = "10.255.0.1/32"
 	defaultWireGuardPeerCIDR    = "10.255.0.0/16"
 	defaultWireGuardInterface   = "borealis-wg"
-	defaultWireGuardConfigName  = "borealis-wg"
 	wireGuardInputChain         = "BOREALIS-WG-INPUT"
 	wireGuardForwardChain       = "BOREALIS-WG-FWD"
 	defaultVPNTokenTTL          = 300 * time.Second
@@ -1864,7 +1863,7 @@ func (w *wireGuardRuntime) ensureListenerLocked() error {
 		}
 		return w.ensureLinuxRuntimeLocked()
 	}
-	configPath := filepath.Join(w.configRoot, defaultWireGuardConfigName+".conf")
+	configPath := filepath.Join(w.configRoot, w.interfaceName+".conf")
 	if err := os.WriteFile(configPath, []byte(w.renderBaseConfig()), 0o640); err != nil {
 		return err
 	}
@@ -2187,7 +2186,7 @@ func (w *wireGuardRuntime) wireGuardCommandShapeAllowed(commandName string, args
 			return err == nil && port > 0 && port <= 65535 && filepath.Clean(args[5]) == filepath.Clean(w.privateKeyPath)
 		}
 	case "wg-quick":
-		return len(args) == 2 && args[0] == "up" && filepath.Clean(args[1]) == filepath.Clean(filepath.Join(w.configRoot, defaultWireGuardConfigName+".conf"))
+		return len(args) == 2 && args[0] == "up" && filepath.Clean(args[1]) == filepath.Clean(filepath.Join(w.configRoot, w.interfaceName+".conf"))
 	case "ip":
 		if len(args) == 5 && args[0] == "address" && args[1] == "replace" && args[3] == "dev" && args[4] == iface {
 			return args[2] == w.enginePrefix.String()

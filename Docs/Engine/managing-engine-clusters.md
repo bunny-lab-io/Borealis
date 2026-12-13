@@ -2350,6 +2350,7 @@ Before upgrading from a release without this ownership protocol, let active work
     - API, store, and controller: `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster*.go`, `cluster_controller.go`
     - Fixed root helper: `Data/Engine/Containers/api-backend/cmd/borealis-node-manager/`
     - Route daemon: `Data/Engine/Containers/api-backend/cmd/wireguard-route-daemon/`. The owner reconciles an Agent peer only when its active session and current address lease agree. It rechecks the tunnel, Agent, address and public key before recording a successful peer health observation. The daemon checks whether the VIP is assigned locally before choosing the WireGuard route. A standby routes via the VIP even if its old tunnel interface is still present. The new owner reports pending readiness until its local interface exists.
+    - During VIP takeover, WireGuard activates the configured interface and retries incomplete listener setup, including its route and firewall. When the VIP leaves, it withdraws that same interface.
     - CRDs, controller, RBAC, and availability: `Data/Engine/K3s/cluster/`
     - WebUI: `Data/Engine/Containers/webui-frontend/data/web-interface/src/Admin/Cluster_Management.jsx`
     - Enable dialog uses shared glass overlay, input, and pill-action tokens from `Data/Engine/Containers/webui-frontend/data/web-interface/src/DialogStyles.jsx`.  It contains one `cluster_vip` field and no typed confirmation.

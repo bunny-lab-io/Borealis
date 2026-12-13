@@ -408,3 +408,46 @@ func TestServeCreatesPrivateSocketAndAnswersPing(t *testing.T) {
 		t.Fatalf("control socket remained after shutdown: %v", err)
 	}
 }
+
+func TestOwnershipRetriesIncompleteListenerOnConfiguredInterface(t *testing.T) {
+	cfg := testConfig(t)
+	cfg.Interface = "test-edge"
+	cfg.EdgeVIP = "192.168.1.10"
+	cfg.OwnsEdgeVIP = func(string) bool { return true }
+	ctx, cancel := context.WithTimeout(context.Background(), 7*time.Second)
+	defer cancel()
+	configPath := filepath.Join(cfg.ServiceRoot, "config", "test-edge.conf")
+	present := false
+	routeAttempts, activations := 0, 0
+	var teardown string
+	cfg.CommandRunner = func(_ context.Context, args []string, _ int, _ Config) Result {
+		switch {
+		case args[0] == "wg" && args[1] == "show" && !present:
+			return Result{ReturnCode: 1}
+		case args[0] == "wg-quick" && args[1] == "up":
+			if args[2] != configPath {
+				t.Fatalf("activating wrong interface through %s", args[2])
+			}
+			present = true
+			activations++
+		case args[0] == "ip" && args[1] == "route":
+			routeAttempts++
+			if routeAttempts <= 3 {
+				return Result{ReturnCode: 1, Stderr: "route temporarily unavailable"}
+			}
+		case args[0] == "iptables" && args[1] == "-C" && args[2] == "FORWARD":
+			cancel() // reached the final hook on a complete pass
+		case args[0] == "wg-quick" && args[1] == "down":
+			teardown = args[2]
+		}
+		return Result{}
+	}
+	reconcileEdgeOwnership(ctx, cfg)
+	if routeAttempts != 4 || activations != 1 || ctx.Err() != context.Canceled {
+		t.Fatalf("after partial activation: route attempts=%d interface activations=%d exit=%v", routeAttempts, activations, ctx.Err())
+	}
+	cfg.OwnsEdgeVIP = func(string) bool { return false }
+	if err := reconcileRuntime(context.Background(), cfg, false); err != nil || teardown != configPath {
+		t.Fatalf("wrong standby withdrawal: %q, %v", teardown, err)
+	}
+}

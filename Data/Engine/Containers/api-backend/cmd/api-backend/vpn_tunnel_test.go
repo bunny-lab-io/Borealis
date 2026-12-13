@@ -235,6 +235,7 @@ func TestWireGuardRuntimeCreatesGroupWritableKeys(t *testing.T) {
 
 func TestWireGuardRuntimeCreatesGroupWritableConfig(t *testing.T) {
 	runtime := testWireGuardRuntime(t)
+	runtime.interfaceName = "test-edge"
 	runtime.serverPrivate = "test-private-key"
 	runtime.commandRunner = func(args []string) (int, string, string) {
 		if len(args) >= 3 && filepath.Base(args[0]) == "wg" && args[1] == "show" {
@@ -251,7 +252,7 @@ func TestWireGuardRuntimeCreatesGroupWritableConfig(t *testing.T) {
 	}
 
 	assertFileMode(t, runtime.configRoot, 0o770)
-	assertFileMode(t, filepath.Join(runtime.configRoot, defaultWireGuardConfigName+".conf"), 0o640)
+	assertFileMode(t, filepath.Join(runtime.configRoot, runtime.interfaceName+".conf"), 0o640)
 }
 
 func TestWireGuardRuntimeRepairsSharedConfigModeBeforeExistingListener(t *testing.T) {
