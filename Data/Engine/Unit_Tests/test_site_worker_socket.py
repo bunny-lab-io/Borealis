@@ -783,6 +783,12 @@ def test_worker_terminal_receipt_and_preflight_use_authenticated_socket(tmp_path
         assert ack == {"worker_operation":ticket.wire(),"job_id":ticket.job_id,"status":"committed"}
         assert _claim_count(runtime) == 0
         assert agent.emit("quick_job_result",receipt,callback=True) == ack
+        progress = {"job_id": ticket.job_id, "status": "Running", "context": {"worker_operation": ticket.wire()}}
+        assert agent.emit("quick_job_progress", progress, callback=True) == {"status": "committed"}
+        with runtime.db_conn_factory() as conn:
+            conn.execute("UPDATE job_scheduler_worker_routes SET generation=generation+1 WHERE worker_guid=?", (runtime.worker_guid,))
+        assert agent.emit("quick_job_progress", progress, callback=True) == {"error": "worker_receipt_required"}
+
     finally:
         unaffiliated.disconnect()
         agent.disconnect()
@@ -2589,14 +2595,23 @@ def test_scheduled_activity_reporting_follows_device_assignment(tmp_path, monkey
                 "INSERT INTO activity_history(hostname,status,metadata_json) VALUES(?,?,?)",
                 (AGENT_HOSTNAME, "Queued", '{"scheduled_job_id":12}'),
             ).lastrowid
+        owns_registration = runtime.admission.owns_registration
+
+        def check_registration(conn, generation):
+            # Publish a scheduler update after event delivery and before the activity lock.
+            conn.execute("UPDATE activity_history SET metadata_json=? WHERE id=?",
+                         ('{"scheduled_job_id":12,"scheduler_note":"retained"}', activity)).close()
+            return owns_registration(conn, generation)
+
+        monkeypatch.setattr(runtime.admission, "owns_registration", check_registration)
         agent.emit("quick_job_progress", {"job_id": activity, "status": "Running",
                    "metadata": {"scheduled_job_id": 18, "step": "started"}}, callback=True)
         with runtime.db_conn_factory() as conn:
             status, raw = conn.execute("SELECT status,metadata_json FROM activity_history WHERE id=?", (activity,)).fetchone()
             assert status == "Running"
-            assert json.loads(raw) == {"scheduled_job_id": 12, "step": "started"}
+            assert json.loads(raw) == {"scheduled_job_id": 12, "scheduler_note": "retained", "step": "started"}
             conn.execute("UPDATE device_sites SET site_id=site_id+1 WHERE device_hostname=?", (AGENT_HOSTNAME,)).close()
-        agent.emit("quick_job_result", {"job_id": activity, "status": "Completed", "stdout": "done"}, callback=True)
+        assert agent.emit("quick_job_result", {"job_id": activity, "status": "Completed", "stdout": "done"}, callback=True) == {"error": "worker_receipt_required"}
         with runtime.db_conn_factory() as conn:
             assert conn.execute("SELECT status FROM activity_history WHERE id=?", (activity,)).fetchone()[0] == "Running"
     finally:

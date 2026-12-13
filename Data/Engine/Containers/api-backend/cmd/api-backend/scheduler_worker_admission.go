@@ -27,20 +27,30 @@ var schedulerWorkerOperationKind = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 // already committed, fully bound receipt tombstone permits tracked history to
 // disappear. Caller must lock/recheck every target before deleting any rows.
 func workerOperationActivityDeletionAllowed(activityID int64, raw string) bool {
+	_, valid := committedWorkerReceipt(activityID, raw)
+	return valid
+}
+
+type schedulerCommittedReceipt struct {
+	kind, agent, token, digest string
+}
+
+// A nil receipt with valid=true identifies an activity from the untracked path.
+func committedWorkerReceipt(activityID int64, raw string) (*schedulerCommittedReceipt, bool) {
 	if strings.TrimSpace(raw) == "" {
 		raw = "{}"
 	}
 	metadata, err := schedulerAdmissionMetadata(raw)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	value, tracked := metadata[schedulerWorkerOperationKey]
 	if !tracked {
-		return true
+		return nil, true
 	}
 	operation, err := schedulerAdmissionMetadata(string(value))
 	if err != nil || (len(operation) != 11 && len(operation) != 12) || string(operation["version"]) != "1" {
-		return false
+		return nil, false
 	}
 	text := func(key string) string {
 		var value string
@@ -50,31 +60,35 @@ func workerOperationActivityDeletionAllowed(activityID int64, raw string) bool {
 	for _, key := range []string{"job_id", "site_id", "route_generation"} {
 		value, err := strconv.ParseInt(string(operation[key]), 10, 64)
 		if err != nil || value <= 0 || value > (1<<53)-1 || strconv.FormatInt(value, 10) != string(operation[key]) {
-			return false
+			return nil, false
 		}
 		if key == "job_id" && value != activityID {
-			return false
+			return nil, false
 		}
 	}
 	var agent *string
 	if json.Unmarshal(operation["agent_guid"], &agent) != nil || agent == nil || (*agent != "" && normalizeCanonicalGUID(*agent) != *agent) {
-		return false
+		return nil, false
 	}
 	grant, granted := operation["grant_nonce"]
 	if *agent == "" {
 		if granted || len(operation) != 11 {
-			return false
+			return nil, false
 		}
 	} else {
 		var nonce string
 		if !granted || len(operation) != 12 || json.Unmarshal(grant, &nonce) != nil || !schedulerWorkerOperationToken.MatchString(nonce) {
-			return false
+			return nil, false
 		}
 	}
-	return schedulerWorkerOperationToken.MatchString(text("token")) &&
+	valid := schedulerWorkerOperationToken.MatchString(text("token")) &&
 		clusterUUIDRE.MatchString(text("worker_guid")) && clusterUUIDRE.MatchString(text("pod_uid")) &&
 		schedulerPlacementName(text("node_name")) && schedulerWorkerOperationKind.MatchString(text("kind")) &&
 		schedulerWorkerOperationDigest.MatchString(text("receipt_sha256")) && text("receipt_sha256") != strings.Repeat("0", 64)
+	if !valid {
+		return nil, false
+	}
+	return &schedulerCommittedReceipt{text("kind"), *agent, text("token"), text("receipt_sha256")}, true
 }
 
 // Ordinary activity writers may change progress/status, but only the terminal

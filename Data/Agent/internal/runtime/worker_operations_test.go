@@ -701,3 +701,43 @@ func TestWorkerOperationFileCapabilityRequiresUsableJournal(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkerOperationReplayContinuesPastUnacknowledgedResult(t *testing.T) {
+	c, server, _ := workerOperationTestFixture(t)
+	server.dropTerminal = true
+	var complete func(error)
+	run := c.async("service_control_action", func(_ context.Context, _ any, callback func(error)) (any, error) {
+		complete = callback
+		return map[string]any{"status": "accepted"}, nil
+	})
+	for i, letter := range []string{"a", "b"} {
+		packet := workerOperationTestPayload()
+		packet["job_id"] = 17 + i
+		packet["context"] = map[string]any{"worker_operation": workerOperationCorrelation(strings.Repeat(letter, 32))}
+		if _, err := run(context.Background(), packet); err != nil {
+			t.Fatal(err)
+		}
+		complete(nil)
+	}
+	workerOperationTestPending(t, c, 2)
+	pending, err := c.journal.Pending()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := pending[0].Key
+	server.dropTerminal = false
+	server.changeTerminalProof = func(reply map[string]any) {
+		correlation := reply["worker_operation"].(map[string]any)
+		if correlation["token"] == first.Token {
+			reply["status"] = "pending"
+		}
+	}
+	c.replay(context.Background())
+	pending, err = c.journal.Pending()
+	if err != nil || len(pending) != 1 || pending[0].Key != first {
+		t.Fatal("only the unacknowledged result should remain", err)
+	}
+	server.changeTerminalProof = nil
+	c.replay(context.Background())
+	workerOperationTestPending(t, c, 0)
+}

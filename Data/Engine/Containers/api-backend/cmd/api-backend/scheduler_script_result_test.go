@@ -61,6 +61,18 @@ func TestSchedulerPostgresScriptResults(t *testing.T) {
 	if err := m.reconcileRunningScheduledRuns(ctx, now); !errors.Is(err, errSchedulerOwnershipLost) {
 		t.Fatalf("missing leadership: %v", err)
 	}
+	assertStatus("Running") // A well-shaped digest alone does not establish a matching result.
+	const output = "fixture script output"
+	digest, err := schedulerTerminalReceiptDigest(first, "Success", output, "", op["token"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	op["receipt_sha256"] = digest
+	exec(`UPDATE engine.activity_history SET stdout='partial',stderr='',metadata_json=$1 WHERE id=$2`, mustJSON(map[string]any{"worker_operation": op}), first)
+	assertStatus("Running")
+	exec(`UPDATE engine.activity_history SET stdout=$1,status='Failed' WHERE id=$2`, output, first)
+	assertStatus("Running")
+	exec(`UPDATE engine.activity_history SET status='Success' WHERE id=$1`, first)
 	assertStatus("Failed")
 	exec(`UPDATE engine.activity_history SET status='Success' WHERE id=$1`, second)
 	assertStatus("Failed")

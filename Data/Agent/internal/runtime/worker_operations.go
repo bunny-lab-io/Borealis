@@ -22,6 +22,7 @@ import (
 var workerOperationTokenPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
 var errWorkerOperation = errors.New("tracked worker operation unavailable or inconsistent")
+var errWorkerReceiptProof = errors.New("tracked terminal receipt was not acknowledged")
 
 type workerOperationEmitter interface {
 	Emit(string, any) error
@@ -445,7 +446,7 @@ func (c *workerOperationConnection) emitTerminal(ctx context.Context, record age
 		return err
 	}
 	if _, err := workerOperationProof(ack, record.Key, ""); err != nil {
-		return err
+		return errors.Join(errWorkerReceiptProof, err)
 	}
 	if err := c.journal.Commit(record.Key, record.Receipt); err != nil {
 		return err
@@ -479,14 +480,24 @@ func (c *workerOperationConnection) replay(ctx context.Context) {
 		c.outbox.logger.Printf("tracked terminal replay unavailable: %v", err)
 		return
 	}
+	unacknowledged := 0
 	for _, record := range retained {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := c.emitTerminal(ctx, record); err != nil {
-			c.outbox.logger.Printf("tracked terminal commit acknowledgement pending: %v", err)
+		err := c.emitTerminal(ctx, record)
+		if errors.Is(err, errWorkerReceiptProof) {
+			// The worker answered this request. Other receipts can still commit.
+			unacknowledged++
+			continue
+		}
+		if err != nil {
+			c.outbox.logger.Printf("tracked terminal replay interrupted: %v", err)
 			return
 		}
+	}
+	if unacknowledged > 0 {
+		c.outbox.logger.Printf("tracked terminal receipts awaiting valid acknowledgement: %d", unacknowledged)
 	}
 }
 

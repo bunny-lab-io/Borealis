@@ -98,17 +98,17 @@ func patchPolicyReceiptString(value string) (string, error) {
 	return out.String(), nil
 }
 
-func patchPolicyReceiptDigest(activityID int64, status, stdout, stderr, token string) (string, error) {
+func schedulerTerminalReceiptDigest(activityID int64, status, stdout, stderr, token string) (string, error) {
 	if activityID <= 0 || activityID > (1<<53)-1 || !schedulerWorkerOperationToken.MatchString(token) ||
 		len(stdout) > 256*1024 || len(stderr) > 256*1024 {
-		return "", errors.New("invalid policy receipt")
+		return "", errors.New("invalid worker receipt")
 	}
 	switch status {
 	case "Success":
 		status = "Completed"
 	case "Failed", "Skipped":
 	default:
-		return "", errors.New("policy receipt is not terminal")
+		return "", errors.New("worker receipt is not terminal")
 	}
 	out, err := patchPolicyReceiptString(stdout)
 	if err != nil {
@@ -120,7 +120,7 @@ func patchPolicyReceiptDigest(activityID int64, status, stdout, stderr, token st
 	}
 	raw := fmt.Sprintf(`{"context":{"worker_operation":{"token":"%s","version":1}},"job_id":%d,"status":"%s","stderr":%s,"stdout":%s}`, token, activityID, status, errText, out)
 	if len(raw) > 1<<20 {
-		return "", errors.New("policy receipt canonical envelope exceeds worker bound")
+		return "", errors.New("worker receipt canonical envelope exceeds worker bound")
 	}
 	digest := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(digest[:]), nil
@@ -147,7 +147,7 @@ func patchPolicyCommittedReceipt(intent patchPolicyEnforcementIntent, dispatch p
 		str("pod_uid") != dispatch.PodUID || str("node_name") != dispatch.NodeName || str("grant_nonce") == "" {
 		return "", errors.New("policy receipt does not match original dispatch")
 	}
-	digest, err := patchPolicyReceiptDigest(activityID, status, stdout, stderr, str("token"))
+	digest, err := schedulerTerminalReceiptDigest(activityID, status, stdout, stderr, str("token"))
 	if err != nil || digest != str("receipt_sha256") {
 		return "", errors.New("policy receipt digest mismatch")
 	}

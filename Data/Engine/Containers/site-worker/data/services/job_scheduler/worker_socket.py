@@ -49,7 +49,6 @@ from Data.Engine.services.WebSocket.vpn_shell import (
     _cooperative_sleep,
 )
 from Data.Engine.services.activity_history import (
-    get_activity_history_row,
     normalize_activity_status,
     status_is_terminal,
     update_activity_history_row,
@@ -121,6 +120,7 @@ def _worker_error_code(error: Exception) -> str:
         "worker_receipt_changed",
         "worker_receipt_conflict",
         "worker_receipt_invalid",
+        "worker_receipt_required",
         "worker_receipt_unbound",
         "worker_receipt_ungranted",
         "worker_shell_operation_unbound",
@@ -2000,19 +2000,13 @@ class SiteWorkerSocketRuntime:
             conn: Optional[sqlite3.Connection] = None
             try:
                 conn = self.db_conn_factory()
-                existing_row = get_activity_history_row(conn, activity_id)
-                existing_metadata = existing_row.get("metadata") if isinstance(existing_row, dict) else {}
-                reserved = existing_metadata.get("worker_operation") if isinstance(existing_metadata, dict) else None
+                merged_metadata = self._locked_activity_metadata(conn, activity_id, context_info, progress=True)
+                reserved = merged_metadata.get("worker_operation")
                 if reserved is not None:
-                    operation = wire_operation((context_info or {}).get("worker_operation"))
-                    if reserved.get("token") != operation["token"] or reserved.get("agent_guid") != self._receipt_agent_guid():
-                        return {"error": "worker_receipt_unbound"}
-                    # Terminal custody cannot be overwritten by late progress.
                     if "receipt_sha256" in reserved:
                         return {"status": "committed"}
                     if normalized_status not in {"Running", "Queued"}:
                         return {"error": "worker_receipt_required"}
-                merged_metadata = dict(existing_metadata) if isinstance(existing_metadata, dict) else {}
                 if metadata:
                     merged_metadata.update({key: value for key, value in metadata.items()
                                             if not key.startswith(("scheduler_", "scheduled_"))})
@@ -2043,13 +2037,13 @@ class SiteWorkerSocketRuntime:
                     update_kwargs["started_at"] = ts_now
                 if status_is_terminal(normalized_status):
                     update_kwargs["finished_at"] = ts_now
-                if not self._ordinary_activity_custody(conn, activity_id, context_info, tracked=True):
-                    conn.rollback()
-                    return {"error": "worker_receipt_required"}
                 update_activity_history_row(conn, activity_id, **update_kwargs)
                 conn.commit()
+            except AdmissionError as exc:
+                return {"error": _worker_error_code(exc)}
             except Exception:
                 self.logger.warning("site-worker quick_job_progress handler failed activity_id=%s", activity_id, exc_info=True)
+                return {"error": "worker_activity_unavailable"}
             finally:
                 if conn is not None:
                     try:
@@ -2082,11 +2076,7 @@ class SiteWorkerSocketRuntime:
             conn: Optional[sqlite3.Connection] = None
             try:
                 conn = self.db_conn_factory()
-                existing_row = get_activity_history_row(conn, activity_id)
-                existing_metadata = existing_row.get("metadata") if isinstance(existing_row, dict) else {}
-                if isinstance(existing_metadata, dict) and "worker_operation" in existing_metadata:
-                    return {"error": "worker_receipt_required"}
-                merged_metadata = dict(existing_metadata) if isinstance(existing_metadata, dict) else {}
+                merged_metadata = self._locked_activity_metadata(conn, activity_id, context_info, progress=False)
                 if isinstance(context_info, dict):
                     for key in ("assembly_source", "assembly_guid"):
                         if key in context_info and context_info.get(key) not in (None, ""):
@@ -2101,14 +2091,14 @@ class SiteWorkerSocketRuntime:
                 }
                 if merged_metadata:
                     update_kwargs["metadata"] = merged_metadata
-                if not self._ordinary_activity_custody(conn, activity_id, context_info, tracked=False):
-                    conn.rollback()
-                    return {"error": "worker_receipt_required"}
                 update_activity_history_row(conn, activity_id, **update_kwargs)
                 conn.commit()
                 self._log(f"quick_job_result_processed activity_id={activity_id} status={status}")
+            except AdmissionError as exc:
+                return {"error": _worker_error_code(exc)}
             except Exception:
                 self.logger.warning("site-worker quick_job_result handler failed activity_id=%s", activity_id, exc_info=True)
+                return {"error": "worker_activity_unavailable"}
             finally:
                 if conn is not None:
                     try:
@@ -2311,15 +2301,15 @@ class SiteWorkerSocketRuntime:
                 return str(agent.get("guid") or "").upper()
         raise AdmissionError("worker_receipt_agent_unregistered")
 
-    def _ordinary_activity_custody(self, conn, job_id: int, context: Optional[dict], *, tracked: bool) -> bool:
+    def _locked_activity_metadata(self, conn, job_id: int, context: Optional[dict], *, progress: bool) -> dict:
         agent = next((entry for entry in self.registry.snapshot().values() if entry["sid"] == request.sid), None)
         if not agent:
-            return False
+            raise AdmissionError("worker_receipt_required")
         if self.native_worker:
             with self._registration_lock:
                 generation = self._registered_generations.get(request.sid)
             if not self.admission.owns_registration(conn, generation):
-                return False
+                raise AdmissionError("worker_receipt_required")
         # The login GUID, current site assignment and activity target must agree.
         # Hold these rows through the write, including for pre-receipt Agents.
         lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR UPDATE OF h FOR SHARE OF d, ds"
@@ -2335,20 +2325,24 @@ class SiteWorkerSocketRuntime:
         finally:
             cursor.close()
         if row is None or _normalize_device_security_status(row[1]) not in {"active", "online"}:
-            return False
+            raise AdmissionError("worker_receipt_required")
         metadata = _object(row[0] or "{}")
         reserved = metadata.get("worker_operation")
         if reserved is None:
-            return not (context and "worker_operation" in context)
-        if not tracked or not isinstance(reserved, dict) or "receipt_sha256" in reserved:
-            return False
+            if (context and "worker_operation" in context) or "worker_operation" in metadata:
+                raise AdmissionError("worker_receipt_required")
+            return metadata
+        if not progress or not isinstance(reserved, dict):
+            raise AdmissionError("worker_receipt_required")
         if self.native_worker and (
             reserved.get("worker_guid") != self.worker_guid or reserved.get("site_id") != self.site_id
             or reserved.get("pod_uid") != self.admission.pod_uid or reserved.get("route_generation") != generation
         ):
-            return False
+            raise AdmissionError("worker_receipt_required")
         operation = wire_operation((context or {}).get("worker_operation"))
-        return reserved.get("token") == operation["token"] and reserved.get("agent_guid") == self._receipt_agent_guid()
+        if reserved.get("token") != operation["token"] or reserved.get("agent_guid") != self._receipt_agent_guid():
+            raise AdmissionError("worker_receipt_unbound")
+        return metadata
 
     def has_host_service_socket(self, hostname: str, service_mode: str) -> bool:
         return self.registry.is_host_mode_registered(hostname, service_mode)

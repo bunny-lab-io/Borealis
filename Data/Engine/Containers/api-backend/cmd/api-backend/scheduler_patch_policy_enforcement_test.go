@@ -31,7 +31,7 @@ func TestPatchPolicyEnforcementReceiptPythonParity(t *testing.T) {
 		{"all controls", "Skipped", controls, "/", "095a5ed00fe3921a4a949df90bde867416c67c443243a87cc800e422c2807ac2"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			got, err := patchPolicyReceiptDigest(17, test.status, test.out, test.err, strings.Repeat("a", 32))
+			got, err := schedulerTerminalReceiptDigest(17, test.status, test.out, test.err, strings.Repeat("a", 32))
 			if err != nil || got != test.digest {
 				t.Fatalf("Python receipt mismatch digest=%s err=%v", got, err)
 			}
@@ -58,7 +58,7 @@ func TestPatchPolicyEnforcementReceiptPythonParity(t *testing.T) {
 			case "fractional bound":
 				id = 1 << 53
 			}
-			if _, err := patchPolicyReceiptDigest(id, status, out, "", token); err == nil {
+			if _, err := schedulerTerminalReceiptDigest(id, status, out, "", token); err == nil {
 				t.Fatal("unproven terminal accepted")
 			}
 		})
@@ -74,7 +74,7 @@ func policyEnforcementReceiptFixture(t *testing.T) (patchPolicyEnforcementIntent
 	operation["agent_guid"] = intent.DeviceGUID
 	operation["kind"] = "patch_policy_enforcement_request"
 	operation["grant_nonce"] = strings.Repeat("b", 32)
-	digest, err := patchPolicyReceiptDigest(17, "Success", "", "", cleanText(operation["token"]))
+	digest, err := schedulerTerminalReceiptDigest(17, "Success", "", "", cleanText(operation["token"]))
 	if err != nil {
 		t.Fatal(err)
 	}
