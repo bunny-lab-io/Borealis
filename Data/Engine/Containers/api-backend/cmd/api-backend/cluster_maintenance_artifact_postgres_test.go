@@ -79,6 +79,8 @@ type artifactFixtureFaults struct {
 	digest, revoke, interrupt, unready, wrongMachine, drainChanged, returnedActive atomic.Bool
 	agentFingerprint                                                               string
 	wrongAgentKey                                                                  atomic.Bool
+	cordoned                                                                       atomic.Bool
+	pressure                                                                       atomic.Pointer[string]
 }
 
 func maintenanceArtifactServers(t *testing.T, f automaticRecoveryPostgresFixture, a clusterRecoveryArtifactAuthority) (*kubernetesClusterStepRunner, clusterControllerNode, *http.Client, *artifactFixtureFaults) {
@@ -102,7 +104,7 @@ func maintenanceArtifactServers(t *testing.T, f automaticRecoveryPostgresFixture
 			http.NotFound(w, r)
 			return
 		}
-		if r.URL.Path == "/api/v1/nodes/"+a.Node.NodeName && (fault.wrongMachine.Load() || fault.drainChanged.Load() || fault.returnedActive.Load()) {
+		if r.URL.Path == "/api/v1/nodes/"+a.Node.NodeName && (fault.wrongMachine.Load() || fault.drainChanged.Load() || fault.returnedActive.Load() || fault.cordoned.Load() || fault.pressure.Load() != nil) {
 			// Change only this response. The next tick can observe the restored node.
 			var changed map[string]any
 			raw, _ := json.Marshal(object)
@@ -118,6 +120,13 @@ func maintenanceArtifactServers(t *testing.T, f automaticRecoveryPostgresFixture
 			}
 			if fault.drainChanged.Load() {
 				clusterSSHStorageMap(clusterSSHStorageMap(changed, "metadata"), "labels")["borealis.io/edge-eligible"] = "true"
+			}
+			if fault.cordoned.Load() {
+				clusterSSHStorageMap(changed, "spec")["unschedulable"] = true
+			}
+			if pressure := fault.pressure.Load(); pressure != nil {
+				status := clusterSSHStorageMap(changed, "status")
+				status["conditions"] = append(anySlice(status["conditions"]), map[string]any{"type": *pressure, "status": "True"})
 			}
 			object = changed
 		}
@@ -254,6 +263,18 @@ func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgre
 		t.Fatal("offline roster hid incorrect shared-storage contents")
 	}
 	fault.digest.Store(false)
+	fault.cordoned.Store(true)
+	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil || !strings.Contains(err.Error(), "cordoned") {
+		t.Fatalf("a cordoned Engine must wait for normal placement: %v", err)
+	}
+	fault.cordoned.Store(false)
+	for _, pressure := range []string{"MemoryPressure", "DiskPressure", "PIDPressure"} {
+		fault.pressure.Store(&pressure)
+		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil || !strings.Contains(err.Error(), pressure) {
+			t.Fatalf("a returning Engine reported %s: %v", pressure, err)
+		}
+	}
+	fault.pressure.Store(nil)
 	for range 2 {
 		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
 			t.Fatal(err)

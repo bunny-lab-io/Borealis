@@ -92,6 +92,18 @@ func readMaintenanceArtifactTarget(ctx context.Context, get func(context.Context
 	if !validSourceConditions(nodeStatus) || !sourceConditionTrue(nodeStatus, "Ready") {
 		return zero, fmt.Errorf("original node is not ready: %w", errClusterUnavailable)
 	}
+	if a.Step == survivingEdgeVerified {
+		if clusterSSHStorageMap(node, "spec")["unschedulable"] == true {
+			return zero, originalRepairCheck("returning Engine is cordoned")
+		}
+		for _, raw := range anySlice(nodeStatus["conditions"]) {
+			condition, _ := raw.(map[string]any)
+			name := clusterSSHStorageText(condition, "type")
+			if textInSet(name, "DiskPressure", "MemoryPressure", "PIDPressure") && condition["status"] != "False" {
+				return zero, originalRepairCheck("returning Engine has not cleared " + name)
+			}
+		}
+	}
 	if _, err := read("/api/v1/namespaces/borealis", "v1", "Namespace", "", "borealis", a.NamespaceUID); err != nil {
 		return zero, err
 	}
