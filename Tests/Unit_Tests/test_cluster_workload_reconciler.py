@@ -518,6 +518,33 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 MODULE.legacy_worker_login_image(image)
 
+    def test_retirement_compares_pinned_filesystems_and_runtime_config(self):
+        old, new = ["docker.io/borealis-engine/site-worker@sha256:" + ch * 64 for ch in "ab"]
+        def inspect(ref, revision):
+            return {"status": {"repoDigests": [ref]}, "info": {"imageSpec": {
+                "os": "linux", "architecture": "amd64", "history": [{"created_by": revision}],
+                "created": revision, "rootfs": {"type": "layers", "diff_ids": ["sha256:" + "c" * 64]},
+                "config": {"Entrypoint": ["/worker"], "Labels": {"io.borealis.service": "site-worker",
+                           "org.opencontainers.image.revision": revision}}
+            }}}
+        for change in ("none", "layer", "entrypoint", "auth", "digest", "absent"):
+            with self.subTest(change=change):
+                earlier, later = inspect(old, "1" * 40), inspect(new, "2" * 40)
+                spec = earlier["info"]["imageSpec"]
+                if change == "layer":
+                    spec["rootfs"]["diff_ids"] = ["sha256:" + "d" * 64]
+                elif change == "entrypoint":
+                    spec["config"]["Entrypoint"] = ["/legacy"]
+                elif change == "auth":
+                    spec["config"]["Labels"]["io.borealis.worker-auth"] = "legacy"
+                elif change == "digest":
+                    earlier["status"]["repoDigests"] = [new]
+                elif change == "absent":
+                    del spec["rootfs"]
+                responses = [subprocess.CompletedProcess([], 0, json.dumps(obj)) for obj in (earlier, later)]
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=responses):
+                    self.assertEqual(MODULE.equivalent_worker_for_retirement(old, new), old if change == "none" else "")
+
     def test_worker_image_checks_containerd_even_when_kubelet_truncates_its_image_list(self):
         digest = "sha256:" + "a" * 64
         repo = "docker.io/borealis-engine/site-worker"

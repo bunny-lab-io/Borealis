@@ -350,6 +350,37 @@ def local_image_digest(image: str) -> str:
     raise RuntimeError(f"local containerd does not have the verified image {image}")
 
 
+def equivalent_worker_for_retirement(incumbent: str | None, target: str) -> str:
+    """Limit cross-release retirement to a pinned worker with the same runnable OCI image."""
+    pinned = r"(?:docker\.io/)?borealis-engine/site-worker@sha256:[0-9a-f]{64}"
+    if not incumbent or incumbent == target or not all(re.fullmatch(pinned, ref) for ref in (incumbent, target)):
+        return ""
+    specs = []
+    for ref in (incumbent, target):
+        try:
+            result = subprocess.run(["k3s", "crictl", "inspecti", "-o", "json", ref],
+                                    text=True, capture_output=True, timeout=30, check=True)
+            image = json.loads(result.stdout)
+            if ref.removeprefix("docker.io/") not in {r.removeprefix("docker.io/") for r in image["status"]["repoDigests"]}:
+                return ""
+            spec = image["info"]["imageSpec"]
+            layers = spec["rootfs"]["diff_ids"]
+            labels = spec["config"]["Labels"]
+            if (spec.get("os") != "linux" or spec.get("architecture") != "amd64" or
+                    spec["rootfs"].get("type") != "layers" or not isinstance(layers, list) or not layers or
+                    not all(re.fullmatch(r"sha256:[0-9a-f]{64}", layer) for layer in layers) or
+                    labels.get("io.borealis.service") != "site-worker" or
+                    not SHA_RE.fullmatch(labels.pop("org.opencontainers.image.revision", ""))):
+                return ""
+            # These build records do not affect the filesystem or process configuration.
+            spec.pop("history", None)
+            spec.pop("created", None)
+            specs.append(spec)
+        except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+            return ""
+    return incumbent if specs[0] == specs[1] else ""
+
+
 def legacy_worker_login_image(image: str) -> str:
     """Only a verified, already selected legacy worker needs the previous mount layout."""
     staged_site_worker_image({"site-worker": image})
@@ -965,6 +996,8 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
         entries = [entry for entry in env if entry.get("name") == expected["name"]]
         if entries != [expected]:
             raise RuntimeError(f"restage {base} with the selected site-worker image before promotion")
+        equivalent = equivalent_worker_for_retirement(incumbent, staged_site_worker_image(images))
+        set_container_environment(containers[0], "BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", equivalent)
     if base in ("api-backend", "traefik-edge") and (network or edge_network_mode()) == b"local":
         # A candidate staged by an older renderer could serve or distribute
         # a host-local identity. Reject it before changing the active workload.

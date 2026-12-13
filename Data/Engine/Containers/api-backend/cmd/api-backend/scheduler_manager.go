@@ -1893,7 +1893,9 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 				return err
 			}
 		}
-		if clusterWorkerRoutesEnabled() && fenceableEvictedPod(snapshot) && desiredImage == os.Getenv("BOREALIS_STAGED_SITE_WORKER_IMAGE") && snapshot["operator_launch_image"] == desiredImage {
+		launchImage := cleanText(snapshot["operator_launch_image"])
+		if clusterWorkerRoutesEnabled() && fenceableEvictedPod(snapshot) && desiredImage == os.Getenv("BOREALIS_STAGED_SITE_WORKER_IMAGE") &&
+			(launchImage == desiredImage || equivalentWorkerForRetirement(launchImage)) {
 			if err := m.retireEvictedWorker(ctx, client, snapshot); err != nil {
 				inventoryErr = errors.Join(inventoryErr, err)
 			}

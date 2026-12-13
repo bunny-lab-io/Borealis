@@ -141,6 +141,12 @@ func testEvictedWorkerFence(t *testing.T) {
 		t.Fatal("ordinary deletion triggered force", err, deletes)
 	}
 	current["taint_eviction"] = true
+	// The preserved Pod belongs to the preceding release. Only its verified
+	// runnable image is equivalent; new workers must use the new selection.
+	previous := "docker.io/borealis-engine/site-worker@sha256:" + strings.Repeat("a", 64)
+	t.Setenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", previous)
+	current["configured_image"] = previous
+	current["operator_launch_image"] = previous
 	for want := 1; want <= 3; want++ {
 		if err := m.reconcileK3sSiteWorkers(owner); !errors.Is(err, errSchedulerWorkerTerminating) || deletes != want {
 			t.Fatal("expected idempotent exact-UID retry", err, deletes)
@@ -176,13 +182,24 @@ func TestOperatorPowerLossRetiresOnlyTheEvictedUID(t *testing.T) {
 	image := "borealis-engine/site-worker:sha-0123456789abcdef"
 	guid := schedulerK3sSiteWorkerGUID(site)
 	t.Setenv("BOREALIS_OPERATOR_SITE_WORKER_IMAGE_ALLOWLIST", image)
-	for _, mode := range []string{"evicted", "ordinary deletion", "stale UID", "already replaced", "not deleting", "preempted"} {
+	for _, mode := range []string{"evicted", "equivalent incumbent", "unverified incumbent", "ordinary deletion", "stale UID", "already replaced", "not deleting", "preempted"} {
 		t.Run(mode, func(t *testing.T) {
 			uid := newClusterUUID()
 			name := siteWorkerPodNameForSite(site)
 			var pod map[string]any
 			op := borealisOperator{namespace: "borealis"}
-			manifest := op.siteWorkerPodManifest(name, name, "10.43.0.2", site, "Site", "site", guid, image, "small", borealisOperatorResourceProfile{}, 56001, 61001)
+			workerImage := image
+			if mode == "equivalent incumbent" || mode == "unverified incumbent" {
+				workerImage = "docker.io/borealis-engine/site-worker@sha256:" + strings.Repeat("a", 64)
+				if mode == "equivalent incumbent" {
+					t.Setenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", workerImage)
+				}
+				if borealisOperatorImageAllowedForService("site-worker", workerImage) {
+					t.Fatal("retirement proof enabled launch")
+				}
+			}
+			wantDelete := mode == "evicted" || mode == "equivalent incumbent"
+			manifest := op.siteWorkerPodManifest(name, name, "10.43.0.2", site, "Site", "site", guid, workerImage, "small", borealisOperatorResourceProfile{}, 56001, 61001)
 			if err := json.Unmarshal([]byte(mustJSON(manifest)), &pod); err != nil {
 				t.Fatal(err)
 			}
@@ -227,7 +244,7 @@ func TestOperatorPowerLossRetiresOnlyTheEvictedUID(t *testing.T) {
 					writeJSON(w, http.StatusOK, map[string]any{"items": items})
 					return
 				}
-				if mode != "evicted" || r.Method != "DELETE" || !strings.HasSuffix(r.URL.Path, "/pods/"+name) {
+				if !wantDelete || r.Method != "DELETE" || !strings.HasSuffix(r.URL.Path, "/pods/"+name) {
 					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 					w.WriteHeader(409)
 					return
@@ -241,7 +258,7 @@ func TestOperatorPowerLossRetiresOnlyTheEvictedUID(t *testing.T) {
 			}))
 			defer server.Close()
 			_, code, err := borealisOperatorTestClient(server).retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{WorkerGUID: guid, Reason: fencedWorkerRetirement, ExpectedPodUID: expectedUID})
-			if mode == "evicted" {
+			if wantDelete {
 				if err != nil || !deleted.Load() {
 					t.Fatalf("verified eviction failed code=%d err=%v", code, err)
 				}

@@ -7,12 +7,22 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
+	"strings"
 	"time"
 )
 
 const fencedWorkerRetirement = "fenced_taint_eviction"
 const fencedWorkerPodKey = "fenced_worker_pod_uid"
 const workerReplacementPendingKey = "worker_replacement_pending"
+
+// The native release renderer supplies this digest only after comparing the
+// incumbent and candidate OCI filesystems and process configuration. It is
+// usable for retirement only; launch authorization stays release-specific.
+func equivalentWorkerForRetirement(image string) bool {
+	digest, worker := strings.CutPrefix(strings.TrimPrefix(image, "docker.io/"), "borealis-engine/site-worker@")
+	return worker && clusterBootstrapDigestPattern.MatchString(digest) && image == os.Getenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE")
+}
 
 // Taint eviction identifies a candidate. The durable SQL fence below revokes
 // device control even if the old process is still alive on an isolated host.

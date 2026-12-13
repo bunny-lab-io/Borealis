@@ -663,7 +663,8 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 		}
 		if req.Reason == fencedWorkerRetirement {
 			snapshot := summarizeBorealisSiteWorkerPod(pods[0])
-			if !fenceableEvictedPod(snapshot) || !borealisOperatorImageAllowedForService("site-worker", cleanText(snapshot["operator_launch_image"])) {
+			launchImage := cleanText(snapshot["operator_launch_image"])
+			if !fenceableEvictedPod(snapshot) || !(borealisOperatorImageAllowedForService("site-worker", launchImage) || equivalentWorkerForRetirement(launchImage)) {
 				return nil, http.StatusConflict, errors.New("Site Worker is not the expected evicted placement")
 			}
 			grace = 0
