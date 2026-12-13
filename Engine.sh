@@ -3049,6 +3049,13 @@ ensure_k3s_cluster_baseline() {
   ensure_k3s_install_dependencies
 
   local config_changed=0
+  local shutdown_policy="${SCRIPT_DIR}/Data/Engine/Containers/api-backend/internal/clusterbootstrap/k3s-graceful-shutdown.conf"
+  local shutdown_dropin="/etc/systemd/system/${K3S_SERVICE_NAME}.service.d/40-borealis-shutdown.conf"
+  if ! run_privileged cmp -s "${shutdown_policy}" "${shutdown_dropin}"; then
+    run_privileged install -D -m 0644 "${shutdown_policy}" "${shutdown_dropin}" || die "Could not install the K3s shutdown policy."
+    run_privileged systemctl daemon-reload || die "Could not reload the K3s shutdown policy."
+    config_changed=1
+  fi
   if write_k3s_borealis_config; then
     config_changed=1
     log_status "Ensuring Cluster Exists" "Config Updated" "${C_YELLOW}"

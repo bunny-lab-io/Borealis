@@ -49,6 +49,11 @@ func TestBootstrapK3sFilesNativePublication(t *testing.T) {
 			t.Fatal("enabled/started runtime")
 		}
 	}
+	for _, required := range []string{"shutdownGracePeriod: 30s", "shutdownGracePeriodCriticalPods: 10s", "40-borealis-shutdown.conf"} {
+		if !strings.Contains(string(files[1].data), required) {
+			t.Fatalf("native K3s shutdown policy missing %q", required)
+		}
+	}
 	for _, forbidden := range []string{"/etc/default", "/etc/sysconfig", "K3S_TOKEN", "curl", "wget", "ExecStartPost", "--cluster-init"} {
 		if strings.Contains(string(files[1].data), forbidden) {
 			t.Fatal("ambient/unbounded service contract", forbidden)

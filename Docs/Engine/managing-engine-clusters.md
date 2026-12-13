@@ -986,6 +986,7 @@ sudo k3s kubectl -n borealis create configmap borealis-aegis-trust \
   * Rebuild the stale replica one at a time by deleting only its Pod and PVC.
   * Confirm the retained stale Longhorn volume does not consume node capacity required for the replacement volume before continuing.
 * Borealis does not perform automatic PostgreSQL or Cluster Virtual IP failback.  The operator chooses switchover after the failed owner returns.
+* During an orderly Engine shutdown, K3s reserves 20 seconds to stop ordinary Pods, including Site Workers, and another 10 seconds for critical Pods. A surviving Engine can start a replacement once the previous worker has stopped. Sudden power loss cannot run this shutdown sequence.
 * Host-initiated shutdown or reboot performs bounded Cluster Virtual IP handoff to a Ready Engine peer before K3s stops.  A one-node cluster skips handoff because no peer exists.
 * Sudden power loss still relies on lease expiry and can interrupt ingress until a new owner acquires the Cluster Virtual IP.
 * Three-node clusters keep one healthy shared Agent-artifact volume replica on every Engine.

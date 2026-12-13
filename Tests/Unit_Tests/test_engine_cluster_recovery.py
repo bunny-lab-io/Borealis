@@ -464,6 +464,42 @@ prepare_cluster_node_runtime
                         else:
                             self.assertFalse(path.exists())
 
+    def test_k3s_shutdown_policy_restarts_once_on_install(self):
+        script = r"""
+        for stage in log_section validate_k3s_baseline_settings ensure_systemctl_for_k3s \
+            ensure_k3s_install_dependencies ensure_k3s_api_firewall log_status \
+            enable_k3s_conditional_image_imports ensure_k3s_service_running; do
+            eval "$stage() { :; }"
+        done
+        write_k3s_borealis_config() { return 1; }
+        write_k3s_registries_config() { return 1; }
+        install_k3s_if_missing() { return 1; }
+        verify_k3s_kubeconfig() { exit 0; }
+        BUILD_LOG=/dev/null
+        run_privileged() {
+            case "$1" in
+                cmp) cmp -s "$3" "$TEST_DROPIN" ;;
+                install) install -m 0644 "$5" "$TEST_DROPIN" ;;
+                systemctl) echo "$*" >> "$TEST_EVENTS" ;;
+                *) exit 1 ;;
+            esac
+        }
+        ensure_k3s_cluster_baseline
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            dropin = pathlib.Path(directory) / "shutdown.conf"
+            events = pathlib.Path(directory) / "systemctl"
+            for _ in range(2):
+                result = self.run_engine_library(script, extra_env={
+                    "TEST_DROPIN": str(dropin), "TEST_EVENTS": str(events),
+                })
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(events.read_text().splitlines(), [
+                "systemctl daemon-reload", "systemctl restart k3s.service",
+            ])
+            policy = REPO_ROOT / "Data/Engine/Containers/api-backend/internal/clusterbootstrap/k3s-graceful-shutdown.conf"
+            self.assertEqual(dropin.read_bytes(), policy.read_bytes())
+
     def test_k3s_conditional_import_cache_preserves_native_state(self):
         with tempfile.TemporaryDirectory() as directory:
             images = pathlib.Path(directory) / "agent" / "images"
