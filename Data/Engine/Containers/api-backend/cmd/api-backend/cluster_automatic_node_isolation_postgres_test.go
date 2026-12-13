@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -54,7 +55,8 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 			edgeOwner := activeRoleTransferOwners(s.Nodes, map[string]bool{r.NodeID: true})[0]
 			edgeReady, edgeRead := false, false
 			edgePath := maintenanceAPIOwnerPrefix + "deployments/" + nodeWorkloadDeploymentName("wireguard-tunnel", edgeOwner)
-			edgeUID := newClusterUUID()
+			edgeUID, pgUID := newClusterUUID(), newClusterUUID()
+			standbys := 2
 			denied, badEdge := "", ""
 			var edgeVersion int64
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -77,6 +79,9 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 						return
 					}
 					switch req.URL.Path {
+					case clusterSSHStoragePostgresPath:
+						_ = json.NewEncoder(w).Encode(admissionCNPGFixture(pgUID, requiredCNPGSynchronousPolicy()))
+						return
 					case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
 						edgeVersion++
 						writeRoleTransferLease(w, edgeOwner, edgeVersion, time.Now().UTC())
@@ -208,6 +213,10 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 			}))
 			defer server.Close()
 			runner := &kubernetesClusterStepRunner{namespace: "borealis", actionImage: "registry.example/borealis@sha256:" + strings.Repeat("a", 64), controllerHolder: c.holder, kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}}
+			runner.admissionReplicationRead = func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+				return admissionReplicationFixture(true)[:standbys], nil
+			}
+
 			if mode == "operator recovery" {
 				f.exec(t, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, newClusterUUID())
 			}
@@ -392,6 +401,14 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 							if followed != 0 {
 								t.Fatal("followed WireGuard redirect")
 							}
+							standbys = 1
+							if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil {
+								t.Fatal("accepted a returning Engine while a database standby was missing")
+							}
+							if step, active := state(); step != originalAPIStorageVerified || active != "" {
+								t.Fatal("incomplete replication advanced the incident", step, active)
+							}
+							standbys = 2
 							f.exec(t, `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{postgres_system_identifier}',to_jsonb('changed-writer'::text))::text WHERE operation_id=$1 AND event_type='membership_admitted'`, r.AdmissionID)
 							if err := c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil {
 								t.Fatal("accepted a different PostgreSQL database")
@@ -404,7 +421,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 								t.Fatal(err)
 							}
 							var count int
-							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'vip_owner'=$3 AND details_json::jsonb->>'original_database_writer_verified'='true' AND (details_json::jsonb->>'elapsed_ms')::bigint>0`, r.OperationID, survivingEdgeVerified, edgeOwner).Scan(&count); err != nil || count != 1 {
+							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'vip_owner'=$3 AND details_json::jsonb->>'original_database_writer_verified'='true' AND details_json::jsonb->>'streaming_standbys_verified'='2' AND (details_json::jsonb->>'elapsed_ms')::bigint>0`, r.OperationID, survivingEdgeVerified, edgeOwner).Scan(&count); err != nil || count != 1 {
 								t.Fatal(count, err)
 							}
 							exerciseReturningAgentAfterOffline(t, f, r)

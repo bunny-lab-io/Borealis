@@ -204,6 +204,7 @@ func (c *clusterController) commitAutomaticNodeObservation(ctx context.Context, 
 			return err
 		}
 		details["original_database_writer_verified"] = verified
+		details["streaming_standbys_verified"] = 2
 		delete(details, "node_resource_version")
 		details["vip_owner"] = owner
 		details["elapsed_ms"] = elapsed.Milliseconds()
@@ -318,6 +319,14 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 			if !ready {
 				return originalRepairCheck(check)
 			}
+		}
+		check = "verify_returning_database_replication"
+		var pg clusterNativeObservationObject
+		if err := kube.clusterSSHPrivateJSON(ctx, http.MethodGet, clusterSSHStoragePostgresPath, nil, &pg); err != nil {
+			return err
+		}
+		if err := runner.verifyThreeMemberReplication(ctx, pg); err != nil {
+			return fmt.Errorf("%w: %w", originalRepairCheck("PostgreSQL requires three ready instances and two streaming standbys under the required synchronous policy"), err)
 		}
 		check = "recheck_original_cohort_and_drain_after_edge"
 		if err := verify(); err != nil {

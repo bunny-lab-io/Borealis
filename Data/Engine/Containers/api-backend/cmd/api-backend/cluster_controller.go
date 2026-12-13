@@ -148,6 +148,8 @@ type clusterController struct {
 	lastRuntimeRoleObservation string
 	lastCustomResourceError    string
 	lastSharedArtifactError    string
+	lastDNSCheck               time.Time
+	lastDNSError               string
 	lastIsolationError         string
 }
 
@@ -457,7 +459,7 @@ func (c *clusterController) runOnce(ctx context.Context) error {
 	if runner, ok := c.runner.(*kubernetesClusterStepRunner); ok {
 		c.observeRuntimeRoles(runCtx, runner)
 		c.observeCustomResources(runCtx, runner)
-		suspect, incident := c.observeSharedArtifactStorage(runCtx, runner)
+		suspect, incident := c.observeMemberInfrastructure(runCtx, runner)
 		var maintenanceErr error
 		switch {
 		case incident != "":
@@ -625,9 +627,24 @@ func (c *clusterController) observeCustomResources(ctx context.Context, runner *
 	}
 }
 
-func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, runner *kubernetesClusterStepRunner) (suspect, incident string) {
+func (c *clusterController) observeMemberInfrastructure(ctx context.Context, runner *kubernetesClusterStepRunner) (suspect, incident string) {
 	nodes, err := c.activeNodes(ctx)
 	if err == nil && len(nodes) == int(clusterSharedArtifactReplicaCount) {
+		// Keep cluster DNS available even when the Engine hosting its first Pod
+		// disappears. Native Deployment reconciliation continues without SQL.
+		now := c.now()
+		if now.Sub(c.lastDNSCheck) >= time.Minute {
+			c.lastDNSCheck = now
+			dnsErr := runner.ensureClusterDNSReplicas(ctx)
+			if dnsErr != nil && dnsErr.Error() != c.lastDNSError {
+				c.lastDNSError = dnsErr.Error()
+				log.Printf("cluster DNS replication pending: %v", dnsErr)
+			} else if dnsErr == nil && c.lastDNSError != "" {
+				c.lastDNSError = ""
+				log.Print("cluster DNS replication recovered")
+			}
+		}
+
 		for _, node := range nodes {
 			if id, ok := strings.CutPrefix(node.DrainReason, "automatic_recovery:"); ok && vipScopeUUID(id) && node.ApplicationState == "drained" {
 				incident = id
@@ -2965,8 +2982,12 @@ func (r *kubernetesClusterStepRunner) verifyAdmissionDatabase(ctx context.Contex
 	if err := r.kube.getJSON(ctx, path, &pg); err != nil {
 		return err
 	}
+	return r.verifyThreeMemberReplication(ctx, pg)
+}
+
+func (r *kubernetesClusterStepRunner) verifyThreeMemberReplication(ctx context.Context, pg map[string]any) error {
 	spec, status := nestedMap(pg, "spec"), nestedMap(pg, "status")
-	if coerceInt64(spec["instances"]) != 3 || coerceInt64(status["instances"]) != 3 || coerceInt64(status["readyInstances"]) != 3 ||
+	if !sourceJSONEqual(spec["instances"], 3) || !sourceJSONEqual(status["instances"], 3) || !sourceJSONEqual(status["readyInstances"], 3) ||
 		!sourceJSONEqual(nestedMap(spec, "postgresql")["synchronous"], requiredCNPGSynchronousPolicy()) {
 		return errClusterConflict
 	}
