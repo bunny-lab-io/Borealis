@@ -992,6 +992,7 @@ If an Engine loses power, the remaining Engines can move its Site Worker after t
 * Borealis does not perform automatic PostgreSQL or Cluster Virtual IP failback.  The operator chooses switchover after the failed owner returns.
 * During an orderly Engine shutdown, K3s reserves 20 seconds to stop ordinary Pods, including Site Workers, and another 10 seconds for critical Pods. A surviving Engine can start a replacement once the previous worker has stopped. Sudden power loss cannot run this shutdown sequence.
 * Host-initiated shutdown or reboot performs bounded Cluster Virtual IP handoff to a Ready Engine peer before K3s stops.  A one-node cluster skips handoff because no peer exists.
+* If the writable database and its CloudNativePG operator lose the same Engine, Kubernetes can replace the operator 30 seconds after marking the node unreachable or not ready. CloudNativePG elects the new primary under the configured synchronous durability policy. Check that a database-backed request through the VIP succeeds.
 * Sudden power loss still relies on lease expiry and can interrupt ingress until a new owner acquires the Cluster Virtual IP.
 * Three-node clusters keep one healthy shared Agent-artifact volume replica on every Engine.
 * Planned maintenance, node removal, and Engine or K3s updates wait for all three Agent-artifact copies.

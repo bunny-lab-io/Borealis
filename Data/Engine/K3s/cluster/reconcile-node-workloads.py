@@ -1068,6 +1068,25 @@ def verify_running_images(node: str, bases: list[str], images: dict[str, str]) -
         raise RuntimeError(f"Missing ready workloads on {node}: {', '.join(sorted(set(bases) - observed))}")
 
 
+def reconcile_cnpg_operator_failover() -> None:
+    # Only the operator moves sooner. PostgreSQL retains its native election,
+    # isolation checks, synchronous durability and storage attachment policy.
+    target = ("-n", "cnpg-system")
+    resource = "deployment/cnpg-controller-manager"
+    deploy = json.loads(kubectl(*target, "get", resource, "-o", "json"))
+    keys = ("node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable")
+    wanted = [{"key": key, "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30} for key in keys]
+    current = deploy["spec"]["template"]["spec"].get("tolerations", [])
+    managed = [entry for entry in current if entry.get("key") in keys and entry.get("effect") == "NoExecute"]
+    if len(managed) != len(wanted) or not all(entry in managed for entry in wanted):
+        # Preserve unrelated tolerations and reject a concurrent configuration edit.
+        retain = [entry for entry in current if entry not in managed]
+        patch = {"metadata": {"resourceVersion": deploy["metadata"]["resourceVersion"]},
+                 "spec": {"template": {"spec": {"tolerations": retain + wanted}}}}
+        kubectl(*target, "patch", resource, "--type=merge", "-p", json.dumps(patch))
+    kubectl(*target, "rollout", "status", resource, "--timeout=5m")
+
+
 def reconcile_route_image(image: str) -> None:
     # This DaemonSet is shared across members. A rolling update can reach
     # this point while other nodes still depend on the previous image.
@@ -1190,6 +1209,9 @@ def main() -> int:
             kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")
     if initialize_edge and not local_edge:
         subprocess.run([*tls_setup, "configure", runtime], check=True)
+    if ("borealis-cluster-controller" in selected_bases and (args.initialize or args.promote_candidate)
+            and not (args.candidate or args.admission)):
+        reconcile_cnpg_operator_failover()
     if args.verify_running_images:
         verify_running_images(node, selected_bases, images)
     if not args.candidate and not args.admission and incumbent and set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases):

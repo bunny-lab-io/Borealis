@@ -48,17 +48,24 @@ func clusterSSHCNPGResourceSpec(spec map[string]any, pod bool) (clusterSSHApplic
 	}
 	if !clusterSSHStorageEmptyList(spec["tolerations"]) {
 		tolerations, ok := spec["tolerations"].([]any)
-		if !pod || !ok || len(tolerations) > 2 {
+		if !ok || len(tolerations) > 2 {
 			return clusterSSHApplicationResource{}, false
 		}
 		seen := map[string]bool{}
+		var policySeconds int64
 		for _, raw := range tolerations {
 			t, ok := raw.(map[string]any)
 			key := clusterSSHStorageText(t, "key")
 			seconds, valid := clusterSSHStorageInteger(t["tolerationSeconds"])
-			if !ok || len(t) != 4 || !textInSet(key, "node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable") || seen[key] || t["operator"] != "Exists" || t["effect"] != "NoExecute" || !valid || seconds != 300 {
+			if !ok || len(t) != 4 || !textInSet(key, "node.kubernetes.io/not-ready", "node.kubernetes.io/unreachable") || seen[key] || t["operator"] != "Exists" || t["effect"] != "NoExecute" || !valid {
 				return clusterSSHApplicationResource{}, false
 			}
+			// Legacy Pods carry Kubernetes admission defaults. The managed
+			// template and its Pods may declare only the full expedited pair.
+			if !(pod && seconds == 300 || len(tolerations) == 2 && seconds == 30) || policySeconds != 0 && policySeconds != seconds {
+				return clusterSSHApplicationResource{}, false
+			}
+			policySeconds = seconds
 			seen[key] = true
 		}
 	}

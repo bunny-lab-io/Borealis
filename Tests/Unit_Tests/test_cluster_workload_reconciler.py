@@ -66,6 +66,34 @@ def patched_generic_deployment(container_name: str, image: str, revision: str) -
 
 
 class ClusterWorkloadReconcilerTests(unittest.TestCase):
+    def test_cnpg_operator_node_loss_policy_is_idempotent_and_retains_other_tolerations(self):
+        other = {"key": "dedicated", "operator": "Exists", "effect": "NoSchedule"}
+        spec = {"tolerations": [other]}
+        deployment = {"metadata": {"resourceVersion": "71"}, "spec": {"template": {"spec": spec}}}
+        patches = []
+        def command(*args):
+            self.assertEqual(args[:2], ("-n", "cnpg-system"))
+            self.assertIn("deployment/cnpg-controller-manager", args)
+            if args[2] == "get":
+                return json.dumps(deployment)
+            if args[2] == "patch":
+                patch = json.loads(args[-1])
+                self.assertEqual(patch["metadata"], {"resourceVersion": "71"})
+                spec.update(patch["spec"]["template"]["spec"])
+                patches.append(patch)
+            else:
+                self.assertEqual(args[2:4], ("rollout", "status"))
+            return ""
+
+        with mock.patch.object(MODULE, "kubectl", side_effect=command):
+            MODULE.reconcile_cnpg_operator_failover()
+            MODULE.reconcile_cnpg_operator_failover()
+        self.assertEqual(len(patches), 1)
+        self.assertEqual(spec["tolerations"][0], other)
+        self.assertEqual(spec["tolerations"][1:], [
+            {"key": "node.kubernetes.io/" + key, "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30}
+            for key in ("not-ready", "unreachable")])
+
     def test_only_founder_publishes_selected_agent_build(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

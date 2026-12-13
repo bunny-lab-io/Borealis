@@ -19,7 +19,7 @@ func sshCNPGResourceValue(t *testing.T) clusterSSHCNPGOperatorResources {
 }
 
 func TestClusterSSHCNPGResources(t *testing.T) {
-	for _, mode := range []string{"expansion", "replacement", "five replicas", "API defaults", "admitted tolerations", "observed excess", "changed envelope", "missing bounds", "Pod bounds differ", "owner bounds differ", "allocated differs", "resize pending", "overhead", "Pod resources", "resource claims", "template node", "template selector", "Pod selector", "owner affinity", "topology", "scheduler", "priority", "tolerations", "template tolerations", "missing replicas", "zero replicas", "negative replicas", "excess replicas", "custom strategy", "custom surge", "malformed strategy", "malformed surge"} {
+	for _, mode := range []string{"expansion", "replacement", "five replicas", "API defaults", "admitted tolerations", "expedited tolerations", "observed excess", "changed envelope", "missing bounds", "Pod bounds differ", "owner bounds differ", "allocated differs", "resize pending", "overhead", "Pod resources", "resource claims", "template node", "template selector", "Pod selector", "owner affinity", "topology", "scheduler", "priority", "tolerations", "template tolerations", "partial expedited", "mixed durations", "incorrect duration", "missing replicas", "zero replicas", "negative replicas", "excess replicas", "custom strategy", "custom surge", "malformed strategy", "malformed surge"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSSHStorageFixture(t, mode == "replacement")
 			deployment := f.objects[clusterSSHCNPGOperatorPath]
@@ -46,6 +46,20 @@ func TestClusterSSHCNPGResources(t *testing.T) {
 				ps["preemptionPolicy"] = "PreemptLowerPriority"
 			case "admitted tolerations":
 				ps["tolerations"] = []any{map[string]any{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}, map[string]any{"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}}
+			case "expedited tolerations", "partial expedited", "mixed durations", "incorrect duration":
+				rules := []any{
+					map[string]any{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30},
+					map[string]any{"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 30},
+				}
+				spec["tolerations"], rsSpec["tolerations"], ps["tolerations"] = rules, rules, rules
+				switch mode {
+				case "partial expedited":
+					ps["tolerations"] = rules[:1]
+				case "mixed durations":
+					rules[0].(map[string]any)["tolerationSeconds"] = 300
+				case "incorrect duration":
+					rules[0].(map[string]any)["tolerationSeconds"] = 90
+				}
 			case "observed excess":
 				list := f.objects[clusterSSHCNPGPodsPath(f.a.Source.Members[0].Name)]
 				for _, name := range []string{"cnpg-controller-manager-extra1", "cnpg-controller-manager-extra2"} {
@@ -114,7 +128,7 @@ func TestClusterSSHCNPGResources(t *testing.T) {
 				ds["strategy"] = map[string]any{"rollingUpdate": false}
 			}
 			value, err := observeClusterSSHStorage(context.Background(), f.a.Source, f.get)
-			valid := slices.Contains([]string{"expansion", "replacement", "five replicas", "API defaults", "admitted tolerations", "observed excess", "changed envelope"}, mode)
+			valid := slices.Contains([]string{"expansion", "replacement", "five replicas", "API defaults", "admitted tolerations", "expedited tolerations", "observed excess", "changed envelope"}, mode)
 			if (err == nil) != valid || (valid && value.Requirements.CNPGOperatorResources != wanted) {
 				t.Fatal("unsafe operator budget", err, value.Requirements.CNPGOperatorResources, wanted)
 			}
