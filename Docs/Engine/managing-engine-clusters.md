@@ -563,7 +563,16 @@ Deleting live K3s server membership can allow the removed host to retain or rebu
 
 ## Read Cluster State
 
-Navigate to "**Admin > Cluster Management**".
+Open **Admin > Cluster Management**. If the page loses contact with the Engine, it shows the time of its last cluster update. Membership counts and role owners remain available for reference. The next successful refresh displays the current state automatically.
+
+If two of three Engines lose power, the surviving Engine alone cannot form etcd quorum. If the WebUI is unreachable, run these read-only checks on the surviving Engine:
+
+```bash
+sudo systemctl is-active k3s
+sudo k3s kubectl --request-timeout=5s get --raw='/readyz?verbose'
+```
+
+An active K3s service confirms that its local process is running. A timeout or failed etcd readiness check means this Engine could not confirm a ready control plane. Restore power to the original members, then check membership, database replication and a fresh Agent operation through the shared address.
 
 The interface provides the following views:
 

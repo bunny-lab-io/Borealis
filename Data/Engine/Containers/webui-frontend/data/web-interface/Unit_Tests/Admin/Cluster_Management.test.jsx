@@ -503,6 +503,35 @@ describe("Cluster Management", () => {
     expect(screen.getByText(/Recorded · Recent report/)).toBeInTheDocument();
   });
 
+  it("marks retained health and membership as historical after a failed poll and clears the warning on recovery", async () => {
+    let poll;
+    const originalInterval = window.setInterval.bind(window);
+    vi.spyOn(window, "setInterval").mockImplementation((callback, delay, ...args) => {
+      if (delay === 5000) { poll = callback; return 0; }
+      return originalInterval(callback, delay, ...args);
+    });
+    let online = false;
+    vi.stubGlobal("fetch", vi.fn(async (path) => {
+      if (path === "/api/server/cluster") {
+        if (!online) throw new Error("connection timed out");
+        return { ok: true, json: async () => ({ status: "Degraded Quorum", active_size: 2, desired_size: 3 }) };
+      }
+      return { ok: true, json: async () => ({ releases: [], events: [] }) };
+    }));
+    renderClusterManagement("/cluster-management?tab=overview");
+    expect(screen.getByText("Healthy")).toBeInTheDocument();
+    await act(async () => { await poll(); });
+    expect(await screen.findByText(/Last cluster update received/)).toBeInTheDocument();
+    expect(screen.queryByText("Healthy")).not.toBeInTheDocument();
+    expect(screen.getByText("Current status unavailable")).toBeInTheDocument();
+    expect(screen.getByText("3 / 3")).toBeInTheDocument();
+    online = true;
+    await act(async () => { await poll(); });
+    expect(await screen.findByText("2 / 3")).toBeInTheDocument();
+    expect(screen.getByText("Degraded Quorum")).toBeInTheDocument();
+    expect(screen.queryByText(/Last cluster update received/)).not.toBeInTheDocument();
+  });
+
   it("preserves loader snapshot receipt time across delayed auxiliary hydration", async () => {
     const receivedAt = 1_787_770_000_000;
     let now = receivedAt;

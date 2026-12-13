@@ -1712,6 +1712,13 @@ export default function ClusterManagement() {
       <Stack role="region" aria-label="Cluster management content" spacing={2.25}
         sx={{ p: { xs: 1.5, md: 2.5 }, flexGrow: 1, minHeight: 0, overflowY: "auto" }}>
         {error ? <Alert severity="error" onClose={() => setError("")}>{error}</Alert> : null}
+        {!snapshotFresh ? (
+          <Alert severity="warning">
+            {snapshotReceivedAt > 0
+              ? `Live cluster status is unavailable. Last cluster update received ${formatClusterTimestamp(snapshotReceivedAt)}. Membership and roles shown below are from that update.`
+              : "Waiting for the first cluster status update."}
+          </Alert>
+        ) : null}
         {cluster?.status === "Degraded Quorum" ? <Alert severity="error">Cluster degraded. Failed node stays drained; retry or explicit recovery required.</Alert> : null}
         {cluster?.status === "Degraded Database" ? <Alert severity={databaseDurabilityReady ? "warning" : "error"}>PostgreSQL is not fully ready: {readyDatabaseInstances ?? "unknown"} of {configuredDatabaseInstances} instances Ready. Normal cluster-changing operations stay blocked until redundancy recovers; recovery controls remain available.</Alert> : null}
         {!databaseRecoveryReady && cluster?.status !== "Degraded Database" ? <Alert severity={databaseDurabilityReady ? "warning" : "error"}>PostgreSQL recovery remains required even while cluster lifecycle status is {valueLabel(cluster?.status)}. Normal cluster-changing operations stay blocked.</Alert> : null}
@@ -1739,7 +1746,7 @@ export default function ClusterManagement() {
         </Tabs>
 
         {tab === "overview" ? <KeyValueGrid entries={[
-          ["Cluster status", cluster?.status], ["Active / desired", `${cluster?.active_size || 1} / ${cluster?.desired_size || 1}`], ["Release channel", cluster?.release_channel], ["Baseline release", cluster?.baseline_release], ["K3s version", cluster?.k3s_version],
+          ["Cluster status", snapshotFresh ? cluster?.status : "Current status unavailable"], ["Active / desired", cluster?.active_size != null && cluster?.desired_size != null ? `${cluster.active_size} / ${cluster.desired_size}` : null], ["Release channel", cluster?.release_channel], ["Baseline release", cluster?.baseline_release], ["K3s version", cluster?.k3s_version],
           ["etcd leader", owner(leaders?.etcd_leader)], ["Cluster Virtual IP owner", owner(leaders?.cluster_vip_owner || leaders?.control_vip_owner || leaders?.edge_vip_owner)],
           ["PostgreSQL primary", owner(leaders?.postgres_primary)], ["Scheduler leader", owner(leaders?.scheduler_leader)], ["WireGuard owner", owner(leaders?.wireguard_owner)],
         ]} /> : null}
