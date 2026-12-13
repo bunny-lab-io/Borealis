@@ -655,10 +655,18 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 	}
 	// The site GUID survives a worker replacement. Bind each observation-based
 	// retirement to the Pod the scheduler saw before deleting any resource.
+	grace := 15
 	switch req.Reason {
-	case "terminal_phase", "stale_image", "stable_site_worker_guid_migration", "cluster_ip_route_migration", "cluster_ip_service_missing", "worker_signing_mount_upgrade":
+	case fencedWorkerRetirement, "terminal_phase", "stale_image", "stable_site_worker_guid_migration", "cluster_ip_route_migration", "cluster_ip_service_missing", "worker_signing_mount_upgrade":
 		if !vipScopeUUID(req.ExpectedPodUID) || len(pods) != 1 || nestedMap(pods[0], "metadata")["uid"] != req.ExpectedPodUID {
 			return nil, http.StatusConflict, errors.New("observed Site Worker Pod changed before retirement")
+		}
+		if req.Reason == fencedWorkerRetirement {
+			snapshot := summarizeBorealisSiteWorkerPod(pods[0])
+			if !fenceableEvictedPod(snapshot) || !borealisOperatorImageAllowedForService("site-worker", cleanText(snapshot["operator_launch_image"])) {
+				return nil, http.StatusConflict, errors.New("Site Worker is not the expected evicted placement")
+			}
+			grace = 0
 		}
 		if req.Reason == "worker_signing_mount_upgrade" && workerPodMasksSigningKeys(nestedMap(pods[0], "spec")) {
 			return nil, http.StatusConflict, errors.New("expected legacy Site Worker Pod is no longer present")
@@ -682,7 +690,7 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 		if err := o.kubeDelete(ctx, "core", "pods", name, map[string]any{
 			"apiVersion":         "v1",
 			"kind":               "DeleteOptions",
-			"gracePeriodSeconds": 15,
+			"gracePeriodSeconds": grace,
 			"preconditions":      map[string]any{"uid": metadata["uid"]},
 		}); err != nil {
 			return nil, http.StatusBadGateway, err
@@ -1301,11 +1309,16 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 			},
 		},
 		"spec": map[string]any{
-			"automountServiceAccountToken":  false,
-			"enableServiceLinks":            false,
-			"hostNetwork":                   false,
-			"dnsPolicy":                     "ClusterFirst",
-			"restartPolicy":                 "OnFailure",
+			"automountServiceAccountToken": false,
+			"enableServiceLinks":           false,
+			"hostNetwork":                  false,
+			"dnsPolicy":                    "ClusterFirst",
+			"restartPolicy":                "OnFailure",
+			// Begin retirement promptly once Kubernetes has detected host loss.
+			"tolerations": []map[string]any{
+				{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": int64(30)},
+				{"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": int64(30)},
+			},
 			"terminationGracePeriodSeconds": int64(60),
 			"topologySpreadConstraints":     siteWorkerTopologySpread(),
 			"affinity": map[string]any{
@@ -1645,6 +1658,15 @@ func summarizeBorealisSiteWorkerPod(pod map[string]any) map[string]any {
 	summary["site_id"] = siteID
 	summary["uid"] = cleanText(metadata["uid"])
 	summary["deletion_timestamp"] = cleanText(metadata["deletionTimestamp"])
+	if summary["deletion_timestamp"] != "" {
+		conditions, _ := status["conditions"].([]any)
+		for _, raw := range conditions {
+			condition, _ := raw.(map[string]any)
+			if condition["type"] == "DisruptionTarget" && condition["status"] == "True" && condition["reason"] == "DeletionByTaintManager" {
+				summary["taint_eviction"] = true
+			}
+		}
+	}
 	summary["worker_guid"] = workerGUID
 	summary["container_name"] = firstText(cleanText(metadata["name"]), "site-worker-"+workerGUID)
 	nativeImage := kubernetesPodContainerImage(spec, "site-worker")

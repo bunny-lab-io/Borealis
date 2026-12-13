@@ -72,6 +72,7 @@ func TestSchedulerWorkerInventoryPreservesAgentRotation(t *testing.T) {
 
 func TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership(t *testing.T) {
 	t.Run("route follows verified Pod readiness", testSchedulerWorkerReadiness)
+	t.Run("power loss fences device control before retirement", testEvictedWorkerFence)
 	t.Run("worker observation commits with route", testWorkerObservationCommit)
 	t.Run("release handoff preserves only the admitted healthy worker", testSchedulerOldWorkerImage)
 

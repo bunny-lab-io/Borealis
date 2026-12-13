@@ -7,7 +7,7 @@ import json
 import re
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
@@ -24,7 +24,7 @@ _CAPS = (4, 8, 12, 16)
 _PLACEMENT_KEYS = {"version", "worker_guid", "site_id", "pod_uid", "pod_name", "node_name", "profile_rank", "route_generation"}
 _REF_KEYS = {"job_id", "node_name", "pod_uid", "route_generation", "site_id", "kind", "agent_guid"}
 _TERMINAL = {"Completed", "Failed", "Skipped"}
-_RESERVED = {"worker_placement", "worker_admission"}
+_RESERVED = {"worker_placement", "worker_admission", "fenced_worker_pod_uid", "worker_replacement_pending"}
 _MAX_METADATA_BYTES = 4 * 1024 * 1024
 
 
@@ -185,6 +185,8 @@ class WorkerAdmission:
     def _placement(self, row) -> dict:
         site, generation, status, metadata = row
         placement = metadata.get("worker_placement")
+        if metadata.get("fenced_worker_pod_uid") == self.pod_uid:
+            raise AdmissionError("worker_placement_changed")
         if not isinstance(placement, dict) or set(placement) != _PLACEMENT_KEYS or type(placement["version"]) is not int or placement["version"] != 1:
             raise AdmissionError("worker_placement_unavailable")
         if status != "active" or not _integer(site) or site != self.site_id or not _integer(placement["site_id"]) or placement["site_id"] != site or not _integer(generation) or not _integer(placement["route_generation"]) or placement["route_generation"] != generation:
@@ -322,6 +324,16 @@ class WorkerAdmission:
             return AdmissionTicket(job_id, token)
         finally:
             conn.close()
+
+    @contextmanager
+    def tunnel_control(self, generation: int):
+        """Keep a tunnel control send ordered against the scheduler's withdrawal."""
+        with closing(self.db_factory()) as conn:
+            if getattr(conn, "_dialect", "") == "sqlite":
+                conn.execute("BEGIN IMMEDIATE").close()
+            if not self.owns_registration(conn, generation):
+                raise AdmissionError("worker_placement_changed")
+            yield
 
     @contextmanager
     def shell_input(self, ticket: AdmissionTicket):

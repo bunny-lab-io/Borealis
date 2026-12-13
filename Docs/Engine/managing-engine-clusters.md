@@ -972,6 +972,8 @@ sudo k3s kubectl -n borealis create configmap borealis-aegis-trust \
 
 ## Failure and Recovery Rules
 
+If an Engine loses power, the remaining Engines can move its Site Worker after they revoke its access to devices. An interrupted endpoint job keeps its existing run history. Check that history before retrying. If the failed worker might still be running an Ansible action or a file transfer, Borealis keeps that work reserved until it can confirm the outcome.
+
 * `Degraded Quorum` records emergency two-of-three membership after an externally fenced removal.  Healthy nodes remain enabled, and single-replacement admission remains available.
 * A failed cluster operation can also fail closed under `Degraded Quorum`.  Retry remains the normal recovery path.
 * When a failed operation target is permanently unavailable and the cluster still records three active members, externally fence the target before using emergency removal.  The same two exact confirmations and three-member store checks still apply.
@@ -1802,6 +1804,8 @@ Before upgrading from a release without this ownership protocol, let active work
     Real-renderer/reconciler fixtures compare candidate creation, active promotion, rollout strategy, resource preservation and candidate deletion order without starting workloads. This subtotal bounds the declared current-template overlap only. Older running envelopes, terminating Pods, concurrent or uncertain updates, runtime producer compatibility and complete placement remain separate readiness gates. An exact-fit fixture is not a hardware recommendation.
 
     ### Worker lifecycle uncertainty
+
+    When a Site Worker host loses power, Kubernetes detects the unavailable Node and begins eviction after the worker's 30-second NoExecute toleration. The elected scheduler withdraws the old Pod's route, checks outstanding operations, and records its exact Pod UID as fenced before the Operator shortens deletion of that Pod. The Operator rereads the deletion timestamp, taint-eviction condition, managed identity, and immutable image. The replacement must receive a different Pod UID. A late readiness report from the fenced UID cannot restore its placement. Tunnel-control sends and interactive shell input serialize with route withdrawal. An uncertain endpoint job keeps its original receipt and execution identity. Unsettled worker-local work, including Ansible and file-transfer custody, can hold retirement until its outcome is known. Older worker images retain the existing retirement procedure during upgrade.
 
     Scheduler reads of stored credentials and device service accounts require an additional Engine-only proof bound to the exact request and a 30-second expiration. The scheduler rejects redirects on these reads. Site Workers do not receive the Operator bridge secret used for this proof.
 

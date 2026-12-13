@@ -52,12 +52,26 @@ func (m *goSchedulerManager) withdrawObservedWorkerPlacement(ctx context.Context
 		return err
 	}
 	defer rollbackQuietly(tx)
+	// Validate original text before JSONB normalization can discard a duplicate
+	// operation ledger. The route lock also orders withdrawal against old input.
+	var raw string
+	err = tx.QueryRowContext(ctx, `SELECT metadata_json FROM engine.job_scheduler_worker_routes
+        WHERE worker_guid=$1 AND site_id=$2 AND container_name=$3 AND status='active'
+        AND (metadata_json::jsonb->'worker_placement') @> ($4::jsonb || jsonb_build_object('route_generation',generation))
+        FOR UPDATE`, placement["worker_guid"], placement["site_id"], placement["pod_name"], mustJSON(placement)).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, err = schedulerAdmissionMetadata(raw); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes
-		SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_placement}','null')::text,
-		    generation=generation+1,updated_at=EXTRACT(EPOCH FROM clock_timestamp())::bigint
-		WHERE worker_guid=$1 AND site_id=$2 AND container_name=$3 AND status='active'
-		  AND (metadata_json::jsonb->'worker_placement') @> ($4::jsonb || jsonb_build_object('route_generation',generation))`,
-		placement["worker_guid"], placement["site_id"], placement["pod_name"], mustJSON(placement))
+        SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_placement}','null')::text,
+            generation=generation+1,updated_at=EXTRACT(EPOCH FROM clock_timestamp())::bigint
+        WHERE worker_guid=$1`, placement["worker_guid"])
 	if err != nil {
 		return err
 	}

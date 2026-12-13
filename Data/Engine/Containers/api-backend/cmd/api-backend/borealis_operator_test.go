@@ -1030,7 +1030,7 @@ func TestBorealisOperatorRetireSiteWorkerDeletesOnlyManagedWorkerPods(t *testing
 	defer server.Close()
 
 	operator := borealisOperatorTestClient(server)
-	for _, reason := range []string{"worker_signing_mount_upgrade", "terminal_phase", "stale_image", "stable_site_worker_guid_migration", "cluster_ip_route_migration", "cluster_ip_service_missing"} {
+	for _, reason := range []string{fencedWorkerRetirement, "worker_signing_mount_upgrade", "terminal_phase", "stale_image", "stable_site_worker_guid_migration", "cluster_ip_route_migration", "cluster_ip_service_missing"} {
 		for _, uid := range []string{"", newClusterUUID()} {
 			_, status, err := operator.retireSiteWorker(context.Background(), borealisOperatorRetireSiteWorkerRequest{
 				WorkerGUID: "worker-safe", Reason: reason, ExpectedPodUID: uid,

@@ -1893,6 +1893,13 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 				return err
 			}
 		}
+		if clusterWorkerRoutesEnabled() && fenceableEvictedPod(snapshot) && desiredImage == os.Getenv("BOREALIS_STAGED_SITE_WORKER_IMAGE") && snapshot["operator_launch_image"] == desiredImage {
+			if err := m.retireEvictedWorker(ctx, client, snapshot); err != nil {
+				inventoryErr = errors.Join(inventoryErr, err)
+			}
+			// The next complete native list reconciles Service cleanup and spawn.
+			continue
+		}
 		if onlyRefresh && (!ready || workerNeedsSigningMountUpgrade(snapshot, desiredImage) || workerGUID != expectedWorkerGUID || serviceHost == "" || clusterIPMigrationReason != "") {
 			continue
 		}
@@ -1985,6 +1992,15 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, observation, upstreamPort, metadata); err != nil {
 			return err
 		}
+	}
+	if clusterWorkerRoutesEnabled() {
+		replaced, err := m.replaceAbsentFencedWorkers(ctx, client, snapshots)
+		if err != nil {
+			return err
+		}
+		if replaced {
+			return errSchedulerWorkerTerminating
+		} // refresh before broad missing-worker cleanup
 	}
 	// Keep the existing site and execution reservations until a fresh list
 	// proves the old Pod is absent. No broad cleanup or launch on this pass.

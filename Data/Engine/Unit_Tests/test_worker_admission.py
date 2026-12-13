@@ -77,6 +77,30 @@ def _check_native_heartbeat(factory, original):
     assert _admission_snapshot(factory) == retired
 
 
+def test_old_worker_cannot_control_tunnel_or_republish_after_eviction(tmp_path):
+    factory = _factory(tmp_path / "fence.sqlite")
+    _initialize(factory)
+    worker = seed_worker(factory)
+    generation = worker.current_generation()
+    with worker.tunnel_control(generation):
+        pass
+    with factory() as conn:
+        metadata = json.loads(conn.execute("SELECT metadata_json FROM job_scheduler_worker_routes WHERE worker_guid=?", (worker.worker_guid,)).fetchone()[0])
+        metadata["fenced_worker_pod_uid"] = worker.pod_uid
+        # Simulate a delayed pre-eviction Ready observation reaching a stale reader.
+        conn.execute("UPDATE job_scheduler_worker_routes SET metadata_json=? WHERE worker_guid=?",
+                     (json.dumps(metadata), worker.worker_guid)).close()
+    with pytest.raises(AdmissionError), worker.tunnel_control(generation):
+        pytest.fail("fenced worker emitted tunnel control")
+    with pytest.raises(AdmissionError):
+        worker.admit(kind="quick_job_run", hostname="endpoint", agent_guid=AGENT_GUID)
+    replacement = WorkerAdmission(factory, worker_guid=worker.worker_guid, site_id=worker.site_id,
+                                  node_name="engine-2", pod_uid=str(uuid.uuid4()))
+    _set_placement(factory, worker, node_name=replacement.node_name, pod_uid=replacement.pod_uid)
+    with replacement.tunnel_control(generation):
+        pass
+
+
 def test_native_heartbeat_cannot_revive_or_update_a_replacement(tmp_path):
     factory = _factory(tmp_path / "admission.sqlite")
     _initialize(factory)

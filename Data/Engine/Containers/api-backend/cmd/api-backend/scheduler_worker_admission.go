@@ -287,6 +287,21 @@ func schedulerMergeAdmissionMetadata(previous string, incoming map[string]any, g
 		next[schedulerWorkerAdmissionKey] = ledger
 	}
 	placement, _ := next[schedulerWorkerPlacementKey].(map[string]any)
+	delete(next, fencedWorkerPodKey)
+	delete(next, workerReplacementPendingKey)
+	if raw, exists := old[fencedWorkerPodKey]; exists {
+		var uid string
+		if json.Unmarshal(raw, &uid) != nil || !vipScopeUUID(uid) {
+			return nil, 0, errors.New("invalid fenced Site Worker identity")
+		}
+		if placement != nil && placement["pod_uid"] == uid {
+			return nil, 0, errors.New("refusing to restore a fenced Site Worker")
+		}
+		next[fencedWorkerPodKey] = uid
+		if placement == nil && string(old[workerReplacementPendingKey]) == "true" {
+			next[workerReplacementPendingKey] = true
+		}
+	}
 	if placement != nil {
 		placement = copyMap(placement)
 		placement["route_generation"] = generation

@@ -96,7 +96,7 @@ func retireSchedulerSiteWorker(ctx context.Context, client *borealisOperatorClie
 	if err != nil {
 		return err
 	}
-	if err := validateSchedulerWorkerInventory(snapshots); err != nil {
+	if err := validateSchedulerWorkerInventory(snapshots); err != nil && !(reason == "missing_pod_cleanup" && errors.Is(err, errSchedulerWorkerTerminating)) {
 		return err
 	}
 	for _, snapshot := range snapshots {

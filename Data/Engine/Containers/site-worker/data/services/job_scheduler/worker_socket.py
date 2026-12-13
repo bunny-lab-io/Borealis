@@ -15,7 +15,7 @@ import socket
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional
 
@@ -2147,10 +2147,10 @@ class SiteWorkerSocketRuntime:
             raise
 
     def emit_host_service_event(self, hostname: str, service_mode: str, event_name: str, payload: Any) -> bool:
-        prepared = self._prepare_host_operation(hostname, service_mode, event_name, payload)
-        if prepared is None:
-            return False
-        emitted = self.registry.emit_to_host(hostname, service_mode, event_name, prepared)
+        with self._host_operation(hostname, service_mode, event_name, payload) as prepared:
+            if prepared is None:
+                return False
+            emitted = self.registry.emit_to_host(hostname, service_mode, event_name, prepared)
         if not emitted and event_name not in _PASSIVE_HOST_EVENTS:
             raise AdmissionError("worker_dispatch_uncertain")
         return emitted
@@ -2259,12 +2259,11 @@ class SiteWorkerSocketRuntime:
         *,
         timeout: float = 30.0,
     ) -> Any:
-        prepared = self._prepare_host_operation(hostname, service_mode, event_name, payload)
-        if prepared is None:
-            return None
-        # A response may only acknowledge accepted background work. The
-        # independently committed terminal receipt owns capacity release.
-        return self.registry.call_to_host(hostname, service_mode, event_name, prepared, timeout=timeout)
+        with self._host_operation(hostname, service_mode, event_name, payload) as prepared:
+            if prepared is None:
+                return None
+            # The independently committed terminal receipt owns capacity release.
+            return self.registry.call_to_host(hostname, service_mode, event_name, prepared, timeout=timeout)
 
     @staticmethod
     def _validate_host_operation(event: str, payload: Any) -> None:
@@ -2279,18 +2278,25 @@ class SiteWorkerSocketRuntime:
         if event == "quick_job_run" and str(payload.get("run_mode") or "system").lower() not in {"system", "currentuser"}:
             raise AdmissionError("worker_currentuser_terminal_unavailable")
 
-    def _prepare_host_operation(self, hostname: str, service_mode: str, event: str, payload: Any) -> Optional[dict]:
+    @contextmanager
+    def _host_operation(self, hostname: str, service_mode: str, event: str, payload: Any):
         if event in _PASSIVE_HOST_EVENTS:
-            if self.native_worker:
-                agent_id = self.registry.get_agent_id_for_host_mode(hostname, service_mode)
-                agent = self.registry.snapshot().get(agent_id)
-                if not agent:
-                    return None
-                generation = self.admission.current_generation()
-                with self._registration_lock:
-                    if self._registered_generations.get(agent["sid"]) != generation:
-                        raise AdmissionError("worker_placement_changed")
-            return payload
+            if not self.native_worker:
+                yield payload
+                return
+            agent_id = self.registry.get_agent_id_for_host_mode(hostname, service_mode)
+            agent = self.registry.snapshot().get(agent_id)
+            if not agent:
+                yield None
+                return
+            with self._registration_lock:
+                generation = self._registered_generations.get(agent["sid"])
+            with self.admission.tunnel_control(generation):
+                yield payload
+            return
+        yield self._prepare_host_operation(hostname, service_mode, event, payload)
+
+    def _prepare_host_operation(self, hostname: str, service_mode: str, event: str, payload: Any) -> Optional[dict]:
         self._validate_host_operation(event, payload)
         agent_id = self.registry.get_agent_id_for_host_mode(hostname, service_mode)
         agent = self.registry.snapshot().get(agent_id)
