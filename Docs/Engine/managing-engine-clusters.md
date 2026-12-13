@@ -760,7 +760,7 @@ Maintenance and HMR drain remain durable through cluster-controller and node-lab
 
 Returning from maintenance uses the reverse safety order.
 
-Borealis starts node workloads while the node remains application-drained, waits for ready endpoints and the minimum-ready soak, restores role eligibility, verifies WireGuard and role-aware health through another soak, and only then clears drain.
+Borealis starts node workloads while the node remains application-drained, waits for ready endpoints and the minimum-ready soak, restores role eligibility, verifies WireGuard and role-aware health through another soak, and only then clears drain. During each endpoint readiness soak, the controller checks the returning Engine every five seconds. Loss of readiness or an observation gap longer than fifteen seconds interrupts the soak and keeps the Engine drained.
 
 When creating a site worker, Borealis asks Kubernetes to prefer an eligible Engine with fewer managed site workers across all sites. The scheduler also checks the worker's resource requests and the host's scheduling restrictions. This preference allows the remaining Engines to accept work during maintenance and a restored Engine to receive new workers. Running jobs keep their current assignment. [Kubernetes topology spread](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)
 

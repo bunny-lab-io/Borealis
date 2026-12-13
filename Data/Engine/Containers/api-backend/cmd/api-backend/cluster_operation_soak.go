@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -38,14 +39,39 @@ func (r *kubernetesClusterStepRunner) soakContext(ctx context.Context, operation
 }
 
 func (r *kubernetesClusterStepRunner) waitOperationSoak(ctx context.Context, phase string) error {
-	return waitClusterOperationSoak(ctx, phase, r.soak, time.Now, nil, nil)
+	return waitClusterOperationSoak(ctx, phase, r.soak, time.Now, nil, nil, nil)
 }
 
 // The optional timer channel makes cancellation/deadline tests deterministic.
 // Recording is best effort: availability of timeline storage must not change
 // existing health checks, configured wait duration, or controller authority.
-func waitClusterOperationSoak(ctx context.Context, phase string, duration time.Duration, now func() time.Time, elapsed, observations <-chan time.Time) error {
+func waitClusterOperationSoak(ctx context.Context, phase string, duration time.Duration, now func() time.Time, elapsed, observations <-chan time.Time, check func(context.Context) error) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// A stalled controller or a slow readiness response cannot establish
+	// uninterrupted health. Ordinary timer-only phases retain their behavior.
+	lastCheck := now()
+	verify := func() error {
+		if check == nil {
+			return nil
+		}
+		deadline, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
+		defer cancel()
+		if err := check(deadline); err != nil {
+			return err
+		}
+		if err := deadline.Err(); err != nil {
+			return err
+		}
+		finished := now()
+		if gap := finished.Sub(lastCheck); gap < 0 || gap > clusterControllerLeaseRenewalGrace {
+			return fmt.Errorf("%s readiness observation gap: %s", phase, gap)
+		}
+		lastCheck = finished
+		return nil
+	}
+	if err := verify(); err != nil {
 		return err
 	}
 	binding, _ := ctx.Value(clusterOperationSoakKey{}).(clusterOperationSoakContext)
@@ -80,15 +106,22 @@ func waitClusterOperationSoak(ctx context.Context, phase string, duration time.D
 			record(context.WithoutCancel(ctx), "operation_soak_interrupted")
 			return ctx.Err()
 		case <-elapsed:
-			if err := ctx.Err(); err != nil {
-				record(context.WithoutCancel(ctx), "operation_soak_interrupted")
-				return err
-			}
+			elapsed = nil
+		case <-observations:
+		}
+		if err := ctx.Err(); err != nil {
+			record(context.WithoutCancel(ctx), "operation_soak_interrupted")
+			return err
+		}
+		if err := verify(); err != nil {
+			record(context.WithoutCancel(ctx), "operation_soak_interrupted")
+			return err
+		}
+		if elapsed == nil {
 			record(ctx, "operation_soak_elapsed")
 			return nil
-		case <-observations:
-			record(ctx, "operation_soak_observed")
 		}
+		record(ctx, "operation_soak_observed")
 	}
 }
 

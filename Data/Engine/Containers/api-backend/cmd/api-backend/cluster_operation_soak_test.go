@@ -43,7 +43,7 @@ func TestClusterOperationSoakTimingAndInterruption(t *testing.T) {
 				return nil
 			}
 			ctx = runner.soakContext(ctx, clusterControllerOperation{ID: newClusterUUID(), Attempt: 2}, clusterControllerStep{Name: "node:test:minimum_ready_soak"})
-			err := waitClusterOperationSoak(ctx, "ready", 30*time.Second, func() time.Time { return start }, elapsed, observed)
+			err := waitClusterOperationSoak(ctx, "ready", 30*time.Second, func() time.Time { return start }, elapsed, observed, nil)
 			last := "operation_soak_elapsed"
 			if interrupted {
 				last = "operation_soak_interrupted"
@@ -75,7 +75,7 @@ func TestClusterOperationSoakPersistenceDoesNotRestartTimer(t *testing.T) {
 			return errors.New("event store unavailable")
 		}}
 		ctx := runner.soakContext(context.Background(), clusterControllerOperation{ID: newClusterUUID(), Attempt: 1}, clusterControllerStep{Name: "minimum_ready_soak"})
-		if err := waitClusterOperationSoak(ctx, "ready", 30*time.Second, time.Now, elapsed, make(chan time.Time)); err != nil {
+		if err := waitClusterOperationSoak(ctx, "ready", 30*time.Second, time.Now, elapsed, make(chan time.Time), nil); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -112,8 +112,45 @@ func TestClusterOperationSoakRunnerPreservesHealthChecks(t *testing.T) {
 				if requests.Load() != 1 || len(events) != 0 {
 					t.Fatal("timer started before health proof", requests.Load(), events)
 				}
+			} else if failAt == 2 {
+				if requests.Load() != 2 || !reflect.DeepEqual(events, []string{"operation_soak_started", "operation_soak_interrupted"}) {
+					t.Fatal(requests.Load(), events)
+				}
 			} else if requests.Load() != 2 || !reflect.DeepEqual(events, []string{"operation_soak_started", "operation_soak_elapsed"}) {
 				t.Fatal(requests.Load(), events)
+			}
+		})
+	}
+}
+
+func TestClusterReadySoakRejectsInterruptedSamples(t *testing.T) {
+	for _, cause := range []string{"endpoint_withdrawn", "controller_stalled"} {
+		t.Run(cause, func(t *testing.T) {
+			observations := make(chan time.Time, 1)
+			now := time.Now()
+			var events []string
+			runner := &kubernetesClusterStepRunner{recordOperationSoak: func(_ context.Context, _ clusterOperationSoak, event string) error {
+				events = append(events, event)
+				if event == "operation_soak_started" {
+					observations <- now
+				}
+				return nil
+			}}
+			ctx := runner.soakContext(context.Background(), clusterControllerOperation{}, clusterControllerStep{})
+			calls := 0
+			check := func(context.Context) error {
+				calls++
+				if calls == 2 {
+					if cause == "endpoint_withdrawn" {
+						return errors.New("returning endpoint unavailable")
+					}
+					now = now.Add(clusterControllerLeaseRenewalGrace + time.Millisecond)
+				}
+				return nil
+			}
+			err := waitClusterOperationSoak(ctx, "ready:engine-1", 5*time.Minute, func() time.Time { return now }, make(chan time.Time), observations, check)
+			if err == nil || calls != 2 || !reflect.DeepEqual(events, []string{"operation_soak_started", "operation_soak_interrupted"}) {
+				t.Fatalf("calls=%d events=%v err=%v", calls, events, err)
 			}
 		})
 	}

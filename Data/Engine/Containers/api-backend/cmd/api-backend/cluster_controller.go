@@ -5135,13 +5135,8 @@ func resourceConditionTrue(resource map[string]any, conditionType string) bool {
 }
 
 func (r *kubernetesClusterStepRunner) minimumReadySoak(ctx context.Context, nodeName string) error {
-	if err := r.verifyReadyEndpointsForNode(ctx, nodeName); err != nil {
-		return err
-	}
-	if err := r.waitOperationSoak(ctx, "ready:"+nodeName); err != nil {
-		return err
-	}
-	return r.verifyReadyEndpointsForNode(ctx, nodeName)
+	check := func(ctx context.Context) error { return r.verifyReadyEndpointsForNode(ctx, nodeName) }
+	return waitClusterOperationSoak(ctx, "ready:"+nodeName, r.soak, time.Now, nil, nil, check)
 }
 
 func (r *kubernetesClusterStepRunner) verifyReadyEndpoints(ctx context.Context) error {
