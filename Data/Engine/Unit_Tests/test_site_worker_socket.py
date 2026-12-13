@@ -7,6 +7,7 @@ import logging
 import os
 import queue
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -48,6 +49,37 @@ def _isolated_runtime_files(tmp_path, monkeypatch):
 
 def _service_log(_service: str, _message: str, scope=None, *, level: str = "INFO") -> None:
     return None
+
+
+def test_cluster_worker_postgres_wait_serves_other_greenlets(monkeypatch) -> None:
+    # Start the real worker import sequence in isolation. Psycopg selects its
+    # wait implementation at import time, before the first database checkout.
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_GUID", "test-worker")
+    monkeypatch.setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "eventlet")
+    monkeypatch.delenv("PSYCOPG_WAIT_FUNC", raising=False)
+    run = subprocess.run(
+        [sys.executable, "-c", """
+from Data.Engine.services.job_scheduler import worker
+import eventlet
+import socket
+from psycopg import waiting
+
+def pending_read():
+    return (yield waiting.WAIT_R)
+
+reader, writer = socket.socketpair()
+try:
+    eventlet.spawn_n(writer.sendall, b"x")
+    ready = waiting.wait(pending_read(), reader.fileno(), interval=0.5)
+    assert ready and reader.recv(1) == b"x", "PostgreSQL wait blocked the worker socket loop"
+finally:
+    reader.close()
+    writer.close()
+"""],
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert run.returncode == 0, run.stderr
 
 
 def test_site_worker_socketio_async_mode_defaults_to_eventlet(monkeypatch) -> None:

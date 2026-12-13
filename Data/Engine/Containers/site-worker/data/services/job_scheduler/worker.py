@@ -28,6 +28,14 @@ def _prepatch_eventlet_if_requested() -> None:
     except Exception:
         os.environ["BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE"] = "threading"
         os.environ.pop(_EVENTLET_PREPATCH_ENV, None)
+        return
+
+    if os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1":
+        # Psycopg detects gevent automatically, but its binary poll blocks
+        # Eventlet's socket loop while an established query waits for a writer.
+        from psycopg import waiting
+
+        waiting.wait = waiting.wait_select
 
 
 _prepatch_eventlet_if_requested()
