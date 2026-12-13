@@ -89,6 +89,7 @@
       "TestSchedulerPatchPolicyEnforcementPostgresScope",
       "TestSchedulerWorkerAdmissionPostgresCustody",
       "TestSchedulerPostgresStandbyRouteSyncAfterPrimaryLoss",
+      "TestSchedulerPostgresDisconnectedScriptDeferral",
       "TestSchedulerPostgresStandbyWorkerRouteSync",
       "TestSchedulerWorkerPolicyPostgresPreservesUncertainOwnership",
       "TestVPNSessionStorePostgresReplicaConvergence"

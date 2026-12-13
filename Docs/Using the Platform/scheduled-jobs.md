@@ -26,7 +26,7 @@ Patch policies also create scheduled jobs, but operators configure them from `Au
 
 Common schedule types include immediate, once, every 5/10/15/30 minutes, hourly, daily, weekly, monthly, and yearly.
 
-The scheduler checks for due jobs at the start of each minute. For example, a job saved at 6:01 PM for 6:03 PM first becomes eligible at 6:03 PM. If its device or Site Worker is unavailable, a pending script is checked again on subsequent minute ticks until its configured expiration. Actual start time depends on connectivity and queue capacity.
+The scheduler checks for due jobs at the start of each minute. For example, a job saved at 6:01 PM for 6:03 PM first becomes eligible at 6:03 PM. If its device or Site Worker is unavailable, a pending script is checked again on subsequent minute ticks until its configured expiration. After a clustered Site Worker moves, the scheduler waits for the target Agent to register with that worker. A recent device heartbeat alone does not make the script eligible. Actual start time depends on connectivity and queue capacity.
 
 Scheduled wall-clock times use the Engine host timezone. If the Engine host is configured for `America/Denver`, a daily job set for `12:00 AM` runs at midnight in that timezone even when an operator browser or API client is in another timezone.
 
@@ -108,6 +108,7 @@ Sites can launch local-network onboarding jobs that appear in Scheduled Jobs. Th
     - Daily, weekly, monthly, and yearly recurrence preserves Engine-local wall-clock time across daylight saving changes.
     - Site workers execute site-scoped pressure work outside `api-backend`.
     - Each due occurrence resolves targets once and freezes membership in run target rows.
+    - Clustered script dispatch disables the Site Worker's in-memory pending queue. When there is no route before sending, or the worker explicitly reports both `emitted=false` and `queued=false`, the scheduler locks the existing claim and activity, verifies there is no execution grant, and returns the same work item to the next minute. A timeout, malformed reply or existing grant retains the original execution identity for settlement.
     - Filter targets preserve allowed site scope from creation/edit time.
     - Remote SSH/WinRM Ansible requires active WireGuard peer IP and selected credential or service account path.
     - SSH/WinRM admission uses 60-second readiness window. Scheduler persists `Establishing Connection` on run and `establishing_connection` on target rows before probe. `updated_at` anchors API `connection_probe_deadline_ts`; `Create_Job.jsx` derives one-second countdown after reload or tab navigation.

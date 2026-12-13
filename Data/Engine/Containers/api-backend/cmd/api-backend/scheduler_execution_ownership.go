@@ -190,6 +190,108 @@ func (m *goSchedulerManager) beginSchedulerDispatch(ctx context.Context, resultI
 	return tx.Commit()
 }
 
+var errScheduledScriptDeferred = errors.New("scheduled script waiting for its Agent")
+var errScheduledRunClosed = errors.New("scheduled run ended before the Agent reconnected")
+
+// The caller either found no route before sending or received an explicit
+// not-emitted, not-queued reply. Never use this path for a transport error.
+func (m *goSchedulerManager) deferUnsentScheduledScript(ctx context.Context, runID, activityID int64, state string) error {
+	tx, item, cleanup, err := m.beginOwnedWorkTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	record, err := loadSchedulerExecution(ctx, tx, item)
+	if err != nil {
+		return err
+	}
+	if item.Kind != schedulerKindScheduledRun || !item.RunID.Valid || item.RunID.Int64 != runID ||
+		(state != "prepared" && state != "dispatching") || record.State != state || record.ActivityID != activityID || activityID <= 0 ||
+		(state == "dispatching" && (record.Holder != item.LeaseOwner || record.Generation != item.AttemptCount)) {
+		return errSchedulerOwnershipLost
+	}
+	// Settlement locks the scheduled run before its activity rows.
+	var lockedRun int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM engine.scheduled_job_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&lockedRun); err != nil {
+		return err
+	}
+	var ungranted bool
+	err = tx.QueryRowContext(ctx, `SELECT status='Queued' AND NOT (metadata_json::jsonb ? 'worker_operation')
+		FROM engine.activity_history WHERE id=$1 AND metadata_json::jsonb->>'scheduler_execution_id'=$2 FOR UPDATE`,
+		activityID, record.ID).Scan(&ungranted)
+	if err != nil {
+		return err
+	}
+	if !ungranted {
+		return errSchedulerOutcomeUnknown
+	}
+	record.State, record.ResultID, record.Holder, record.Generation = "prepared", "", "", 0
+	if err := storeSchedulerExecution(ctx, tx, item, record); err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	// A multi-component occurrence can already have an acknowledged execution.
+	// Preserve its start time and running status while the next component waits.
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.scheduled_job_runs SET status='Pending',started_ts=NULL,updated_at=$1
+		WHERE id=$2 AND status='Running' AND NOT EXISTS (SELECT 1 FROM engine.job_scheduler_work_items w,
+		LATERAL jsonb_each(COALESCE(w.payload_json::jsonb->'executions','{}'::jsonb)) e
+		WHERE w.run_id=$2 AND e.value->>'state' IN ('acknowledged','dispatching'))`, now, runID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.job_scheduler_work_items SET status='queued',available_at=$1,
+		lease_owner=NULL,lease_expires_at=NULL,heartbeat_at=NULL,error=$2,updated_at=$3,
+		payload_json=jsonb_set(payload_json::jsonb,'{awaiting_agent}','true'::jsonb)::text WHERE id=$4`,
+		schedulerFloorMinute(now)+60, errScheduledScriptDeferred.Error(), now, item.ID); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return errScheduledScriptDeferred
+}
+
+func (m *goSchedulerManager) resumeDeferredScheduledRun(ctx context.Context, runID int64) (bool, error) {
+	tx, item, cleanup, err := m.beginOwnedWorkTx(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer cleanup()
+	if !item.RunID.Valid || item.RunID.Int64 != runID {
+		return false, errSchedulerOwnershipLost
+	}
+	var status string
+	var due sql.NullInt64
+	var expiration sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT r.status,r.scheduled_ts,j.expiration FROM engine.scheduled_job_runs r
+		JOIN engine.scheduled_jobs j ON j.id=r.job_id WHERE r.id=$1 FOR UPDATE OF r`, runID).Scan(&status, &due, &expiration); err != nil {
+		return false, err
+	}
+	now := time.Now().Unix()
+	limit := schedulerParseExpiration(nullString(expiration))
+	if status == scheduledStatusPending && limit != nil && due.Valid && due.Int64+*limit <= now {
+		_, err := tx.ExecContext(ctx, `UPDATE engine.scheduled_job_runs SET status='Expired',finished_ts=$1,updated_at=$1,error=$2 WHERE id=$3`, now, errScheduledScriptDeferred.Error(), runID)
+		if err != nil {
+			return false, err
+		}
+		status = scheduledStatusExpired
+	}
+	if scheduledTerminalStatus(status) {
+		// Close only ungranted activities belonging to this work item. Late
+		// results for admitted activities still own their original identity.
+		if _, err := tx.ExecContext(ctx, `UPDATE engine.activity_history AS h SET status='Skipped',finished_at=$1,updated_at=$1,stderr=$2
+			FROM engine.scheduled_job_run_activity l WHERE l.run_id=$3 AND h.id=l.activity_id AND h.status='Queued'
+			AND h.metadata_json::jsonb->>'scheduler_work_id'=$4 AND NOT (h.metadata_json::jsonb ? 'worker_operation')`,
+			now, errScheduledRunClosed.Error(), runID, fmt.Sprint(item.ID)); err != nil {
+			return false, err
+		}
+		return false, tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.scheduled_job_runs SET status='Running',started_ts=COALESCE(started_ts,$1),updated_at=$1 WHERE id=$2`, now, runID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
 func (m *goSchedulerManager) acknowledgeSchedulerDispatch(ctx context.Context, resultID string) error {
 	tx, item, cleanup, err := m.beginOwnedWorkTx(ctx)
 	if err != nil {

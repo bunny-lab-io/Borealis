@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -310,4 +311,163 @@ func TestSchedulerPostgresSnapshotOutlivesOwnershipTransactionBudget(t *testing.
 		t.Fatalf("snapshot incomplete: targets=%d hosts=%s", count, hosts)
 	}
 	t.Logf("ordinary snapshot committed both targets after %s; ownership transaction budget remains 5s", time.Since(started))
+}
+
+func TestSchedulerPostgresDisconnectedScriptDeferral(t *testing.T) {
+	for _, scenario := range []string{"reconnect", "partial run", "expires", "lost response", "existing grant", "malformed reply", "unexpected worker queue"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+			m, ctx, insert := schedulerOwnershipFixture(t)
+			owner := schedulerTestOwner(t, m, ctx, "defer/"+newClusterUUID())
+			jobID := schedulerReviewJob(t, m, ctx)
+			exec := func(query string, args ...any) {
+				t.Helper()
+				if _, err := m.store.db.ExecContext(ctx, query, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var runID int64
+			if err := m.store.db.QueryRowContext(ctx, `INSERT INTO engine.scheduled_job_runs(job_id,status,scheduled_ts) VALUES($1,'Running',$2) RETURNING id`, jobID, time.Now().Unix()-120).Scan(&runID); err != nil {
+				t.Fatal(err)
+			}
+			id := insert(schedulerKindScheduledRun, `{}`)
+			exec(`UPDATE engine.job_scheduler_work_items SET job_id=$1,run_id=$2 WHERE id=$3`, jobID, runID, id)
+			claim := func() schedulerWorkItem {
+				t.Helper()
+				item, err := m.claimNextKindWorkItem(owner, []string{schedulerKindScheduledRun})
+				if err != nil || item == nil || item.ID != id {
+					t.Fatalf("claim %+v / %v", item, err)
+				}
+				return *item
+			}
+			first := claim()
+			execution := func(c context.Context) context.Context { return withSchedulerExecution(c, "script:1") }
+			var activityID int64
+			sent := false
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["allow_pending"] != false || r.URL.Path != "/remote-ops/host-service/event" {
+					t.Errorf("unexpected delivery request, error=%v", err)
+				}
+				switch {
+				case scenario == "lost response":
+					http.Error(w, "service unavailable", 503)
+				case scenario == "unexpected worker queue":
+					fmt.Fprint(w, `{"emitted":false,"queued":true}`)
+				case scenario == "malformed reply":
+					fmt.Fprint(w, `{}`)
+				case sent:
+					fmt.Fprint(w, `{"emitted":true,"queued":false}`)
+				default:
+					fmt.Fprint(w, `{"emitted":false,"queued":false}`)
+				}
+			}))
+			defer server.Close()
+			m.httpClient = server.Client()
+			route := routeForTestWorker(t, server.URL)
+			send := func(c context.Context, _ schedulerWorkItem) error {
+				c = execution(c)
+				if done, err := m.resumeSchedulerExecution(c); done || err != nil {
+					return err
+				}
+				act, err := m.insertScheduledActivity(c, scheduledActivityInsert{RunID: runID, Hostname: "fixture", Status: "Queued", ComponentKind: "script"})
+				if err != nil {
+					return err
+				}
+				if activityID != 0 && activityID != act {
+					t.Fatalf("activity identity changed from %d to %d", activityID, act)
+				}
+				activityID = act
+				if scenario == "existing grant" {
+					exec(`UPDATE engine.activity_history SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_operation}','{}')::text WHERE id=$1`, act)
+				}
+				return m.sendScheduledScript(c, scheduledScriptDispatch{RunID: runID, Hostname: "fixture"}, act, route, "system", map[string]any{"job_id": act})
+			}
+			if scenario == "partial run" {
+				prior := withSchedulerExecution(context.WithValue(owner, schedulerWorkContextKey{}, first), "script:0")
+				if err := m.beginSchedulerDispatch(prior, "previous"); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.acknowledgeSchedulerDispatch(prior, "previous"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := m.runClaimedWork(owner, first, send); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				m.store.db.ExecContext(context.Background(), `DELETE FROM engine.activity_history WHERE id=$1`, activityID)
+			})
+			var work, run, state string
+			var available int64
+			check := func() {
+				t.Helper()
+				if err := m.store.db.QueryRowContext(ctx, `SELECT w.status,r.status,w.payload_json::jsonb->'executions'->'script:1'->>'state',w.available_at FROM engine.job_scheduler_work_items w JOIN engine.scheduled_job_runs r ON r.id=w.run_id WHERE w.id=$1`, id).Scan(&work, &run, &state, &available); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check()
+			if scenario == "lost response" || scenario == "existing grant" || scenario == "malformed reply" || scenario == "unexpected worker queue" {
+				if work != "failed" || state != "dispatching" {
+					t.Fatalf("uncertain work authorized for replay: %s/%s", work, state)
+				}
+				return
+			}
+			wantRun := "Pending"
+			if scenario == "partial run" {
+				wantRun = "Running"
+			}
+			if work != "queued" || run != wantRun || state != "prepared" || available%60 != 0 {
+				t.Fatalf("wrong deferral %s/%s/%s at %d", work, run, state, available)
+			}
+			if err := m.completeWorkItem(owner, first, workStatusSucceeded, "stale"); !errors.Is(err, errSchedulerOwnershipLost) {
+				t.Fatalf("stale owner completed deferred work: %v", err)
+			}
+			exec(`UPDATE engine.job_scheduler_work_items SET available_at=0 WHERE id=$1`, id)
+			second := claim()
+			if second.AttemptCount != first.AttemptCount+1 || !boolFromAny(second.Payload["awaiting_agent"]) {
+				t.Fatal("lost deferred claim identity")
+			}
+			if scenario == "expires" {
+				exec(`UPDATE engine.scheduled_jobs SET expiration='1m' WHERE id=$1`, jobID)
+			}
+			c := context.WithValue(owner, schedulerWorkContextKey{}, second)
+			proceed, err := m.resumeDeferredScheduledRun(c, runID)
+			if err != nil || proceed == (scenario == "expires") {
+				t.Fatalf("resume=%v err=%v", proceed, err)
+			}
+			if !proceed {
+				check()
+				if run != "Expired" {
+					t.Fatalf("expired occurrence is %s", run)
+				}
+				if err := m.runClaimedWork(owner, second, m.runScheduledRunWorkItem); err != nil {
+					t.Fatal(err)
+				}
+				var activity string
+				if err := m.store.db.QueryRowContext(ctx, `SELECT status FROM engine.activity_history WHERE id=$1`, activityID).Scan(&activity); err != nil {
+					t.Fatal(err)
+				}
+				check()
+				if work != workStatusCancelled || activity != "Skipped" {
+					t.Fatalf("closed occurrence retained %s/%s", work, activity)
+				}
+				return
+			}
+			if scenario == "partial run" {
+				done, err := m.resumeSchedulerExecution(withSchedulerExecution(c, "script:0"))
+				if err != nil || !done {
+					t.Fatal("acknowledged component would replay")
+				}
+			}
+			sent = true
+			if err := m.runClaimedWork(owner, second, send); err != nil {
+				t.Fatal(err)
+			}
+			check()
+			if work != "succeeded" || state != "acknowledged" {
+				t.Fatalf("reconnected work is %s/%s", work, state)
+			}
+		})
+	}
 }

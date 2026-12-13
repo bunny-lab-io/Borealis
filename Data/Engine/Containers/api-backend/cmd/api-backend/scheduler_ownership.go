@@ -128,7 +128,13 @@ func (m *goSchedulerManager) runClaimedWork(ctx context.Context, item schedulerW
 	defer guard.Close()
 	status, message := workStatusSucceeded, ""
 	if err := run(guard.Context(), item); err != nil {
+		if errors.Is(err, errScheduledScriptDeferred) {
+			return nil // The current claim was released by the deferral transaction.
+		}
 		status, message = workStatusFailed, err.Error()
+		if errors.Is(err, errScheduledRunClosed) {
+			status = workStatusCancelled
+		}
 	}
 	if guard.Context().Err() != nil {
 		return fmt.Errorf("%w: %v", errSchedulerOwnershipLost, context.Cause(guard.Context()))

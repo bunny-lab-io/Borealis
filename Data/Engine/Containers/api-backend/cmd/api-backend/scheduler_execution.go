@@ -67,7 +67,15 @@ func (m *goSchedulerManager) runScheduledRunWorkItem(ctx context.Context, item s
 	if runID <= 0 || jobID <= 0 {
 		return errors.New("scheduled run work item payload incomplete")
 	}
-	if err := m.markScheduledRunRunning(ctx, runID); err != nil {
+	if boolFromAny(payload["awaiting_agent"]) {
+		proceed, err := m.resumeDeferredScheduledRun(ctx, runID)
+		if err != nil {
+			return err
+		}
+		if !proceed {
+			return errScheduledRunClosed
+		}
+	} else if err := m.markScheduledRunRunning(ctx, runID); err != nil {
 		return err
 	}
 	if boolFromAny(payload["shared_execution"]) {
@@ -124,6 +132,9 @@ func (m *goSchedulerManager) runScheduledRunWorkItem(ctx context.Context, item s
 			RunMode:     cleanText(payload["run_mode"]),
 			Component:   component,
 		}); err != nil {
+			if errors.Is(err, errScheduledScriptDeferred) {
+				return err
+			}
 			dispatchErrors = append(dispatchErrors, err.Error())
 			continue
 		}
@@ -207,6 +218,9 @@ func (m *goSchedulerManager) dispatchScheduledScript(ctx context.Context, req sc
 		return err
 	}
 	snapshot, status, err := m.store.loadDeviceProcessContext(ctx, operatorProfile{Username: "job-scheduler", Role: "Admin"}, req.Hostname)
+	if clusterWorkerRoutesEnabled() && err == nil && snapshot.Route == nil && snapshot.SiteID != nil {
+		return m.deferUnsentScheduledScript(ctx, req.RunID, activityID, "prepared")
+	}
 	if err != nil || snapshot.Route == nil {
 		failure := "No active site-worker route is available for host " + req.Hostname + "."
 		if err != nil && status != http.StatusNotFound {
@@ -249,18 +263,27 @@ func (m *goSchedulerManager) dispatchScheduledScript(ctx context.Context, req sc
 	if resolved.GUID != "" {
 		payload["context"].(map[string]any)["assembly_guid"] = resolved.GUID
 	}
+	return m.sendScheduledScript(ctx, req, activityID, snapshot.Route, runMode, payload)
+}
+
+func (m *goSchedulerManager) sendScheduledScript(ctx context.Context, req scheduledScriptDispatch, activityID int64, route *agentWorkerRoute, runMode string, payload map[string]any) error {
+	clustered := clusterWorkerRoutesEnabled()
 	if err := m.beginSchedulerDispatch(ctx, fmt.Sprint(activityID)); err != nil {
 		return err
 	}
-	result, state, err := m.emitSiteWorkerHostServiceEvent(ctx, snapshot.Route, map[string]any{
+	result, state, err := m.emitSiteWorkerHostServiceEvent(ctx, route, map[string]any{
 		"hostname":            req.Hostname,
 		"service_mode":        runMode,
 		"event_name":          "quick_job_run",
 		"payload":             payload,
-		"allow_pending":       true,
+		"allow_pending":       !clustered,
 		"pending_ttl_seconds": 240,
 	}, 6*time.Second)
-	if err != nil || (!boolFromAny(result["emitted"]) && !boolFromAny(result["queued"])) {
+	if clustered && err == nil && result["emitted"] == false && result["queued"] == false {
+		// An explicit refusal before admission is different from a lost reply.
+		return m.deferUnsentScheduledScript(ctx, req.RunID, activityID, "dispatching")
+	}
+	if err != nil || (!boolFromAny(result["emitted"]) && (clustered || !boolFromAny(result["queued"]))) {
 		failure := fmt.Sprintf("No %s agent socket is registered for host %s; unable to dispatch scheduled job.", runMode, req.Hostname)
 		if err != nil {
 			failure = firstText(err.Error(), state, failure)
