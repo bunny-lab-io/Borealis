@@ -26,12 +26,13 @@ func automaticRecoveryDatabaseFixture() (clusterAutomaticRecoveryDatabaseBinding
 	}
 	objects := map[string]map[string]any{"/api/v1/namespaces/kube-system": ns, "/api/v1/namespaces/borealis": object("v1", "Namespace", "borealis", b.NamespaceUID, "")}
 	cluster := object("postgresql.cnpg.io/v1", "Cluster", "borealis-postgres", b.ClusterUID, "borealis")
-	cluster["spec"] = map[string]any{"instances": 3, "postgresql": map[string]any{"parameters": map[string]any{"synchronous_commit": "on"}, "synchronous": map[string]any{"method": "any", "number": 1, "dataDurability": "required"}}}
+	const configured = clusterSSHPostgresRepository + ":18.4-system-trixie"
+	cluster["spec"] = map[string]any{"imageName": configured, "instances": 3, "postgresql": map[string]any{"parameters": map[string]any{"synchronous_commit": "on"}, "synchronous": map[string]any{"method": "any", "number": 1, "dataDurability": "required"}}}
 	cluster["status"] = map[string]any{"readyInstances": 3, "currentPrimary": b.PrimaryPod, "targetPrimary": b.PrimaryPod, "phase": "Cluster in healthy state"}
 	objects[clusterSSHStoragePostgresPath] = cluster
 	pods := []any{}
 	for i := 0; i < 3; i++ {
-		m := clusterAutomaticRecoveryDatabaseMember{NodeID: newClusterUUID(), NodeName: fmt.Sprintf("database-node-%d", i+1), NodeUID: newClusterUUID(), Pod: fmt.Sprintf("borealis-postgres-%d", i+1), PodUID: newClusterUUID(), PodIP: fmt.Sprintf("10.42.%d.10", i), Image: "registry.example/postgres@sha256:" + strings.Repeat("a", 64), ImageID: "registry.example/postgres@sha256:" + strings.Repeat("b", 64), ContainerID: fmt.Sprintf("containerd://%064x", i+1)}
+		m := clusterAutomaticRecoveryDatabaseMember{NodeID: newClusterUUID(), NodeName: fmt.Sprintf("database-node-%d", i+1), NodeUID: newClusterUUID(), Pod: fmt.Sprintf("borealis-postgres-%d", i+1), PodUID: newClusterUUID(), PodIP: fmt.Sprintf("10.42.%d.10", i), Image: configured, ImageID: clusterSSHPostgresRepository + "@sha256:" + strings.Repeat("b", 64), ContainerID: fmt.Sprintf("containerd://%064x", i+1)}
 		if i == 0 {
 			m.NodeID, m.NodeName, m.NodeUID = n.NodeID, n.NodeName, n.NodeUID
 		}
@@ -55,6 +56,32 @@ func automaticRecoveryDatabaseFixture() (clusterAutomaticRecoveryDatabaseBinding
 		rows = append(rows, clusterAutomaticRecoveryDatabaseRow{Reply: sql.NullTime{Time: observed.Add(-time.Second), Valid: true}, Server: nsString(b.Members[0].PodIP), Commit: nsString("on"), Standbys: nsString(`ANY 1 ("borealis-postgres-2", "borealis-postgres-3")`), Point: nsString("1/20"), Application: nsString(m.Pod), Client: nsString(m.PodIP), State: nsString("streaming"), Sync: nsString("quorum"), Flush: nsString("1/21")})
 	}
 	return b, objects, rows
+}
+
+func TestRecoveryDatabaseConfiguredTagRequiresOriginalDigest(t *testing.T) {
+	const tag = clusterSSHPostgresRepository + ":18.4-system-trixie"
+	digest := clusterSSHPostgresRepository + "@sha256:" + strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name, configured, resolved string
+		valid                      bool
+	}{
+		{"tag and retained digest", tag, digest, true},
+		{"digest configured directly", digest, digest, true},
+		{"runtime tag alone", tag, tag, false},
+		{"foreign runtime repository", tag, "registry.example/postgres@sha256:" + strings.Repeat("b", 64), false},
+		{"unbound configured repository", "registry.example/postgres:18", digest, false},
+		{"zero runtime digest", tag, clusterSSHPostgresRepository + "@sha256:" + strings.Repeat("0", 64), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, _, _ := automaticRecoveryDatabaseFixture()
+			for i := range b.Members {
+				b.Members[i].Image, b.Members[i].ImageID = tc.configured, tc.resolved
+			}
+			if b.valid() != tc.valid {
+				t.Fatalf("configured image and runtime digest eligibility should be %t", tc.valid)
+			}
+		})
+	}
 }
 
 func TestRecoveryDatabaseEligibilityListIncludesPrimary(t *testing.T) {
@@ -186,7 +213,7 @@ func TestClusterAutomaticRecoveryDatabaseReplication(t *testing.T) {
 }
 
 func TestClusterAutomaticRecoveryDatabaseNative(t *testing.T) {
-	for _, mode := range []string{"healthy database", "missing namespace", "namespace UID", "CNPG UID", "Node UID", "Node unknown", "primary drift", "target primary drift", "CNPG phase", "CNPG ready count", "CNPG instances", "durability preferred", "sync count", "commit off", "missing Pod", "extra Pod", "duplicate Pod", "continued list", "remaining list", "Pod UID", "Pod owner", "Pod node", "Pod IP", "Pod unready", "container restarted", "image drift", "init active", "init sidecar", "aliased init policy", "deleting Pod", "aliased deletion", "ephemeral", "host network", "SQL error", "SQL unknown", "SQL cancellation", "native cancellation", "native timeout", "native forbidden", "redirect", "duplicate JSON", "alias JSON", "trailing JSON", "oversize", "Pod drift after SQL", "CNPG drift after SQL", "Node drift after SQL"} {
+	for _, mode := range []string{"healthy database", "missing namespace", "namespace UID", "CNPG UID", "Node UID", "Node unknown", "primary drift", "target primary drift", "CNPG phase", "CNPG ready count", "CNPG instances", "durability preferred", "sync count", "commit off", "missing Pod", "extra Pod", "duplicate Pod", "continued list", "remaining list", "Pod UID", "Pod owner", "Pod node", "Pod IP", "Pod unready", "container restarted", "image drift", "cluster image changed", "init active", "init sidecar", "aliased init policy", "deleting Pod", "aliased deletion", "ephemeral", "host network", "SQL error", "SQL unknown", "SQL cancellation", "native cancellation", "native timeout", "native forbidden", "redirect", "duplicate JSON", "alias JSON", "trailing JSON", "oversize", "Pod drift after SQL", "CNPG drift after SQL", "Node drift after SQL"} {
 		t.Run(mode, func(t *testing.T) {
 			b, objects, rows := automaticRecoveryDatabaseFixture()
 			cluster := objects[clusterSSHStoragePostgresPath]
@@ -248,6 +275,8 @@ func TestClusterAutomaticRecoveryDatabaseNative(t *testing.T) {
 				runtime["ready"] = false
 			case "container restarted":
 				runtime["containerID"] = "containerd://" + strings.Repeat("f", 64)
+			case "cluster image changed":
+				spec["imageName"] = clusterSSHPostgresRepository + ":another-tag"
 			case "image drift":
 				runtime["imageID"] = "registry.example/postgres@sha256:" + strings.Repeat("c", 64)
 			case "init active":

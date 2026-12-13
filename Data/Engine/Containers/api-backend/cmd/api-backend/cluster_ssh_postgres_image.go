@@ -19,17 +19,18 @@ type clusterSSHPostgresImage struct {
 }
 
 func (image clusterSSHPostgresImage) valid() bool {
-	if !image.Bootstrap.valid(clusterSSHCNPGRepository) {
-		return false
-	}
-	digest, ok := strings.CutPrefix(image.Resolved, clusterSSHPostgresRepository+"@sha256:")
+	return image.Bootstrap.valid(clusterSSHCNPGRepository) && validClusterPostgresImageReferences(image.Configured, image.Resolved)
+}
+
+func validClusterPostgresImageReferences(configured, resolved string) bool {
+	digest, ok := strings.CutPrefix(resolved, clusterSSHPostgresRepository+"@sha256:")
 	if !ok || !clusterSSHSourceObservationRE.MatchString(digest) || digest == strings.Repeat("0", 64) {
 		return false
 	}
-	if image.Configured == image.Resolved {
+	if configured == resolved {
 		return true
 	}
-	tag, ok := strings.CutPrefix(image.Configured, clusterSSHPostgresRepository+":")
+	tag, ok := strings.CutPrefix(configured, clusterSSHPostgresRepository+":")
 	return ok && clusterSSHPostgresTagRE.MatchString(tag)
 }
 

@@ -37,11 +37,8 @@ func (b clusterAutomaticRecoveryDatabaseBinding) valid() bool {
 		if !clusterControllerNodeRegex.MatchString(m.NodeName) || !clusterSSHStorageInstanceRE.MatchString(m.Pod) || !recoveryApplicationIP(m.PodIP) || names[m.NodeName] || pods[m.Pod] || addresses[m.PodIP] || containers[m.ContainerID] {
 			return false
 		}
-		for _, image := range []string{m.Image, m.ImageID} {
-			prefix, digest, ok := strings.Cut(image, "@")
-			if !ok || prefix == "" || len(prefix) > 255 || strings.ContainsAny(prefix, " \t\r\n") || !clusterBootstrapDigestPattern.MatchString(digest) {
-				return false
-			}
+		if !recoveryDatabaseDigestReference(m.ImageID) || (!recoveryDatabaseDigestReference(m.Image) && !validClusterPostgresImageReferences(m.Image, m.ImageID)) {
+			return false
 		}
 		if !strings.HasPrefix(m.ContainerID, "containerd://") || !validClusterSSHPreparationDigest(strings.TrimPrefix(m.ContainerID, "containerd://")) {
 			return false
@@ -63,6 +60,11 @@ func (b clusterAutomaticRecoveryDatabaseBinding) valid() bool {
 		seen[uid] = true
 	}
 	return target && primary
+}
+
+func recoveryDatabaseDigestReference(image string) bool {
+	prefix, digest, ok := strings.Cut(image, "@")
+	return ok && prefix != "" && len(prefix) <= 255 && !strings.ContainsAny(prefix, " \t\r\n") && clusterBootstrapDigestPattern.MatchString(digest)
 }
 
 type clusterAutomaticRecoveryDatabaseRow struct {
@@ -202,7 +204,7 @@ func recoveryDatabaseExactFields(value any) bool {
 	case clusterNativeObservationObject:
 		return recoveryDatabaseExactFields(map[string]any(object))
 	case map[string]any:
-		if !clusterNativeObservationFieldNames(object, "items", "continue", "remainingItemCount", "instances", "readyInstances", "currentPrimary", "targetPrimary", "postgresql", "parameters", "synchronous", "method", "number", "dataDurability", "synchronous_commit", "initContainerStatuses", "restartPolicy", "terminated", "exitCode", "reason", "podIPs", "ip") {
+		if !clusterNativeObservationFieldNames(object, "items", "continue", "remainingItemCount", "instances", "readyInstances", "currentPrimary", "targetPrimary", "imageName", "postgresql", "parameters", "synchronous", "method", "number", "dataDurability", "synchronous_commit", "initContainerStatuses", "restartPolicy", "terminated", "exitCode", "reason", "podIPs", "ip") {
 			return false
 		}
 		for _, child := range object {
@@ -227,6 +229,11 @@ func recoveryDatabaseCluster(object map[string]any, b clusterAutomaticRecoveryDa
 	postgres := clusterSSHStorageMap(spec, "postgresql")
 	policy := clusterSSHStorageMap(postgres, "synchronous")
 	number, numberOK := clusterSSHStorageInteger(policy["number"])
+	for _, member := range b.Members {
+		if spec["imageName"] != member.Image {
+			return false
+		}
+	}
 	// Exact required three-member policy from render-postgres.py/scaleCNPG.
 	return ok && readyOK && instances == 3 && ready == 3 && status["currentPrimary"] == b.PrimaryPod && status["targetPrimary"] == b.PrimaryPod && status["phase"] == "Cluster in healthy state" && len(policy) == 3 && policy["method"] == "any" && numberOK && number == 1 && policy["dataDurability"] == "required" && clusterSSHStorageMap(postgres, "parameters")["synchronous_commit"] == "on"
 }
