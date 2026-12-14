@@ -250,7 +250,7 @@ Joining hosts may use a restrictive administrator umask. The node-manager instal
 After approval, members remain application-drained and role-ineligible while Borealis:
 
 * Runs probe conformance pinned to each joining node
-* Adds two CloudNativePG replicas under the existing database durability settings, waits for both standbys to stream, then requires and verifies one synchronous acknowledgement before deploying applications. Final admission checks the original writable database, both named streaming standbys and the effective synchronous replication policy again after workload activation.
+* Adds two CloudNativePG replicas under the existing database durability settings and waits for both standbys to stream. Both standbys must be eligible to acknowledge writes. One synchronous acknowledgement is required per commit. Borealis verifies the policy on the writable database before deploying applications, again at final admission and during automatic return.
 * Deploys isolated pinned candidates
 * Probes and soaks the candidates
 * Promotes them into active workloads
@@ -674,7 +674,9 @@ On a three-Engine cluster that retained the original member identities at admiss
 
 After startup repair, the controller checks that the original Engine’s API starts, answers requests and can reach the database. It also asks that same API process to read a known file from the original shared volume. The controller then checks that a surviving Engine renews the cluster VIP and has a ready WireGuard workload. On the returning Engine it verifies that the scheduler, HTTPS proxy and WireGuard workloads are ready and pinned to that Engine. **Cluster Events** records the surviving owner. When a device is online, the repaired Engine asks its assigned Site Worker to obtain a fresh signed response from the Agent. If every device is offline, the controller records that it will retry when one comes online. An online device with an unreachable worker still reports a failed check. The repaired Engine stays drained while it awaits the remaining workload and role checks. A failed check is retried automatically. If an event reports that placement or drain settings changed, inspect the Engine’s maintenance state. Before recording this checkpoint, it also checks that CloudNativePG has three ready instances and the writable database sees both standbys streaming under the required synchronous policy.
 
-On clusters that recorded their original shared storage during conversion and admission, the returning Engine must read the expected file from that storage before it can take roles or finish leaving maintenance. If the check fails, the operation shows the failed step. Keep the member drained, restore access to its original volume, then retry the maintenance operation. Earlier clusters keep their existing operator restore procedure.
+On clusters that recorded their original shared storage during conversion and admission, the returning Engine must read the expected file from that storage before it can take roles or finish leaving maintenance. If the check fails, the operation shows the failed step. Keep the member drained, restore access to its original volume, then retry the maintenance operation.
+
+If the original conversion predates this storage check, follow the existing operator restore procedure. Reinstalling or readmitting the other two Engines cannot recreate the original storage record.
 
 Before maintenance drain starts, the controller keeps a healthy synchronized PostgreSQL primary on an active peer, or transfers the primary if the target owns it. It moves scheduler, Cluster Virtual IP and WireGuard ownership away from the target and verifies that the Cluster Virtual IP lease names an eligible non-target node.  The drained node remains ineligible for Cluster Virtual IP ownership until verified maintenance exit restores role eligibility.
 

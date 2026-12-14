@@ -562,6 +562,31 @@ func admissionReplicationFixture(required bool) []clusterAutomaticRecoveryDataba
 	return rows
 }
 
+func TestAdmissionCNPGRequiresBothStandbysInEffectivePolicy(t *testing.T) {
+	status := nestedMap(admissionCNPGFixture(newClusterUUID(), requiredCNPGSynchronousPolicy()), "status")
+	for _, tc := range []struct {
+		policy string
+		want   bool
+	}{
+		{`ANY 1 ("borealis-postgres-3","borealis-postgres-2","borealis-postgres-1")`, true},
+		{`ANY 1 (borealis-postgres-2,borealis-postgres-3)`, true},
+		{`ANY 1 (borealis-postgres-2)`, false},
+		{`ANY 1 (borealis-postgres-2,borealis-postgres-4)`, false},
+		{`ANY 1 (*)`, false},
+	} {
+		rows := admissionReplicationFixture(true)
+		for i := range rows {
+			rows[i].Standbys.String = tc.policy
+		}
+		// A single quorum sender suffices, but both original streaming
+		// standbys must be eligible if that sender goes away.
+		rows[1].Sync.String = "async"
+		if got := admissionStandbysReady(status, rows, true); got != tc.want {
+			t.Errorf("policy %q ready=%v, want %v", tc.policy, got, tc.want)
+		}
+	}
+}
+
 func TestAdmissionCNPGStagedDurability(t *testing.T) {
 	for _, mode := range []string{"delayed standbys and reload", "existing required policy", "stronger existing policy", "cancel before streaming", "replication read fails", "no effective quorum", "resource version conflict"} {
 		t.Run(mode, func(t *testing.T) {

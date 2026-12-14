@@ -3036,13 +3036,14 @@ func admissionStandbysReady(status map[string]any, rows []clusterAutomaticRecove
 			return false
 		}
 		if required {
-			if row.Commit.String != "on" || !strings.HasPrefix(row.Standbys.String, "ANY 1 (") {
+			if !row.Commit.Valid || row.Commit.String != "on" || !row.Standbys.Valid || row.Standbys != rows[0].Standbys ||
+				!textInSet(row.Sync.String, "quorum", "async") {
 				return false
 			}
 			quorum = quorum || row.Sync.String == "quorum"
 		}
 	}
-	return !required || quorum
+	return !required || (quorum && recoveryDatabaseStandbyPolicy(rows[0].Standbys.String, primary, rows[0].Application.String, rows[1].Application.String))
 }
 
 func (r *kubernetesClusterStepRunner) scaleCNPG(ctx context.Context, size int) error {

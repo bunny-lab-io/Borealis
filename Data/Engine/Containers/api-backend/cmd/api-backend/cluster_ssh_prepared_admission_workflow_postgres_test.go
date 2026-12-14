@@ -21,7 +21,7 @@ import (
 // are doubled; SQL, action manifests, quorum parsing, soak and settlement execute
 // their production implementations.
 func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
-	for _, mode := range []string{"pair completes", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations", "final operator config", "final malformed observation", "final asynchronous policy", "final missing standby", "final credential expiry"} {
+	for _, mode := range []string{"pair completes", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations", "final operator config", "final malformed observation", "final asynchronous policy", "final missing standby", "final excluded standby", "final credential expiry"} {
 		t.Run(mode, func(t *testing.T) {
 			finalFailure := strings.HasPrefix(mode, "final ")
 			completes := mode == "pair completes" || mode == "legacy unreserved apply completes"
@@ -64,11 +64,16 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 			var activated, failed, reconciled, artifactPatches, cnpgPatches, endpointReads int
 			cnpgUID := newClusterUUID()
 			var cnpgPolicy any
-			var missingStandby bool
+			var missingStandby, excludedStandby bool
 			n.runner.admissionReplicationRead = func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
 				rows := admissionReplicationFixture(cnpgPolicy != nil)
 				if missingStandby {
 					rows = rows[:1]
+				} else if excludedStandby {
+					for i := range rows {
+						rows[i].Standbys.String = "ANY 1 (borealis-postgres-2)"
+					}
+					rows[1].Sync.String = "async"
 				}
 				return rows, nil
 			}
@@ -325,6 +330,8 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 						cnpgPolicy = nil
 					case "final missing standby":
 						missingStandby = true
+					case "final excluded standby":
+						excludedStandby = true
 					case "final credential expiry":
 						f.exec(t, `UPDATE engine.cluster_onboarding_credentials SET expires_at=0 WHERE target_id=$1`, f.targets[0].Binding.TargetID)
 					}
@@ -345,7 +352,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					}
 					wantPosts := int64(12)
 					wantPhase := "original_prepared_authority"
-					if mode == "final asynchronous policy" || mode == "final missing standby" {
+					if mode == "final asynchronous policy" || mode == "final missing standby" || mode == "final excluded standby" {
 						wantPosts = 24
 						wantPhase = "final_database_replication"
 					}

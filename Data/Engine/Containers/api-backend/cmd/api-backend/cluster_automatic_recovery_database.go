@@ -161,6 +161,30 @@ func recoveryDatabaseWAL(raw sql.NullString) (uint64, bool) {
 	return value, value > 0
 }
 
+func recoveryDatabaseStandbyPolicy(value, primary, standbyA, standbyB string) bool {
+	if len(value) > 512 || standbyA == "" || standbyB == "" || standbyA == standbyB || standbyA == primary || standbyB == primary {
+		return false
+	}
+	policy := recoveryDatabaseStandbys.FindStringSubmatch(value)
+	if policy == nil {
+		return false
+	}
+	policyNames := map[string]bool{}
+	for _, raw := range strings.Split(policy[1], ",") {
+		name := strings.Trim(raw, " \t")
+		if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+			name = name[1 : len(name)-1]
+		}
+		if (name != standbyA && name != standbyB && name != primary) || policyNames[name] {
+			return false
+		}
+		policyNames[name] = true
+	}
+	// CNPG may retain the current primary in the eligibility list across
+	// promotion. Only the two separately observed standby senders count.
+	return policyNames[standbyA] && policyNames[standbyB]
+}
+
 func recoveryDatabaseReplication(b clusterAutomaticRecoveryDatabaseBinding, rows []clusterAutomaticRecoveryDatabaseRow) bool {
 	if !b.valid() || len(rows) != 2 {
 		return false
@@ -176,28 +200,10 @@ func recoveryDatabaseReplication(b clusterAutomaticRecoveryDatabaseBinding, rows
 	}
 	first := rows[0]
 	point, valid := recoveryDatabaseWAL(first.Point)
-	if !valid || !first.Server.Valid || first.Server.String != primary || first.Recovery || !first.Commit.Valid || first.Commit.String != "on" || !first.Standbys.Valid || len(first.Standbys.String) > 512 {
+	if !valid || !first.Server.Valid || first.Server.String != primary || first.Recovery || !first.Commit.Valid || first.Commit.String != "on" || !first.Standbys.Valid {
 		return false
 	}
-	policy := recoveryDatabaseStandbys.FindStringSubmatch(first.Standbys.String)
-	if policy == nil {
-		return false
-	}
-	policyNames := map[string]bool{}
-	for _, raw := range strings.Split(policy[1], ",") {
-		name := strings.Trim(raw, " \t")
-		if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
-			name = name[1 : len(name)-1]
-		}
-		if (replicas[name] == "" && name != b.PrimaryPod) || policyNames[name] {
-			return false
-		}
-		policyNames[name] = true
-	}
-	// CNPG may retain the current primary in the eligibility list across
-	// promotion. Only the two separately observed standby senders count.
-	delete(policyNames, b.PrimaryPod)
-	if len(policyNames) != len(replicas) {
+	if !recoveryDatabaseStandbyPolicy(first.Standbys.String, b.PrimaryPod, rows[0].Application.String, rows[1].Application.String) {
 		return false
 	}
 	seen := map[string]bool{}
