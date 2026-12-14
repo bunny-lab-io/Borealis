@@ -629,6 +629,26 @@ func testWorkerObservationCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(running, 60013)
+	// The GUID survives replacement. A stale owner cannot clear the stop
+	// time. The elected scheduler clears it when the worker returns.
+	if err := m.stopWorker(current, guid, schedulerWorkerStatusLost); err != nil {
+		t.Fatal(err)
+	}
+	if err := observe(old, running, 60013); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatal("old owner could report a replacement", err)
+	}
+	checkStopped := func(want bool) {
+		t.Helper()
+		var stopped bool
+		if err := m.store.db.QueryRowContext(ctx, `SELECT stopped_at IS NOT NULL FROM engine.job_scheduler_workers WHERE worker_guid=$1`, guid).Scan(&stopped); err != nil || stopped != want {
+			t.Fatalf("stop time present=%t want=%t err=%v", stopped, want, err)
+		}
+	}
+	checkStopped(true)
+	if err := observe(current, running, 60013); err != nil {
+		t.Fatal(err)
+	}
+	checkStopped(false)
 	t.Run("successful launch across lease loss", func(t *testing.T) {
 		const nextSite = site + 1
 		nextGUID := schedulerK3sSiteWorkerGUID(nextSite)

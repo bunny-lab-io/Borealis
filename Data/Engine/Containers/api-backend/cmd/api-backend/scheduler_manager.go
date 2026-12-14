@@ -2060,6 +2060,7 @@ func (m *goSchedulerManager) upsertWorker(ctx context.Context, workerGUID, conta
 			site_id=EXCLUDED.site_id,
 			status=EXCLUDED.status,
 			last_seen_at=EXCLUDED.last_seen_at,
+			stopped_at=NULL,
 			current_lanes_json=EXCLUDED.current_lanes_json,
 			task_links_json=EXCLUDED.task_links_json,
 			docker_state=COALESCE(EXCLUDED.docker_state,job_scheduler_workers.docker_state),
