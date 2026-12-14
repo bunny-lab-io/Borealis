@@ -1,12 +1,12 @@
-"""Report a tracked Agent result to the scheduler through the verified cluster VIP."""
+"""Report Agent results and open approved shells through the verified cluster VIP."""
 
 from __future__ import annotations
 
 import http.client
-import socket
 import ipaddress
 import json
 import os
+import socket
 import ssl
 from pathlib import Path
 
@@ -68,6 +68,7 @@ def _edge_identity():
         raise AdmissionError("worker_result_tls_unavailable")
     ca = _CA_FILE if mode == "local" else None
     trust = ssl.create_default_context(cafile=ca)
+    trust.minimum_version = ssl.TLSVersion.TLSv1_2
     token = _TOKEN_FILE.read_text("ascii").strip()
     if not token or not token.isascii() or any(c.isspace() for c in token + hostname):
         raise AdmissionError("worker_identity_unavailable")

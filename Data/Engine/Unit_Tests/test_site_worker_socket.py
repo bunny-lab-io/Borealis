@@ -253,6 +253,9 @@ def test_cluster_shell_upgrade_uses_verified_vip_only(tmp_path, monkeypatch):
     from Data.Engine.services.job_scheduler.worker_admission import AdmissionTicket, AdmissionError
 
     token_file.write_text("fixture-pod")
+    _, _, trust, _ = worker_result._edge_identity()
+    assert trust.minimum_version >= ssl.TLSVersion.TLSv1_2
+    assert trust.check_hostname and trust.verify_mode == ssl.CERT_REQUIRED
     received = []
     ticket = AdmissionTicket(14, "a"*32)
 
