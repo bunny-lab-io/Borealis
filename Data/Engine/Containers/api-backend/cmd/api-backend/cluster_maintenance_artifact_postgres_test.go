@@ -349,6 +349,15 @@ func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgre
 	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
 		t.Fatal(err)
 	}
+	// The controller observes infrastructure every two seconds, even between
+	// five-second return probes. One failed replica observation breaks the soak.
+	c.returnSoak.observe(incident.OperationID, owner, newClusterUUID(), incident.Attempt, c.now())
+	c.lastSharedArtifactError = "Longhorn volume degraded"
+	if err := c.reconcileAutomaticNodeIsolation(f.ctx, probe, incident.OperationID); err == nil || !strings.Contains(err.Error(), "healthy replicas") {
+		t.Fatalf("intervening storage failure was skipped during return: %v", err)
+	}
+	c.lastSharedArtifactError = ""
+	c.returnSoak = automaticReturnSoak{}
 	exerciseAutomaticExit(t, f, incident, owner)
 	c.now = time.Now
 	child, ok, err := c.claimOperation(f.ctx)

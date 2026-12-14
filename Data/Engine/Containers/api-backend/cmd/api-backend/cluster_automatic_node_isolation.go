@@ -275,8 +275,11 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		node := clusterControllerNode{ID: s.record.NodeID, Name: s.record.NodeName}
 		return runner.verifyMaintenanceArtifact(ctx, op, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout))
 	}
-	// Sample the current incident at the same five-second cadence as ready
-	// and role soaks. Failed observations reset the window immediately.
+	// Infrastructure is sampled more often than the full return probe. Report
+	// failures before the throttle so runOnce resets the window on this pass.
+	if s.step == survivingEdgeVerified && c.lastSharedArtifactError != "" {
+		return originalRepairCheck("original shared storage has not recovered its healthy replicas")
+	}
 	if s.step == survivingEdgeVerified && c.returnSoak.incident == id && c.returnSoak.attempt == s.record.Attempt {
 		if since := c.now().Sub(c.returnSoak.last); since >= 0 && since < 5*time.Second {
 			return nil
@@ -338,9 +341,6 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		}
 		if s.step == survivingEdgeVerified {
 			check = "verify_returning_engine_health_window"
-			if c.lastSharedArtifactError != "" {
-				return originalRepairCheck("original shared storage has not recovered its healthy replicas")
-			}
 			op := clusterControllerOperation{ID: id, Kind: "node_maintenance", TargetNodeID: s.record.NodeID, Attempt: s.record.Attempt, CurrentStep: s.step}
 			node := clusterControllerNode{ID: s.record.NodeID, Name: s.record.NodeName}
 			// Use a fresh bounded request after witnessing the VIP renewal.
