@@ -231,6 +231,83 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active",
     return runtime, token
 
 
+def test_cluster_shell_upgrade_uses_verified_vip_only(tmp_path, monkeypatch):
+    import ssl
+    import subprocess
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from Data.Engine.services.job_scheduler import worker_result
+
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    monkeypatch.setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+    monkeypatch.setenv("BOREALIS_CLUSTER_EDGE_VIP", "127.0.0.1")
+    monkeypatch.setenv("BOREALIS_PUBLIC_HOSTNAME", "result.test")
+    monkeypatch.setenv("BOREALIS_ENGINE_NETWORK_MODE", "local")
+    cert, key = tmp_path / "edge.pem", tmp_path / "edge.key"
+    subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-nodes", "-days", "1", "-subj", "/CN=result.test", "-addext", "subjectAltName=DNS:result.test",
+                    "-out", str(cert), "-keyout", str(key)], check=True, capture_output=True)
+    monkeypatch.setattr(worker_result, "_CA_FILE", str(cert))
+    token_file = tmp_path / "projected-token"
+    monkeypatch.setattr(worker_result, "_TOKEN_FILE", token_file)
+    from Data.Engine.services.job_scheduler.worker_admission import AdmissionTicket, AdmissionError
+
+    token_file.write_text("fixture-pod")
+    received = []
+    ticket = AdmissionTicket(14, "a"*32)
+
+    class VIP(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            received.append((self.path, self.headers["Host"], self.headers["Authorization"],
+                             json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+            if len(received) == 1:
+                self.send_response(307)
+                self.send_header("Location", "/wrong")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(101)
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Upgrade", "borealis-shell-v1")
+            self.end_headers()
+            self.wfile.write(b"ready")
+            self.close_connection = True
+
+        def log_message(self, *_):
+            pass
+
+    dial = worker_result.socket.create_connection
+    def local(addr, timeout):
+        assert addr == ("127.0.0.1", 443)
+        return dial(("127.0.0.1", server.server_port), timeout)
+    monkeypatch.setattr(worker_result.socket, "create_connection", local)
+    with ThreadingHTTPServer(("127.0.0.1", 0), VIP) as server:
+        tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with pytest.raises(AdmissionError):
+                worker_result.connect_approved_shell(ticket, "pod", "signed", 2)
+            token_file.write_text("rotated")
+            with worker_result.connect_approved_shell(ticket, "pod", "signed", 2) as channel:
+                assert channel.recv(5) == b"ready"
+            monkeypatch.setenv("BOREALIS_PUBLIC_HOSTNAME", "wrong.test")
+            with pytest.raises(ssl.SSLCertVerificationError):
+                worker_result.connect_approved_shell(ticket, "pod", "signed", 2)
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(received) == 2
+    for (path, host, bearer, data), value in zip(received, ("fixture-pod", "rotated")):
+        assert (path, host, bearer) == ("/api/internal/job-scheduler/worker-shell", "result.test", "Bearer " + value)
+        assert data == {"token": ticket.token, "job_id": ticket.job_id, "pod_uid": "pod", "approval": "signed"}
+
+
 def test_cluster_result_uses_verified_vip_without_worker_sql(tmp_path, monkeypatch):
     import ssl
     import subprocess

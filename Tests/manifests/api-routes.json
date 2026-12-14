@@ -1530,6 +1530,15 @@
     "test_exemption": null
   },
   {
+    "pattern": "POST /api/internal/job-scheduler/worker-shell",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/remote_shell.go",
+    "line": 47,
+    "class": "internal-scheduler",
+    "authentication": "pod-bound-worker-token-signed-shell-and-scheduler-assignment",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/remote_shell_edge_test.go",
+    "test_exemption": null
+  },
+  {
     "pattern": "POST /api/internal/vnc/session-event",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go",
     "line": 118,

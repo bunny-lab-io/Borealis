@@ -16,15 +16,7 @@ import (
 
 func submitAgentResultHTTP(t *testing.T, store *postgresOperatorStore, r schedulerAgentResult, wantStatus int) {
 	t.Helper()
-	now := time.Now().Unix()
-	claims, _ := json.Marshal(map[string]any{"aud": []string{workerIdentityAudience}, "iat": now, "exp": now + 600})
-	token := "fixture." + base64.RawURLEncoding.EncodeToString(claims) + ".fixture"
-	kube := workerIdentityKubeFixture(t, r.Site, r.Pod, token, "serving")
-	defer kube.Close()
-	operator := borealisOperator{secret: []byte(os.Getenv("BOREALIS_OPERATOR_SECRET")), namespace: "borealis", kube: &kubernetesAPIClient{baseURL: kube.URL, token: "operator-fixture", httpClient: kube.Client()}}
-	bridge := httptest.NewServer(operator.handler())
-	defer bridge.Close()
-	t.Setenv("BOREALIS_OPERATOR_BASE_URL", bridge.URL)
+	token := workerReporterFixture(t, r.Site, r.Pod)
 	mux := http.NewServeMux()
 	registerInternalSchedulerRoutes(mux, &authService{store: store}, nil, nil)
 	raw, _ := json.Marshal(r)
@@ -183,4 +175,18 @@ func TestAgentResultHTTPRejectsInvalidIdentityAndInput(t *testing.T) {
 			t.Fatal(w.Code)
 		}
 	}
+}
+
+func workerReporterFixture(t *testing.T, site int64, pod string) string {
+	t.Helper()
+	now := time.Now().Unix()
+	claims, _ := json.Marshal(map[string]any{"aud": []string{workerIdentityAudience}, "iat": now, "exp": now + 600})
+	token := "fixture." + base64.RawURLEncoding.EncodeToString(claims) + ".fixture"
+	kube := workerIdentityKubeFixture(t, site, pod, token, "serving")
+	t.Cleanup(kube.Close)
+	operator := borealisOperator{secret: []byte(os.Getenv("BOREALIS_OPERATOR_SECRET")), namespace: "borealis", kube: &kubernetesAPIClient{baseURL: kube.URL, token: "operator-fixture", httpClient: kube.Client()}}
+	bridge := httptest.NewServer(operator.handler())
+	t.Cleanup(bridge.Close)
+	t.Setenv("BOREALIS_OPERATOR_BASE_URL", bridge.URL)
+	return token
 }

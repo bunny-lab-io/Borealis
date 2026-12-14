@@ -29,7 +29,7 @@ from Data.Engine.auth import device_purge_state, jwt_service as jwt_service_modu
 from Data.Engine.auth.guid_utils import normalize_guid
 from Data.Engine.config import WIREGUARD_ENGINE_VIRTUAL_IP, WIREGUARD_PEER_NETWORK
 from Data.Engine.db import dbapi as sqlite3
-from .worker_result import report_agent_result
+from .worker_result import connect_approved_shell, report_agent_result
 from .worker_admission import AdmissionError, WorkerAdmission, wire_operation, _object
 from Data.Engine.services.remote_files.transfers import (
     FILE_TRANSFER_SESSION_TTL_SECONDS,
@@ -1857,7 +1857,10 @@ class SiteWorkerSocketRuntime:
             self._close_agent_shell_session(agent_id, reason="superseded_agent_session")
             session = None
             try:
-                session = self._open_shell_session(request.sid, agent_id, peer, self.shell_port, ticket=ticket)
+                session = self._open_shell_session(
+                    request.sid, agent_id, peer, self.shell_port, ticket=ticket,
+                    approval=self._remote_op_token_from_payload(data),
+                )
             finally:
                 if session is None:
                     self.admission.cancel_ungranted_shell(ticket)
@@ -1905,6 +1908,7 @@ class SiteWorkerSocketRuntime:
         port: int,
         *,
         ticket: Any = None,
+        approval: str = "",
     ) -> Optional[ShellSession]:
         if ticket is None:
             raise AdmissionError("worker_shell_operation_unbound")
@@ -1920,7 +1924,10 @@ class SiteWorkerSocketRuntime:
                 break
             attempts += 1
             try:
-                tcp = socket.create_connection((peer.address, int(port)), timeout=min(_CONNECT_TIMEOUT_SECONDS, max(0.5, remaining)))
+                if os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1":
+                    tcp = connect_approved_shell(ticket, self.admission.pod_uid, approval, min(7.0, remaining))
+                else:
+                    tcp = socket.create_connection((peer.address, int(port)), timeout=min(_CONNECT_TIMEOUT_SECONDS, max(0.5, remaining)))
                 _configure_tcp_socket(tcp)
             except Exception as exc:
                 last_error = exc

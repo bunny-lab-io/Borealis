@@ -42,6 +42,13 @@ Tracked site-worker operations keep `worker-operations.json` beside `agent.json`
 
 An unavailable, corrupt or full journal blocks tracked work. First open creates a missing journal; recreating it cannot reacquire an earlier Engine execution grant or clear Engine-side ownership and can strand completion evidence. Resolve the original operation before resubmitting commands. Passive connection and health reporting remain separate from active-work admission.
 
+!!! warning "Reusing a device after retiring an Engine"
+    A device can report online while refusing work if its journal belongs to a previous enrollment. The same server name can refer to a different installation. Compare the enrollment identities and check the old Engine’s activity records before taking action.
+
+    If the old enrollment is permanently retired, stop new dispatch and account for every outstanding operation. Treat a grant without a completion receipt as an unknown outcome. Never replay it to find out what happened. Obtain explicit approval before separating the records. Stop only the Agent, confirm no work is running, and move the intact old journal to a private archive accessible only to the service administrator. Verify the archived copy byte for byte. Leave the current enrollment in place. Restart the Agent and verify the new journal identity, a fresh inventory and a read-only operation.
+
+    Keep the original journal in place for an ordinary restart, upgrade, failover or recovery of the same enrollment. If you cannot establish which installation owns the journal, preserve it and investigate before resuming work.
+
 ## Linux WireGuard Dependency
 
 Linux agents require the `wireguard-tools` package for `wg` and `wg-quick`. When either command is missing, the root Agent installs `wireguard-tools` through the first available supported package manager (`dnf`, `apt-get`, `yum`, `zypper`, `apk`, or `pacman`), re-detects both commands, then resumes tunnel setup. [Rocky Linux 10 provides this package in AppStream](https://download.rockylinux.org/pub/rocky/10/AppStream/x86_64/os/Packages/w/).

@@ -176,6 +176,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `POST /api/devices/{guid}/revoke` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/devices.go:91` |
 | `POST /api/devices/{guid}/unquarantine` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/devices.go:90` |
 | `POST /api/directory/providers/certificate` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/directory.go:84` |
+| `POST /api/internal/job-scheduler/worker-shell` | `internal-scheduler` | `pod-bound-worker-token-signed-shell-and-scheduler-assignment` | `Data/Engine/Containers/api-backend/cmd/api-backend/remote_shell.go:47` |
 | `POST /api/internal/vnc/session-event` | `internal-scheduler` | `internal-hmac` | `Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go:118` |
 | `POST /api/notifications/notify` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/notifications.go:16` |
 | `POST /api/remote-ops/session` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/remote_ops_sessions.go:85` |

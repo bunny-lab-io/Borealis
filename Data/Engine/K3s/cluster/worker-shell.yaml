@@ -1,0 +1,18 @@
+# Traefik runs on the VIP host. Shell traffic must reach the API on that
+# same Engine, where the local WireGuard control socket proves ownership.
+apiVersion: v1
+kind: Service
+metadata:
+  name: worker-shell
+  namespace: borealis
+spec:
+  internalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: api-backend
+    borealis.io/node-workload: "true"
+    borealis.io/traffic-state: active
+    borealis.io/update-candidate: "false"
+  ports:
+    - name: http
+      port: 5001
+      targetPort: http

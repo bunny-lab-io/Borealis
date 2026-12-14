@@ -234,7 +234,22 @@ class ClusterPublicEdgeTLS(unittest.TestCase):
             self.assertEqual(core["http"]["routers"]["borealis-api"]["entryPoints"], ["websecure"])
             self.assertEqual(core["http"]["routers"]["borealis-webui"]["rule"],
                              f"Host(`{HOST}`) && !(Path(`/_borealis/site-workers`) || PathPrefix(`/_borealis/site-workers/`))")
+            shell = config / "dynamic/worker-shell.yml"
+            self.assertEqual(shell.exists(), clustered == "1")
             if clustered == "1":
+                http = yaml.safe_load(shell.read_bytes())["http"]
+                route = http["routers"]["borealis-worker-shell"]
+                self.assertEqual(route["entryPoints"], ["websecure"])
+                self.assertIn("Path(`/api/internal/job-scheduler/worker-shell`)", route["rule"])
+                self.assertIn(HOST, route["rule"])
+                self.assertGreater(route["priority"], core["http"]["routers"]["borealis-api"]["priority"])
+                self.assertEqual(http["services"][route["service"]]["loadBalancer"]["servers"],
+                                 [{"url": "http://worker-shell.borealis.svc.cluster.local:5001"}])
+                spec = yaml.safe_load(PATH.with_name("worker-shell.yaml").read_bytes())["spec"]
+                self.assertEqual(spec["internalTrafficPolicy"], "Local")
+                self.assertEqual(spec["selector"]["app.kubernetes.io/name"], "api-backend")
+                self.assertEqual(spec["selector"]["borealis.io/traffic-state"], "active")
+                self.assertEqual(spec["selector"]["borealis.io/update-candidate"], "false")
                 self.assertNotIn("certificatesResolvers", static)
                 self.assertTrue(static["providers"]["kubernetesIngress"]["disableClusterScopeResources"])
                 self.assertEqual(static["entryPoints"]["borealis-http01"]["address"], "127.0.0.1:18081")

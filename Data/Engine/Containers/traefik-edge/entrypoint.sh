@@ -302,6 +302,26 @@ $(printf "%b" "${TLS_BLOCK}")
           - url: "http://127.0.0.1:${BOREALIS_VNC_WS_PORT:-4823}"
 EOF
 
+if [ "${CLUSTER_PUBLIC}" = "1" ] || [ "${BOREALIS_CLUSTER_LOCAL_TLS:-0}" = "1" ]; then
+  cat > "${DYNAMIC_CONFIG_DIR}/worker-shell.yml" <<EOF
+http:
+  routers:
+    borealis-worker-shell:
+      entryPoints: [websecure]
+      rule: '(${HOST_RULE}) && Path(\`/api/internal/job-scheduler/worker-shell\`)'
+      priority: 200
+      tls: {}
+      service: borealis-worker-shell
+  services:
+    borealis-worker-shell:
+      loadBalancer:
+        servers:
+          - url: "http://worker-shell.borealis.svc.cluster.local:5001"
+EOF
+else
+  rm -f "${DYNAMIC_CONFIG_DIR}/worker-shell.yml"
+fi
+
 # A frontend may redirect public HTTP to HTTPS before the request reaches us.
 # Send only RFC 8555 token-shaped requests to the native HTTP solver router.
 # The loopback-only entry point returns 404 when no exact token is active.

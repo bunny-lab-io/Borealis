@@ -44,6 +44,7 @@ func registerRemoteShellRoutes(mux *http.ServeMux, auth *authService, legacyURL 
 	}
 	mux.HandleFunc("POST /api/shell/establish", remoteShellEstablishHandler(auth, signer, connector))
 	mux.HandleFunc("POST /api/shell/disconnect", remoteShellDisconnectHandler(auth))
+	mux.HandleFunc("POST /api/internal/job-scheduler/worker-shell", edgeShellHandler(auth, signer, vpnRuntime))
 	return nil
 }
 

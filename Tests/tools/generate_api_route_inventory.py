@@ -149,8 +149,16 @@ REVIEWED_ROUTE_TESTS[(
 )] = "Data/Engine/Containers/api-backend/cmd/api-backend/scheduler_agent_result_test.go"
 
 
+REVIEWED_ROUTE_TESTS[(
+    "POST /api/internal/job-scheduler/worker-shell",
+    "Data/Engine/Containers/api-backend/cmd/api-backend/remote_shell.go",
+)] = "Data/Engine/Containers/api-backend/cmd/api-backend/remote_shell_edge_test.go"
+
+
 def classify(pattern: str) -> tuple[str, str]:
     route_path = pattern.split(" ", 1)[-1]
+    if route_path == "/api/internal/job-scheduler/worker-shell":
+        return "internal-scheduler", "pod-bound-worker-token-signed-shell-and-scheduler-assignment"
     if route_path == "/api/internal/job-scheduler/agent-result":
         return "internal-scheduler", "pod-bound-worker-token-and-scheduler-assignment"
     if route_path in {"/health", "/healthz", "/startup", "/ready", "/live"}:
