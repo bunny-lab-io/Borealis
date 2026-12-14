@@ -177,6 +177,78 @@ func testEvictedWorkerFence(t *testing.T) {
 	}
 }
 
+func testIndependentFencedSites(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", t.TempDir())
+	owner := schedulerTestOwner(t, m, ctx, "multiple-sites/"+newClusterUUID())
+	const first, second int64 = 8192681, 8192682
+	for _, site := range []int64{first, second} {
+		guid := schedulerK3sSiteWorkerGUID(site)
+		defer m.store.db.ExecContext(ctx, "DELETE FROM engine.job_scheduler_workers WHERE worker_guid=$1", guid)
+		defer m.store.db.ExecContext(ctx, "DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1", guid)
+		meta := schedulerWorkerRouteMetadataForHost(guid, "10.43.0.20", 8123, 8124, "borealis-operator")
+		if err := m.upsertWorker(owner, guid, siteWorkerPodNameForSite(site), site, schedulerWorkerObservation{status: schedulerWorkerStatusRunning}, 8123, meta); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET metadata_json =
+			(metadata_json::jsonb || jsonb_build_object('worker_placement',NULL,'fenced_worker_pod_uid',$2::text,'worker_replacement_pending',true))::text
+			WHERE worker_guid=$1`, guid, newClusterUUID()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var launches atomic.Int32
+	var cleanupStatus atomic.Int32
+	cleanupStatus.Store(http.StatusBadGateway)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req borealisOperatorCommandRequest
+		if json.NewDecoder(r.Body).Decode(&req) != nil {
+			t.Error("invalid operator request")
+			w.WriteHeader(400)
+			return
+		}
+		result := map[string]any{}
+		switch req.Verb {
+		case "RetireSiteWorker":
+			if req.Params["reason"] != "missing_pod_cleanup" {
+				t.Error("unexpected retirement")
+			}
+			if req.Params["worker_guid"] == schedulerK3sSiteWorkerGUID(first) {
+				writeJSON(w, int(cleanupStatus.Load()), map[string]any{"ok": false})
+				return
+			}
+			result["missing"] = true
+		case "ListSiteWorkers":
+			result["workers"] = []any{}
+		case "LaunchSiteWorker":
+			if req.Params["worker_guid"] != schedulerK3sSiteWorkerGUID(second) {
+				t.Error("attempted launch through uncertain cleanup")
+			}
+			launches.Add(1)
+			result["remote_ops_host"] = "10.43.0.21"
+		default:
+			t.Errorf("unexpected verb %s", req.Verb)
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "verb": req.Verb, "result": result})
+	}))
+	defer server.Close()
+	m.operator = &borealisOperatorClient{baseURL: server.URL, token: "test", httpClient: server.Client()}
+	if err := m.reconcileK3sSiteWorkers(owner); err == nil || !strings.Contains(err.Error(), "502") || launches.Load() != 0 {
+		t.Fatalf("uncertain operator availability must halt replacement: %v, launches=%d", err, launches.Load())
+	}
+	cleanupStatus.Store(http.StatusConflict)
+	err := m.reconcileK3sSiteWorkers(owner)
+	if !errors.Is(err, errSiteWorkerRetirementConflict) || !strings.Contains(err.Error(), "site 8192681") || launches.Load() != 1 {
+		t.Fatalf("expected one blocked cleanup and one independent launch, got %v, launches=%d", err, launches.Load())
+	}
+	var preserved bool
+	if err := m.store.db.QueryRowContext(ctx, `SELECT status='active' AND metadata_json::jsonb->'worker_placement'='null'::jsonb
+		AND metadata_json::jsonb->>'worker_replacement_pending'='true' FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`,
+		schedulerK3sSiteWorkerGUID(first)).Scan(&preserved); err != nil || !preserved {
+		t.Fatal("failed cleanup lost the fenced reservation", err)
+	}
+}
+
 func TestOperatorPowerLossRetiresOnlyTheEvictedUID(t *testing.T) {
 	const site int64 = 23
 	image := "borealis-engine/site-worker:sha-0123456789abcdef"

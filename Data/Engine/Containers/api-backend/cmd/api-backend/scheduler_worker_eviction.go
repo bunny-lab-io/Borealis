@@ -228,16 +228,25 @@ func (m *goSchedulerManager) replaceAbsentFencedWorkers(ctx context.Context, cli
 	if err != nil || closeErr != nil {
 		return false, errors.Join(err, closeErr)
 	}
+	var conflicts error
+	replaced := false
 	for _, item := range absent {
 		if err := retireSchedulerSiteWorker(ctx, client, item.site, item.guid, "missing_pod_cleanup", ""); err != nil {
-			return false, err
+			// A Pod or Service changed for this site. Keep its reservation.
+			// Inventory, transport and leadership failures still stop the pass.
+			if errors.Is(err, errSiteWorkerRetirementConflict) {
+				conflicts = errors.Join(conflicts, fmt.Errorf("site %d pending cleanup: %w", item.site, err))
+				continue
+			}
+			return replaced, errors.Join(conflicts, err)
 		}
 		if err := m.stopWorker(ctx, item.guid, schedulerWorkerStatusLost); err != nil {
-			return false, err
+			return replaced, errors.Join(conflicts, err)
 		}
 		if err := m.spawnSiteWorker(ctx, item.site); err != nil {
-			return false, err
+			return replaced, errors.Join(conflicts, err)
 		}
+		replaced = true
 	}
-	return len(absent) > 0, nil
+	return replaced, conflicts
 }

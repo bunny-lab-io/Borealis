@@ -2232,6 +2232,8 @@ func newBorealisOperatorClientFromEnv() (*borealisOperatorClient, bool) {
 	}, true
 }
 
+var errSiteWorkerRetirementConflict = errors.New("borealis-operator RetireSiteWorker returned HTTP 409")
+
 func (c *borealisOperatorClient) command(ctx context.Context, verb string, params map[string]any) (map[string]any, error) {
 	if c == nil || c.httpClient == nil {
 		return nil, errors.New("borealis-operator client unavailable")
@@ -2259,6 +2261,9 @@ func (c *borealisOperatorClient) command(ctx context.Context, verb string, param
 		payload, err = decodeOperatorSiteWorkerObject(resp.Body)
 		if err != nil {
 			return nil, err
+		}
+		if verb == "RetireSiteWorker" && resp.StatusCode == http.StatusConflict {
+			return nil, errSiteWorkerRetirementConflict
 		}
 		if resp.StatusCode >= 400 {
 			return nil, fmt.Errorf("borealis-operator %s returned HTTP %d", verb, resp.StatusCode)
