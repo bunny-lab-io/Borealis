@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const clusterSSHSnapshotPodsPrefix = "/api/v1/namespaces/kube-system/pods?labelSelector=app.kubernetes.io%2Fname%3Dsnapshot-controller&fieldSelector=spec.nodeName%3D"
+const clusterSSHSnapshotPodsPrefix = "/api/v1/namespaces/kube-system/pods?labelSelector=app.kubernetes.io%2Fname%3Dsnapshot-controller" + clusterSSHInfrastructurePodsSelector
 const clusterSSHSnapshotReplicaSetPrefix = "/apis/apps/v1/namespaces/kube-system/replicasets/"
 
 func clusterSSHSnapshotPodsPath(node string) string {

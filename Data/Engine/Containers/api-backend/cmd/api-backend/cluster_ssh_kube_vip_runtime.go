@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const clusterSSHKubeVIPPodsPrefix = "/api/v1/namespaces/kube-system/pods?labelSelector=app.kubernetes.io%2Fname%3Dkube-vip-borealis-cluster&fieldSelector=spec.nodeName%3D"
+const clusterSSHKubeVIPPodsPrefix = "/api/v1/namespaces/kube-system/pods?labelSelector=app.kubernetes.io%2Fname%3Dkube-vip-borealis-cluster" + clusterSSHInfrastructurePodsSelector
 const clusterSSHKubeVIPPodsSuffix = "&limit=2"
 
 func clusterSSHKubeVIPPodsPath(node string) string {

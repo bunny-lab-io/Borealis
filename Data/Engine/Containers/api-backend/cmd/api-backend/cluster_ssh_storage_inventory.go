@@ -11,6 +11,12 @@ import (
 	"strings"
 )
 
+// Kubelet can leave completed infrastructure Pods after a node restart.
+// Exclude only terminal phases before the API applies the list limit. Pending
+// and unknown Pods remain visible and still fail readiness checks.
+// Worker ownership and database membership use their own unfiltered evidence.
+const clusterSSHInfrastructurePodsSelector = "&fieldSelector=status.phase%21%3DSucceeded%2Cstatus.phase%21%3DFailed%2Cspec.nodeName%3D"
+
 type clusterSSHStorageObservation struct {
 	Requirements clusterSSHStorageRequirements
 	receipts     map[string][32]byte

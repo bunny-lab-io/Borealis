@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const clusterSSHLonghornManagerPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dlonghorn-manager&fieldSelector=spec.nodeName%3D"
+const clusterSSHLonghornManagerPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dlonghorn-manager" + clusterSSHInfrastructurePodsSelector
 const clusterSSHLonghornManagerPodsSuffix = "&limit=2"
 
 func clusterSSHLonghornManagerPodsPath(node string) string {

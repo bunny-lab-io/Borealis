@@ -8,7 +8,7 @@ import (
 )
 
 const clusterSSHLonghornPluginPath = "/apis/apps/v1/namespaces/longhorn-system/daemonsets/longhorn-csi-plugin"
-const clusterSSHLonghornPluginPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dlonghorn-csi-plugin&fieldSelector=spec.nodeName%3D"
+const clusterSSHLonghornPluginPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dlonghorn-csi-plugin" + clusterSSHInfrastructurePodsSelector
 
 func clusterSSHLonghornPluginPodsPath(node string) string {
 	return clusterSSHLonghornPluginPodsPrefix + node + "&limit=2"

@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const clusterSSHLonghornUIPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dlonghorn-ui&fieldSelector=spec.nodeName%3D"
+const clusterSSHLonghornUIPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dlonghorn-ui" + clusterSSHInfrastructurePodsSelector
 const clusterSSHLonghornUIPodsSuffix = "&limit=16"
 const clusterSSHLonghornUIReplicaSetPrefix = "/apis/apps/v1/namespaces/longhorn-system/replicasets/"
 

@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const clusterSSHCNPGPodsPrefix = "/api/v1/namespaces/cnpg-system/pods?labelSelector=app.kubernetes.io%2Fname%3Dcloudnative-pg&fieldSelector=spec.nodeName%3D"
+const clusterSSHCNPGPodsPrefix = "/api/v1/namespaces/cnpg-system/pods?labelSelector=app.kubernetes.io%2Fname%3Dcloudnative-pg" + clusterSSHInfrastructurePodsSelector
 const clusterSSHCNPGReplicaSetPrefix = "/apis/apps/v1/namespaces/cnpg-system/replicasets/"
 
 func clusterSSHCNPGPodsPath(node string) string { return clusterSSHCNPGPodsPrefix + node + "&limit=16" }

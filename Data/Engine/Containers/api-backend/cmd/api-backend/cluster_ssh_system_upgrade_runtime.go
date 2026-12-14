@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-const clusterSSHSystemUpgradePodsPrefix = "/api/v1/namespaces/system-upgrade/pods?labelSelector=upgrade.cattle.io%2Fcontroller%3Dsystem-upgrade-controller&fieldSelector=spec.nodeName%3D"
+const clusterSSHSystemUpgradePodsPrefix = "/api/v1/namespaces/system-upgrade/pods?labelSelector=upgrade.cattle.io%2Fcontroller%3Dsystem-upgrade-controller" + clusterSSHInfrastructurePodsSelector
 const clusterSSHSystemUpgradeReplicaSetPrefix = "/apis/apps/v1/namespaces/system-upgrade/replicasets/"
 
 func clusterSSHSystemUpgradePodsPath(node string) string {

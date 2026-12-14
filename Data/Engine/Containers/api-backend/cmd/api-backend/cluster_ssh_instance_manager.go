@@ -12,7 +12,7 @@ import (
 const clusterSSHInstanceOwnerPrefix = "/apis/longhorn.io/v1beta2/namespaces/longhorn-system/instancemanagers/"
 const clusterSSHInstanceNodePrefix = "/apis/longhorn.io/v1beta2/namespaces/longhorn-system/nodes/"
 const clusterSSHInstanceCPUPath = clusterSSHStorageSettingPrefix + "guaranteed-instance-manager-cpu"
-const clusterSSHInstancePodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=longhorn.io%2Fcomponent%3Dinstance-manager&fieldSelector=spec.nodeName%3D"
+const clusterSSHInstancePodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=longhorn.io%2Fcomponent%3Dinstance-manager" + clusterSSHInfrastructurePodsSelector
 
 func clusterSSHInstancePodsPath(node string) string {
 	return clusterSSHInstancePodsPrefix + node + "&limit=2"

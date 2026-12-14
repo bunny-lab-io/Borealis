@@ -6,7 +6,7 @@ import (
 )
 
 const clusterSSHLonghornAttacherPath = "/apis/apps/v1/namespaces/longhorn-system/deployments/csi-attacher"
-const clusterSSHLonghornAttacherPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dcsi-attacher&fieldSelector=spec.nodeName%3D"
+const clusterSSHLonghornAttacherPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dcsi-attacher" + clusterSSHInfrastructurePodsSelector
 const clusterSSHLonghornAttacherPodsSuffix = "&limit=16"
 const clusterSSHLonghornAttacherReplicaSetPrefix = "/apis/apps/v1/namespaces/longhorn-system/replicasets/"
 const clusterSSHLonghornAttacherRepository = "docker.io/longhornio/csi-attacher"

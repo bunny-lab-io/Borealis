@@ -26,7 +26,7 @@ func clusterSSHCertManagerPodsPath(name, node string) string {
 	if label == "" {
 		return ""
 	}
-	return clusterSSHCertManagerPodsPrefix + label + "&fieldSelector=spec.nodeName%3D" + node + "&limit=16"
+	return clusterSSHCertManagerPodsPrefix + label + clusterSSHInfrastructurePodsSelector + node + "&limit=16"
 }
 func clusterSSHCertManagerPodsPathValid(path string) bool {
 	for _, name := range clusterSSHCertManagerDeployments {

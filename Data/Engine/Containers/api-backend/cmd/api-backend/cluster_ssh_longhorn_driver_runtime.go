@@ -8,7 +8,7 @@ import (
 
 // Evidence bounds, not replica policy or host capacity minima.
 const clusterSSHLonghornDriverPodLimit = 16
-const clusterSSHLonghornDriverPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dlonghorn-driver-deployer&fieldSelector=spec.nodeName%3D"
+const clusterSSHLonghornDriverPodsPrefix = "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3Dlonghorn-driver-deployer" + clusterSSHInfrastructurePodsSelector
 const clusterSSHLonghornDriverPodsSuffix = "&limit=16"
 const clusterSSHLonghornDriverReplicaSetPrefix = "/apis/apps/v1/namespaces/longhorn-system/replicasets/"
 

@@ -26,7 +26,7 @@ func (r clusterSSHLonghornCSIRole) deploymentPath() string {
 	return "/apis/apps/v1/namespaces/longhorn-system/deployments/" + string(r)
 }
 func (r clusterSSHLonghornCSIRole) podsPath(node string) string {
-	return "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3D" + string(r) + "&fieldSelector=spec.nodeName%3D" + node + "&limit=16"
+	return "/api/v1/namespaces/longhorn-system/pods?labelSelector=app%3D" + string(r) + clusterSSHInfrastructurePodsSelector + node + "&limit=16"
 }
 func (r clusterSSHLonghornCSIRole) podsPathValid(path string) bool {
 	prefix := strings.TrimSuffix(r.podsPath(""), "&limit=16")
