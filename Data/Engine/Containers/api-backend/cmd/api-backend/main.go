@@ -566,6 +566,11 @@ func withRequestHeaders(next http.Handler) http.Handler {
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload map[string]any) {
+	// Removing a Pod from the Service does not retire Traefik's open socket.
+	// Return the failure once and let the next request select a ready backend.
+	if status == http.StatusBadGateway && strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")) != "" {
+		w.Header().Set("Connection", "close")
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)

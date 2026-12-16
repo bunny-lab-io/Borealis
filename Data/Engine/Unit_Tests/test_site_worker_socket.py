@@ -2862,7 +2862,8 @@ def test_worker_inventory_authorization_tracks_pod_replacement(tmp_path):
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
-def test_worker_disconnects_when_postgres_route_check_is_unavailable(tmp_path, monkeypatch, wrapped):
+@pytest.mark.parametrize("stage", ["checkout", "commit"])
+def test_worker_disconnects_when_postgres_route_check_is_unavailable(tmp_path, monkeypatch, wrapped, stage):
     import psycopg
     from sqlalchemy.exc import OperationalError
     from Data.Engine.services.job_scheduler import worker
@@ -2889,8 +2890,22 @@ def test_worker_disconnects_when_postgres_route_check_is_unavailable(tmp_path, m
         raise OperationalError(None, None, exc) if wrapped else exc
 
     with monkeypatch.context() as patch:
-        patch.setattr(runtime.admission, "db_factory", worker._db_factory("postgresql://fixture"))
-        patch.setattr(worker.sqlite3, "get_database_manager", unavailable)
+        if stage == "checkout":
+            patch.setattr(runtime.admission, "db_factory", worker._db_factory("postgresql://fixture"))
+            patch.setattr(worker.sqlite3, "get_database_manager", unavailable)
+        else:
+            # The read succeeded, but its transaction could not finish.
+            from contextlib import contextmanager
+
+            factory = runtime.admission.db_factory
+
+            @contextmanager
+            def interrupted_commit():
+                with factory() as conn:
+                    yield conn
+                    unavailable()
+
+            patch.setattr(runtime.admission, "db_factory", interrupted_commit)
         runtime.reconcile_agent_connections()
         assert not original.is_connected()
         assert not runtime.registry.is_registered(AGENT_ID)

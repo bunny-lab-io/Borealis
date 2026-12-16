@@ -20,9 +20,11 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, NamedTuple, Optional
 
 import jwt
+import psycopg
 import requests
 from flask import Flask, after_this_request, jsonify, request, send_file
 from flask_socketio import SocketIO
+from sqlalchemy.exc import OperationalError as PoolOperationalError
 from werkzeug.wsgi import ClosingIterator
 
 from Data.Engine.auth import device_purge_state, jwt_service as jwt_service_module
@@ -1622,7 +1624,8 @@ class SiteWorkerSocketRuntime:
             generation = self.admission.current_generation()
         except AdmissionError:
             generation = None
-        except sqlite3.Error:
+        except (sqlite3.Error, psycopg.OperationalError, PoolOperationalError):
+            # Transaction exit can bypass the cursor's DB-API error translation.
             self._log("worker_route_check_unavailable disconnecting_registered_agents", level="WARNING")
             generation = None
         for sid, bound in registered.items():
