@@ -357,7 +357,10 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		return nil
 	}
 	kube, responses := scopedRecoveryKubeReader(runner.kube)
-	if s.step == originalRepairStep {
+	// A K3s restart may republish startup labels after a host grant. Repair
+	// only the existing incident drain before submitting its read-only Job.
+	readback := s.step == originalRepairStep && s.host.Request.VerifyOnly && s.host.JobUID == ""
+	if s.step == originalRepairStep && !readback {
 		check = originalRepairStep
 		return c.runOriginalRepair(ctx, kube, responses, s)
 	}
@@ -383,6 +386,9 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 	meta := clusterSSHStorageMap(native.clusterNativeObservationObject, "metadata")
 	identity, ok := clusterSSHStorageMetadata(native.clusterNativeObservationObject, "v1", "Node", "")
 	if native.missing || (ok && identity.Name == s.record.NodeName && identity.UID != s.record.NodeUID) {
+		if readback {
+			return originalRepairCheck("original Node unavailable for reserved readback")
+		}
 		return c.commitAutomaticNodeStep(ctx, s, automaticOriginalMissing, identity.Revision)
 	}
 	if !ok || identity.Name != s.record.NodeName || identity.UID != s.record.NodeUID {
@@ -395,6 +401,21 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		return fmt.Errorf("native removal in progress: %w", errClusterConflict)
 	}
 	reason := automaticDrainReason(id)
+	if readback {
+		if automaticNodeWithdrawn(meta, id) {
+			check = originalRepairStep
+			return c.runOriginalRepair(ctx, kube, responses, s)
+		}
+		check = "verify_incident_drain_before_readback"
+		if annotations["borealis.io/drain-reason"] != reason || !resourceConditionTrue(native.clusterNativeObservationObject, "Ready") {
+			return errClusterConflict
+		}
+		machine, err := originalRecoveryMachine(ctx, c.store.db, s.record)
+		nodeInfo := clusterSSHStorageMap(clusterSSHStorageMap(native.clusterNativeObservationObject, "status"), "nodeInfo")
+		if err != nil || s.host.Request.MachineBinding(machine) != s.host.Request.MachineDigest || clusterSSHStorageText(nodeInfo, "machineID") != machine {
+			return originalRepairCheck("cannot restore readback drain on an unverified original machine")
+		}
+	}
 	if s.step == automaticAwaitOriginal || s.step == automaticOriginalReturned {
 		check = "verify_returned_machine_and_original_ready_cohort"
 		if !resourceConditionTrue(native.clusterNativeObservationObject, "Ready") {
@@ -474,6 +495,11 @@ func (c *clusterController) reconcileAutomaticNodeIsolation(parent context.Conte
 		if !ok || identity.UID != updated.UID || identity.Name != updated.Name || !automaticNodeWithdrawn(clusterSSHStorageMap(confirmed, "metadata"), id) {
 			return fmt.Errorf("original Node eligibility changed before confirmation: %w", errClusterConflict)
 		}
+	}
+	if readback {
+		// Keep the original reservation and the VerifyOnly request intact.
+		check = "record_restored_readback_drain"
+		return c.saveOriginalRepair(ctx, s, s.host, originalRepairStep, "original_readback_drain_restored", "Restored the original incident drain. Startup still requires read-only verification.")
 	}
 	check = "commit_confirmed_node_eligibility"
 	return c.commitAutomaticNodeStep(ctx, s, automaticAwaitOriginal, identity.Revision)
@@ -555,7 +581,7 @@ func (c *clusterController) recordIsolationWait(ctx context.Context, s automatic
 		"Automatic maintenance is waiting for confirmation.", map[string]any{
 			"step": s.step, "check": check, "classification": class, "http_status": status, "elapsed_ms": elapsed.Milliseconds(), "controller": c.holder,
 			"node_id": s.record.NodeID, "node_uid": s.record.NodeUID, "attempt": s.record.Attempt, "host_action_dispatched": s.host.Grant != "" || s.host.Request.VerifyOnly,
-			"native_write_may_have_occurred": s.step == automaticWithdrawingNode}, now); err != nil {
+			"native_write_may_have_occurred": s.step == automaticWithdrawingNode || (s.step == originalRepairStep && s.host.Request.VerifyOnly)}, now); err != nil {
 		return err
 	}
 	if err = checkClusterAutomaticRecoveryLease(ctx, tx, c.holder); err != nil {

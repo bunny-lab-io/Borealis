@@ -12,7 +12,7 @@ import (
 )
 
 func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
-	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host storage trial", "host replacement after startup", "host replacement after storage", "host surviving edge", "host automatic exit", "host takeover", "host foreign pod", "host ambiguous readback", "host three preflight failures", "host retry succeeds", "host three unapplied", "host crash before publication", "host three unconfirmed deliveries", "host terminating job", "host power off after grant", "host power off during readback", "host power off after failed readbacks"} {
+	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host storage trial", "host replacement after startup", "host replacement after storage", "host surviving edge", "host automatic exit", "host takeover", "host foreign pod", "host ambiguous readback", "host readback after k3s restart", "host three preflight failures", "host retry succeeds", "host three unapplied", "host crash before publication", "host three unconfirmed deliveries", "host terminating job", "host power off after grant", "host power off during readback", "host power off after failed readbacks"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			r := f.reserve(t)
@@ -344,7 +344,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 						t.Fatal("original return", err, step, active, patches)
 					}
 					if hostTest {
-						host.exercise(t, &mu, f, r, runner, annotations, state, mode)
+						host.exercise(t, &mu, f, r, runner, labels, annotations, state, mode)
 						switch mode {
 						case "host replacement after startup":
 							exercisePoweredOffRepair(t, f, r, c, originalDrainPersisted)

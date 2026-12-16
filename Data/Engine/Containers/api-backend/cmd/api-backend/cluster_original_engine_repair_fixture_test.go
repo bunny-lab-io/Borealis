@@ -104,7 +104,7 @@ func (h *originalRepairAPIFixture) serve(t *testing.T, w http.ResponseWriter, re
 	return false
 }
 
-func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f automaticRecoveryPostgresFixture, r clusterAutomaticRecoveryRecord, runner *kubernetesClusterStepRunner, annotations map[string]any, state func() (string, string), mode string) {
+func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f automaticRecoveryPostgresFixture, r clusterAutomaticRecoveryRecord, runner *kubernetesClusterStepRunner, labels, annotations map[string]any, state func() (string, string), mode string) {
 	t.Helper()
 	c := f.c.controller
 	var err error
@@ -125,7 +125,7 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 		t.Fatal("bind Job", err)
 	}
 	lostDelivery := mode == "host crash before publication" || mode == "host three unconfirmed deliveries"
-	if mode == "host three preflight failures" || mode == "host three unapplied" || mode == "host retry succeeds" || mode == "host ambiguous readback" || lostDelivery {
+	if mode == "host three preflight failures" || mode == "host three unapplied" || mode == "host retry succeeds" || mode == "host ambiguous readback" || mode == "host readback after k3s restart" || lostDelivery {
 		for cycle := 0; cycle < 3; cycle++ {
 			if mode != "host three preflight failures" {
 				mu.Lock()
@@ -182,6 +182,27 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 				mu.Lock()
 				h.failed = false
 				mu.Unlock()
+				if mode == "host readback after k3s restart" {
+					mu.Lock()
+					labels["borealis.io/application-state"] = "active"
+					for k, v := range clusterRoleLabels(true) {
+						labels[k] = v
+					}
+					annotations["borealis.io/drain-reason"] = "operator"
+					mu.Unlock()
+					if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err == nil || h.submissions != 1 || labels["borealis.io/application-state"] != "active" {
+						t.Fatal("changed a foreign drain or submitted a Job", err)
+					}
+					mu.Lock()
+					annotations["borealis.io/drain-reason"] = automaticDrainReason(r.OperationID)
+					mu.Unlock()
+					if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil || h.submissions != 1 || !automaticNodeWithdrawn(map[string]any{"labels": labels, "annotations": annotations}, r.OperationID) {
+						t.Fatal("did not reassert the same incident drain before readback", err)
+					}
+					if step, active := state(); step != originalRepairStep || active != r.OperationID || h.grantWrites != 1 {
+						t.Fatal("lost uncertain host reservation", step, active)
+					}
+				}
 				if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
 					t.Fatal("submit readback", err)
 				}
@@ -197,7 +218,7 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 				if err = c.reconcileAutomaticNodeIsolation(f.ctx, runner, r.OperationID); err != nil {
 					t.Fatal("complete readback", err)
 				}
-				if mode == "host ambiguous readback" || mode == "host crash before publication" {
+				if mode == "host ambiguous readback" || mode == "host readback after k3s restart" || mode == "host crash before publication" {
 					wantGrants := 1
 					if mode == "host crash before publication" {
 						wantGrants = 0
