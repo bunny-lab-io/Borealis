@@ -893,7 +893,7 @@
   {
     "pattern": "GET /api/server/backup/export",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go",
-    "line": 114,
+    "line": 117,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup_test.go",
@@ -1334,7 +1334,7 @@
   {
     "pattern": "POST /api/bootstrap/backup/analyze",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go",
-    "line": 117,
+    "line": 120,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup_test.go",
@@ -1343,7 +1343,7 @@
   {
     "pattern": "POST /api/bootstrap/backup/restore",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go",
-    "line": 118,
+    "line": 121,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup_test.go",
@@ -1577,7 +1577,7 @@
   {
     "pattern": "POST /api/server/backup/analyze",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go",
-    "line": 115,
+    "line": 118,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup_test.go",
@@ -1586,7 +1586,7 @@
   {
     "pattern": "POST /api/server/backup/restore",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go",
-    "line": 116,
+    "line": 119,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/server_backup_test.go",
