@@ -1,4 +1,5 @@
 from pathlib import Path
+import hashlib
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,31 @@ sys.path.pop(0)
 
 
 class DevelopmentSnapshotTests(unittest.TestCase):
+    def test_transfer_list_reuses_only_matching_content(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            current = root / ("dev-" + "a" * 64)
+            shared = {"bytes": 5, "sha256": "b" * 64}
+            raw = dev.canonical({"artifacts": {"old/name": shared}})
+            pointer = dev.canonical({"manifest_sha256": hashlib.sha256(raw).hexdigest()})
+            prior = root / ("dev-" + hashlib.sha256(pointer).hexdigest())
+            prior.mkdir()
+            (prior / dev.BINDING).write_bytes(pointer)
+            (prior / dev.INDEX).write_bytes(raw)
+            record = {"kind": "candidate", "artifacts": {
+                "image/renamed": shared, "image/larger": dict(shared, bytes=6),
+                "image/new": dict(shared, sha256="c" * 64)}}
+            with patch.object(dev, "verify", return_value=record) as verify:
+                self.assertEqual(dev.transfer_list(current, prior), [
+                    current.name + "/" + name for name in (dev.BINDING, dev.INDEX, "image/larger", "image/new")])
+                verify.assert_called_once_with(current)
+                (prior / dev.INDEX).write_bytes(raw + b" ")
+                with self.assertRaisesRegex(ValueError, "identity mismatch"):
+                    dev.transfer_list(current, prior)
+                record["kind"] = "component-set"
+                with self.assertRaisesRegex(ValueError, "complete development candidate"):
+                    dev.transfer_list(current, prior)
+
     def test_unpublished_revision_and_content_bound_identity(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

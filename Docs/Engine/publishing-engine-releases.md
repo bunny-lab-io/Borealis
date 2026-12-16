@@ -59,6 +59,17 @@ python3 Tests/tools/retain_engine_development.py --runtime-catalog \
   --verifier /usr/local/sbin/borealis-node-manager
 ```
 
+??? note "Reduce repeat uploads to an Engine with retained development media"
+    Transfer to one Engine at a time when guests share storage. If the destination still retains a previous candidate in its artifact cache, use the matching previous directory on the build host to list only the new files. Keep the full build available until import succeeds. Set `STAGING` to a fresh private upload directory on the build host and `TRANSFER_LIST` to a private temporary file outside the build output.
+
+    ```bash
+    python3 Tests/tools/build_engine_development.py transfer-list "$BUILD_OUTPUT/$CANDIDATE" \
+      --retained "$PREVIOUS_DIRECTORY" > "$TRANSFER_LIST" &&
+    (cd "$BUILD_OUTPUT" && xargs -r -d '\n' -a "$TRANSFER_LIST" cp --parents --reflink=auto -t "$STAGING" --)
+    ```
+
+    Use absolute paths for these variables. Upload the staged candidate to a fresh private directory on the Engine and use that directory as the source for the usual catalog import. The transfer list always includes the new identity and manifest. The importer checks cached bytes and verifies the complete candidate before publication. If the cache lacks a required object, transfer the complete candidate to fresh staging and repeat the import. Investigate any digest mismatch before continuing. Never copy directly into the catalog.
+
 When enabling local snapshots on an existing cluster, verify that its installed Borealis resource definitions support the full 68-character development identity. Older installations can display a snapshot and then stop at preflight with a Kubernetes 422 on `spec.targetRelease`. From the approved, snapshot-aware source on the coordinating Engine, preview and apply the managed definitions before the first local deployment. Stop for review if the API reports a field ownership conflict.
 
 ```bash

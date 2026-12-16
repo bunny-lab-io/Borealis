@@ -206,6 +206,26 @@ def verify(directory):
     return record
 
 
+def transfer_list(directory, retained):
+    """Plan a partial upload. Only the destination verifier can authorize publication."""
+    record = verify(directory)
+    if record["kind"] != "candidate":
+        raise ValueError("transfer requires a complete development candidate")
+    # The prior manifest is a cache hint. Never take paths from it or require
+    # the build worker to reread all of the old archives.
+    pointer = (retained / BINDING).read_bytes()
+    raw = (retained / INDEX).read_bytes()
+    if (retained.name != "dev-" + hashlib.sha256(pointer).hexdigest()
+            or json.loads(pointer)["manifest_sha256"] != hashlib.sha256(raw).hexdigest()):
+        raise ValueError("retained manifest identity mismatch")
+    cached = {(obj["sha256"], obj["bytes"]) for obj in json.loads(raw)["artifacts"].values()}
+    paths = [BINDING, INDEX]
+    for path, obj in sorted(record["artifacts"].items()):
+        if (obj["sha256"], obj["bytes"]) not in cached:
+            paths.append(path)
+    return [directory.name + "/" + path for path in paths]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     cmds = parser.add_subparsers(dest="command", required=True)
@@ -221,8 +241,13 @@ def main():
     package.add_argument("--base-sha", help="Exact current source SHA for an existing-member upgrade")
     check = cmds.add_parser("verify")
     check.add_argument("directory", type=Path)
+    transfer = cmds.add_parser("transfer-list", help="List files for a destination retaining an earlier candidate")
+    transfer.add_argument("directory", type=Path)
+    transfer.add_argument("--retained", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "verify":
+    if args.command == "transfer-list":
+        print(*transfer_list(args.directory, args.retained), sep="\n")
+    elif args.command == "verify":
         record = verify(args.directory)
         print(record["channel"], record["kind"], record["source_sha"], len(record["artifacts"]))
     else:
