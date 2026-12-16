@@ -2859,3 +2859,44 @@ def test_worker_inventory_authorization_tracks_pod_replacement(tmp_path):
     assert snapshot({**claims, "pod_uid": "replaced"}).status_code == 403
     assert snapshot({**claims, "site_id": runtime.site_id + 1}).status_code == 403
     assert api.get("/agents").status_code == 401
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_worker_disconnects_when_postgres_route_check_is_unavailable(tmp_path, monkeypatch, wrapped):
+    import psycopg
+    from sqlalchemy.exc import OperationalError
+    from Data.Engine.services.job_scheduler import worker
+
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    runtime, token = _runtime(tmp_path)
+    headers = {"Authorization": f"Bearer {token}"}
+    packet = {"agent_id": AGENT_ID, "service_mode": "system", "worker_operation_version": 1,
+              "route_generation": 1, "confirm_route": True}
+
+    def register():
+        client = runtime.socketio.test_client(runtime.app, headers=headers)
+        assert client.emit("connect_agent", packet, callback=True)["status"] == "ok"
+        assert runtime.registry.is_registered(AGENT_ID)
+        return client
+
+    original = register()
+    attempts = []
+
+    def unavailable(*args, **kwargs):
+        attempts.append(1)
+        exc = psycopg.OperationalError("connection refused")
+        raise OperationalError(None, None, exc) if wrapped else exc
+
+    with monkeypatch.context() as patch:
+        patch.setattr(runtime.admission, "db_factory", worker._db_factory("postgresql://fixture"))
+        patch.setattr(worker.sqlite3, "get_database_manager", unavailable)
+        runtime.reconcile_agent_connections()
+        assert not original.is_connected()
+        assert not runtime.registry.is_registered(AGENT_ID)
+        runtime.reconcile_agent_connections()
+        assert len(attempts) == 1
+    replacement = register()
+    runtime.reconcile_agent_connections()
+    assert replacement.is_connected()
+    replacement.disconnect()

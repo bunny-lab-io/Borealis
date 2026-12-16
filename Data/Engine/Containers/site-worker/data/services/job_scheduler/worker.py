@@ -44,7 +44,9 @@ import threading
 import time
 from typing import Any, Dict, Mapping, Optional
 
+import psycopg
 import requests
+from sqlalchemy.exc import OperationalError as PoolOperationalError
 
 from Data.Engine.config import ENGINE_SECRET_PATH, initialise_engine_logger, load_runtime_config
 from Data.Engine.identity_consumer import acquire_identity_consumer, require_worker_signing_masks
@@ -105,7 +107,12 @@ def _now_ts() -> int:
 
 def _db_factory(database_url: str):
     def _factory():
-        return sqlite3.connect(database_url, timeout=30)
+        try:
+            return sqlite3.connect(database_url, timeout=30)
+        except (psycopg.OperationalError, PoolOperationalError) as exc:
+            # Checkout precedes the DB adapter's query error mapping. Preserve
+            # the cause for heartbeat classification and never retry work here.
+            raise sqlite3.OperationalError("worker database checkout unavailable") from exc
 
     return _factory
 

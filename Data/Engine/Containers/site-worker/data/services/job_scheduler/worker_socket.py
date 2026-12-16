@@ -1620,7 +1620,10 @@ class SiteWorkerSocketRuntime:
             return
         try:
             generation = self.admission.current_generation()
-        except (AdmissionError, sqlite3.Error):
+        except AdmissionError:
+            generation = None
+        except sqlite3.Error:
+            self._log("worker_route_check_unavailable disconnecting_registered_agents", level="WARNING")
             generation = None
         for sid, bound in registered.items():
             if generation != bound:
