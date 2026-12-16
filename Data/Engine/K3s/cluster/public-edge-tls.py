@@ -138,7 +138,7 @@ def sync_local(runtime, hosts, *, conversion):
         key = read_local_file(state / "local-certs/traefik-local-leaf.key")
     local_leaf(leaf, key, ca, hosts)
     if existing and leaf == current and "ca.crt" in data:
-        return
+        return issuer
     if existing and leaf != current and "ca.crt" not in data:
         # A legacy repair has no separate CA field. Prove its previous
         # serving identity against the installed Agent root before adoption.
@@ -154,6 +154,7 @@ def sync_local(runtime, hosts, *, conversion):
                 "data": {k: base64.b64encode(v).decode() for k, v in (
                     ("ca.crt", ca), ("tls.crt", leaf), ("tls.key", key))}}
     kubectl("replace" if existing else "create", "-f", "-", data=json.dumps(manifest).encode())
+    return issuer
 
 
 def leaf_from_acme(path, hostname):
@@ -253,14 +254,25 @@ def configured_hosts(fields):
     return list(dict.fromkeys([primary, *(alias.strip() for alias in aliases if alias.strip())]))
 
 
-def configure(runtime, action):
+def configure(runtime, action, node=None):
     if action == "check-local":
         # Immutable candidate manifests can live apart from Engine/Deploy.
         # Names must come from the same runtime Secret the edge Pod consumes.
         env = json.loads(kubectl("get", "-n", "borealis", "secret/borealis-traefik-edge-runtime-env", "-o", "json"))["data"]
         fields = {name: base64.b64decode(env.get(name, ""), validate=True).decode()
                   for name in ("BOREALIS_PUBLIC_HOSTNAME", "BOREALIS_PUBLIC_HOSTNAME_ALIASES")}
-        sync_local(runtime, configured_hosts(fields), conversion=False)
+        if sync_local(runtime, configured_hosts(fields), conversion=False):
+            # Only the original issuer can export the paired signing key.
+            if not node or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]|[a-z0-9]", node):
+                raise LocalTLSError("original Engine name required for backup routing")
+            apply({"apiVersion": "v1", "kind": "Service",
+                   "metadata": {"name": "local-backup", "namespace": "borealis"},
+                   "spec": {"selector": {"app.kubernetes.io/name": "api-backend",
+                                         "borealis.io/engine-node": node,
+                                         "borealis.io/node-workload": "true",
+                                         "borealis.io/traffic-state": "active",
+                                         "borealis.io/update-candidate": "false"},
+                            "ports": [{"name": "http", "port": 5001, "targetPort": "http"}]}})
         return
     fields = {}
     for line in runtime.read_text().splitlines():
@@ -318,9 +330,9 @@ def configure(runtime, action):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) != 3 or sys.argv[1] not in ("seed-local", "check-local", "prepare", "configure", "staging", "verify"):
+        if len(sys.argv) < 2 or len(sys.argv) != (4 if sys.argv[1] == "check-local" else 3) or sys.argv[1] not in ("seed-local", "check-local", "prepare", "configure", "staging", "verify"):
             raise ValueError("expected configure or staging and the Engine runtime environment path")
-        configure(pathlib.Path(sys.argv[2]), sys.argv[1])
+        configure(pathlib.Path(sys.argv[2]), sys.argv[1], *sys.argv[3:])
     except LocalTLSError as exc:
         sys.exit(f"Cluster Local HTTPS: {exc}")
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError):

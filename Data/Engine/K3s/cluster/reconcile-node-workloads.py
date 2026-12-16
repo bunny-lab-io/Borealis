@@ -1216,7 +1216,7 @@ def main() -> int:
     local_edge = network == b"local"
     if local_edge:
         installed_runtime = pathlib.Path(__file__).resolve().parents[4] / "Engine/Deploy/runtime.env"
-        subprocess.run([*tls_setup, "check-local", str(installed_runtime)], check=True)
+        subprocess.run([*tls_setup, "check-local", str(installed_runtime), node], check=True)
     elif initialize_edge:
         subprocess.run([*tls_setup, "prepare", runtime], check=True)
     incumbent = previous = None

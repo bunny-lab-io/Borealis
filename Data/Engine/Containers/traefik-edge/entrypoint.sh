@@ -322,6 +322,26 @@ else
   rm -f "${DYNAMIC_CONFIG_DIR}/worker-shell.yml"
 fi
 
+if [ "${BOREALIS_CLUSTER_LOCAL_TLS:-0}" = "1" ]; then
+  cat > "${DYNAMIC_CONFIG_DIR}/local-backup.yml" <<EOF
+http:
+  routers:
+    borealis-local-backup:
+      entryPoints: [websecure]
+      rule: '(${HOST_RULE}) && Path(\`/api/server/backup/export\`)'
+      priority: 200
+      tls: {}
+      service: borealis-local-backup
+  services:
+    borealis-local-backup:
+      loadBalancer:
+        servers:
+          - url: "http://local-backup.borealis.svc.cluster.local:5001"
+EOF
+else
+  rm -f "${DYNAMIC_CONFIG_DIR}/local-backup.yml"
+fi
+
 # A frontend may redirect public HTTP to HTTPS before the request reaches us.
 # Send only RFC 8555 token-shaped requests to the native HTTP solver router.
 # The loopback-only entry point returns 404 when no exact token is active.

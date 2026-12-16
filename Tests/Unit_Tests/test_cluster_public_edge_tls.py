@@ -122,8 +122,19 @@ class ClusterPublicEdgeTLS(unittest.TestCase):
         with patch.object(edge, "kubectl", return_value=json.dumps(updated)) as kube:
             edge.sync_local(runtime, [HOST], conversion=False)
             self.assertEqual(kube.call_count, 1)
+        env = json.dumps({"data": {"BOREALIS_PUBLIC_HOSTNAME": base64.b64encode(HOST.encode()).decode()}})
+        with patch.object(edge, "kubectl", side_effect=[env, json.dumps(updated)]), patch.object(edge, "apply") as apply:
+            edge.configure(runtime, "check-local", "first")
+            service = apply.call_args.args[0]
+            self.assertEqual(service["metadata"], {"namespace": "borealis", "name": "local-backup"})
+            self.assertEqual(service["spec"]["selector"], {"borealis.io/engine-node": "first",
+                "app.kubernetes.io/name": "api-backend", "borealis.io/traffic-state": "active",
+                "borealis.io/node-workload": "true", "borealis.io/update-candidate": "false"})
         # A peer can use the original identity even with no local key.
         founder.unlink()
+        with patch.object(edge, "kubectl", side_effect=[env, json.dumps(updated)]), patch.object(edge, "apply") as apply:
+            edge.configure(runtime, "check-local", "joined")
+            apply.assert_not_called()
         leaf.with_suffix(".key").unlink()
         with patch.object(edge, "kubectl", return_value=json.dumps(created)) as kube:
             edge.sync_local(runtime, [HOST], conversion=False)
@@ -186,6 +197,12 @@ class ClusterPublicEdgeTLS(unittest.TestCase):
                 pair = yaml.safe_load(config.read_text())["tls"]["stores"]["default"]["defaultCertificate"]
                 self.assertEqual(pair, {"certFile": str(mount / generation / "tls.crt"),
                                         "keyFile": str(mount / generation / "tls.key")})
+            backup = yaml.safe_load((config.parent / "local-backup.yml").read_bytes())["http"]
+            route = backup["routers"]["borealis-local-backup"]
+            self.assertIn("Path(`/api/server/backup/export`)", route["rule"])
+            self.assertGreater(route["priority"], 100)
+            self.assertEqual(backup["services"][route["service"]]["loadBalancer"]["servers"],
+                             [{"url": "http://local-backup.borealis.svc.cluster.local:5001"}])
         finally:
             os.killpg(child.pid, signal.SIGTERM)
             child.wait(timeout=5)
@@ -235,6 +252,7 @@ class ClusterPublicEdgeTLS(unittest.TestCase):
             self.assertEqual(core["http"]["routers"]["borealis-webui"]["rule"],
                              f"Host(`{HOST}`) && !(Path(`/_borealis/site-workers`) || PathPrefix(`/_borealis/site-workers/`))")
             shell = config / "dynamic/worker-shell.yml"
+            self.assertFalse((config / "dynamic/local-backup.yml").exists())
             self.assertEqual(shell.exists(), clustered == "1")
             if clustered == "1":
                 http = yaml.safe_load(shell.read_bytes())["http"]

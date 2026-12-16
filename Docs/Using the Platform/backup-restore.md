@@ -13,6 +13,8 @@ Backups are encrypted JSON files. Borealis uses the Aegis Cipher as the backup m
 2. Select **Export**.
 3. Store the downloaded encrypted JSON file where operators with access understand that the Aegis Cipher is still required to decrypt it.
 
+In a cluster using Local HTTPS, the original Engine must be online for export. It holds the signing key for the certificate your devices trust. If export is unavailable, check that the original Engine has returned to active service and that certificate renewal has finished. Keep your last verified backup until a new export succeeds.
+
 The export contains Engine configuration, sites, agents, identities, LDAP/directory settings, credentials, Aegis state, saved automation content, scheduled job definitions, watchdog definitions, device filters, patch policies, current patch inventory, patch catalog cache, metadata definitions and values, and Engine trust/key material. Device trust exports include only the latest active device key and refresh token per agent.
 
 It does not contain logs, saved views, pending device approvals, device activity history, scheduled job run history, patch policy run history, patch policy enforcement state, workflow run history, watchdog incident history, scheduler queues, or worker runtime state.
@@ -105,7 +107,7 @@ Use `--network-mode local` for Internal-Only restore validation. After the clust
 ??? example "Detailed Codex Breakdown"
 
     ### API endpoints
-    - `GET /api/server/backup/export` (Admin) - returns an encrypted JSON attachment. Requires Aegis configured and unlocked.
+    - `GET /api/server/backup/export` (Admin) - returns an encrypted JSON attachment. Requires Aegis configured and unlocked. In a Local HTTPS cluster, Traefik routes this exact path to the `local-backup` Service on the original Engine. Only its active API is eligible. The exporter checks both local certificate and key pairs against the shared public files and verifies the leaf signature. An identity mismatch returns HTTP 503 with `backup_identity_unavailable`. An unavailable Service can also produce a gateway error.
     - `POST /api/server/backup/analyze` (Admin) - decrypts and validates backup JSON, then returns high-level import counts without modifying Engine state.
     - `POST /api/server/backup/restore` (Admin) - restores an encrypted backup from normal Engine operation.
     - `POST /api/bootstrap/backup/analyze` (No Authentication, bootstrap only) - decrypts and validates backup JSON before normal login is enabled, then returns high-level import counts without modifying Engine state.

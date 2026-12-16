@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -1046,6 +1049,48 @@ func engineBackupDBValue(value any) any {
 	}
 }
 
+func backupIdentityUnavailable() error {
+	return backupUserError(http.StatusServiceUnavailable, "backup_identity_unavailable", "The original Engine must be online with the cluster's current HTTPS certificates and keys to export a backup.")
+}
+
+// Check the exact bytes being archived. A joined Engine may have a valid
+// local pair of its own, unrelated to the certificates served by the VIP.
+func verifyBackupServingIdentity(files map[string]engineBackupFile) error {
+	dir := os.Getenv("BOREALIS_CLUSTER_LOCAL_TRUST_DIR")
+	if dir == "" {
+		return nil
+	}
+	unavailable := backupIdentityUnavailable()
+	pair := func(kind, name string) (*x509.Certificate, error) {
+		cert, err := base64.StdEncoding.DecodeString(files["traefik_local_"+kind+"_cert"].ContentB64)
+		if err != nil {
+			return nil, unavailable
+		}
+		served, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || !bytes.Equal(bytes.TrimSpace(cert), bytes.TrimSpace(served)) {
+			return nil, unavailable
+		}
+		key, err := base64.StdEncoding.DecodeString(files["traefik_local_"+kind+"_key"].ContentB64)
+		if err != nil {
+			return nil, unavailable
+		}
+		identity, err := tls.X509KeyPair(cert, key)
+		if err != nil {
+			return nil, unavailable
+		}
+		return x509.ParseCertificate(identity.Certificate[0])
+	}
+	issuer, err := pair("ca", "ca.crt")
+	if err != nil {
+		return unavailable
+	}
+	leaf, err := pair("tls", "tls.crt")
+	if err != nil || leaf.CheckSignatureFrom(issuer) != nil {
+		return unavailable
+	}
+	return nil
+}
+
 func exportEngineBackupFiles() (map[string]engineBackupFile, error) {
 	files := map[string]engineBackupFile{}
 	for _, spec := range engineBackupFileSpecs() {
@@ -1061,6 +1106,9 @@ func exportEngineBackupFiles() (map[string]engineBackupFile, error) {
 			continue
 		}
 		if err != nil {
+			if strings.HasPrefix(spec.ID, "traefik_local_") && os.Getenv("BOREALIS_CLUSTER_LOCAL_TRUST_DIR") != "" {
+				return nil, backupIdentityUnavailable()
+			}
 			return nil, err
 		}
 		mode := int(spec.Mode)
@@ -1071,6 +1119,9 @@ func exportEngineBackupFiles() (map[string]engineBackupFile, error) {
 			ContentB64: base64.StdEncoding.EncodeToString(content),
 			Mode:       mode,
 		}
+	}
+	if err := verifyBackupServingIdentity(files); err != nil {
+		return nil, err
 	}
 	return files, nil
 }
