@@ -107,7 +107,42 @@ func runGoJobSchedulerManager(ctx context.Context, cfg gatewayConfig) error {
 		projectRoot:    envDefault("BOREALIS_PROJECT_ROOT", "/opt/Borealis"),
 		httpClient:     &http.Client{Timeout: 30 * time.Second},
 	}
-	return manager.run(ctx)
+	return manager.runWithAegisPeer(ctx)
+}
+
+// Longhorn can replace all API pods together when remounting Agent artifacts.
+// Each active scheduler runs without that volume, including on standby Engines.
+// It holds only a verified in-memory copy, independent of scheduler leadership.
+func schedulerAegisPeer(db *sql.DB) *authService {
+	if !schedulerLeadershipEligible() || !aegisClusterFanoutEnabled() {
+		return nil
+	}
+	return &authService{aegis: newGoAegisService(db, nil)}
+}
+
+func (m *goSchedulerManager) runWithAegisPeer(ctx context.Context) error {
+	peer := schedulerAegisPeer(m.store.db)
+	if peer == nil {
+		return m.run(ctx)
+	}
+	defer peer.aegis.(*goAegisService).clearActiveKey()
+	server, exited, err := startAegisClusterKeyServer(peer)
+	if err != nil {
+		return fmt.Errorf("scheduler Aegis peer: %w", err)
+	}
+	defer server.Close()
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	startAegisClusterKeyFanoutLoop(runCtx, peer)
+	done := make(chan error, 1)
+	go func() { done <- m.run(runCtx) }()
+	select {
+	case err := <-done:
+		return err
+	case err := <-exited:
+		cancel()
+		return errors.Join(errors.New("scheduler Aegis listener stopped"), err, <-done)
+	}
 }
 
 func runGoJobSchedulerHealthcheck(ctx context.Context, cfg gatewayConfig) error {

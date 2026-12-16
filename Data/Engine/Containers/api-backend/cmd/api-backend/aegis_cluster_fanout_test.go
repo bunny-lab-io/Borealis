@@ -96,3 +96,24 @@ func TestAegisClusterKeyFanoutLoopReconcilesNewReplicasUntilStopped(t *testing.T
 		t.Fatalf("key reconciliation continued after shutdown: before=%d after=%d", stoppedAt, calls.Load())
 	}
 }
+
+func TestSchedulerAegisPeerScope(t *testing.T) {
+	for _, tc := range []struct {
+		eligible, enabled string
+		want              bool
+	}{
+		{"true", "", false}, {"false", "1", false}, {"true", "1", true},
+	} {
+		t.Setenv("BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", tc.eligible)
+		t.Setenv("BOREALIS_AEGIS_CLUSTER_FANOUT_ENABLED", tc.enabled)
+		peer := schedulerAegisPeer(nil)
+		if (peer != nil) != tc.want {
+			t.Fatal("unexpected scheduler peer", tc)
+		}
+		if peer != nil {
+			if _, err := peer.aegis.(*goAegisService).activeKey(); err != errAegisLocked {
+				t.Fatal("scheduler must start locked", err)
+			}
+		}
+	}
+}

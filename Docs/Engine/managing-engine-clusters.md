@@ -946,13 +946,9 @@ One-node clusters require the exact acknowledgement `ACCEPT OUTAGE`.
 
 The Aegis key remains memory-only.
 
-Clustered API replicas use a cert-manager-issued TLS 1.3 mutual-certificate endpoint on a headless internal Service.  One successful setup or unlock verifies the key locally, resolves the current API replica addresses, and sends the bounded 32-byte key to every replica.
+Unlock the cluster once. Each Engine’s active Job Scheduler keeps a verified copy of the key in memory alongside the API replicas. If shared storage recovery restarts every API replica, a surviving scheduler can unlock the replacement replicas automatically. Site Workers never receive the key.
 
-Unlocked replicas continue bounded reconciliation so later replacement candidates receive the key before promotion.
-
-The receiver re-verifies the key against the Aegis verification token before installing the memory copy.  The endpoint accepts no operator session, arbitrary payload, or non-mTLS caller.
-
-An all-cold cluster restart still requires one operator unlock.
+If every key holder restarts, use the original Aegis Cipher to unlock Borealis again. This includes a complete cluster power loss.
 
 ### Certificate Renewal and CA Rotation
 
@@ -1068,6 +1064,13 @@ Before upgrading from a release without this ownership protocol, let active work
 ## Detailed Implementation Reference
 
 ??? example "Detailed Codex Breakdown"
+
+    ### Aegis continuity during shared storage recovery
+
+    Clustered API replicas and promoted Job Schedulers share the existing headless Service and cert-manager TLS 1.3 mutual authentication on port 9444. The only internal handler accepts a bounded 32-byte key and verifies it against the database verification token before installation. The scheduler uses its application pool and never mounts the Agent artifact volume. Its peer loop runs independently of scheduler leadership. API candidates can receive the key before promotion. Staged schedulers have no peer mount or listener. The standalone scheduler remains unchanged.
+
+    When Longhorn remounts the artifact volume, check the surviving scheduler peers and the new API replicas separately. A Ready pod alone cannot prove unlock. Verify a fresh authenticated operation through the VIP. Never persist the key to recover from a cold start.
+
 
     ### Local HTTPS continuity
 

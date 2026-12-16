@@ -367,6 +367,27 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             environment = {item["name"]: item.get("value") for item in container["env"]}
             self.assertEqual(environment["BOREALIS_AEGIS_CLUSTER_TLS_CA"], "/var/run/secrets/borealis-aegis-mtls/trust-bundle.pem")
 
+    def test_scheduler_keeps_aegis_without_artifacts_only_after_promotion(self) -> None:
+        images = {"job-scheduler": "borealis/job-scheduler@sha256:" + "b" * 64,
+                  "site-worker": "borealis-engine/site-worker@sha256:" + "c" * 64}
+        source = {"metadata": {}, "spec": {"template": {"spec": {"containers": [{"name": "job-scheduler", "startupProbe": {"periodSeconds": 2, "failureThreshold": 30}, "livenessProbe": {"initialDelaySeconds": 0}}]}}}}
+        # Also render from a previously active clone to check stale projections.
+        for candidate in (False, True, False):
+            with mock.patch.object(MODULE, "load_json", return_value=source), mock.patch.object(MODULE, "kubectl", return_value="") as kubectl:
+                MODULE.reconcile_one("job-scheduler", "job-scheduler", "engine-2", "a" * 40, images, candidate, network=b"local")
+            source = json.loads(next(call.kwargs["stdin"] for call in kubectl.call_args_list if "apply" in call.args))
+            template = source["spec"]["template"]
+            for resource in (source, template):
+                self.assertEqual(resource["metadata"]["labels"].get("borealis.io/aegis-peer"), None if candidate else "true")
+            pod = template["spec"]
+            self.assertFalse(any("persistentVolumeClaim" in v for v in pod["volumes"]))
+            container = pod["containers"][0]
+            self.assertEqual(sum(v["name"] == "aegis-mtls" for v in pod["volumes"]), int(not candidate))
+            self.assertEqual([m["readOnly"] for m in container["volumeMounts"] if m["name"] == "aegis-mtls"], [] if candidate else [True])
+            env = {entry["name"]: entry.get("value") for entry in container["env"]}
+            self.assertEqual(env.get("BOREALIS_AEGIS_CLUSTER_FANOUT_ENABLED"), None if candidate else "1")
+            self.assertEqual([p["containerPort"] for p in container["ports"] if p["name"] == "aegis-mtls"], [] if candidate else [9444])
+
     def test_cluster_workload_probe_guards_exceed_startup_budget(self) -> None:
         for base, delay in MODULE.PROBE_GUARD_DELAYS.items():
             annotations: dict[str, str] = {}

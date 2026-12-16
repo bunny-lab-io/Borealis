@@ -599,6 +599,44 @@ def required_node_affinity(node: str, existing: Any) -> dict[str, Any]:
     return affinity
 
 
+def configure_aegis_peer(pod_spec: dict[str, Any], *, enabled: bool = True) -> None:
+    """Keep the scheduler peer independent of the API's shared artifact mount."""
+    containers = pod_spec["containers"]
+    volumes = pod_spec.setdefault("volumes", [])
+    volumes[:] = [item for item in volumes if item.get("name") != "aegis-mtls"]
+    mounts = containers[0].setdefault("volumeMounts", [])
+    mounts[:] = [item for item in mounts if item.get("name") != "aegis-mtls"]
+    environment = containers[0].setdefault("env", [])
+    cluster_environment = {
+        "BOREALIS_AEGIS_CLUSTER_FANOUT_ENABLED": "1",
+        "BOREALIS_AEGIS_CLUSTER_LISTEN_HOST": "0.0.0.0",
+        "BOREALIS_AEGIS_CLUSTER_PORT": "9444",
+        "BOREALIS_AEGIS_CLUSTER_PEER_HOST": "api-backend-aegis.borealis.svc",
+        "BOREALIS_AEGIS_CLUSTER_TLS_CERT": "/var/run/secrets/borealis-aegis-mtls/tls.crt",
+        "BOREALIS_AEGIS_CLUSTER_TLS_KEY": "/var/run/secrets/borealis-aegis-mtls/tls.key",
+        "BOREALIS_AEGIS_CLUSTER_TLS_CA": "/var/run/secrets/borealis-aegis-mtls/trust-bundle.pem",
+    }
+    environment[:] = [item for item in environment if item.get("name") not in cluster_environment]
+    ports = containers[0].setdefault("ports", [])
+    ports[:] = [port for port in ports if port.get("name") != "aegis-mtls"]
+    if not enabled:
+        return
+    volumes.append({"name": "aegis-mtls", "projected": {
+        "defaultMode": 0o440,
+        "sources": [
+            {"secret": {"name": "borealis-api-aegis-mtls", "items": [
+                {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+            ]}},
+            {"configMap": {"name": AEGIS_TRUST_CONFIGMAP, "items": [
+                {"key": "ca-bundle.crt", "path": "trust-bundle.pem"},
+            ]}},
+        ],
+    }})
+    mounts.append({"name": "aegis-mtls", "mountPath": "/var/run/secrets/borealis-aegis-mtls", "readOnly": True})
+    environment.extend({"name": key, "value": value} for key, value in cluster_environment.items())
+    ports.append({"name": "aegis-mtls", "containerPort": 9444, "protocol": "TCP"})
+
+
 def clean_metadata(
     metadata: dict[str, Any], name: str, node: str, revision: str, base: str, candidate: bool
 ) -> dict[str, Any]:
@@ -608,8 +646,10 @@ def clean_metadata(
     labels[CANDIDATE_LABEL] = "true" if candidate else "false"
     labels[TRAFFIC_LABEL] = "candidate" if candidate else "active"
     labels["app.kubernetes.io/name"] = f"{base}-candidate" if candidate else base
-    if base == "api-backend":
+    if base == "api-backend" or (base == "job-scheduler" and not candidate):
         labels["borealis.io/aegis-peer"] = "true"
+    else:
+        labels.pop("borealis.io/aegis-peer", None)
     annotations = copy.deepcopy(metadata.get("annotations") or {})
     # Deployment controller owns rollout revision. Reapplying copied value
     # conflicts after first candidate has created ReplicaSet history.
@@ -665,8 +705,10 @@ def reconcile_one(
     template_labels[CANDIDATE_LABEL] = "true" if candidate else "false"
     template_labels[TRAFFIC_LABEL] = "candidate" if candidate else "active"
     template_labels["app.kubernetes.io/name"] = f"{base}-candidate" if candidate else base
-    if base == "api-backend":
+    if base == "api-backend" or (base == "job-scheduler" and not candidate):
         template_labels["borealis.io/aegis-peer"] = "true"
+    else:
+        template_labels.pop("borealis.io/aegis-peer", None)
     template_labels.update(selector)
     template_metadata["labels"] = template_labels
     template_annotations = copy.deepcopy(template_metadata.get("annotations") or {})
@@ -737,43 +779,18 @@ def reconcile_one(
         mount_shared_wireguard_keys(base, pod_spec, containers[0])
     if base == "api-backend":
         volumes = pod_spec.setdefault("volumes", [])
-        volumes[:] = [volume for volume in volumes if volume.get("name") not in {"agent-artifacts", "aegis-mtls", "agent-publisher"}]
+        volumes[:] = [volume for volume in volumes if volume.get("name") not in {"agent-artifacts", "agent-publisher"}]
         volumes.append({"name": "agent-artifacts", "persistentVolumeClaim": {"claimName": "borealis-agent-artifacts"}})
         volumes.append({"name": "agent-publisher", "configMap": {"name": AGENT_PUBLISHER, "optional": True,
                         "items": [{"key": "agent_artifact.json", "path": "agent_artifact.json"}]}})
         set_container_environment(containers[0], "BOREALIS_CLUSTER_AGENT_ARTIFACT_PATH",
                                   AGENT_PUBLISHER_DIR + "/agent_artifact.json")
-        volumes.append({"name": "aegis-mtls", "projected": {
-            "defaultMode": 0o440,
-            "sources": [
-                {"secret": {"name": "borealis-api-aegis-mtls", "items": [
-                    {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
-                ]}},
-                {"configMap": {"name": AEGIS_TRUST_CONFIGMAP, "items": [
-                    {"key": "ca-bundle.crt", "path": "trust-bundle.pem"},
-                ]}},
-            ],
-        }})
         mounts = containers[0].setdefault("volumeMounts", [])
-        mounts[:] = [mount for mount in mounts if mount.get("name") not in {"agent-artifacts", "aegis-mtls", "agent-publisher"}]
+        mounts[:] = [mount for mount in mounts if mount.get("name") not in {"agent-artifacts", "agent-publisher"}]
         mounts.append({"name": "agent-publisher", "mountPath": AGENT_PUBLISHER_DIR, "readOnly": True})
         mounts.append({"name": "agent-artifacts", "mountPath": "/opt/Borealis/Engine/Services/api-backend/cache/AgentUpdates"})
-        mounts.append({"name": "aegis-mtls", "mountPath": "/var/run/secrets/borealis-aegis-mtls", "readOnly": True})
-        environment = containers[0].setdefault("env", [])
-        cluster_environment = {
-            "BOREALIS_AEGIS_CLUSTER_FANOUT_ENABLED": "1",
-            "BOREALIS_AEGIS_CLUSTER_LISTEN_HOST": "0.0.0.0",
-            "BOREALIS_AEGIS_CLUSTER_PORT": "9444",
-            "BOREALIS_AEGIS_CLUSTER_PEER_HOST": "api-backend-aegis.borealis.svc",
-            "BOREALIS_AEGIS_CLUSTER_TLS_CERT": "/var/run/secrets/borealis-aegis-mtls/tls.crt",
-            "BOREALIS_AEGIS_CLUSTER_TLS_KEY": "/var/run/secrets/borealis-aegis-mtls/tls.key",
-            "BOREALIS_AEGIS_CLUSTER_TLS_CA": "/var/run/secrets/borealis-aegis-mtls/trust-bundle.pem",
-        }
-        environment[:] = [item for item in environment if item.get("name") not in cluster_environment]
-        environment.extend({"name": key, "value": value} for key, value in cluster_environment.items())
-        ports = containers[0].setdefault("ports", [])
-        ports[:] = [port for port in ports if port.get("name") != "aegis-mtls"]
-        ports.append({"name": "aegis-mtls", "containerPort": 9444, "protocol": "TCP"})
+    if base in ("api-backend", "job-scheduler"):
+        configure_aegis_peer(pod_spec, enabled=base == "api-backend" or not candidate)
     if base in HOST_PORT_DEPLOYMENTS:
         spec["minReadySeconds"] = max(15, int(spec.get("minReadySeconds") or 0))
         spec["strategy"] = {"type": "Recreate"}
@@ -1017,6 +1034,8 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
         template["metadata"]["labels"]["borealis.io/aegis-peer"] = "true"
         set_container_environment(containers[0], "BOREALIS_API_BACKGROUND_LOOPS", "1")
     if base == "job-scheduler":
+        template["metadata"]["labels"]["borealis.io/aegis-peer"] = "true"
+        configure_aegis_peer(template["spec"])
         set_container_environment(containers[0], "BOREALIS_STAGED_SITE_WORKER_IMAGE", staged_site_worker_image(images))
         set_container_environment(containers[0], "BOREALIS_PREVIOUS_SITE_WORKER_IMAGE", incumbent or "")
         set_container_environment(containers[0], "BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "true")
