@@ -279,6 +279,11 @@ func (o *borealisOperator) handleCommand(w http.ResponseWriter, r *http.Request)
 	}
 	result, status, err := o.executeCommand(r.Context(), verb, req.Params)
 	if err != nil {
+		// Kubernetes removes an isolated Operator from new connections only.
+		// Return the failure without replay and let the next command reselect.
+		if status == http.StatusBadGateway {
+			w.Header().Set("Connection", "close")
+		}
 		writeJSON(w, status, map[string]any{"error": "operator_command_failed", "message": err.Error(), "allowed_verbs": borealisOperatorAllowedVerbs})
 		return
 	}

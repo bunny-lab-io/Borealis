@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -713,6 +714,38 @@ func TestOperatorSiteWorkerInventoryOwnedCleanup(t *testing.T) {
 					t.Fatal("private proof changed shared client ownership")
 				}
 			})
+		}
+	}
+}
+
+// A Kubernetes Service selects a backend per TCP connection. An isolated
+// Operator may still answer HTTP after removal from the Service endpoints.
+func TestOperatorSiteWorkerInventoryReselectsAfterGatewayFailure(t *testing.T) {
+	secret := []byte("operator-fixture")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, operatorInventoryResponse(r, []any{}))
+	}))
+	defer upstream.Close()
+	isolated := httptest.NewServer((&borealisOperator{namespace: "borealis", secret: secret}).handler())
+	defer isolated.Close()
+	healthy := httptest.NewServer((&borealisOperator{namespace: "borealis", secret: secret, kube: &kubernetesAPIClient{baseURL: upstream.URL, httpClient: upstream.Client()}}).handler())
+	defer healthy.Close()
+	var connections atomic.Int32
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		target := healthy
+		if connections.Add(1) == 1 {
+			target = isolated
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, target.Listener.Addr().String())
+	}}
+	defer transport.CloseIdleConnections()
+	client := &borealisOperatorClient{baseURL: "http://operator.test", token: goBorealisOperatorToken(secret), httpClient: &http.Client{Transport: transport}}
+	if _, err := client.listSiteWorkers(t.Context()); err == nil || !strings.Contains(err.Error(), "HTTP 502") || connections.Load() != 1 {
+		t.Fatalf("failed request must surface without replay: %v, connections %d", err, connections.Load())
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := client.listSiteWorkers(t.Context()); err != nil || connections.Load() != 2 {
+			t.Fatalf("expected healthy connection to be selected and reused: %v, connections %d", err, connections.Load())
 		}
 	}
 }
