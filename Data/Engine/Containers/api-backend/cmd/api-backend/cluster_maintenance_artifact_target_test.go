@@ -249,3 +249,37 @@ func TestMaintenanceArtifactTargetReadErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestMaintenanceArtifactDigestPinnedRelease(t *testing.T) {
+	const repo = "docker.io/borealis-engine/api-backend"
+	pinned := repo + "@sha256:" + strings.Repeat("a", 64)
+	alias := repo + ":release-" + strings.Repeat("b", 40)
+	for _, tc := range []struct {
+		name, reported, id string
+		valid              bool
+	}{
+		{"containerd release tag", alias, pinned, true},
+		{"different digest", alias, repo + "@sha256:" + strings.Repeat("c", 64), false},
+		{"conflicting pinned identity", pinned, repo + "@sha256:" + strings.Repeat("c", 64), false},
+		{"different repository", "other.example/api-backend:release-" + strings.Repeat("b", 40), pinned, false},
+		{"mutable alias", repo + ":latest", pinned, false},
+		{"invalid release", alias + "0", pinned, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMaintenanceArtifactNativeFixture()
+			for _, obj := range []map[string]any{f.pod, f.rs, f.deployment} {
+				spec := clusterSSHStorageMap(obj, "spec")
+				if spec["template"] != nil {
+					spec = clusterSSHStorageMap(clusterSSHStorageMap(spec, "template"), "spec")
+				}
+				spec["containers"].([]any)[0].(map[string]any)["image"] = pinned
+			}
+			st := clusterSSHStorageMap(f.pod, "status")["containerStatuses"].([]any)[0].(map[string]any)
+			st["image"], st["imageID"] = tc.reported, tc.id
+			got, err := readMaintenanceArtifactTarget(context.Background(), f.get, f.authority)
+			if (err == nil) != tc.valid || tc.valid && got.ImageID != pinned {
+				t.Fatalf("unexpected image decision: %v", err)
+			}
+		})
+	}
+}

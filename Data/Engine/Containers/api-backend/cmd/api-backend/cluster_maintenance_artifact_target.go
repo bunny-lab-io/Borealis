@@ -174,7 +174,7 @@ func readMaintenanceArtifactTarget(ctx context.Context, get func(context.Context
 	id := clusterSSHStorageText(runtime, "containerID")
 	containerDigest, ok := strings.CutPrefix(id, "containerd://")
 	if !ok || !validClusterSSHPreparationDigest(containerDigest) || !borealisOperatorImmutableImageRefPattern.MatchString(image) ||
-		!imageDigestValid || len(imageID) > 512 || !maintenanceArtifactImageMatches(image, clusterSSHStorageText(runtime, "image")) {
+		!imageDigestValid || len(imageID) > 512 || !maintenanceArtifactImageMatches(image, clusterSSHStorageText(runtime, "image"), imageID) {
 		return zero, fmt.Errorf("API container image or runtime identity is invalid: %w", errClusterConflict)
 	}
 	b := clusterAutomaticRecoveryWorkloadBinding{
@@ -221,7 +221,17 @@ func maintenanceArtifactReplicaSetOwner(pod map[string]any, deploymentName strin
 		ref["apiVersion"] == "apps/v1" && ref["kind"] == "ReplicaSet" && ref["controller"] == true && vipScopeUUID(id.UID)
 }
 
-func maintenanceArtifactImageMatches(template, running string) bool {
+func maintenanceArtifactImageMatches(template, running, imageID string) bool {
+	// Containerd can display the imported release tag in status.image even
+	// when Kubernetes requested a digest. Only the exact pinned ID proves it.
+	if repo, _, pinned := strings.Cut(template, "@sha256:"); pinned {
+		if imageID != template {
+			return false
+		}
+		if revision, tagged := strings.CutPrefix(running, repo+":release-"); tagged {
+			return clusterControllerSHARegex.MatchString(revision)
+		}
+	}
 	if template == running {
 		return true
 	}
