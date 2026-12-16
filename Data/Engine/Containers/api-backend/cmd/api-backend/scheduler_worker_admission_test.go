@@ -387,3 +387,43 @@ func testSchedulerWorkerActivityCustodyPostgres(t *testing.T) {
 		t.Fatal("ambiguous progress metadata accepted")
 	}
 }
+
+func TestSchedulerWorkerAdmissionPostgresReactivatedRouteRetention(t *testing.T) {
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	t.Setenv("BOREALIS_TRAEFIK_DYNAMIC_CONFIG_DIR", t.TempDir())
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "1")
+	const site int64 = 8192042
+	snapshot := schedulerAdmissionSnapshot(site)
+	guid := snapshot["worker_guid"].(string)
+	defer func() {
+		for _, table := range []string{"job_scheduler_worker_routes", "job_scheduler_workers"} {
+			if _, err := m.store.db.ExecContext(ctx, "DELETE FROM engine."+table+" WHERE worker_guid=$1", guid); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	activate := func() {
+		metadata := schedulerWorkerRouteMetadataForHost(guid, "10.43.0.24", 8123, 8124, "borealis-operator")
+		metadata[schedulerWorkerPlacementKey] = schedulerWorkerPlacement(snapshot)
+		if err := m.upsertWorker(ctx, guid, "site-worker-fixture", site, schedulerWorkerObservation{status: schedulerWorkerStatusRunning}, 8123, metadata); err != nil {
+			t.Fatal(err)
+		}
+	}
+	activate()
+	// A site reuses its worker GUID across Pod replacements. Age only the first loss.
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET status='lost',generation=9,retired_at=1,updated_at=1 WHERE worker_guid=$1`, guid); err != nil {
+		t.Fatal(err)
+	}
+	snapshot["uid"] = "b17ab452-286b-47ba-a033-2aaec0d7c855"
+	activate()
+	if err := m.stopWorker(ctx, guid, schedulerWorkerStatusLost); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pruneWorkerHistory(ctx, 300); err != nil {
+		t.Fatal(err)
+	}
+	var generation int64
+	if err := m.store.db.QueryRowContext(ctx, `SELECT generation FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1 AND status='lost' AND retired_at>1`, guid).Scan(&generation); err != nil || generation != 11 {
+		t.Fatalf("new retirement lost its retention window: generation %d, err %v", generation, err)
+	}
+}

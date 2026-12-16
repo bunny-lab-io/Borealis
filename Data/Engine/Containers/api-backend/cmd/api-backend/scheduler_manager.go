@@ -2214,6 +2214,7 @@ func saveSchedulerWorkerRoute(ctx context.Context, tx *sql.Tx, route *schedulerR
 			status=EXCLUDED.status,
 			metadata_json=EXCLUDED.metadata_json,
 			generation=EXCLUDED.generation,
+			retired_at=NULL,
 			updated_at=EXCLUDED.updated_at
 	`, route.WorkerGUID, route.SiteID, route.ContainerName, route.RouteName, route.RoutePath, route.RouteFilePath, route.UpstreamScheme, route.UpstreamHost, route.UpstreamPort, route.Status, mustJSON(route.Metadata), now, now, generation); err != nil {
 		return nil, err

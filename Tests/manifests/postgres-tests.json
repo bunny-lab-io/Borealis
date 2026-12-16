@@ -89,6 +89,7 @@
       "TestClusterSSHSourceBrokerPostgresCSIControllers",
       "TestSchedulerPatchPolicyEnforcementPostgresScope",
       "TestSchedulerWorkerAdmissionPostgresCustody",
+      "TestSchedulerWorkerAdmissionPostgresReactivatedRouteRetention",
       "TestSchedulerPostgresStandbyRouteSyncAfterPrimaryLoss",
       "TestSchedulerPostgresDisconnectedScriptDeferral",
       "TestSchedulerPostgresRoutesDuringElectionFailure",
