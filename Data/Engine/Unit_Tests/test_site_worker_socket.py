@@ -418,6 +418,10 @@ def test_worker_token_verifier_uses_only_public_key(tmp_path, monkeypatch):
         verifier.decode(jwt.encode(claims, Ed25519PrivateKey.generate(), algorithm="EdDSA"), audience="unit-audience")
     with pytest.raises(jwt.InvalidAudienceError):
         verifier.decode(jwt.encode(claims, signer, algorithm="EdDSA"), audience="other")
+    with pytest.raises(jwt.ExpiredSignatureError):
+        verifier.decode(jwt.encode({**claims, "exp": now - 1}, signer, algorithm="EdDSA"), audience="unit-audience")
+    with pytest.raises(jwt.InvalidAlgorithmError):
+        verifier.decode(jwt.encode(claims, b"unit-test-secret" * 3, algorithm="HS256"), audience="unit-audience")
     assert not hasattr(verifier, "issue_claims")
     verifier_path.write_bytes(b"invalid")
     with pytest.raises(ValueError):
