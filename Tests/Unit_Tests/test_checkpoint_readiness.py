@@ -49,11 +49,25 @@ class Readiness(unittest.TestCase):
             self.assertIsNone(r.database(["one"], {r.DB: {}}))
             with self.assertRaises(r.Blocked):
                 r.database(["one", "two", "three"], {r.DB: {}})
+        with patch.object(r, "kube", return_value="otherclusters.postgresql.cnpg.io"):
+            with self.assertRaises(r.Blocked):
+                r.database(["one"], {r.DB: {}})
         with patch.object(r, "kube", return_value="clusters.postgresql.cnpg.io"):
             for count in (1, 3):
                 db = {"spec": {"instances": count}}
                 with patch.object(r, "items", return_value={r.CNPG: db}):
                     self.assertEqual(db, r.database(range(count), {}))
+
+    def test_sql_only_accepts_affirmative_readback(self):
+        db = {"status": {"currentPrimary": "pg"}}
+        for topology, name in [(db, "pg"), (None, "postgres-db-0")]:
+            with patch.object(r, "kube", return_value="t") as command:
+                r.verify_database(topology, {name}, {"node": []})
+                self.assertIn("BEGIN READ ONLY", command.call_args.kwargs["stdin"])
+                self.assertIn("-i", command.call_args.args)
+            for result in ("f", "", "t\\nf"):
+                with patch.object(r, "kube", return_value=result), self.assertRaises(r.Blocked):
+                    r.verify_database(topology, {name}, {"node": []})
 
     def test_final_checks(self):
         workloads = {"api": {"spec": {"replicas": 0}, "status": {}}}

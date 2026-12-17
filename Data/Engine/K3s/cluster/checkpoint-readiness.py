@@ -2,7 +2,6 @@
 import argparse
 import json
 import pathlib
-import re
 import subprocess
 import sys
 import time
@@ -20,10 +19,10 @@ def require(ok, reason):
         raise Blocked(reason)
 
 
-def kube(*args, timeout=12):
+def kube(*args, timeout=12, stdin=None):
     return subprocess.check_output(
         ["k3s", "kubectl", "-n", "borealis", *args], stderr=subprocess.DEVNULL,
-        text=True, timeout=timeout,
+        text=True, timeout=timeout, input=stdin,
     )
 
 
@@ -53,7 +52,10 @@ def condition(obj, kind, reason=None):
 def database(nodes, sts):
     # A converted single Engine can retain the old zero-replica StatefulSet.
     api = kube("api-resources", "--api-group=postgresql.cnpg.io", "-o", "name").split()
-    clusters = items("clusters.postgresql.cnpg.io") if "clusters.postgresql.cnpg.io" in api else {}
+    resource = "clusters.postgresql.cnpg.io"
+    discovered = any(name == resource for name in api)
+    require(discovered or not api, "incomplete CNPG discovery")
+    clusters = items(resource) if discovered else {}
     if clusters:
         require(set(clusters) == {CNPG} and clusters[CNPG]["spec"]["instances"] == len(nodes),
                 "database membership mismatch")
@@ -189,15 +191,16 @@ def verify_database(db, pods, members):
           AND (SELECT array_agg(node_name::text ORDER BY node_name) FROM engine.cluster_nodes
           WHERE membership_state='Active' AND application_state='active' AND coalesce(drain_reason,'')='')
           = ARRAY(SELECT jsonb_array_elements_text(:'members'::jsonb) ORDER BY 1)""")
-        # Kubernetes Node names are DNS names. Keep the SQL parameter a JSON literal.
-        require(all(re.fullmatch("[a-z0-9.-]+", n) for n in members), "unexpected member name")
-        sql = sql.replace(":'members'", "'" + json.dumps(list(members)) + "'")
-    cmd = ["exec", name, "-c", "postgres" if db else DB, "--"]
-    if db:
-        cmd += ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-d", "borealis", "-c", sql]
     else:
-        cmd += ["sh", "-c", 'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "$1"', "sh", sql]
-    require(kube(*cmd).strip() == "t", "database clients, conflicting operations or unresolved work remain")
+        sql = sql.replace("SELECT NOT pg_is_in_recovery()", """SELECT NOT pg_is_in_recovery()
+          AND NOT EXISTS (SELECT FROM engine.cluster_state WHERE enabled=1)""")
+    cmd = ["exec", "-i", name, "-c", "postgres" if db else DB, "--"]
+    if db:
+        cmd += ["psql", "-XAtq", "-v", "ON_ERROR_STOP=1", "-v", "members=" + json.dumps(list(members)),
+                "-d", "borealis"]
+    else:
+        cmd += ["sh", "-c", 'exec psql -XAtq -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"']
+    require(kube(*cmd, stdin=sql).strip() == "t", "database clients, conflicting operations or unresolved work remain")
 
 
 def run(args):
@@ -220,7 +223,6 @@ def run(args):
             "original replica or hibernation record unavailable")
     require(db or saved["workloads"][DB][1] == workloads[DB]["spec"]["replicas"] == 1,
             "original database state unavailable")
-    require(time.time() - saved["captured"] <= 7200, "expired preparation record")
     pods, version = stopped(saved, record, db, workloads, False)
     verify_database(db, pods, record["members"])
     print("Clients stopped. Keep changes frozen. Stop PostgreSQL now in the second console.", flush=True)
@@ -249,7 +251,7 @@ def run(args):
     history = kube("get", "--raw", "/api/v1/namespaces/borealis/pods?watch=true&timeoutSeconds=2&resourceVersion=" + version)
     for line in history.splitlines():
         require(json.loads(line)["type"] in ("MODIFIED", "DELETED"), "new Pod or interrupted history")
-    require(time.time()-current["captured"] <= 30, "final observation expired")
+    require(0 <= time.time() - current["captured"] <= 30, "final observation expired")
     print("Native shutdown checks passed for this observation only. Confirm the external checklist before power-off.")
 
 
