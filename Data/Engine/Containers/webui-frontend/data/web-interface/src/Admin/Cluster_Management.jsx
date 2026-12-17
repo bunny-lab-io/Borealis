@@ -1745,6 +1745,14 @@ export default function ClusterManagement() {
           ))}
         </Tabs>
 
+        {tab === "overview" ? (
+          <Typography variant="body2" sx={{ color: "#cbd5e1", px: 2, py: 1 }}>
+            Planning a full shutdown? Save the “Prepare for a planned shutdown” guide and run
+            {" "}checkpoint-readiness.py at the Engine console. All sites and this page will go offline.
+            Cluster health alone cannot confirm safe power-off.
+          </Typography>
+        ) : null}
+
         {tab === "overview" ? <KeyValueGrid entries={[
           ["Cluster status", snapshotFresh ? cluster?.status : "Current status unavailable"], ["Active / desired", cluster?.active_size != null && cluster?.desired_size != null ? `${cluster.active_size} / ${cluster.desired_size}` : null], ["Release channel", cluster?.release_channel], ["Baseline release", cluster?.baseline_release], ["K3s version", cluster?.k3s_version],
           ["etcd leader", owner(leaders?.etcd_leader)], ["Cluster Virtual IP owner", owner(leaders?.cluster_vip_owner || leaders?.control_vip_owner || leaders?.edge_vip_owner)],

@@ -690,6 +690,12 @@ Successful maintenance recovery clears failed-operation degradation only after e
 
 During Cluster-Wide Node Isolation, selecting "**Exit Maintenance Mode**" on the drained standby warns that isolation will end, requires `EXIT HMR`, and submits controller-owned isolation exit instead of an independent node restore.
 
+### When Site Workers move
+
+Returning an Engine adds capacity. Existing workers stay in place unless a healthy three-member cluster has sustained CPU or memory pressure. The scheduler looks for at least four distinct observations over 90 seconds at or above 85% of allocatable capacity. This filters short bursts while leaving a margin before exhaustion. The worker must account for at least two percentage points of the pressured resource. The destination must stay at or below 70% on both resources even after adding the worker's limits. These conservative initial thresholds reserve room for other workloads.
+
+The scheduler withdraws only one idle worker at a time. Active sessions, execution reservations, ambiguous work, missing observations, maintenance and unhealthy membership prevent discretionary moves. The worker restarts gracefully and its Agents reconnect. Kubernetes may choose another host to preserve service. If placement, fresh Agent check-ins or at least half the predicted relief cannot be confirmed, further moves remain blocked. Check scheduler logs for **capacity constrained** and verify the placement in **Nodes**. There is a ten-minute cooldown after confirmation. A check-in alone cannot demonstrate that a remote operation works.
+
 ### Prepare for a planned shutdown
 
 For a reboot of **one member of a healthy three-Engine cluster**, enter maintenance on that member and wait for the surviving members to serve the database, VIP and applications. Shut down only the drained host. After it starts, verify its original identity and exit maintenance through the WebUI. Leave an intentional maintenance drain in force until the operator ends it.
@@ -697,6 +703,23 @@ For a reboot of **one member of a healthy three-Engine cluster**, enter maintena
 A **whole-installation checkpoint** takes the WebUI, Agent connections and job processing offline. Save these instructions and the observations below on a separate machine before starting. Arrange console access to every participating Engine and have the Aegis unlock material available. A standalone Engine also has a service outage during a reboot. Its PostgreSQL runs in a StatefulSet until cluster conversion.
 
 **Who makes the shutdown decision?** The administrator verifies readiness at an Engine console. Cluster Management shows membership and operations while services are running. A green cluster health indicator alone cannot confirm that writes have stopped or storage has detached.
+
+**Console readiness check.** Start while the original workloads are healthy. In a protected directory on a separate administration machine, save the following output through your existing Engine console connection. Substitute the address of an admitted Engine. Confirm the file can be read and matches the intended installation. Use a new file for each preparation.
+
+```bash
+umask 077
+ssh ENGINE 'sudo -n python3 /opt/Borealis/Data/Engine/K3s/cluster/checkpoint-readiness.py capture' > checkpoint.json
+```
+
+After step 3, use the same Engine in a second terminal. Keep new work and administrative changes paused. Start the observer **before** stopping PostgreSQL and wait for its instruction to proceed with step 4.
+
+```bash
+ssh ENGINE 'sudo -n python3 /opt/Borealis/Data/Engine/K3s/cluster/checkpoint-readiness.py watch /dev/stdin' < checkpoint.json
+```
+
+These examples assume existing noninteractive console privileges. Otherwise run the commands with sudo directly at the Engine console and transfer the saved file securely. The tool changes no resources. It checks the installation, original members, cordons, workloads, dispatch reservations, PostgreSQL and volume bindings. It accepts records up to two hours old. A read error, unexpected client or expired observation means **keep power on**. If observation was lost after stopping the database, use **Resume or cancel** and start over from verified service. Never infer success from an old message.
+
+A native pass applies only to the current observation. Power-off also requires your fresh confirmation of the independent backup, saved original settings, boot configuration, external client exclusion and absence of unrelated administrative work. Repeat preparation if anything changes. If already offline, start the original set and follow **Resume or cancel** without waiting for the WebUI.
 
 Keep a checklist with the offline copy of this guide. Use one row per participating Engine, workload or volume. Record the original value, any change you made and the last verified step. On a converted installation, also save the current database setting before changing it.
 
