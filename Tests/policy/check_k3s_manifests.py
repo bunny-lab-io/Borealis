@@ -142,7 +142,7 @@ def validate_cluster_scratch(pod: dict, container: dict) -> None:
 
 def validate_worker_identity_review() -> None:
     path = ROOT / "Data/Engine/K3s/cluster/worker-identity-review.yaml"
-    role, binding = yaml.safe_load_all(path.read_text(encoding="utf-8"))
+    role, binding, observer, assignment = yaml.safe_load_all(path.read_text(encoding="utf-8"))
     name = "borealis-worker-identity-review"
     rule = {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}
     subject = {"kind": "ServiceAccount", "name": "borealis-operator", "namespace": "borealis"}
@@ -152,6 +152,12 @@ def validate_worker_identity_review() -> None:
             or binding["metadata"] != {"name": name} or binding.get("roleRef") != role_ref
             or binding.get("subjects") != [subject]):
         fail("worker identity review must grant only TokenReview creation to the Borealis Operator")
+    observer_name = "borealis-worker-placement-observer"
+    if (observer != {**role, "metadata": {"name": observer_name},
+                     "rules": [{"apiGroups": ["", "metrics.k8s.io"], "resources": ["nodes"], "verbs": ["list"]}]}
+            or assignment != {**binding, "metadata": {"name": observer_name}, "roleRef": {**role_ref, "name": observer_name}}):
+        fail("only the Operator may list Nodes and NodeMetrics for placement")
+
 
 
 def validate_cluster_controller_contract() -> None:

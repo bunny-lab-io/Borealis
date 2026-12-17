@@ -24,7 +24,7 @@ _CAPS = (4, 8, 12, 16)
 _PLACEMENT_KEYS = {"version", "worker_guid", "site_id", "pod_uid", "pod_name", "node_name", "profile_rank", "route_generation"}
 _REF_KEYS = {"job_id", "node_name", "pod_uid", "route_generation", "site_id", "kind", "agent_guid"}
 _TERMINAL = {"Completed", "Failed", "Skipped"}
-_RESERVED = {"worker_placement", "worker_admission", "fenced_worker_pod_uid", "worker_replacement_pending"}
+_RESERVED = {"worker_placement", "worker_admission", "fenced_worker_pod_uid", "worker_replacement_pending", "pressure_move"}
 _MAX_METADATA_BYTES = 4 * 1024 * 1024
 
 

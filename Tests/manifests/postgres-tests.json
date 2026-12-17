@@ -88,6 +88,7 @@
       "TestClusterSSHSourceBrokerPostgresApplicationWorkloads",
       "TestClusterSSHSourceBrokerPostgresCSIControllers",
       "TestSchedulerPatchPolicyEnforcementPostgresScope",
+      "TestPressurePostgres",
       "TestSchedulerWorkerAdmissionPostgresCustody",
       "TestSchedulerWorkerAdmissionPostgresReactivatedRouteRetention",
       "TestSchedulerPostgresStandbyRouteSyncAfterPrimaryLoss",

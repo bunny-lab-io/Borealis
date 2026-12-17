@@ -49,6 +49,7 @@ const (
 )
 
 type goSchedulerManager struct {
+	pressure       pressureWindow
 	leaseTransport leaseExecutor
 	ownershipDB    *sql.DB
 	cfg            gatewayConfig
@@ -227,6 +228,7 @@ func (m *goSchedulerManager) run(ctx context.Context) error {
 }
 
 func (m *goSchedulerManager) runLeader(ctx context.Context) error {
+	m.pressure = pressureWindow{}
 	// Leadership may change between minutes. Resume scheduled work at the
 	// next wall-clock boundary while continuing normal reconciliation.
 	nextTick := nextScheduledMinute(time.Now())
@@ -1788,6 +1790,7 @@ func (m *goSchedulerManager) spawnK3sSiteWorker(ctx context.Context, siteID int6
 	}
 	image := schedulerDesiredSiteWorkerImage()
 	response, err := client.launchSiteWorker(ctx, borealisOperatorLaunchSiteWorkerRequest{
+		PreferredNode:     m.pressurePreference(ctx, workerGUID),
 		SiteID:            siteID,
 		SiteName:          siteName,
 		WorkerGUID:        workerGUID,
@@ -1856,7 +1859,12 @@ func (m *goSchedulerManager) reconcileSiteWorkers(ctx context.Context) error {
 	return m.reconcileK3sSiteWorkers(ctx)
 }
 
-func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error {
+func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) (result error) {
+	defer func() {
+		if result != nil {
+			m.pressure = pressureWindow{}
+		}
+	}()
 	client, err := m.operatorClient()
 	if err != nil {
 		return err
@@ -1869,6 +1877,11 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 	onlyRefresh := errors.Is(inventoryErr, errSchedulerWorkerTerminating)
 	if inventoryErr != nil && !onlyRefresh {
 		return inventoryErr
+	}
+	if clusterWorkerRoutesEnabled() && !onlyRefresh {
+		if err := m.resumePressureRetirement(ctx, client, snapshots); err != nil {
+			return err
+		}
 	}
 	desiredImage := schedulerDesiredSiteWorkerImage()
 	if err := m.retireWorkersWithSigningKeys(ctx, client, snapshots, desiredImage); err != nil {
@@ -2055,6 +2068,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) error 
 		return err
 	}
 	if clusterWorkerRoutesEnabled() {
+		m.reviewPressure(ctx, client, snapshots)
 		return nil
 	}
 	return m.pruneOrphanSiteWorkerRouteFiles(ctx)

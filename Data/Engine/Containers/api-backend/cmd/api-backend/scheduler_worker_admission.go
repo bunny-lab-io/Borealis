@@ -282,6 +282,10 @@ func schedulerMergeAdmissionMetadata(previous string, incoming map[string]any, g
 		return nil, 0, err
 	}
 	next := copyMap(incoming)
+	delete(next, "pressure_move")
+	if move, ok := old["pressure_move"]; ok {
+		next["pressure_move"] = move
+	}
 	delete(next, schedulerWorkerAdmissionKey)
 	if ledger, exists := old[schedulerWorkerAdmissionKey]; exists {
 		next[schedulerWorkerAdmissionKey] = ledger
@@ -337,7 +341,7 @@ func (m *goSchedulerManager) pruneWorkerAdmissionHistory(ctx context.Context, re
 	cutoff := time.Now().Unix() - int64(retentionSeconds)
 	rows, err := tx.QueryContext(ctx, `SELECT worker_guid,metadata_json,route_file_path
 		FROM engine.job_scheduler_worker_routes WHERE status IN ($1,$2)
-		AND COALESCE(retired_at,updated_at,created_at)<$3 ORDER BY worker_guid FOR UPDATE`, schedulerRouteStatusRetired, schedulerRouteStatusLost, cutoff)
+		AND COALESCE((metadata_json::jsonb#>>'{pressure_move,Verified}')::bigint,-1)<>0 AND COALESCE(retired_at,updated_at,created_at)<$3 ORDER BY worker_guid FOR UPDATE`, schedulerRouteStatusRetired, schedulerRouteStatusLost, cutoff)
 	if err != nil {
 		return err
 	}

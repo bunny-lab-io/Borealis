@@ -121,6 +121,7 @@ type borealisOperatorScaleRequest struct {
 }
 
 type borealisOperatorLaunchSiteWorkerRequest struct {
+	PreferredNode     string `json:"preferred_node,omitempty"`
 	SiteID            int64  `json:"site_id"`
 	SiteName          string `json:"site_name"`
 	WorkerGUID        string `json:"worker_guid"`
@@ -305,6 +306,9 @@ func (o *borealisOperator) executeCommand(ctx context.Context, verb string, para
 	case "VerifySiteWorkerIdentity":
 		return o.verifySiteWorkerIdentity(ctx, params)
 	case "ListSiteWorkers":
+		if params["pressure"] == true {
+			return o.workerPressure(ctx)
+		}
 		workers, inventory, err := o.listSiteWorkersWithInventory(ctx, true)
 		if err != nil {
 			return nil, http.StatusBadGateway, err
@@ -618,6 +622,10 @@ func (o *borealisOperator) launchSiteWorker(ctx context.Context, req borealisOpe
 	serviceSummary := summarizeBorealisSiteWorkerService(createdService)
 	serviceHost := firstText(cleanText(serviceSummary["cluster_ip"]), siteWorkerServiceDNSName(serviceName, o.namespace))
 	pod := o.siteWorkerPodManifest(podName, serviceName, serviceHost, req.SiteID, siteName, siteSlug, workerGUID, imageRef, profileName, profile, remoteOpsPort, remoteDesktopPort)
+	if schedulerPlacementName(req.PreferredNode) {
+		affinity := pod["spec"].(map[string]any)["affinity"].(map[string]any)["nodeAffinity"].(map[string]any)
+		affinity["preferredDuringSchedulingIgnoredDuringExecution"] = []any{map[string]any{"weight": 100, "preference": map[string]any{"matchFields": []any{map[string]any{"key": "metadata.name", "operator": "In", "values": []string{req.PreferredNode}}}}}}
+	}
 	created, err := o.kubeCreate(ctx, "core", "pods", pod)
 	if err != nil {
 		// A failed response does not prove Kubernetes rejected creation. Keep
@@ -662,7 +670,7 @@ func (o *borealisOperator) retireSiteWorker(ctx context.Context, req borealisOpe
 	// retirement to the Pod the scheduler saw before deleting any resource.
 	grace := 15
 	switch req.Reason {
-	case fencedWorkerRetirement, "terminal_phase", "stale_image", "stable_site_worker_guid_migration", "cluster_ip_route_migration", "cluster_ip_service_missing", "worker_signing_mount_upgrade":
+	case pressureRetirement, fencedWorkerRetirement, "terminal_phase", "stale_image", "stable_site_worker_guid_migration", "cluster_ip_route_migration", "cluster_ip_service_missing", "worker_signing_mount_upgrade":
 		if !vipScopeUUID(req.ExpectedPodUID) || len(pods) != 1 || nestedMap(pods[0], "metadata")["uid"] != req.ExpectedPodUID {
 			return nil, http.StatusConflict, errors.New("observed Site Worker Pod changed before retirement")
 		}
@@ -2329,6 +2337,7 @@ func (c *borealisOperatorClient) listSiteWorkers(ctx context.Context) ([]map[str
 
 func (c *borealisOperatorClient) launchSiteWorker(ctx context.Context, req borealisOperatorLaunchSiteWorkerRequest) (map[string]any, error) {
 	return c.command(ctx, "LaunchSiteWorker", map[string]any{
+		"preferred_node":      req.PreferredNode,
 		"site_id":             req.SiteID,
 		"site_name":           req.SiteName,
 		"worker_guid":         req.WorkerGUID,
