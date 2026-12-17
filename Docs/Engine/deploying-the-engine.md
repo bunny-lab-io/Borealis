@@ -105,6 +105,9 @@ On a fresh host, the installer collects the following settings before it install
 2. In Public mode, enter your Let’s Encrypt registration email to request a publicly trusted certificate. If an outer proxy forwards traffic to Borealis, enter its source IP or trusted CIDR, for example `192.168.3.17`. Leave the proxy field blank for a direct connection.
 3. On a fresh **Enterprise Clustered** production installation, enter the private management IPv4 addresses for the first Engine and both future Engines. Leave this field blank to keep the Engine standalone. Choose the smallest range you trust. Every IP in a listed network can reach the K3s peer ports.
 
+    !!! warning
+        Clusters support up to 3 Engines. Verify and reserve all three management addresses before conversion. Changing trusted peers afterward requires redeployment. Reserve a separate address for the floating VIP.
+
     | Planned peers | Example input |
     | --- | --- |
     | Three individual Engines (recommended) | `192.168.3.18,192.168.3.19,192.168.3.20` |

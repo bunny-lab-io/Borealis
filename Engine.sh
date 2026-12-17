@@ -10636,6 +10636,7 @@ prompt_initial_cluster_peers() {
         "Three hosts: 192.168.3.18,192.168.3.19,192.168.3.20" \
         "One trusted network: 192.168.3.0/24" \
         "Network and host: 192.168.3.16/30,192.168.3.20/32" >&2
+      printf '%s\n' "WARNING: Clusters support up to 3 Engines. Verify and reserve all Engine IP addresses now. Changing trusted peers after conversion requires redeployment." >&2
       read -r -p "Cluster peer addresses or CIDRs [Enter for standalone]: " K3S_PEER_CIDRS || die "Setup input ended."
       K3S_PEER_CIDRS="$(normalize_setup_network_list peers "${K3S_PEER_CIDRS}")"
     fi

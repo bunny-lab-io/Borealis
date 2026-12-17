@@ -92,6 +92,10 @@ main "$@" deploy prod
                     self.assertIn(expected, result.stdout)
                     self.assertEqual(result.stderr.count("Start deployment with these settings?"), 1)
                     self.assertIn("deployed", result.stdout)
+                    warning = "WARNING: Clusters support up to 3 Engines."
+                    self.assertEqual(result.stderr.count(warning), 0 if values else 1)
+                    if not values:
+                        self.assertIn("requires redeployment.\nCluster peer addresses or CIDRs", result.stderr)
                     if flags or values:
                         self.assertNotIn("Engine network mode (", result.stderr)
                         self.assertNotIn("Let's Encrypt email [", result.stderr)
