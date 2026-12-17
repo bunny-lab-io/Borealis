@@ -157,6 +157,134 @@ Qualify the exact K3s baseline declared by that source commit. Fresh installs cu
 
 Qualification release exercises same immutable Git source consumed by cluster rolling update. Keep it marked **Pre-release**, never **Latest**. It remains unsupported and never becomes stable by changing GitHub pre-release checkbox. Save a draft, attach and verify every required asset, then publish.
 
+### Prepare once and publish the verified files
+
+Use this path for a pre-merge release candidate (RC). GitHub calls it a **pre-release**. The [RC10 preparation run](https://github.com/bunny-lab-io/Borealis/actions/runs/50069035280) used this path. Use the separate [stable procedure](#publish-stable-release) for a stable release. Never run the direct draft packaging workflow again for a prepared candidate.
+
+1. **Freeze the reviewed revision.** Use Bash, authenticated Git and GitHub CLI, jq, Python 3.12 or newer and a clean checkout. Verify the remote PR head, required checks, review and release settings. Record the tree, workflow hash, source SHA and intended tag. Choose the next unused RC number. Inspect existing tags, drafts and workflow runs before dispatch. Stop on any unexpected difference. Use an access-controlled evidence directory outside Git.
+
+```bash
+set -euo pipefail
+umask 077
+REPOSITORY=bunny-lab-io/Borealis
+PR=522
+SOURCE_SHA='<approved full commit SHA>'
+RELEASE='<approved YYYY.MM.REVISION-rc.N>'
+PREVIOUS_RELEASE='<previous immutable tag with matching pins>'
+OUT="$(mktemp -d "$HOME/borealis-release.XXXXXXXX")"
+echo "$OUT"
+gh api "repos/$REPOSITORY/pulls/$PR" > "$OUT/pr.json"
+REF="$(jq -r .head.ref "$OUT/pr.json")"
+test "$(jq -r .head.sha "$OUT/pr.json")" = "$SOURCE_SHA"
+test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+test -z "$(git status --porcelain)"
+git rev-parse 'HEAD^{tree}'
+sha256sum .github/workflows/publish-engine-release-assets.yml
+gh api "repos/$REPOSITORY/immutable-releases" | jq -e '.enabled == true'
+gh api "repos/$REPOSITORY/commits/$SOURCE_SHA/check-runs?per_page=100" > "$OUT/checks.json"
+jq -r '.check_runs[] | [.name,.head_sha,.conclusion] | @tsv' "$OUT/checks.json"
+gh api "repos/$REPOSITORY/releases/latest" --jq '{id,tag_name}' > "$OUT/latest.before"
+```
+
+2. **Prepare without publishing.** Confirm every mandatory check passed on this exact SHA, including the required gate. RC10 had 31 successful checks. Omit either seed flag if its pins changed. The workflow must exist on the default branch. Record the run ID returned by dispatch. Verify its event, repository, branch, revision and inputs before taking its artifact.
+
+```bash
+gh workflow run publish-engine-release-assets.yml --repo "$REPOSITORY" --ref "$REF" \
+  -f "release=$RELEASE" -f "prepare_sha=$SOURCE_SHA" \
+  -f "host_package_seed=$PREVIOUS_RELEASE" -f "external_image_seed=$PREVIOUS_RELEASE"
+```
+
+3. **Retain the producer output before it expires.** Keep the ZIP, run metadata, original manifests and digest inventory. The current workflow groups 48 attachments in six directories. Reject missing files, paths outside these groups, duplicate basenames and checksum discrepancies.
+
+```bash
+RUN='<verified run ID>'
+gh run watch "$RUN" --repo "$REPOSITORY" --exit-status
+gh api "repos/$REPOSITORY/actions/runs/$RUN" > "$OUT/run.json"
+jq -e --arg sha "$SOURCE_SHA" --arg ref "$REF" '
+  .head_sha==$sha and .head_branch==$ref and .event=="workflow_dispatch" and
+  .conclusion=="success" and .path==".github/workflows/publish-engine-release-assets.yml"
+' "$OUT/run.json"
+gh api "repos/$REPOSITORY/actions/runs/$RUN/artifacts" |
+  jq -e --arg n "$RELEASE-attachments" --arg sha "$SOURCE_SHA" '
+    [.artifacts[] | select(.name==$n and .expired==false and .workflow_run.head_sha==$sha)]
+    | if length==1 then .[0] else error("ambiguous artifact") end' > "$OUT/artifact.json"
+ID="$(jq -r .id "$OUT/artifact.json")"
+gh api "repos/$REPOSITORY/actions/artifacts/$ID/zip" > "$OUT/rc.zip"
+echo "$(jq -r '.digest | capture("^sha256:(?<hex>[0-9a-f]{64})$").hex' "$OUT/artifact.json")  $OUT/rc.zip" | sha256sum -c -
+python3 - "$OUT" <<'PY'
+import collections, pathlib, re, shutil, sys, zipfile
+out = pathlib.Path(sys.argv[1])
+dest = out / "attachments"
+dest.mkdir()
+with zipfile.ZipFile(out / "rc.zip") as z:
+    paths = [pathlib.PurePosixPath(n) for n in z.namelist()]
+    groups = {"borealis-engine-release": 4, "borealis-node-bootstrap": 2,
+              "borealis-node-images": 10, "borealis-node-k3s": 4,
+              "borealis-node-external": 24, "borealis-node-host-packages": 4}
+    if (collections.Counter(str(p.parent) for p in paths) != groups or
+            len({p.name for p in paths}) != 48 or
+            any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", p.name) for p in paths)):
+        sys.exit("Unexpected attachment layout")
+    for p in paths:
+        with z.open(str(p)) as src, (dest / p.name).open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+PY
+(cd "$OUT/attachments" && sha256sum -c SHA256SUMS && LC_ALL=C sha256sum -- * > ../inventory.sha256)
+sha256sum "$OUT/inventory.sha256"
+```
+
+4. **Verify the actual contents.** Follow the asset checks below. Compare installer scripts to the checkout and bootstrap tree to the commit. Verify the manager checksum, archived source and changed files. Exercise applicable regressions from the extracted archive. Check each OCI manifest, configuration and layer digest, platform and ordered layer list. Check frozen package member hashes and K3s pins. Verify shipped dependency versions and static output in isolated, offline, read-only runtime probes without credentials. For RC10 this included the checkpoint observer, Worker PyJWT import and pip check, browser file hashes and absence of a usable Vite server. Standalone production installs build locally and can differ from the archived images. Verify actual cluster digests separately.
+
+5. **Obtain explicit qualification distribution approval.** Recheck the PR head and confirm no tag or draft collision. Save reviewed notes in `$OUT/notes.md`. Create an annotated tag, push only that tag and explicitly bind the draft to the frozen commit.
+
+```bash
+test "$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .head.sha)" = "$SOURCE_SHA"
+test -s "$OUT/notes.md"
+git tag -a "$RELEASE" "$SOURCE_SHA" -m "Borealis $RELEASE"
+git push origin "refs/tags/$RELEASE"
+gh release create "$RELEASE" --repo "$REPOSITORY" --verify-tag --target "$SOURCE_SHA" \
+  --draft --prerelease --latest=false --title "$RELEASE" --notes-file "$OUT/notes.md"
+DRAFT="$(gh release view "$RELEASE" --repo "$REPOSITORY" --json databaseId --jq .databaseId)"
+gh api "repos/$REPOSITORY/releases/$DRAFT" | jq -e --arg t "$RELEASE" --arg s "$SOURCE_SHA" \
+  '.draft and .prerelease and .tag_name==$t and .target_commitish==$s and (.assets|length)==0'
+gh release upload "$RELEASE" "$OUT"/attachments/* --repo "$REPOSITORY"
+```
+
+6. **Compare the complete draft before publishing.** If interrupted, fetch the same draft by ID and compare every existing name, state, byte count and digest. Upload only absent files using explicit paths. Stop on conflicts. Never use `--clobber`, move a tag or upload a second build. Keep the exact approved source if resuming after a branch change and obtain review of the discrepancy.
+
+```bash
+check_rc() {
+  gh api "repos/$REPOSITORY/releases/$DRAFT" > "$OUT/$1.json"
+  test "$(gh api "repos/$REPOSITORY/commits/$RELEASE" --jq .sha)" = "$SOURCE_SHA"
+  jq -e --arg t "$RELEASE" --arg s "$SOURCE_SHA" --arg phase "$1" '
+    .tag_name==$t and .target_commitish==$s and .prerelease and
+    (if $phase=="draft" then .draft else (.draft==false and .immutable==true) end) and
+    (.assets|length)==48 and all(.assets[]; .state=="uploaded")
+  ' "$OUT/$1.json"
+  (cd "$OUT/attachments" && sha256sum -c ../inventory.sha256)
+  (cd "$OUT/attachments" && while read -r digest file; do
+    printf "%s\t%s\tsha256:%s\n" "$file" "$(stat -c %s "$file")" "$digest"
+  done < ../inventory.sha256) | LC_ALL=C sort > "$OUT/local.tsv"
+  jq -r '.assets[]|[.name,.size,.digest]|@tsv' "$OUT/$1.json" | LC_ALL=C sort > "$OUT/$1.tsv"
+  diff -u "$OUT/local.tsv" "$OUT/$1.tsv"
+}
+check_rc draft
+```
+
+7. **Publish once and verify.** Run only after the draft comparison passes. Compare all signed asset names and digests with the inventory. Check public download URLs, the actual installer selection and native release reader. Retain the release ID, tag object, checks, run, artifact, inventory hash and remaining live requirements in the tracker. A failed post-publication check blocks deployment.
+
+```bash
+gh release edit "$RELEASE" --repo "$REPOSITORY" --draft=false --prerelease --latest=false
+check_rc published
+gh release verify "$RELEASE" --repo "$REPOSITORY" 2>&1 | tee "$OUT/attestation.log"
+gh api "repos/$REPOSITORY/releases/latest" --jq '{id,tag_name}' > "$OUT/latest.after"
+diff -u "$OUT/latest.before" "$OUT/latest.after"
+```
+
+### Alternative direct draft packaging
+
+Use this alternative only if there is no prepared artifact. Do not repeat the tag, draft or publication steps above.
+
 Record the current stable **Latest** release before creating the draft. If none exists, record the authenticated endpoint's 404 response; authentication or network failures do not prove absence.
 
 ```sh
@@ -266,12 +394,12 @@ If candidate fails, merge correction and publish next candidate number from corr
 
 ## Publish Stable Release
 
-Stable release adds verified curl installer bundle. Packaging workflow must exist on default branch because GitHub accepts manual `workflow_dispatch` only from workflow present there.
+After independent acceptance, authorized merge and separate stable approval, use the verified main revision. Build stable assets with stable metadata even if the source tree matches an RC. Never relabel the prerelease. Packaging workflow must exist on default branch because GitHub accepts manual `workflow_dispatch` only from workflow present there.
 
 ```sh
 REPOSITORY="bunny-lab-io/Borealis"
 RELEASE="YYYY.MM.REVISION"
-SOURCE_SHA="<full tested qualification commit SHA>"
+SOURCE_SHA="<approved tested main commit SHA>"
 
 git fetch origin main --tags
 git cat-file -e "${SOURCE_SHA}^{commit}"
@@ -280,7 +408,7 @@ git tag -a "${RELEASE}" "${SOURCE_SHA}" -m "Borealis ${RELEASE}"
 git push origin "refs/tags/${RELEASE}"
 
 gh release create "${RELEASE}" --repo "${REPOSITORY}" \
-  --verify-tag --draft \
+  --verify-tag --draft --target "$SOURCE_SHA" \
   --title "${RELEASE}" --generate-notes
 
 # Maintainer check above verifies setting. Workflow checks draft and exact tag.
@@ -329,6 +457,8 @@ Publish only after workflow and asset inspection pass:
 ```sh
 gh release edit "${RELEASE}" --repo "${REPOSITORY}" \
   --draft=false --latest
+gh release verify "$RELEASE" --repo "$REPOSITORY"
+test "$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name)" = "$RELEASE"
 gh api "repos/${REPOSITORY}/releases/tags/${RELEASE}" \
   --jq '{tag_name,draft,prerelease,immutable,assets:[.assets[]|{name,size,digest}]}'
 ```
