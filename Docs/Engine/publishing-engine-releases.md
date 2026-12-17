@@ -1,490 +1,528 @@
 # Publishing Engine Releases
-Borealis maintainers use this runbook to publish qualification builds for cluster testing, then promote tested source as stable Engine release. Every published release is immutable: Git tag and uploaded assets become permanent release identity.
+
+Use a release candidate (RC) to test a specific version of Borealis. Publish a stable release only after qualification, review and approval. The **Detailed Codex Breakdown** below contains the commands and verification steps.
 
 ## Choose Release Channel
 
-| Channel | Tag format | GitHub status | Intended use | Engine installer assets |
-| --- | --- | --- | --- | --- |
-| Stable | `YYYY.MM.REVISION` or `YYYY.MM.REVISION.HOTFIX` | Normal release | Supported standalone installs and cluster updates | Required |
-| Qualification | `YYYY.MM.REVISION-rc.N` or `YYYY.MM.REVISION.HOTFIX-rc.N` | Pre-release | Standalone and clustered qualification before stable publication | Verified standalone installer, node bootstrap and production images |
-| Local development snapshot | `dev-<64-character SHA-256>` | Engine-local | Explicitly selected, unsupported development candidate | Digest-bound local inventories and archives |
-| Legacy development baseline | `dev-<first-12-commit-characters>` | Not a GitHub release | Initial cluster baseline and HMR restoration | Not applicable |
+| Channel | Example | GitHub settings |
+| --- | --- | --- |
+| Qualification | `2026.12.1-rc.10` | Select **Pre-release**. Leave **Latest** off. |
+| Stable | `2026.12.1` | Clear **Pre-release**. Select **Latest** after approval. |
+| Stable hotfix | `2026.12.1.1` | Use the stable process for a focused fix. |
 
-`REVISION` counts normal releases published during calendar month. `HOTFIX` counts focused corrections based on one normal release. `N` starts at `1` and increases for each qualification candidate built for same intended stable version. These values express publication order, not semantic major, minor, or patch scope. See [Security Policy](https://github.com/bunny-lab-io/Borealis/blob/main/SECURITY.md).
-
-!!! tip "Qualification and stable publication"
-    For the clustering MVP, follow **Qualification before merge** under **Prepare Source**. Freeze reviewed source and complete mandatory checks for that commit. Prepare and verify assets, then obtain explicit distribution approval before creating a tag, draft or immutable pre-release. Only the published immutable candidate qualifies through the release installer. Local snapshots and prepared attachments provide development evidence.
-
-    Record integrated results and independent review before asking for merge authority. After merge, verify `main` ancestry, tree, required checks and rebuilt provenance. Requalify affected paths if the tree or packaged behavior changed. Stable publication requires a separate decision. For routine releases without pre-merge acceptance, use reviewed `main` source for both channels.
-
-## Reuse pinned packaging inputs
-
-An isolated Linux build worker can retain verified K3s downloads, external OCI blobs and frozen Ubuntu packages between builds. Give the build account its own private directory on a provisioned filesystem. Set the following environment variables before running the ordinary node packagers.
-
-| Variable | Value |
-|---|---|
-| `BOREALIS_BUILD_ARTIFACT_CACHE` | Absolute path to the build account’s mode-0700 object directory |
-| `BOREALIS_BUILD_CACHE_MAX_BYTES` / `BOREALIS_BUILD_CACHE_MAX_OBJECTS` | Cache byte and object budgets for this worker |
-| `BOREALIS_BUILD_CACHE_RESERVE_BYTES` / `BOREALIS_BUILD_CACHE_RESERVE_INODES` | Capacity that must remain available for staged output, other workloads and recovery |
-| `BOREALIS_BUILD_INPUTS_OFFLINE=1` | Require these inputs to be present before packaging |
-
-Derive the budgets from available capacity after accounting for the running Engine, retained releases, build workspace and expanded outputs. The packagers verify each input against the checked-out pin and still run their native archive checks. A missing offline input or damaged object stops packaging. Build outputs are independent files. Existing release publication and deployment checks apply.
-
-## Package a local development revision
-
-In an isolated Linux build worker, give the development packager a local Git repository and revision. A local commit is sufficient. The worker freezes that commit before opening any build inputs. Uncommitted or untracked files stay outside the snapshot. Keep operational credentials, the operational database and privileged cluster sockets outside the worker. For a changed application image, mount a dedicated, resource-limited BuildKit worker socket at `/run/borealis-buildkit/buildkitd.sock` inside the build worker and make `buildctl` available. Keep the daemon and its persistent layer cache separate from the operational Engine runtime.
-
-```bash
-mkdir -p "$BUILD_OUTPUT"
-python3 Tests/tools/build_engine_development.py build \
-  --source "$SOURCE_REPO" --revision "$LOCAL_COMMIT" --output "$BUILD_OUTPUT"
-```
-
-To reuse a retained immutable release, add `--reuse-release "$RETAINED_RELEASE"`. Unchanged roles retain their original image reference and digest. The packager compares their tracked build inputs and file modes before reuse.
-
-For an offline WebUI rebuild, mount the verified Linux AMD64 Node OCI layout and the npm download cache read-only under `/build-inputs/webui`. Name the layout directory for the pinned Node manifest SHA-256 and the cache directory for the frozen frontend `package-lock.json` SHA-256. Seed the latter using the locked public packages on the same platform with lifecycle scripts disabled. The build worker runs the normal dependency installation and production compilation offline. A missing or damaged required package stops the build.
-
-The command prints the published local directory. Use `verify DIRECTORY` with the same tool to check its source binding and content identity. A complete five-family package has a `dev-` identity derived from its manifest. Select `--family host_package` to exercise only frozen Ubuntu packaging. A partial build has a `components-` identity. Neither form publishes a GitHub tag. The native `borealis-node-manager development-candidate-proof` command verifies the complete local catalog and all artifact digests. This read-only check leaves installation, operation authority and cluster health untested. Current RC29 Engines still require an immutable GitHub release for rolling deployment and onboarding.
-
-### Deploy a retained development snapshot
-
-A coordinator running the development-aware API, controller and native helper can select a local snapshot under **Cluster Management**. For an existing member, build with `--base-sha "$SERVING_COMMIT"` as well as the target revision. This packages the fast-forward Git history and binds deployment compatibility to the snapshot. A joining-only package omits this history and cannot be selected for an existing member.
-
-For a fresh source installation, build one complete candidate with a distinct descendant revision and the exact installation commit as its base. Both commits must contain readers for every inventory in the candidate. Verify the candidate with the matched native helper before installation. Configure the catalog opt-in before the first deployment. During Enable Cluster the Engine verifies a compatible immutable release ancestor through GitHub and records its version for the first managed update. The verified update still requires the usual consent, outage acknowledgement and health gates.
-
-On a lab Engine explicitly enabled for development, the administrator creates `/var/lib/borealis-artifacts/candidates` with owner root, group 64646 and mode 0750. Use the private, budgeted artifact store on the same filesystem. Import the chosen output with the installed trusted packager and native verifier. Run the import outside the build account.
-
-```bash
-python3 Tests/tools/retain_engine_development.py --runtime-catalog \
-  --source "$BUILD_OUTPUT" --references /var/lib/borealis-artifacts/candidates \
-  --candidate "$CANDIDATE" --source-sha "$LOCAL_COMMIT" \
-  --verifier /usr/local/sbin/borealis-node-manager
-```
-
-??? note "Reduce repeat uploads to an Engine with retained development media"
-    Transfer to one Engine at a time when guests share storage. If the destination still retains a previous candidate in its artifact cache, use the matching previous directory on the build host to list only the new files. Keep the full build available until import succeeds. Set `STAGING` to a fresh private upload directory on the build host and `TRANSFER_LIST` to a private temporary file outside the build output.
-
-    ```bash
-    python3 Tests/tools/build_engine_development.py transfer-list "$BUILD_OUTPUT/$CANDIDATE" \
-      --retained "$PREVIOUS_DIRECTORY" > "$TRANSFER_LIST" &&
-    (cd "$BUILD_OUTPUT" && xargs -r -d '\n' -a "$TRANSFER_LIST" cp --parents --reflink=auto -t "$STAGING" --)
-    ```
-
-    Use absolute paths for these variables. Upload the staged candidate to a fresh private directory on the Engine and use that directory as the source for the usual catalog import. The transfer list always includes the new identity and manifest. The importer checks cached bytes and verifies the complete candidate before publication. If the cache lacks a required object, transfer the complete candidate to fresh staging and repeat the import. Investigate any digest mismatch before continuing. Never copy directly into the catalog.
-
-When enabling local snapshots on an existing cluster, verify that its installed Borealis resource definitions support the full 68-character development identity. Older installations can display a snapshot and then stop at preflight with a Kubernetes 422 on `spec.targetRelease`. From the approved, snapshot-aware source on the coordinating Engine, preview and apply the managed definitions before the first local deployment. Stop for review if the API reports a field ownership conflict.
-
-```bash
-sudo k3s kubectl apply --server-side --dry-run=server --field-manager=borealis-engine -f Data/Engine/K3s/cluster/crds.yaml
-sudo k3s kubectl apply --server-side --field-manager=borealis-engine -f Data/Engine/K3s/cluster/crds.yaml
-```
-
-During a development member update, Borealis checks the running node-manager against the helper packaged with the selected snapshot. An unchanged running helper and matching service unit can retain their socket across the update. A changed helper uses the verified bootstrap bundle. Development promotion checks the running executable and revision before directing workloads to the candidate. A member running an older helper may need the controlled lab activation procedure when first adopting this behavior.
-
-To opt in, install a root-owned `/etc/borealis/development-catalog.env` containing the following single line followed by a newline. Apply through the normal managed helper activation and node workload rollout. The API and controller receive read-only access to the verified generations. The build worker keeps its own separate directories.
-
-```text
-BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES=/var/lib/borealis-artifacts/candidates
-```
-
-Select the exact snapshot, review its source commit and type `DEPLOY DEVELOPMENT`. A one-member cluster requires an explicit outage acknowledgement. Rolling deployment retains the previous runtime image manifest and advances the serving manifest after workload promotion. The WebUI identifies a serving development snapshot as unsupported, with full release validation pending.
-
-To leave development, select a supported whole-cluster forward update whose published source includes the serving commit and meets the rolling, database and health gates. After successful promotion and completion of any distribution or recovery obligations, the administrator can remove the opt-in configuration on the next managed rollout. Live qualification of this path on the RC29 lab is outstanding.
-
-### Provision the isolated image worker
-
-Enable this worker only on an explicitly authorized development Engine. The coordinating Engine can keep its existing cluster and HMR settings while the worker builds inert artifacts.
-
-1. Review the Ubuntu package transaction with `apt-get -s --no-upgrade --no-install-recommends install uidmap`. Install the signed package and its required dependencies. The Engine01 lab added `uidmap` and `libsubid4` only.
-2. Create a locked, dedicated account with `useradd --system --add-subids-for-system --create-home --user-group --home-dir /var/lib/borealis-build --shell /usr/sbin/nologin borealis-build`. Protect the home with mode `0700`. Verify one non-overlapping range of at least 65,536 entries in each of `/etc/subuid` and `/etc/subgid`. Use the ranges allocated on this Engine. Check `id borealis-build` and `sudo -l -U borealis-build`; the account belongs only to its private group and has no sudo rules.
-3. Verify the distribution's existing RootlessKit AppArmor profile is loaded. Install the pinned upstream Linux AMD64 `buildctl` and `buildkitd` executables under the root-owned directory `/var/lib/borealis-build-tools/v0.35.1/`. Verify the compressed archive SHA-256 `b248c2b91698aafef11818fe8b681dc5e341581f7d5676709ff45ca1f29b0408` before extracting either executable.
-4. Mount a bounded private filesystem at `/var/lib/borealis-build/state`, owned by the build account. Size it against current free bytes, inodes, expected layers and operational reserves. The lab used a newly created private 4 GiB ext4 backing file mounted with `nodev,nosuid`. After a reboot, remount the same retained filesystem before starting the worker. The service checks for this mount and stays stopped when it is absent.
-5. Install the supplied `borealis-buildkit.service` under `/etc/systemd/system/`. Create its root-owned `resources.conf` drop-in and `/etc/borealis-buildkit/buildkitd.toml` using measured host headroom. Select the native OCI snapshotter, set `max-parallelism`, enable cache GC below the filesystem limit and disable the containerd worker. The lab allowed two CPUs, 2 GiB RAM, zero swap and 256 tasks. The worker has a private network with no external route. Stage verified build inputs before an offline build.
-6. Run `systemctl daemon-reload` and start only `borealis-buildkit.service`. As the build user, run `buildctl --addr unix:///run/borealis-buildkit/buildkitd.sock debug workers`. Verify non-root execution using a real build and check that the Engine workloads and database remain healthy. Mount only this dedicated socket in an authorized packager with its own resource limits. Keep the operational sockets, database configuration and shared identity outside both workers.
-
-Stop the dedicated service to suspend development building. Its persistent cache and the deployment's independently retained recovery generation survive stopping the worker. This setup alone creates no cluster operation and changes no serving image.
-
-## Understand Immutability
-
-Repository immutable releases setting applies when draft becomes published release. Publication locks:
-
-- Associated Git tag to exact commit.
-- Every uploaded release asset against replacement or deletion.
-- Release identity through GitHub-generated release attestation.
-
-GitHub still permits edits to release title, release notes, latest designation, and pre-release designation. Borealis requires tag shape and GitHub pre-release status to agree, so do not turn `*-rc.N` into normal release or stable dotted tag into pre-release.
-
-Setting is not retroactive. Releases published before enablement remain mutable and cannot satisfy stable `Install-Engine.sh` or Cluster Management immutable-release checks. Publish a new version for verified installation or cluster update.
-
-GitHub documents locked fields, generated attestation, and draft-first publication under [Immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
-
-!!! danger "Published version cannot be repaired in place"
-    After publication, do not move tag, replace asset, or delete and recreate same release. GitHub prevents tag-name reuse even after immutable release is deleted. Publish next `-rc.N`, monthly revision, or hotfix instead.
-
-Confirm repository protection before creating release:
-
-```sh
-REPOSITORY="bunny-lab-io/Borealis"
-gh api "repos/${REPOSITORY}/immutable-releases" --jq '.enabled'
-```
-
-Expected output is `true`.
+Start each month at revision 1. Increase the revision for each normal release. Start RC and hotfix numbers at 1 for each version. Keep development snapshots private to the test environment.
 
 ## Prepare Source
 
-Stable releases require a reviewed commit reachable from `main`. Qualification releases normally use the same source path. Confirm clean checkout, current source SHA, release manifest, and successful required checks before tagging.
+1. Choose the exact reviewed commit. Confirm all required checks passed for that commit.
+2. Check release compatibility, database changes and the supported K3s version. Confirm GitHub has [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) enabled.
+3. Prepare the installer, bootstrap files, production images, K3s and Ubuntu packages. Save the files and their checksums. Verify the contents before creating a release.
 
-??? note "Qualification before merge"
-    When an issue requires live acceptance before merge, an operator may approve an immutable qualification release from that issue's unmerged PR. Record approval, the PR, exact full commit SHA, successful required checks, completed review and live acceptance criteria in the tracking issue before creating the draft. Verify the candidate descends from the cluster baseline. Use a separate implementation checkout; do not move the deployed checkout to the PR branch.
-
-    This exception permits lab qualification only. Keep the PR open until its live acceptance passes. Tag and assets remain immutable, rollout still uses Cluster Management, and stable publication still requires `main` ancestry. A source change requires checks and review appropriate to that change plus a new candidate tag. Never borrow validation from another commit or merge early to make a release eligible.
-
-```sh
-REPOSITORY="bunny-lab-io/Borealis"
-git switch main
-git pull --ff-only
-test -z "$(git status --porcelain)"
-SOURCE_SHA="$(git rev-parse HEAD)"
-printf '%s\n' "${SOURCE_SHA}"
-git show HEAD:Data/Engine/release-manifest.json
-```
-
-`Data/Engine/release-manifest.json` must declare `cluster_compatible: true` and include intended channel under `allowed_release_channels`. Review minimum rolling version, version-skew window, database migration phase, K3s baseline, and required probe conformance for every release.
-
-Qualify the exact K3s baseline declared by that source commit. Fresh installs currently default to `v1.36.3+k3s1`; earlier lab evidence on `v1.36.4+k3s1` does not qualify a release declaring `v1.36.3+k3s1`. An upgraded cluster requires a manifest matching its verified current version. Engine redeploy preserves installed K3s and never downgrades it to the fresh-install default.
+Use reviewed source from `main` for routine releases. For the clustering MVP, the operator can approve an RC from an open pull request so the team can test it before merging. Record the approved commit and test plan in the tracker.
 
 ## Publish Qualification Candidate
 
-Qualification release exercises same immutable Git source consumed by cluster rolling update. Keep it marked **Pre-release**, never **Latest**. It remains unsupported and never becomes stable by changing GitHub pre-release checkbox. Save a draft, attach and verify every required asset, then publish.
-
-### Prepare once and publish the verified files
-
-Use this path for a pre-merge release candidate (RC). GitHub calls it a **pre-release**. The [RC10 preparation run](https://github.com/bunny-lab-io/Borealis/actions/runs/50069035280) used this path. Use the separate [stable procedure](#publish-stable-release) for a stable release. Never run the direct draft packaging workflow again for a prepared candidate.
-
-1. **Freeze the reviewed revision.** Use Bash, authenticated Git and GitHub CLI, jq, Python 3.12 or newer and a clean checkout. Verify the remote PR head, required checks, review and release settings. Record the tree, workflow hash, source SHA and intended tag. Choose the next unused RC number. Inspect existing tags, drafts and workflow runs before dispatch. Stop on any unexpected difference. Use an access-controlled evidence directory outside Git.
-
-```bash
-set -euo pipefail
-umask 077
-REPOSITORY=bunny-lab-io/Borealis
-PR=522
-SOURCE_SHA='<approved full commit SHA>'
-RELEASE='<approved YYYY.MM.REVISION-rc.N>'
-PREVIOUS_RELEASE='<previous immutable tag with matching pins>'
-OUT="$(mktemp -d "$HOME/borealis-release.XXXXXXXX")"
-echo "$OUT"
-gh api "repos/$REPOSITORY/pulls/$PR" > "$OUT/pr.json"
-REF="$(jq -r .head.ref "$OUT/pr.json")"
-test "$(jq -r .head.sha "$OUT/pr.json")" = "$SOURCE_SHA"
-test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-test -z "$(git status --porcelain)"
-git rev-parse 'HEAD^{tree}'
-sha256sum .github/workflows/publish-engine-release-assets.yml
-gh api "repos/$REPOSITORY/immutable-releases" | jq -e '.enabled == true'
-gh api "repos/$REPOSITORY/commits/$SOURCE_SHA/check-runs?per_page=100" > "$OUT/checks.json"
-jq -r '.check_runs[] | [.name,.head_sha,.conclusion] | @tsv' "$OUT/checks.json"
-gh api "repos/$REPOSITORY/releases/latest" --jq '{id,tag_name}' > "$OUT/latest.before"
-```
-
-2. **Prepare without publishing.** Confirm every mandatory check passed on this exact SHA, including the required gate. RC10 had 31 successful checks. Omit either seed flag if its pins changed. The workflow must exist on the default branch. Record the run ID returned by dispatch. Verify its event, repository, branch, revision and inputs before taking its artifact.
-
-```bash
-gh workflow run publish-engine-release-assets.yml --repo "$REPOSITORY" --ref "$REF" \
-  -f "release=$RELEASE" -f "prepare_sha=$SOURCE_SHA" \
-  -f "host_package_seed=$PREVIOUS_RELEASE" -f "external_image_seed=$PREVIOUS_RELEASE"
-```
-
-3. **Retain the producer output before it expires.** Keep the ZIP, run metadata, original manifests and digest inventory. The current workflow groups 48 attachments in six directories. Reject missing files, paths outside these groups, duplicate basenames and checksum discrepancies.
-
-```bash
-RUN='<verified run ID>'
-gh run watch "$RUN" --repo "$REPOSITORY" --exit-status
-gh api "repos/$REPOSITORY/actions/runs/$RUN" > "$OUT/run.json"
-jq -e --arg sha "$SOURCE_SHA" --arg ref "$REF" '
-  .head_sha==$sha and .head_branch==$ref and .event=="workflow_dispatch" and
-  .conclusion=="success" and .path==".github/workflows/publish-engine-release-assets.yml"
-' "$OUT/run.json"
-gh api "repos/$REPOSITORY/actions/runs/$RUN/artifacts" |
-  jq -e --arg n "$RELEASE-attachments" --arg sha "$SOURCE_SHA" '
-    [.artifacts[] | select(.name==$n and .expired==false and .workflow_run.head_sha==$sha)]
-    | if length==1 then .[0] else error("ambiguous artifact") end' > "$OUT/artifact.json"
-ID="$(jq -r .id "$OUT/artifact.json")"
-gh api "repos/$REPOSITORY/actions/artifacts/$ID/zip" > "$OUT/rc.zip"
-echo "$(jq -r '.digest | capture("^sha256:(?<hex>[0-9a-f]{64})$").hex' "$OUT/artifact.json")  $OUT/rc.zip" | sha256sum -c -
-python3 - "$OUT" <<'PY'
-import collections, pathlib, re, shutil, sys, zipfile
-out = pathlib.Path(sys.argv[1])
-dest = out / "attachments"
-dest.mkdir()
-with zipfile.ZipFile(out / "rc.zip") as z:
-    paths = [pathlib.PurePosixPath(n) for n in z.namelist()]
-    groups = {"borealis-engine-release": 4, "borealis-node-bootstrap": 2,
-              "borealis-node-images": 10, "borealis-node-k3s": 4,
-              "borealis-node-external": 24, "borealis-node-host-packages": 4}
-    if (collections.Counter(str(p.parent) for p in paths) != groups or
-            len({p.name for p in paths}) != 48 or
-            any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", p.name) for p in paths)):
-        sys.exit("Unexpected attachment layout")
-    for p in paths:
-        with z.open(str(p)) as src, (dest / p.name).open("xb") as dst:
-            shutil.copyfileobj(src, dst)
-PY
-(cd "$OUT/attachments" && sha256sum -c SHA256SUMS && LC_ALL=C sha256sum -- * > ../inventory.sha256)
-sha256sum "$OUT/inventory.sha256"
-```
-
-4. **Verify the actual contents.** Follow the asset checks below. Compare installer scripts to the checkout and bootstrap tree to the commit. Verify the manager checksum, archived source and changed files. Exercise applicable regressions from the extracted archive. Check each OCI manifest, configuration and layer digest, platform and ordered layer list. Check frozen package member hashes and K3s pins. Verify shipped dependency versions and static output in isolated, offline, read-only runtime probes without credentials. For RC10 this included the checkpoint observer, Worker PyJWT import and pip check, browser file hashes and absence of a usable Vite server. Standalone production installs build locally and can differ from the archived images. Verify actual cluster digests separately.
-
-5. **Obtain explicit qualification distribution approval.** Recheck the PR head and confirm no tag or draft collision. Save reviewed notes in `$OUT/notes.md`. Create an annotated tag, push only that tag and explicitly bind the draft to the frozen commit.
-
-```bash
-test "$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .head.sha)" = "$SOURCE_SHA"
-test -s "$OUT/notes.md"
-git tag -a "$RELEASE" "$SOURCE_SHA" -m "Borealis $RELEASE"
-git push origin "refs/tags/$RELEASE"
-gh release create "$RELEASE" --repo "$REPOSITORY" --verify-tag --target "$SOURCE_SHA" \
-  --draft --prerelease --latest=false --title "$RELEASE" --notes-file "$OUT/notes.md"
-DRAFT="$(gh release view "$RELEASE" --repo "$REPOSITORY" --json databaseId --jq .databaseId)"
-gh api "repos/$REPOSITORY/releases/$DRAFT" | jq -e --arg t "$RELEASE" --arg s "$SOURCE_SHA" \
-  '.draft and .prerelease and .tag_name==$t and .target_commitish==$s and (.assets|length)==0'
-gh release upload "$RELEASE" "$OUT"/attachments/* --repo "$REPOSITORY"
-```
-
-6. **Compare the complete draft before publishing.** If interrupted, fetch the same draft by ID and compare every existing name, state, byte count and digest. Upload only absent files using explicit paths. Stop on conflicts. Never use `--clobber`, move a tag or upload a second build. Keep the exact approved source if resuming after a branch change and obtain review of the discrepancy.
-
-```bash
-check_rc() {
-  gh api "repos/$REPOSITORY/releases/$DRAFT" > "$OUT/$1.json"
-  test "$(gh api "repos/$REPOSITORY/commits/$RELEASE" --jq .sha)" = "$SOURCE_SHA"
-  jq -e --arg t "$RELEASE" --arg s "$SOURCE_SHA" --arg phase "$1" '
-    .tag_name==$t and .target_commitish==$s and .prerelease and
-    (if $phase=="draft" then .draft else (.draft==false and .immutable==true) end) and
-    (.assets|length)==48 and all(.assets[]; .state=="uploaded")
-  ' "$OUT/$1.json"
-  (cd "$OUT/attachments" && sha256sum -c ../inventory.sha256)
-  (cd "$OUT/attachments" && while read -r digest file; do
-    printf "%s\t%s\tsha256:%s\n" "$file" "$(stat -c %s "$file")" "$digest"
-  done < ../inventory.sha256) | LC_ALL=C sort > "$OUT/local.tsv"
-  jq -r '.assets[]|[.name,.size,.digest]|@tsv' "$OUT/$1.json" | LC_ALL=C sort > "$OUT/$1.tsv"
-  diff -u "$OUT/local.tsv" "$OUT/$1.tsv"
-}
-check_rc draft
-```
-
-7. **Publish once and verify.** Run only after the draft comparison passes. Compare all signed asset names and digests with the inventory. Check public download URLs, the actual installer selection and native release reader. Retain the release ID, tag object, checks, run, artifact, inventory hash and remaining live requirements in the tracker. A failed post-publication check blocks deployment.
-
-```bash
-gh release edit "$RELEASE" --repo "$REPOSITORY" --draft=false --prerelease --latest=false
-check_rc published
-gh release verify "$RELEASE" --repo "$REPOSITORY" 2>&1 | tee "$OUT/attestation.log"
-gh api "repos/$REPOSITORY/releases/latest" --jq '{id,tag_name}' > "$OUT/latest.after"
-diff -u "$OUT/latest.before" "$OUT/latest.after"
-```
-
-### Alternative direct draft packaging
-
-Use this alternative only if there is no prepared artifact. Do not repeat the tag, draft or publication steps above.
-
-Record the current stable **Latest** release before creating the draft. If none exists, record the authenticated endpoint's 404 response; authentication or network failures do not prove absence.
-
-```sh
-REPOSITORY="bunny-lab-io/Borealis"
-RELEASE="YYYY.MM.REVISION-rc.1"
-SOURCE_SHA="$(git rev-parse HEAD)"
-
-# Retain this result for the post-publication comparison.
-gh api "repos/${REPOSITORY}/releases/latest" --jq '{id,tag_name}'
-
-git tag -a "${RELEASE}" "${SOURCE_SHA}" -m "Borealis ${RELEASE}"
-git push origin "refs/tags/${RELEASE}"
-
-# Draft first. Draft remains unpublished while metadata is inspected.
-gh release create "${RELEASE}" --repo "${REPOSITORY}" \
-  --verify-tag --draft --prerelease --latest=false \
-  --title "${RELEASE}" --generate-notes
-gh release view "${RELEASE}" --repo "${REPOSITORY}" \
-  --json tagName,isDraft,isPrerelease,targetCommitish,url
-
-# Package source, helper and production images before publication.
-gh workflow run publish-engine-release-assets.yml \
-  --repo "${REPOSITORY}" --ref "${RELEASE}" -f "release=${RELEASE}"
-gh run list --repo "${REPOSITORY}" \
-  --workflow publish-engine-release-assets.yml \
-  --event workflow_dispatch --branch "${RELEASE}" --limit 5
-```
-
-When a previous immutable release contains the same frozen Ubuntu package set, pass `-f "host_package_seed=$PREVIOUS_RELEASE"` at dispatch. The runner checks the published archive digest and every package against the target lock before expensive image builds. A mismatch stops packaging. For an existing draft whose tagged workflow predates this option, dispatch the reviewed workflow from the approved integration ref and keep `-f "release=$RELEASE"` pointed at the original tag. The producer checks out the target tag for every release artifact.
-
-For unchanged external image pins, use `-f "external_image_seed=$PREVIOUS_RELEASE"` to reuse published OCI archives. The runner compiles the verifier from the target tag, verifies each archive against its published GitHub digest and the target's image pins, and generates the new inventory from those proofs. Missing archives or a changed pin stop packaging before application images are built.
-
-Before publication, wait for packaging to pass. Inspect the standalone installer, launcher, install manifest and SHA256SUMS, then the node bootstrap archive/manifest, `borealis-node-images-linux-amd64.json`, all nine `borealis-node-image-<service>-linux-amd64.oci.tar` assets, the four K3s assets, all23 external OCI archives with `borealis-node-external-images-linux-amd64.json`, and both Ubuntu package inventories and archives, named `borealis-node-host-packages-ubuntu-<suite>-linux-amd64` for `noble` and `resolute` with `.tar` and `.json` suffixes. Verify GitHub asset digests and matching release/source identities. Packaging requires Docker Buildx and builds production images once in an isolated builder. K3s binary and bundled images use the release's pinned baseline. These assets are intended for delivery by the existing Engine; operators do not download or execute them on joining hosts. Packaging alone does not qualify SSH enrollment.
-
-For manual attachment through the GitHub UI, dispatch the same packaging workflow from the reviewed branch with `release` set to the intended RC tag and `prepare_sha` set to the exact workflow commit. This mode creates a local tag on the runner and returns the files as a downloadable Actions artifact. It leaves remote tag creation, draft attachment and publication to the maintainer. If upstream mirrors have retired pinned Ubuntu packages and you hold the verified package bytes locally, set `host_package_seed=local` for this manual workflow. The resulting artifact is marked `without-host-packages`. Run the host-package producer below with `--archives` pointing to the two suite directories of pinned packages, using the same local tag and source SHA. Include both generated archives and inventories before uploading. Download the runner artifact, extract it and attach the complete set of individual files to the draft. Check their names, sizes and digests before publication.
-
-??? note "GitHub UI draft when workflow dispatch or tag creation is unavailable"
-    In GitHub's **New release** page, enter the approved qualification tag and title. Under **Target > Recent Commits**, select the approved commit and verify its full SHA. Choose **Pre-release**, then **Save draft**. Never choose **Latest** or leave a moving branch as the draft target.
-
-    Saving a UI draft with a new tag does not create the Git tag. GitHub creates it at publication, but the packaging workflow checks out an existing tag. Do not publish an empty immutable release to unblock that checkout. If separate authenticated tag creation and workflow dispatch are unavailable, run the same five packagers below and upload their outputs to the draft through the authenticated GitHub UI.
-
-    Use a separate packaging checkout on an authorized Linux AMD64 build host. Requirements match the workflow: Git, Python 3.12, Go 1.25.12, Docker with Buildx, `zstd`, and access to the pinned dependency sources. The image packager creates and removes its own builder; existing deployed or imported images are not release assets. Keep output and temporary files outside the source checkout and provide space for the builds and all archives.
-
-    ```sh
-    set -eu
-    REPOSITORY="bunny-lab-io/Borealis"
-    RELEASE="YYYY.MM.REVISION-rc.1"
-    SOURCE_SHA="<approved full 40-character commit SHA>"
-    SOURCE_CHECKOUT="/path/to/clean/pinned/checkout"
-    GO_BIN="/path/to/go1.25.12/bin/go"
-    test "$(git -C "$SOURCE_CHECKOUT" rev-parse HEAD)" = "$SOURCE_SHA"
-    test -z "$(git -C "$SOURCE_CHECKOUT" status --porcelain)"
-
-    PACKAGING_ROOT="$(mktemp -d)"
-    PACKAGING_SOURCE="$PACKAGING_ROOT/source"
-    git clone --no-local --no-tags --depth=1 --no-checkout \
-      "$SOURCE_CHECKOUT" "$PACKAGING_SOURCE"
-    git -C "$PACKAGING_SOURCE" checkout --detach "$SOURCE_SHA"
-    # Local tag only: no push or release publication occurs here.
-    git -C "$PACKAGING_SOURCE" tag "$RELEASE" "$SOURCE_SHA"
-    test "$(git -C "$PACKAGING_SOURCE" rev-parse "refs/tags/$RELEASE^{commit}")" = "$SOURCE_SHA"
-
-    python3.12 -m venv "$PACKAGING_ROOT/venv"
-    PYTHON="$PACKAGING_ROOT/venv/bin/python"
-    "$PYTHON" -m pip install --disable-pip-version-check \
-      -r "$PACKAGING_SOURCE/Tests/requirements-policy.txt"
-    "$PYTHON" "$PACKAGING_SOURCE/Tests/tools/build_engine_release_assets.py" \
-      --release "$RELEASE" --source-sha "$SOURCE_SHA" --repository "$REPOSITORY" \
-      --engine-script "$PACKAGING_SOURCE/Engine.sh" --bootstrap-script "$PACKAGING_SOURCE/Install-Engine.sh" \
-      --output-dir "$PACKAGING_ROOT/assets/installer"
-    for family in bootstrap image k3s external; do
-      "$PYTHON" "$PACKAGING_SOURCE/Tests/tools/build_node_${family}_assets.py" \
-        --source "$PACKAGING_SOURCE" --release "$RELEASE" \
-        --source-sha "$SOURCE_SHA" --repository "$REPOSITORY" \
-        --go-bin "$GO_BIN" --output-dir "$PACKAGING_ROOT/assets/$family"
-    done
-    "$PYTHON" "$PACKAGING_SOURCE/Tests/tools/build_node_host_package_assets.py" \
-      --source "$PACKAGING_SOURCE" --release "$RELEASE" \
-      --source-sha "$SOURCE_SHA" --repository "$REPOSITORY" \
-      --output-dir "$PACKAGING_ROOT/assets/host-packages"
-    ```
-
-    Every packager must exit successfully. The current qualification output includes four standalone installer files, the bootstrap archive and manifest, nine application archives and their inventory, four K3s assets, 23 external archives and their inventory, and both Ubuntu package archive/inventory pairs (48 files total). The tools verify the local tag and exact source, then build isolated snapshots; they need no remote tag or published release. Output directories cannot replace an earlier packaging run. Keep command logs and manifests with the release handoff.
-
-    Transfer the unchanged output files to the authenticated browser host if needed and compare the filename/size set. Edit the saved draft, attach all 48 files with their original names, wait for every upload to finish, and save the draft again. Require GitHub's uploaded sizes and SHA256 digests to match the retained canonical producer proofs, and inspect the manifests' repository, release, full source SHA and platform. Rehash transferred files when evidence is missing or conflicts; existing matching producer and uploaded hashes need no redundant full local rehash. Recheck the exact draft target and **Pre-release** status before publication. Keep **Latest** disabled. Local packaging and asset upload do not themselves publish or qualify the release.
-
-Publish only after draft metadata, complete packaging and uploaded assets pass inspection:
-
-```sh
-# Publication locks tag and assets. Qualification must never become Latest.
-gh release edit "${RELEASE}" --repo "${REPOSITORY}" \
-  --draft=false --prerelease --latest=false
-gh api "repos/${REPOSITORY}/releases/tags/${RELEASE}" \
-  --jq '{tag_name,draft,prerelease,immutable}'
-# Must retain the same stable release ID/tag recorded before publication.
-gh api "repos/${REPOSITORY}/releases/latest" --jq '{id,tag_name}'
-```
-
-For the UI path, use **Publish release** only after the same checks. Verify the published tag resolves to the approved full SHA. Expected final values are exact tag, `draft: false`, `prerelease: true`, and `immutable: true`, with no **Latest** designation. The latest-release endpoint must return its original stable ID/tag, or remain 404 if no stable release existed. Cluster Management then lists candidate only when it is same or newer than pinned baseline, descends from pinned commit, and passes release-manifest compatibility checks.
-
-??? note "Older qualification source"
-    Source predating central SSH packaging can still use the existing source-only rolling-update qualification path. Omit the packaging commands for that source; it cannot supply the node bootstrap required by SSH onboarding. Never substitute a bundle from another source commit.
-
-Deploy through **Admin > Cluster Management > Updates > Qualification Engine Version**. Qualification action updates whole cluster one node at time, requires `DEPLOY QUALIFICATION`, preserves unsupported warning, and defers contract-phase schema finalization until stable promotion.
-
-If candidate fails, merge correction and publish next candidate number from corrected commit. Never retag failed candidate.
+1. Obtain approval to distribute the RC. Create a tag for the approved commit and save a draft marked **Pre-release**.
+2. Attach the verified files. Check every filename, size and checksum against the saved inventory. The current release has 48 files.
+3. Publish with **Latest** off. Verify the signed release, public downloads and installer. Confirm the previous stable release is still **Latest**.
+4. Test a [clean installation](deploying-the-engine.md) or use **Cluster Management → Updates → Qualification Engine Version** for an eligible cluster. Record what passed and what still needs testing.
 
 ## Publish Stable Release
 
-After independent acceptance, authorized merge and separate stable approval, use the verified main revision. Build stable assets with stable metadata even if the source tree matches an RC. Never relabel the prerelease. Packaging workflow must exist on default branch because GitHub accepts manual `workflow_dispatch` only from workflow present there.
+After qualification and independent review, obtain merge approval. Verify the resulting commit on `main`, its required checks and any changes since testing. Repeat affected tests. Obtain separate approval for stable publication.
 
-```sh
-REPOSITORY="bunny-lab-io/Borealis"
-RELEASE="YYYY.MM.REVISION"
-SOURCE_SHA="<approved tested main commit SHA>"
-
-git fetch origin main --tags
-git cat-file -e "${SOURCE_SHA}^{commit}"
-git merge-base --is-ancestor "${SOURCE_SHA}" origin/main
-git tag -a "${RELEASE}" "${SOURCE_SHA}" -m "Borealis ${RELEASE}"
-git push origin "refs/tags/${RELEASE}"
-
-gh release create "${RELEASE}" --repo "${REPOSITORY}" \
-  --verify-tag --draft --target "$SOURCE_SHA" \
-  --title "${RELEASE}" --generate-notes
-
-# Maintainer check above verifies setting. Workflow checks draft and exact tag.
-gh workflow run publish-engine-release-assets.yml \
-  --repo "${REPOSITORY}" --ref main -f "release=${RELEASE}"
-gh run list --repo "${REPOSITORY}" \
-  --workflow publish-engine-release-assets.yml \
-  --event workflow_dispatch --limit 5
-```
-
-Wait for matching workflow run to pass. Current-source draft must contain these generated assets:
-
-- `Install-Engine.sh`
-- `Engine.sh`
-- `borealis-engine-install-manifest.json`
-- `SHA256SUMS`
-- `borealis-node-bootstrap-linux-amd64.tar.gz`
-- `borealis-node-bootstrap-linux-amd64.json`
-- `borealis-node-images-linux-amd64.json`
-- Nine `borealis-node-image-<service>-linux-amd64.oci.tar` production images
-- `borealis-node-k3s-linux-amd64` binary
-- `borealis-node-k3s-install.sh` pinned installer input (not automatically executed)
-- `borealis-node-k3s-images-linux-amd64.tar` bundled K3s images
-- `borealis-node-k3s-linux-amd64.json` input identity and measured image demand
-- Twenty-three `borealis-node-external-<image>-linux-amd64.oci.tar` pinned dependency images
-- `borealis-node-external-images-linux-amd64.json` authenticated external image inventory and measured layer expansion
-- `borealis-node-host-packages-ubuntu-<suite>-linux-amd64.tar` frozen host dependencies for each packaged suite
-- `borealis-node-host-packages-ubuntu-<suite>-linux-amd64.json` corresponding package inventory and source identity
-
-Inspect GitHub digests, download assets, verify installer checksums, and confirm manifests bind repository, release name, source SHA, platform, asset URLs, sizes, and hashes. The node bootstrap manifest records its archive and node-manager hashes separately from installer `SHA256SUMS`. Older source without the node packager retains the four-file standalone installer bundle; it cannot supply SSH onboarding assets.
-
-```sh
-gh api "repos/${REPOSITORY}/releases/tags/${RELEASE}" \
-  --jq '.assets[] | [.name, .size, .digest] | @tsv'
-
-RELEASE_ASSETS="$(mktemp -d)"
-gh release download "${RELEASE}" --repo "${REPOSITORY}" \
-  --dir "${RELEASE_ASSETS}"
-(cd "${RELEASE_ASSETS}" && sha256sum --check SHA256SUMS)
-python3 -m json.tool \
-  "${RELEASE_ASSETS}/borealis-engine-install-manifest.json"
-```
-
-Publish only after workflow and asset inspection pass:
-
-```sh
-gh release edit "${RELEASE}" --repo "${REPOSITORY}" \
-  --draft=false --latest
-gh release verify "$RELEASE" --repo "$REPOSITORY"
-test "$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name)" = "$RELEASE"
-gh api "repos/${REPOSITORY}/releases/tags/${RELEASE}" \
-  --jq '{tag_name,draft,prerelease,immutable,assets:[.assets[]|{name,size,digest}]}'
-```
-
-Expected final values are exact tag, `draft: false`, `prerelease: false`, `immutable: true`, and all expected assets with `sha256:` digests. Stable `Install-Engine.sh` rejects release when any identity, immutability, digest, manifest, platform, size, URL, or tag-to-commit check fails.
-
-After publication, validate exact release on fresh host using [Deploying Engine](deploying-the-engine.md). Promote qualification cluster through stable whole-cluster action even when stable and qualification tags resolve to same commit; promotion records supported channel and completes pending schema contract phase.
+Build a new stable release from the approved commit. Verify the draft as above. Publish it as **Latest** and check the signed files and installer again. Test a fresh installation and use the stable cluster update to finish promotion. Never change an RC into a stable release by editing its GitHub settings.
 
 ## Correct Release Failure
 
-Before publication, draft and its assets remain editable. Fix packaging workflow or discard incorrect draft before publishing. Never publish partially packaged stable release.
-
-After publication:
-
-- Failed qualification candidate: publish next `-rc.N` from corrected descendant commit.
-- Focused stable correction: publish next `.HOTFIX` from corrected descendant commit.
-- Normal release correction: publish next monthly revision.
-- Incorrect release notes: edit notes or title without changing tag, assets, or channel.
-
-If a qualification container reports `Permission denied` on its entrypoint, inspect the file in the published image using the workload's runtime UID. An interpreter must be able to read its script as well as traverse the parent directories. Keep the runtime UID and publish corrected image assets under the next candidate tag.
-
-A successful Cluster Management rolling update confirms the selected source revision. During a qualification that requires the published images, compare the running API, controller and frontend image digests and the installed node-manager checksum with the release inventories before confirming new hosts. The standard rolling update can build images locally from the same source.
-
-Do not use deletion as version rollback. Clusters reject older or unrelated targets and stable installer requires exact named release.
+If a draft upload stops, compare the uploaded files with the inventory and add only missing files. Stop if a checksum differs. After publication, correct the title or notes if needed. For code or file changes, publish a new version. Never move a published tag, replace files or delete a release to roll back.
 
 ??? example "Detailed Codex Breakdown"
+
+    ### Release identifiers
+
+    | Channel | Tag format | GitHub status | Intended use | Engine installer assets |
+    | --- | --- | --- | --- | --- |
+    | Stable | `YYYY.MM.REVISION` or `YYYY.MM.REVISION.HOTFIX` | Normal release | Supported standalone installs and cluster updates | Required |
+    | Qualification | `YYYY.MM.REVISION-rc.N` or `YYYY.MM.REVISION.HOTFIX-rc.N` | Pre-release | Standalone and clustered qualification before stable publication | Verified standalone installer, node bootstrap and production images |
+    | Local development snapshot | `dev-<64-character SHA-256>` | Engine-local | Explicitly selected, unsupported development candidate | Digest-bound local inventories and archives |
+    | Legacy development baseline | `dev-<first-12-commit-characters>` | Not a GitHub release | Initial cluster baseline and HMR restoration | Not applicable |
+
+    `REVISION` counts normal releases published during calendar month. `HOTFIX` counts focused corrections based on one normal release. `N` starts at `1` and increases for each qualification candidate built for same intended stable version. These values express publication order, not semantic major, minor, or patch scope. See [Security Policy](https://github.com/bunny-lab-io/Borealis/blob/main/SECURITY.md).
+
+    !!! tip "Qualification and stable publication"
+        For the clustering MVP, follow **Qualification before merge** under **Prepare Source**. Freeze reviewed source and complete mandatory checks for that commit. Prepare and verify assets, then obtain explicit distribution approval before creating a tag, draft or immutable pre-release. Only the published immutable candidate qualifies through the release installer. Local snapshots and prepared attachments provide development evidence.
+
+        Record integrated results and independent review before asking for merge authority. After merge, verify `main` ancestry, tree, required checks and rebuilt provenance. Requalify affected paths if the tree or packaged behavior changed. Stable publication requires a separate decision. For routine releases without pre-merge acceptance, use reviewed `main` source for both channels.
+
+    ### Reuse pinned packaging inputs
+
+    An isolated Linux build worker can retain verified K3s downloads, external OCI blobs and frozen Ubuntu packages between builds. Give the build account its own private directory on a provisioned filesystem. Set the following environment variables before running the ordinary node packagers.
+
+    | Variable | Value |
+    |---|---|
+    | `BOREALIS_BUILD_ARTIFACT_CACHE` | Absolute path to the build account’s mode-0700 object directory |
+    | `BOREALIS_BUILD_CACHE_MAX_BYTES` / `BOREALIS_BUILD_CACHE_MAX_OBJECTS` | Cache byte and object budgets for this worker |
+    | `BOREALIS_BUILD_CACHE_RESERVE_BYTES` / `BOREALIS_BUILD_CACHE_RESERVE_INODES` | Capacity that must remain available for staged output, other workloads and recovery |
+    | `BOREALIS_BUILD_INPUTS_OFFLINE=1` | Require these inputs to be present before packaging |
+
+    Derive the budgets from available capacity after accounting for the running Engine, retained releases, build workspace and expanded outputs. The packagers verify each input against the checked-out pin and still run their native archive checks. A missing offline input or damaged object stops packaging. Build outputs are independent files. Existing release publication and deployment checks apply.
+
+    ### Package a local development revision
+
+    In an isolated Linux build worker, give the development packager a local Git repository and revision. A local commit is sufficient. The worker freezes that commit before opening any build inputs. Uncommitted or untracked files stay outside the snapshot. Keep operational credentials, the operational database and privileged cluster sockets outside the worker. For a changed application image, mount a dedicated, resource-limited BuildKit worker socket at `/run/borealis-buildkit/buildkitd.sock` inside the build worker and make `buildctl` available. Keep the daemon and its persistent layer cache separate from the operational Engine runtime.
+
+    ```bash
+    mkdir -p "$BUILD_OUTPUT"
+    python3 Tests/tools/build_engine_development.py build \
+      --source "$SOURCE_REPO" --revision "$LOCAL_COMMIT" --output "$BUILD_OUTPUT"
+    ```
+
+    To reuse a retained immutable release, add `--reuse-release "$RETAINED_RELEASE"`. Unchanged roles retain their original image reference and digest. The packager compares their tracked build inputs and file modes before reuse.
+
+    For an offline WebUI rebuild, mount the verified Linux AMD64 Node OCI layout and the npm download cache read-only under `/build-inputs/webui`. Name the layout directory for the pinned Node manifest SHA-256 and the cache directory for the frozen frontend `package-lock.json` SHA-256. Seed the latter using the locked public packages on the same platform with lifecycle scripts disabled. The build worker runs the normal dependency installation and production compilation offline. A missing or damaged required package stops the build.
+
+    The command prints the published local directory. Use `verify DIRECTORY` with the same tool to check its source binding and content identity. A complete five-family package has a `dev-` identity derived from its manifest. Select `--family host_package` to exercise only frozen Ubuntu packaging. A partial build has a `components-` identity. Neither form publishes a GitHub tag. The native `borealis-node-manager development-candidate-proof` command verifies the complete local catalog and all artifact digests. This read-only check leaves installation, operation authority and cluster health untested. Current RC29 Engines still require an immutable GitHub release for rolling deployment and onboarding.
+
+    ### Deploy a retained development snapshot
+
+    A coordinator running the development-aware API, controller and native helper can select a local snapshot under **Cluster Management**. For an existing member, build with `--base-sha "$SERVING_COMMIT"` as well as the target revision. This packages the fast-forward Git history and binds deployment compatibility to the snapshot. A joining-only package omits this history and cannot be selected for an existing member.
+
+    For a fresh source installation, build one complete candidate with a distinct descendant revision and the exact installation commit as its base. Both commits must contain readers for every inventory in the candidate. Verify the candidate with the matched native helper before installation. Configure the catalog opt-in before the first deployment. During Enable Cluster the Engine verifies a compatible immutable release ancestor through GitHub and records its version for the first managed update. The verified update still requires the usual consent, outage acknowledgement and health gates.
+
+    On a lab Engine explicitly enabled for development, the administrator creates `/var/lib/borealis-artifacts/candidates` with owner root, group 64646 and mode 0750. Use the private, budgeted artifact store on the same filesystem. Import the chosen output with the installed trusted packager and native verifier. Run the import outside the build account.
+
+    ```bash
+    python3 Tests/tools/retain_engine_development.py --runtime-catalog \
+      --source "$BUILD_OUTPUT" --references /var/lib/borealis-artifacts/candidates \
+      --candidate "$CANDIDATE" --source-sha "$LOCAL_COMMIT" \
+      --verifier /usr/local/sbin/borealis-node-manager
+    ```
+
+    ??? note "Reduce repeat uploads to an Engine with retained development media"
+        Transfer to one Engine at a time when guests share storage. If the destination still retains a previous candidate in its artifact cache, use the matching previous directory on the build host to list only the new files. Keep the full build available until import succeeds. Set `STAGING` to a fresh private upload directory on the build host and `TRANSFER_LIST` to a private temporary file outside the build output.
+
+        ```bash
+        python3 Tests/tools/build_engine_development.py transfer-list "$BUILD_OUTPUT/$CANDIDATE" \
+          --retained "$PREVIOUS_DIRECTORY" > "$TRANSFER_LIST" &&
+        (cd "$BUILD_OUTPUT" && xargs -r -d '\n' -a "$TRANSFER_LIST" cp --parents --reflink=auto -t "$STAGING" --)
+        ```
+
+        Use absolute paths for these variables. Upload the staged candidate to a fresh private directory on the Engine and use that directory as the source for the usual catalog import. The transfer list always includes the new identity and manifest. The importer checks cached bytes and verifies the complete candidate before publication. If the cache lacks a required object, transfer the complete candidate to fresh staging and repeat the import. Investigate any digest mismatch before continuing. Never copy directly into the catalog.
+
+    When enabling local snapshots on an existing cluster, verify that its installed Borealis resource definitions support the full 68-character development identity. Older installations can display a snapshot and then stop at preflight with a Kubernetes 422 on `spec.targetRelease`. From the approved, snapshot-aware source on the coordinating Engine, preview and apply the managed definitions before the first local deployment. Stop for review if the API reports a field ownership conflict.
+
+    ```bash
+    sudo k3s kubectl apply --server-side --dry-run=server --field-manager=borealis-engine -f Data/Engine/K3s/cluster/crds.yaml
+    sudo k3s kubectl apply --server-side --field-manager=borealis-engine -f Data/Engine/K3s/cluster/crds.yaml
+    ```
+
+    During a development member update, Borealis checks the running node-manager against the helper packaged with the selected snapshot. An unchanged running helper and matching service unit can retain their socket across the update. A changed helper uses the verified bootstrap bundle. Development promotion checks the running executable and revision before directing workloads to the candidate. A member running an older helper may need the controlled lab activation procedure when first adopting this behavior.
+
+    To opt in, install a root-owned `/etc/borealis/development-catalog.env` containing the following single line followed by a newline. Apply through the normal managed helper activation and node workload rollout. The API and controller receive read-only access to the verified generations. The build worker keeps its own separate directories.
+
+    ```text
+    BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES=/var/lib/borealis-artifacts/candidates
+    ```
+
+    Select the exact snapshot, review its source commit and type `DEPLOY DEVELOPMENT`. A one-member cluster requires an explicit outage acknowledgement. Rolling deployment retains the previous runtime image manifest and advances the serving manifest after workload promotion. The WebUI identifies a serving development snapshot as unsupported, with full release validation pending.
+
+    To leave development, select a supported whole-cluster forward update whose published source includes the serving commit and meets the rolling, database and health gates. After successful promotion and completion of any distribution or recovery obligations, the administrator can remove the opt-in configuration on the next managed rollout. Live qualification of this path on the RC29 lab is outstanding.
+
+    ### Provision the isolated image worker
+
+    Enable this worker only on an explicitly authorized development Engine. The coordinating Engine can keep its existing cluster and HMR settings while the worker builds inert artifacts.
+
+    1. Review the Ubuntu package transaction with `apt-get -s --no-upgrade --no-install-recommends install uidmap`. Install the signed package and its required dependencies. The Engine01 lab added `uidmap` and `libsubid4` only.
+    2. Create a locked, dedicated account with `useradd --system --add-subids-for-system --create-home --user-group --home-dir /var/lib/borealis-build --shell /usr/sbin/nologin borealis-build`. Protect the home with mode `0700`. Verify one non-overlapping range of at least 65,536 entries in each of `/etc/subuid` and `/etc/subgid`. Use the ranges allocated on this Engine. Check `id borealis-build` and `sudo -l -U borealis-build`; the account belongs only to its private group and has no sudo rules.
+    3. Verify the distribution's existing RootlessKit AppArmor profile is loaded. Install the pinned upstream Linux AMD64 `buildctl` and `buildkitd` executables under the root-owned directory `/var/lib/borealis-build-tools/v0.35.1/`. Verify the compressed archive SHA-256 `b248c2b91698aafef11818fe8b681dc5e341581f7d5676709ff45ca1f29b0408` before extracting either executable.
+    4. Mount a bounded private filesystem at `/var/lib/borealis-build/state`, owned by the build account. Size it against current free bytes, inodes, expected layers and operational reserves. The lab used a newly created private 4 GiB ext4 backing file mounted with `nodev,nosuid`. After a reboot, remount the same retained filesystem before starting the worker. The service checks for this mount and stays stopped when it is absent.
+    5. Install the supplied `borealis-buildkit.service` under `/etc/systemd/system/`. Create its root-owned `resources.conf` drop-in and `/etc/borealis-buildkit/buildkitd.toml` using measured host headroom. Select the native OCI snapshotter, set `max-parallelism`, enable cache GC below the filesystem limit and disable the containerd worker. The lab allowed two CPUs, 2 GiB RAM, zero swap and 256 tasks. The worker has a private network with no external route. Stage verified build inputs before an offline build.
+    6. Run `systemctl daemon-reload` and start only `borealis-buildkit.service`. As the build user, run `buildctl --addr unix:///run/borealis-buildkit/buildkitd.sock debug workers`. Verify non-root execution using a real build and check that the Engine workloads and database remain healthy. Mount only this dedicated socket in an authorized packager with its own resource limits. Keep the operational sockets, database configuration and shared identity outside both workers.
+
+    Stop the dedicated service to suspend development building. Its persistent cache and the deployment's independently retained recovery generation survive stopping the worker. This setup alone creates no cluster operation and changes no serving image.
+
+    ### Check repository protection
+
+    Repository immutable releases setting applies when draft becomes published release. Publication locks:
+
+    - Associated Git tag to exact commit.
+    - Every uploaded release asset against replacement or deletion.
+    - Release identity through GitHub-generated release attestation.
+
+    GitHub still permits edits to release title, release notes, latest designation, and pre-release designation. Borealis requires tag shape and GitHub pre-release status to agree, so do not turn `*-rc.N` into normal release or stable dotted tag into pre-release.
+
+    Setting is not retroactive. Releases published before enablement remain mutable and cannot satisfy stable `Install-Engine.sh` or Cluster Management immutable-release checks. Publish a new version for verified installation or cluster update.
+
+    GitHub documents locked fields, generated attestation, and draft-first publication under [Immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases).
+
+    !!! danger "Published version cannot be repaired in place"
+        After publication, do not move tag, replace asset, or delete and recreate same release. GitHub prevents tag-name reuse even after immutable release is deleted. Publish next `-rc.N`, monthly revision, or hotfix instead.
+
+    Confirm repository protection before creating release:
+
+    ```sh
+    REPOSITORY="bunny-lab-io/Borealis"
+    gh api "repos/${REPOSITORY}/immutable-releases" --jq '.enabled'
+    ```
+
+    Expected output is `true`.
+
+    ### Source and pre-merge checks
+
+    Stable releases require a reviewed commit reachable from `main`. Qualification releases normally use the same source path. Confirm clean checkout, current source SHA, release manifest, and successful required checks before tagging.
+
+    ??? note "Qualification before merge"
+        When an issue requires live acceptance before merge, an operator may approve an immutable qualification release from that issue's unmerged PR. Record approval, the PR, exact full commit SHA, successful required checks, completed review and live acceptance criteria in the tracking issue before creating the draft. Verify the candidate descends from the cluster baseline. Use a separate implementation checkout; do not move the deployed checkout to the PR branch.
+
+        This exception permits lab qualification only. Keep the PR open until its live acceptance passes. Tag and assets remain immutable, rollout still uses Cluster Management, and stable publication still requires `main` ancestry. A source change requires checks and review appropriate to that change plus a new candidate tag. Never borrow validation from another commit or merge early to make a release eligible.
+
+    ```sh
+    REPOSITORY="bunny-lab-io/Borealis"
+    git switch main
+    git pull --ff-only
+    test -z "$(git status --porcelain)"
+    SOURCE_SHA="<approved full commit SHA>"
+    test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+    printf '%s\n' "${SOURCE_SHA}"
+    git show HEAD:Data/Engine/release-manifest.json
+    ```
+
+    `Data/Engine/release-manifest.json` must declare `cluster_compatible: true` and include intended channel under `allowed_release_channels`. Review minimum rolling version, version-skew window, database migration phase, K3s baseline, and required probe conformance for every release.
+
+    Qualify the exact K3s baseline declared by that source commit. Fresh installs currently default to `v1.36.3+k3s1`; earlier lab evidence on `v1.36.4+k3s1` does not qualify a release declaring `v1.36.3+k3s1`. An upgraded cluster requires a manifest matching its verified current version. Engine redeploy preserves installed K3s and never downgrades it to the fresh-install default.
+
+    ### Qualification distribution
+
+    Qualification release exercises same immutable Git source consumed by cluster rolling update. Keep it marked **Pre-release**, never **Latest**. It remains unsupported and never becomes stable by changing GitHub pre-release checkbox. Save a draft, attach and verify every required asset, then publish.
+
+    ### Prepare once and publish the verified files
+
+    Use this path for a pre-merge release candidate (RC). GitHub calls it a **pre-release**. The [RC10 preparation run](https://github.com/bunny-lab-io/Borealis/actions/runs/50069035280) used this path. Use the separate [stable procedure](#publish-stable-release) for a stable release. Never run the direct draft packaging workflow again for a prepared candidate.
+
+    1. **Freeze the reviewed revision.** Use Bash, authenticated Git and GitHub CLI, jq, Python 3.12 or newer and a clean checkout. Verify the remote PR head, required checks, review and release settings. Record the tree, workflow hash, source SHA and intended tag. Choose the next unused RC number. Inspect existing tags, drafts and workflow runs before dispatch. Stop on any unexpected difference. Use an access-controlled evidence directory outside Git.
+
+    ```bash
+    set -euo pipefail
+    umask 077
+    REPOSITORY=bunny-lab-io/Borealis
+    PR=522
+    SOURCE_SHA='<approved full commit SHA>'
+    RELEASE='<approved YYYY.MM.REVISION-rc.N>'
+    PREVIOUS_RELEASE='<previous immutable tag with matching pins>'
+    OUT="$(mktemp -d "$HOME/borealis-release.XXXXXXXX")"
+    echo "$OUT"
+    gh api "repos/$REPOSITORY/pulls/$PR" > "$OUT/pr.json"
+    REF="$(jq -r .head.ref "$OUT/pr.json")"
+    test "$(jq -r .head.sha "$OUT/pr.json")" = "$SOURCE_SHA"
+    test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+    test -z "$(git status --porcelain)"
+    git rev-parse 'HEAD^{tree}'
+    sha256sum .github/workflows/publish-engine-release-assets.yml
+    gh api "repos/$REPOSITORY/immutable-releases" | jq -e '.enabled == true'
+    gh api "repos/$REPOSITORY/commits/$SOURCE_SHA/check-runs?per_page=100" > "$OUT/checks.json"
+    jq -r '.check_runs[] | [.name,.head_sha,.conclusion] | @tsv' "$OUT/checks.json"
+    gh api "repos/$REPOSITORY/releases/latest" --jq '{id,tag_name}' > "$OUT/latest.before"
+    ```
+
+    2. **Prepare without publishing.** Confirm every mandatory check passed on this exact SHA, including the required gate. RC10 had 31 successful checks. Omit either seed flag if its pins changed. The workflow must exist on the default branch. Record the run ID returned by dispatch. Verify its event, repository, branch, revision and inputs before taking its artifact.
+
+    ```bash
+    gh workflow run publish-engine-release-assets.yml --repo "$REPOSITORY" --ref "$REF" \
+      -f "release=$RELEASE" -f "prepare_sha=$SOURCE_SHA" \
+      -f "host_package_seed=$PREVIOUS_RELEASE" -f "external_image_seed=$PREVIOUS_RELEASE"
+    ```
+
+    3. **Retain the producer output before it expires.** Keep the ZIP, run metadata, original manifests and digest inventory. The current workflow groups 48 attachments in six directories. Reject missing files, paths outside these groups, duplicate basenames and checksum discrepancies.
+
+    ```bash
+    RUN='<verified run ID>'
+    gh run watch "$RUN" --repo "$REPOSITORY" --exit-status
+    gh api "repos/$REPOSITORY/actions/runs/$RUN" > "$OUT/run.json"
+    jq -e --arg sha "$SOURCE_SHA" --arg ref "$REF" '
+      .head_sha==$sha and .head_branch==$ref and .event=="workflow_dispatch" and
+      .conclusion=="success" and .path==".github/workflows/publish-engine-release-assets.yml"
+    ' "$OUT/run.json"
+    gh api "repos/$REPOSITORY/actions/runs/$RUN/artifacts" |
+      jq -e --arg n "$RELEASE-attachments" --arg sha "$SOURCE_SHA" '
+        [.artifacts[] | select(.name==$n and .expired==false and .workflow_run.head_sha==$sha)]
+        | if length==1 then .[0] else error("ambiguous artifact") end' > "$OUT/artifact.json"
+    ID="$(jq -r .id "$OUT/artifact.json")"
+    gh api "repos/$REPOSITORY/actions/artifacts/$ID/zip" > "$OUT/rc.zip"
+    echo "$(jq -r '.digest | capture("^sha256:(?<hex>[0-9a-f]{64})$").hex' "$OUT/artifact.json")  $OUT/rc.zip" | sha256sum -c -
+    python3 - "$OUT" <<'PY'
+    import collections, pathlib, re, shutil, sys, zipfile
+    out = pathlib.Path(sys.argv[1])
+    dest = out / "attachments"
+    dest.mkdir()
+    with zipfile.ZipFile(out / "rc.zip") as z:
+        paths = [pathlib.PurePosixPath(n) for n in z.namelist()]
+        groups = {"borealis-engine-release": 4, "borealis-node-bootstrap": 2,
+                  "borealis-node-images": 10, "borealis-node-k3s": 4,
+                  "borealis-node-external": 24, "borealis-node-host-packages": 4}
+        if (collections.Counter(str(p.parent) for p in paths) != groups or
+                len({p.name for p in paths}) != 48 or
+                any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", p.name) for p in paths)):
+            sys.exit("Unexpected attachment layout")
+        for p in paths:
+            with z.open(str(p)) as src, (dest / p.name).open("xb") as dst:
+                shutil.copyfileobj(src, dst)
+    PY
+    (cd "$OUT/attachments" && sha256sum -c SHA256SUMS && LC_ALL=C sha256sum -- * > ../inventory.sha256)
+    sha256sum "$OUT/inventory.sha256"
+    ```
+
+    4. **Verify the actual contents.** Follow the asset checks below. Compare installer scripts to the checkout and bootstrap tree to the commit. Verify the manager checksum, archived source and changed files. Exercise applicable regressions from the extracted archive. Check each OCI manifest, configuration and layer digest, platform and ordered layer list. Check frozen package member hashes and K3s pins. Verify shipped dependency versions and static output in isolated, offline, read-only runtime probes without credentials. For RC10 this included the checkpoint observer, Worker PyJWT import and pip check, browser file hashes and absence of a usable Vite server. Standalone production installs build locally and can differ from the archived images. Verify actual cluster digests separately.
+
+    5. **Obtain explicit qualification distribution approval.** Recheck the PR head and confirm no tag or draft collision. Save reviewed notes in `$OUT/notes.md`. Create an annotated tag, push only that tag and explicitly bind the draft to the frozen commit.
+
+    ```bash
+    test "$(gh api "repos/$REPOSITORY/pulls/$PR" --jq .head.sha)" = "$SOURCE_SHA"
+    test -s "$OUT/notes.md"
+    git tag -a "$RELEASE" "$SOURCE_SHA" -m "Borealis $RELEASE"
+    git push origin "refs/tags/$RELEASE"
+    gh release create "$RELEASE" --repo "$REPOSITORY" --verify-tag --target "$SOURCE_SHA" \
+      --draft --prerelease --latest=false --title "$RELEASE" --notes-file "$OUT/notes.md"
+    DRAFT="$(gh release view "$RELEASE" --repo "$REPOSITORY" --json databaseId --jq .databaseId)"
+    gh api "repos/$REPOSITORY/releases/$DRAFT" | jq -e --arg t "$RELEASE" --arg s "$SOURCE_SHA" \
+      '.draft and .prerelease and .tag_name==$t and .target_commitish==$s and (.assets|length)==0'
+    gh release upload "$RELEASE" "$OUT"/attachments/* --repo "$REPOSITORY"
+    ```
+
+    6. **Compare the complete draft before publishing.** If interrupted, fetch the same draft by ID and compare every existing name, state, byte count and digest. Upload only absent files using explicit paths. Stop on conflicts. Never use `--clobber`, move a tag or upload a second build. Keep the exact approved source if resuming after a branch change and obtain review of the discrepancy.
+
+    ```bash
+    check_rc() {
+      gh api "repos/$REPOSITORY/releases/$DRAFT" > "$OUT/$1.json"
+      test "$(gh api "repos/$REPOSITORY/commits/$RELEASE" --jq .sha)" = "$SOURCE_SHA"
+      jq -e --arg t "$RELEASE" --arg s "$SOURCE_SHA" --arg phase "$1" '
+        .tag_name==$t and .target_commitish==$s and .prerelease and
+        (if $phase=="draft" then .draft else (.draft==false and .immutable==true) end) and
+        (.assets|length)==48 and all(.assets[]; .state=="uploaded")
+      ' "$OUT/$1.json"
+      (cd "$OUT/attachments" && sha256sum -c ../inventory.sha256)
+      (cd "$OUT/attachments" && while read -r digest file; do
+        printf "%s\t%s\tsha256:%s\n" "$file" "$(stat -c %s "$file")" "$digest"
+      done < ../inventory.sha256) | LC_ALL=C sort > "$OUT/local.tsv"
+      jq -r '.assets[]|[.name,.size,.digest]|@tsv' "$OUT/$1.json" | LC_ALL=C sort > "$OUT/$1.tsv"
+      diff -u "$OUT/local.tsv" "$OUT/$1.tsv"
+    }
+    check_rc draft
+    ```
+
+    7. **Publish once and verify.** Run only after the draft comparison passes. Compare all signed asset names and digests with the inventory. Check public download URLs, the actual installer selection and native release reader. Retain the release ID, tag object, checks, run, artifact, inventory hash and remaining live requirements in the tracker. A failed post-publication check blocks deployment.
+
+    ```bash
+    gh release edit "$RELEASE" --repo "$REPOSITORY" --draft=false --prerelease --latest=false
+    check_rc published
+    gh release verify "$RELEASE" --repo "$REPOSITORY" 2>&1 | tee "$OUT/attestation.log"
+    gh api "repos/$REPOSITORY/releases/latest" --jq '{id,tag_name}' > "$OUT/latest.after"
+    diff -u "$OUT/latest.before" "$OUT/latest.after"
+    ```
+
+    ### Alternative direct draft packaging
+
+    Use this alternative only if there is no prepared artifact. Do not repeat the tag, draft or publication steps above.
+
+    Record the current stable **Latest** release before creating the draft. If none exists, record the authenticated endpoint's 404 response; authentication or network failures do not prove absence.
+
+    ```sh
+    REPOSITORY="bunny-lab-io/Borealis"
+    RELEASE="YYYY.MM.REVISION-rc.1"
+    SOURCE_SHA="<approved full commit SHA>"
+    test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+
+    # Retain this result for the post-publication comparison.
+    gh api "repos/${REPOSITORY}/releases/latest" --jq '{id,tag_name}'
+
+    git tag -a "${RELEASE}" "${SOURCE_SHA}" -m "Borealis ${RELEASE}"
+    git push origin "refs/tags/${RELEASE}"
+
+    # Draft first. Draft remains unpublished while metadata is inspected.
+    gh release create "${RELEASE}" --repo "${REPOSITORY}" \
+      --verify-tag --draft --prerelease --latest=false \
+      --title "${RELEASE}" --generate-notes
+    gh release view "${RELEASE}" --repo "${REPOSITORY}" \
+      --json tagName,isDraft,isPrerelease,targetCommitish,url
+
+    # Package source, helper and production images before publication.
+    gh workflow run publish-engine-release-assets.yml \
+      --repo "${REPOSITORY}" --ref "${RELEASE}" -f "release=${RELEASE}"
+    gh run list --repo "${REPOSITORY}" \
+      --workflow publish-engine-release-assets.yml \
+      --event workflow_dispatch --branch "${RELEASE}" --limit 5
+    ```
+
+    When a previous immutable release contains the same frozen Ubuntu package set, pass `-f "host_package_seed=$PREVIOUS_RELEASE"` at dispatch. The runner checks the published archive digest and every package against the target lock before expensive image builds. A mismatch stops packaging. For an existing draft whose tagged workflow predates this option, dispatch the reviewed workflow from the approved integration ref and keep `-f "release=$RELEASE"` pointed at the original tag. The producer checks out the target tag for every release artifact.
+
+    For unchanged external image pins, use `-f "external_image_seed=$PREVIOUS_RELEASE"` to reuse published OCI archives. The runner compiles the verifier from the target tag, verifies each archive against its published GitHub digest and the target's image pins, and generates the new inventory from those proofs. Missing archives or a changed pin stop packaging before application images are built.
+
+    Before publication, wait for packaging to pass. Inspect the standalone installer, launcher, install manifest and SHA256SUMS, then the node bootstrap archive/manifest, `borealis-node-images-linux-amd64.json`, all nine `borealis-node-image-<service>-linux-amd64.oci.tar` assets, the four K3s assets, all23 external OCI archives with `borealis-node-external-images-linux-amd64.json`, and both Ubuntu package inventories and archives, named `borealis-node-host-packages-ubuntu-<suite>-linux-amd64` for `noble` and `resolute` with `.tar` and `.json` suffixes. Verify GitHub asset digests and matching release/source identities. Packaging requires Docker Buildx and builds production images once in an isolated builder. K3s binary and bundled images use the release's pinned baseline. These assets are intended for delivery by the existing Engine; operators do not download or execute them on joining hosts. Packaging alone does not qualify SSH enrollment.
+
+    For manual attachment through the GitHub UI, dispatch the same packaging workflow from the reviewed branch with `release` set to the intended RC tag and `prepare_sha` set to the exact workflow commit. This mode creates a local tag on the runner and returns the files as a downloadable Actions artifact. It leaves remote tag creation, draft attachment and publication to the maintainer. If upstream mirrors have retired pinned Ubuntu packages and you hold the verified package bytes locally, set `host_package_seed=local` for this manual workflow. The resulting artifact is marked `without-host-packages`. Run the host-package producer below with `--archives` pointing to the two suite directories of pinned packages, using the same local tag and source SHA. Include both generated archives and inventories before uploading. Download the runner artifact, extract it and attach the complete set of individual files to the draft. Check their names, sizes and digests before publication.
+
+    ??? note "GitHub UI draft when workflow dispatch or tag creation is unavailable"
+        In GitHub's **New release** page, enter the approved qualification tag and title. Under **Target > Recent Commits**, select the approved commit and verify its full SHA. Choose **Pre-release**, then **Save draft**. Never choose **Latest** or leave a moving branch as the draft target.
+
+        Saving a UI draft with a new tag does not create the Git tag. GitHub creates it at publication, but the packaging workflow checks out an existing tag. Do not publish an empty immutable release to unblock that checkout. If separate authenticated tag creation and workflow dispatch are unavailable, run the same five packagers below and upload their outputs to the draft through the authenticated GitHub UI.
+
+        Use a separate packaging checkout on an authorized Linux AMD64 build host. Requirements match the workflow: Git, Python 3.12, Go 1.25.12, Docker with Buildx, `zstd`, and access to the pinned dependency sources. The image packager creates and removes its own builder; existing deployed or imported images are not release assets. Keep output and temporary files outside the source checkout and provide space for the builds and all archives.
+
+        ```sh
+        set -eu
+        REPOSITORY="bunny-lab-io/Borealis"
+        RELEASE="YYYY.MM.REVISION-rc.1"
+        SOURCE_SHA="<approved full 40-character commit SHA>"
+        SOURCE_CHECKOUT="/path/to/clean/pinned/checkout"
+        GO_BIN="/path/to/go1.25.12/bin/go"
+        test "$(git -C "$SOURCE_CHECKOUT" rev-parse HEAD)" = "$SOURCE_SHA"
+        test -z "$(git -C "$SOURCE_CHECKOUT" status --porcelain)"
+
+        PACKAGING_ROOT="$(mktemp -d)"
+        PACKAGING_SOURCE="$PACKAGING_ROOT/source"
+        git clone --no-local --no-tags --depth=1 --no-checkout \
+          "$SOURCE_CHECKOUT" "$PACKAGING_SOURCE"
+        git -C "$PACKAGING_SOURCE" checkout --detach "$SOURCE_SHA"
+        # Local tag only: no push or release publication occurs here.
+        git -C "$PACKAGING_SOURCE" tag "$RELEASE" "$SOURCE_SHA"
+        test "$(git -C "$PACKAGING_SOURCE" rev-parse "refs/tags/$RELEASE^{commit}")" = "$SOURCE_SHA"
+
+        python3.12 -m venv "$PACKAGING_ROOT/venv"
+        PYTHON="$PACKAGING_ROOT/venv/bin/python"
+        "$PYTHON" -m pip install --disable-pip-version-check \
+          -r "$PACKAGING_SOURCE/Tests/requirements-policy.txt"
+        "$PYTHON" "$PACKAGING_SOURCE/Tests/tools/build_engine_release_assets.py" \
+          --release "$RELEASE" --source-sha "$SOURCE_SHA" --repository "$REPOSITORY" \
+          --engine-script "$PACKAGING_SOURCE/Engine.sh" --bootstrap-script "$PACKAGING_SOURCE/Install-Engine.sh" \
+          --output-dir "$PACKAGING_ROOT/assets/installer"
+        for family in bootstrap image k3s external; do
+          "$PYTHON" "$PACKAGING_SOURCE/Tests/tools/build_node_${family}_assets.py" \
+            --source "$PACKAGING_SOURCE" --release "$RELEASE" \
+            --source-sha "$SOURCE_SHA" --repository "$REPOSITORY" \
+            --go-bin "$GO_BIN" --output-dir "$PACKAGING_ROOT/assets/$family"
+        done
+        "$PYTHON" "$PACKAGING_SOURCE/Tests/tools/build_node_host_package_assets.py" \
+          --source "$PACKAGING_SOURCE" --release "$RELEASE" \
+          --source-sha "$SOURCE_SHA" --repository "$REPOSITORY" \
+          --output-dir "$PACKAGING_ROOT/assets/host-packages"
+        ```
+
+        Every packager must exit successfully. The current qualification output includes four standalone installer files, the bootstrap archive and manifest, nine application archives and their inventory, four K3s assets, 23 external archives and their inventory, and both Ubuntu package archive/inventory pairs (48 files total). The tools verify the local tag and exact source, then build isolated snapshots; they need no remote tag or published release. Output directories cannot replace an earlier packaging run. Keep command logs and manifests with the release handoff.
+
+        Transfer the unchanged output files to the authenticated browser host if needed and compare the filename/size set. Edit the saved draft, attach all 48 files with their original names, wait for every upload to finish, and save the draft again. Require GitHub's uploaded sizes and SHA256 digests to match the retained canonical producer proofs, and inspect the manifests' repository, release, full source SHA and platform. Rehash transferred files when evidence is missing or conflicts; existing matching producer and uploaded hashes need no redundant full local rehash. Recheck the exact draft target and **Pre-release** status before publication. Keep **Latest** disabled. Local packaging and asset upload do not themselves publish or qualify the release.
+
+    Publish only after draft metadata, complete packaging and uploaded assets pass inspection:
+
+    ```sh
+    # Publication locks tag and assets. Qualification must never become Latest.
+    gh release edit "${RELEASE}" --repo "${REPOSITORY}" \
+      --draft=false --prerelease --latest=false
+    gh api "repos/${REPOSITORY}/releases/tags/${RELEASE}" \
+      --jq '{tag_name,draft,prerelease,immutable}'
+    # Must retain the same stable release ID/tag recorded before publication.
+    gh api "repos/${REPOSITORY}/releases/latest" --jq '{id,tag_name}'
+    ```
+
+    For the UI path, use **Publish release** only after the same checks. Verify the published tag resolves to the approved full SHA. Expected final values are exact tag, `draft: false`, `prerelease: true`, and `immutable: true`, with no **Latest** designation. The latest-release endpoint must return its original stable ID/tag, or remain 404 if no stable release existed. Cluster Management then lists candidate only when it is same or newer than pinned baseline, descends from pinned commit, and passes release-manifest compatibility checks.
+
+    ??? note "Older qualification source"
+        Source predating central SSH packaging can still use the existing source-only rolling-update qualification path. Omit the packaging commands for that source; it cannot supply the node bootstrap required by SSH onboarding. Never substitute a bundle from another source commit.
+
+    Deploy through **Admin > Cluster Management > Updates > Qualification Engine Version**. Qualification action updates whole cluster one node at time, requires `DEPLOY QUALIFICATION`, preserves unsupported warning, and defers contract-phase schema finalization until stable promotion.
+
+    If candidate fails, merge correction and publish next candidate number from corrected commit. Never retag failed candidate.
+
+    ### Stable packaging commands
+
+    After independent acceptance, authorized merge and separate stable approval, use the verified main revision. Build stable assets with stable metadata even if the source tree matches an RC. Never relabel the prerelease. Packaging workflow must exist on default branch because GitHub accepts manual `workflow_dispatch` only from workflow present there.
+
+    ```sh
+    REPOSITORY="bunny-lab-io/Borealis"
+    RELEASE="YYYY.MM.REVISION"
+    SOURCE_SHA="<approved tested main commit SHA>"
+
+    git fetch origin main --tags
+    git cat-file -e "${SOURCE_SHA}^{commit}"
+    git merge-base --is-ancestor "${SOURCE_SHA}" origin/main
+    git tag -a "${RELEASE}" "${SOURCE_SHA}" -m "Borealis ${RELEASE}"
+    git push origin "refs/tags/${RELEASE}"
+
+    gh release create "${RELEASE}" --repo "${REPOSITORY}" \
+      --verify-tag --draft --target "$SOURCE_SHA" \
+      --title "${RELEASE}" --generate-notes
+
+    # Maintainer check above verifies setting. Workflow checks draft and exact tag.
+    gh workflow run publish-engine-release-assets.yml \
+      --repo "${REPOSITORY}" --ref main -f "release=${RELEASE}"
+    gh run list --repo "${REPOSITORY}" \
+      --workflow publish-engine-release-assets.yml \
+      --event workflow_dispatch --limit 5
+    ```
+
+    Wait for matching workflow run to pass. Current-source draft must contain these generated assets:
+
+    - `Install-Engine.sh`
+    - `Engine.sh`
+    - `borealis-engine-install-manifest.json`
+    - `SHA256SUMS`
+    - `borealis-node-bootstrap-linux-amd64.tar.gz`
+    - `borealis-node-bootstrap-linux-amd64.json`
+    - `borealis-node-images-linux-amd64.json`
+    - Nine `borealis-node-image-<service>-linux-amd64.oci.tar` production images
+    - `borealis-node-k3s-linux-amd64` binary
+    - `borealis-node-k3s-install.sh` pinned installer input (not automatically executed)
+    - `borealis-node-k3s-images-linux-amd64.tar` bundled K3s images
+    - `borealis-node-k3s-linux-amd64.json` input identity and measured image demand
+    - Twenty-three `borealis-node-external-<image>-linux-amd64.oci.tar` pinned dependency images
+    - `borealis-node-external-images-linux-amd64.json` authenticated external image inventory and measured layer expansion
+    - `borealis-node-host-packages-ubuntu-<suite>-linux-amd64.tar` frozen host dependencies for each packaged suite
+    - `borealis-node-host-packages-ubuntu-<suite>-linux-amd64.json` corresponding package inventory and source identity
+
+    Inspect GitHub digests, download assets, verify installer checksums, and confirm manifests bind repository, release name, source SHA, platform, asset URLs, sizes, and hashes. The node bootstrap manifest records its archive and node-manager hashes separately from installer `SHA256SUMS`. Older source without the node packager retains the four-file standalone installer bundle; it cannot supply SSH onboarding assets.
+
+    ```sh
+    gh api "repos/${REPOSITORY}/releases/tags/${RELEASE}" \
+      --jq '.assets[] | [.name, .size, .digest] | @tsv'
+
+    RELEASE_ASSETS="$(mktemp -d)"
+    gh release download "${RELEASE}" --repo "${REPOSITORY}" \
+      --dir "${RELEASE_ASSETS}"
+    (cd "${RELEASE_ASSETS}" && sha256sum --check SHA256SUMS)
+    python3 -m json.tool \
+      "${RELEASE_ASSETS}/borealis-engine-install-manifest.json"
+    ```
+
+    Publish only after workflow and asset inspection pass:
+
+    ```sh
+    gh release edit "${RELEASE}" --repo "${REPOSITORY}" \
+      --draft=false --latest
+    gh release verify "$RELEASE" --repo "$REPOSITORY"
+    test "$(gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name)" = "$RELEASE"
+    gh api "repos/${REPOSITORY}/releases/tags/${RELEASE}" \
+      --jq '{tag_name,draft,prerelease,immutable,assets:[.assets[]|{name,size,digest}]}'
+    ```
+
+    Expected final values are exact tag, `draft: false`, `prerelease: false`, `immutable: true`, and all expected assets with `sha256:` digests. Stable `Install-Engine.sh` rejects release when any identity, immutability, digest, manifest, platform, size, URL, or tag-to-commit check fails.
+
+    After publication, validate exact release on fresh host using [Deploying Engine](deploying-the-engine.md). Promote qualification cluster through stable whole-cluster action even when stable and qualification tags resolve to same commit; promotion records supported channel and completes pending schema contract phase.
+
+    ### Diagnose packaging failures
+
+    Before publication, draft and its assets remain editable. Fix packaging workflow or discard incorrect draft before publishing. Never publish partially packaged stable release.
+
+    After publication:
+
+    - Failed qualification candidate: publish next `-rc.N` from corrected descendant commit.
+    - Focused stable correction: publish next `.HOTFIX` from corrected descendant commit.
+    - Normal release correction: publish next monthly revision.
+    - Incorrect release notes: edit notes or title without changing tag, assets, or channel.
+
+    If a qualification container reports `Permission denied` on its entrypoint, inspect the file in the published image using the workload's runtime UID. An interpreter must be able to read its script as well as traverse the parent directories. Keep the runtime UID and publish corrected image assets under the next candidate tag.
+
+    A successful Cluster Management rolling update confirms the selected source revision. During a qualification that requires the published images, compare the running API, controller and frontend image digests and the installed node-manager checksum with the release inventories before confirming new hosts. The standard rolling update can build images locally from the same source.
+
+    Do not use deletion as version rollback. Clusters reject older or unrelated targets and stable installer requires exact named release.
 
     ### Related documentation
 
