@@ -84,7 +84,7 @@ Use `shared-engine` for dependencies that support host deployment, build orchest
 | site-worker | Flask-SocketIO 5.6.1 | [MIT](https://spdx.org/licenses/MIT.html) |
 | site-worker | eventlet 0.41.1 | [MIT](https://spdx.org/licenses/MIT.html) |
 | site-worker | cryptography 50.0.0 | [Apache-2.0 OR BSD-3-Clause](https://github.com/pyca/cryptography/blob/main/LICENSE) |
-| site-worker | PyJWT 2.13.0 (`PyJWT[crypto]`) | [MIT](https://spdx.org/licenses/MIT.html) |
+| site-worker | PyJWT 2.15.1 (`PyJWT[crypto]`) | [MIT](https://spdx.org/licenses/MIT.html) |
 | site-worker | requests 2.34.2 | [Apache-2.0](https://spdx.org/licenses/Apache-2.0.html) |
 | site-worker | python-socketio 5.16.3 | [MIT](https://spdx.org/licenses/MIT.html) |
 | site-worker | websockets 17.0.1 | [BSD-3-Clause](https://spdx.org/licenses/BSD-3-Clause.html) |
