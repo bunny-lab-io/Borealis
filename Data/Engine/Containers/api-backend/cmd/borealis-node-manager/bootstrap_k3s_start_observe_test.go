@@ -168,11 +168,12 @@ func TestBootstrapK3sStartupMembership(t *testing.T) {
 				return nil
 			}, factory)
 			valid := mode == "unavailable membership" || mode == "delayed node response" || mode == "incomplete status" || mode == "not ready" || mode == "unavailable node" || mode == "several unavailable rounds" || mode == "outlives first round" || mode == "registers later" || mode == "voting" || mode == "learner" || mode == "promoted"
-			if (err == nil) != valid {
-				t.Fatal("wrong startup membership observation", err)
-			}
 			mu.Lock()
 			defer mu.Unlock()
+			if (err == nil) != valid {
+				t.Fatalf("startup membership: want success=%t, err=%v, stages=%v, requests=%d, membership reads=%d, node reads=%d",
+					valid, err, stages, calls, memberships, nodeGets)
+			}
 			wantCalls, wantMembers := 6, 2
 			if mode == "delayed node response" || mode == "unavailable node" {
 				wantCalls, wantMembers = 9, 3
