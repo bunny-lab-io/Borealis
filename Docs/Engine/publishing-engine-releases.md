@@ -1,41 +1,104 @@
 # Publishing Engine Releases
 
-Use a release candidate (RC) to test a specific version of Borealis. Publish a stable release only after qualification, review and approval. The **Detailed Codex Breakdown** below contains the commands and verification steps.
+Use a release candidate (RC) to test Borealis before publishing a stable version. GitHub calls an RC a **pre-release**. Each release has its own Git tag, installer and verified files.
 
 ## Choose Release Channel
 
 | Channel | Example | GitHub settings |
 | --- | --- | --- |
-| Qualification | `2026.12.1-rc.10` | Select **Pre-release**. Leave **Latest** off. |
-| Stable | `2026.12.1` | Clear **Pre-release**. Select **Latest** after approval. |
-| Stable hotfix | `2026.12.1.1` | Use the stable process for a focused fix. |
+| Qualification | `2026.12.1-rc.10` | Select **Pre-release**. |
+| Stable | `2026.12.1` | Select **Latest**. |
+| Stable hotfix | `2026.12.1.1` | Select **Latest**. |
 
-Start each month at revision 1. Increase the revision for each normal release. Start RC and hotfix numbers at 1 for each version. Keep development snapshots private to the test environment.
+Start each month at revision 1. Increase the revision for each normal release. Start RC and hotfix numbers at 1 for each version.
 
 ## Prepare Source
 
-1. Choose the exact reviewed commit. Confirm all required checks passed for that commit.
-2. Check release compatibility, database changes and the supported K3s version. Confirm GitHub has [immutable releases](https://docs.github.com/en/code-security/concepts/supply-chain-security/immutable-releases) enabled.
-3. Prepare the installer, bootstrap files, production images, K3s and Ubuntu packages. Save the files and their checksums. Verify the contents before creating a release.
+Run these commands in Bash from a clean Borealis checkout with GitHub CLI installed. Use the branch you tested for an RC and the tested commit on `main` for a stable release. Enter a new tag in the format shown above.
 
-Use reviewed source from `main` for routine releases. For the clustering MVP, the operator can approve an RC from an open pull request so the team can test it before merging. Record the approved commit and test plan in the tracker.
+```bash
+gh auth status
+git status --short
+git log -1 --oneline
+gh release list --limit 5
+read -rp "New release tag: " RELEASE
+SOURCE_SHA="$(git rev-parse HEAD)"
+gh run list --commit "$SOURCE_SHA"
+gh api repos/bunny-lab-io/Borealis/immutable-releases --jq .enabled
+```
+
+Continue when the working tree is clean, the required checks passed for this commit and immutable releases are enabled. Check the supported K3s version and database changes in `Data/Engine/release-manifest.json`.
 
 ## Publish Qualification Candidate
 
-1. Obtain approval to distribute the RC. Create a tag for the approved commit and save a draft marked **Pre-release**.
-2. Attach the verified files. Check every filename, size and checksum against the saved inventory. The current release has 48 files.
-3. Publish with **Latest** off. Verify the signed release, public downloads and installer. Confirm the previous stable release is still **Latest**.
-4. Test a [clean installation](deploying-the-engine.md) or use **Cluster Management → Updates → Qualification Engine Version** for an eligible cluster. Record what passed and what still needs testing.
+Create a draft for the exact commit. Run this example only for a new RC tag. Keep the same shell open for the remaining steps.
+
+```bash
+git tag -a "$RELEASE" "$SOURCE_SHA" -m "Borealis $RELEASE" &&
+git push origin "refs/tags/$RELEASE" &&
+gh release create "$RELEASE" --verify-tag --target "$SOURCE_SHA" \
+  --draft --prerelease --latest=false --title "$RELEASE" --generate-notes
+```
+
+If you already prepared and verified the files, upload them from a directory containing only the release attachments.
+
+```bash
+read -rp "Verified attachment directory: " ASSETS
+test -n "$ASSETS" && test -f "$ASSETS/SHA256SUMS" &&
+gh release upload "$RELEASE" "$ASSETS"/*
+```
+
+Otherwise, run **Package Engine Release Assets** once to build and attach the files to the draft.
+
+```bash
+gh workflow run publish-engine-release-assets.yml --ref "$RELEASE" -f "release=$RELEASE"
+gh run list --workflow publish-engine-release-assets.yml --branch "$RELEASE" --limit 1
+```
+
+Wait for the upload or build to finish. Check the draft title, notes, target and files. Compare all 48 filenames, sizes and SHA-256 digests with the packaging results. Include the installer, SSH bootstrap, production images, K3s inputs, external images and Ubuntu packages.
+
+```bash
+gh release view "$RELEASE" --json isDraft,isPrerelease,targetCommitish,url
+gh release view "$RELEASE" --json assets --jq '.assets[] | [.name,.size,.digest] | @tsv'
+```
+
+Publish the verified draft. Confirm the previous stable version is still **Latest**.
+
+```bash
+gh release edit "$RELEASE" --draft=false --prerelease --latest=false &&
+gh release verify "$RELEASE" &&
+gh release list --limit 5
+```
+
+Test a [clean installation](deploying-the-engine.md) or select **Cluster Management → Updates → Qualification Engine Version** on an eligible cluster.
 
 ## Publish Stable Release
 
-After qualification and independent review, obtain merge approval. Verify the resulting commit on `main`, its required checks and any changes since testing. Repeat affected tests. Obtain separate approval for stable publication.
+After qualification, repeat **Prepare Source** on `main` with the new stable tag. Check any changes since the RC and repeat affected tests. Build fresh files for the stable version.
 
-Build a new stable release from the approved commit. Verify the draft as above. Publish it as **Latest** and check the signed files and installer again. Test a fresh installation and use the stable cluster update to finish promotion. Never change an RC into a stable release by editing its GitHub settings.
+```bash
+git fetch origin main &&
+git merge-base --is-ancestor "$SOURCE_SHA" origin/main &&
+git tag -a "$RELEASE" "$SOURCE_SHA" -m "Borealis $RELEASE" &&
+git push origin "refs/tags/$RELEASE" &&
+gh release create "$RELEASE" --verify-tag --target "$SOURCE_SHA" \
+  --draft --title "$RELEASE" --generate-notes &&
+gh workflow run publish-engine-release-assets.yml --ref main -f "release=$RELEASE"
+```
+
+Wait for packaging to finish. Repeat the draft checks above. Confirm the stable tag and all file digests before publishing.
+
+```bash
+gh release edit "$RELEASE" --draft=false --latest &&
+gh release verify "$RELEASE" &&
+gh api repos/bunny-lab-io/Borealis/releases/latest --jq .tag_name
+```
+
+The last command should print the new stable tag. Verify the installer on a fresh host. Use the stable update in Cluster Management to complete promotion.
 
 ## Correct Release Failure
 
-If a draft upload stops, compare the uploaded files with the inventory and add only missing files. Stop if a checksum differs. After publication, correct the title or notes if needed. For code or file changes, publish a new version. Never move a published tag, replace files or delete a release to roll back.
+If a draft upload stops, compare the uploaded files with the inventory and add only missing files. Stop if a checksum differs. After publication, you can correct the title or notes. For code or file changes, publish a new version. Never move a published tag or replace its files.
 
 ??? example "Detailed Codex Breakdown"
 
