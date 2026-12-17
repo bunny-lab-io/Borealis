@@ -1,10 +1,12 @@
 """Observe a planned Borealis outage. Never scale, drain, annotate or power off."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import pathlib
 import subprocess
 import sys
 import time
+from urllib.parse import urlencode
 
 DB = "postgres-db"
 CNPG = "borealis-postgres"
@@ -132,6 +134,63 @@ def compare(saved, current):
                         "unrecorded replica change " + name)
 
 
+POD_PATH = "/api/v1/namespaces/borealis/pods"
+WATCH_SECONDS = 8
+
+
+def resource_version(obj):
+    version = obj["metadata"]["resourceVersion"]
+    # Kubernetes reserves "0" for an unpinned read. Never order or normalize versions.
+    require(isinstance(version, str) and version and version != "0"
+            and version.isprintable() and not any(c.isspace() for c in version),
+            "invalid Pod history reference")
+    return version
+
+
+def pod_list():
+    pods = json.loads(kube("get", "--raw", POD_PATH))
+    require(pods["kind"] == "PodList" and pods["apiVersion"] == "v1"
+            and isinstance(pods["items"], list) and pods["metadata"].get("continue", "") == "",
+            "incomplete native Pod list")
+    version = resource_version(pods)
+    for pod in pods["items"]:
+        require(pod.get("kind", "Pod") == "Pod" and pod.get("apiVersion", "v1") == "v1"
+                and pod["metadata"]["namespace"] == "borealis" and pod["metadata"]["uid"]
+                and pod["metadata"]["name"], "invalid Pod identity")
+    return pods["items"], version
+
+
+def pod_history(version):
+    query = urlencode(dict(watch="true", resourceVersion=version,
+                           allowWatchBookmarks="true", timeoutSeconds=WATCH_SECONDS))
+    start = time.monotonic()
+    raw = kube("get", "--raw", POD_PATH + "?" + query)
+    require(time.monotonic() - start >= WATCH_SECONDS and raw.endswith("\n"),
+            "short or incomplete Pod watch")
+    bookmarks = set()
+    for line in raw.splitlines():
+        event = json.loads(line)
+        kind, pod = event["type"], event["object"]
+        require(kind in ("MODIFIED", "DELETED", "BOOKMARK") and pod["kind"] == "Pod"
+                and pod["apiVersion"] == "v1", "new Pod or interrupted history")
+        observed = resource_version(pod)
+        if kind == "BOOKMARK":
+            bookmarks.add(observed)
+        else:
+            require(pod["metadata"]["namespace"] == "borealis" and pod["metadata"]["uid"]
+                    and pod["metadata"]["name"], "invalid Pod event")
+    require(bookmarks, "no Pod watch bookmark")
+    return bookmarks
+
+
+def verify_history(start, end):
+    # A bookmark on an old watch alone might precede the final observation.
+    # A common bookmark proves replay reached the final list without ordering opaque versions.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replay, recent = pool.map(pod_history, (start, end))
+    require(replay & recent, "Pod history did not cover the final observation")
+
+
 def stopped(saved, current, db, workloads, final):
     compare(saved, current)
     require(not items("cronjobs"), "scheduled Kubernetes Jobs present")
@@ -142,9 +201,9 @@ def stopped(saved, current, db, workloads, final):
         if name != DB or db or final:
             require(obj["spec"]["replicas"] == 0 and obj["status"].get("replicas", 0) == 0,
                     "waiting for replicas of " + name)
-    pods = get("pods")
+    pods, version = pod_list()
     database_pods = set()
-    for pod in pods["items"]:
+    for pod in pods:
         meta = pod["metadata"]
         owner = next((v for v in meta.get("ownerReferences", []) if v.get("controller")), {})
         if owner.get("kind") == "Job" and pod["status"]["phase"] in ("Succeeded", "Failed"):
@@ -157,7 +216,7 @@ def stopped(saved, current, db, workloads, final):
     if final and db:
         require(current["hibernation"] == "on" and condition(db, "cnpg.io/hibernation", "Hibernated"),
                 "CloudNativePG hibernation unconfirmed")
-    return database_pods, pods["metadata"]["resourceVersion"]
+    return database_pods, version
 
 
 def detached(record, storage, attachments):
@@ -224,6 +283,7 @@ def run(args):
     require(db or saved["workloads"][DB][1] == workloads[DB]["spec"]["replicas"] == 1,
             "original database state unavailable")
     pods, version = stopped(saved, record, db, workloads, False)
+    verify_history(version, pod_list()[1])
     verify_database(db, pods, record["members"])
     print("Clients stopped. Keep changes frozen. Stop PostgreSQL now in the second console.", flush=True)
     if not db:
@@ -246,11 +306,7 @@ def run(args):
             if time.monotonic() >= deadline:
                 raise
             time.sleep(5)
-    # Fail closed on intervening client creation, compaction or observation loss.
-    require(str(version).isdigit(), "invalid Pod history")
-    history = kube("get", "--raw", "/api/v1/namespaces/borealis/pods?watch=true&timeoutSeconds=2&resourceVersion=" + version)
-    for line in history.splitlines():
-        require(json.loads(line)["type"] in ("MODIFIED", "DELETED"), "new Pod or interrupted history")
+    verify_history(version, pod_list()[1])
     require(0 <= time.time() - current["captured"] <= 30, "final observation expired")
     print("Native shutdown checks passed for this observation only. Confirm the external checklist before power-off.")
 
