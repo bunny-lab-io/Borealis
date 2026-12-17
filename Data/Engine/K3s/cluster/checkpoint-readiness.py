@@ -1,6 +1,6 @@
 """Observe a planned Borealis outage. Never scale, drain, annotate or power off."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import pathlib
 import subprocess
@@ -165,7 +165,7 @@ def pod_history(version):
                            allowWatchBookmarks="true", timeoutSeconds=WATCH_SECONDS))
     start = time.monotonic()
     raw = kube("get", "--raw", POD_PATH + "?" + query)
-    require(time.monotonic() - start >= WATCH_SECONDS and raw.endswith("\n"),
+    require(time.monotonic() - start >= WATCH_SECONDS and (not raw or raw.endswith("\n")),
             "short or incomplete Pod watch")
     bookmarks = set()
     for line in raw.splitlines():
@@ -179,7 +179,6 @@ def pod_history(version):
         else:
             require(pod["metadata"]["namespace"] == "borealis" and pod["metadata"]["uid"]
                     and pod["metadata"]["name"], "invalid Pod event")
-    require(bookmarks, "no Pod watch bookmark")
     return bookmarks
 
 
@@ -187,8 +186,22 @@ def verify_history(start, end):
     # A bookmark on an old watch alone might precede the final observation.
     # A common bookmark proves replay reached the final list without ordering opaque versions.
     with ThreadPoolExecutor(max_workers=2) as pool:
-        replay, recent = pool.map(pod_history, (start, end))
-    require(replay & recent, "Pod history did not cover the final observation")
+        # Kubernetes may omit bookmarks even on a complete, quiet watch.
+        # Replay both windows from their original anchors. Never combine partial attempts.
+        for attempt in range(3):
+            watches = [pool.submit(pod_history, rv) for rv in (start, end)]
+            done, _ = wait(watches, timeout=2, return_when=FIRST_COMPLETED)
+            if not done:
+                # A consistent list can advance a quiet API watch cache. Its
+                # response is never a substitute for proof from both streams.
+                pod_list()
+            replay, recent = (watch.result() for watch in watches)
+            if replay & recent:
+                return
+            if attempt < 2:
+                print("Keep power on. Rechecking Pod history from the original observations.",
+                      file=sys.stderr, flush=True)
+    raise Blocked("no common Pod watch bookmark after three observations")
 
 
 def stopped(saved, current, db, workloads, final):

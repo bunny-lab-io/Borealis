@@ -127,7 +127,7 @@ class Readiness(unittest.TestCase):
 
     def test_short_empty_compacted_and_transient(self):
         bookmark = self.event("BOOKMARK")
-        for raw in ("", "\n", "bad\n", bookmark.rstrip(), bookmark + "{", self.event("DELETED"),
+        for raw in ("\n", "bad\n", bookmark.rstrip(), bookmark + "{",
                     '{"type":"ERROR","object":{"code":410}}\n', self.event("ADDED") + bookmark,
                     self.event("ADDED") + self.event("DELETED") + bookmark, bookmark + self.event("ADDED"),
                     '{"type":"BOOKMARK","object":{"kind":"Pod","apiVersion":"v1","metadata":{}}}\n'):
@@ -139,7 +139,7 @@ class Readiness(unittest.TestCase):
             r.pod_history("start")
 
     def test_replay_must_reach_final_list(self):
-        with patch.object(r, "pod_history", side_effect=lambda v: {v}), self.assertRaises(r.Blocked):
+        with patch.object(r, "pod_history", side_effect=lambda v: {v}), patch("builtins.print"), self.assertRaises(r.Blocked):
             r.verify_history("before", "after")
         with patch.object(r, "pod_history", side_effect=lambda v: {v, "common"}):
             r.verify_history("before", "after")
@@ -194,3 +194,46 @@ class Readiness(unittest.TestCase):
                 r.run(argparse.Namespace(action="watch", record="saved"))
                 self.assertEqual([c.args for c in verify.call_args_list], [("start", "pre"), ("start", "final")])
                 self.assertIn("Native shutdown checks passed", output.call_args.args[0])
+
+    def test_quiet_response_is_never_proof(self):
+        for raw in ("", self.event("DELETED")):
+            with patch.object(r, "kube", return_value=raw), patch.object(
+                    r.time, "monotonic", side_effect=[0, 8]):
+                self.assertEqual(r.pod_history("anchor"), set())
+        with patch.object(r, "pod_history", return_value=set()) as read, patch("builtins.print"):
+            with self.assertRaisesRegex(r.Blocked, "no common"):
+                r.verify_history("original", "final")
+            self.assertEqual(len(read.call_args_list), 6)
+
+    def test_retry_requires_one_complete_pair_from_original_versions(self):
+        # First responses reproduce the converted Engine. A later progress marker
+        # on the opposite stream cannot complete a previous attempt.
+        responses = {"original": iter([{"a"}, set(), {"b"}]), "final": iter([set(), {"a"}, {"b"}])}
+        with patch.object(r, "pod_history", side_effect=lambda v: next(responses[v])) as read, patch("builtins.print"):
+            r.verify_history("original", "final")
+            self.assertEqual(len(read.call_args_list), 6)
+
+    def test_replay_does_not_retry_an_unsafe_or_incomplete_stream(self):
+        for failure in (r.Blocked("new Pod"), subprocess.TimeoutExpired("watch", 12),
+                        ValueError("bad JSON"), r.Blocked("compacted")):
+            def history(version):
+                if version == "final":
+                    raise failure
+                return set()
+            with patch.object(r, "pod_history", side_effect=history) as read:
+                with self.assertRaises(type(failure)):
+                    r.verify_history("original", "final")
+                self.assertEqual(len(read.call_args_list), 2)
+
+    def test_progress_read_is_not_proof(self):
+        with patch.object(r, "wait", return_value=(set(), set())), patch("builtins.print"), \
+             patch.object(r, "pod_list", return_value=([], "later")) as listing, \
+             patch.object(r, "pod_history", side_effect=lambda v: {"later"} if v == "old" else set()):
+            with self.assertRaises(r.Blocked):
+                r.verify_history("old", "new")
+            self.assertEqual(listing.call_count, 3)
+        with patch.object(r, "wait", return_value=(set(), set())), \
+             patch.object(r, "pod_list", side_effect=r.Blocked("list failed")), \
+             patch.object(r, "pod_history", return_value={"common"}):
+            with self.assertRaisesRegex(r.Blocked, "list failed"):
+                r.verify_history("old", "new")
