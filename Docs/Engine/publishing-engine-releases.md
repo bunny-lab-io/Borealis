@@ -13,7 +13,9 @@ Borealis maintainers use this runbook to publish qualification builds for cluste
 `REVISION` counts normal releases published during calendar month. `HOTFIX` counts focused corrections based on one normal release. `N` starts at `1` and increases for each qualification candidate built for same intended stable version. These values express publication order, not semantic major, minor, or patch scope. See [Security Policy](https://github.com/bunny-lab-io/Borealis/blob/main/SECURITY.md).
 
 !!! tip "Qualification and stable publication"
-    Merge reviewed changes to `main`, publish `-rc.1` from resulting commit, and test it through Cluster Management. Fix failures through another reviewed commit and publish `-rc.2`. When candidate passes, create stable tag from same tested commit.
+    For the clustering MVP, follow **Qualification before merge** under **Prepare Source**. Freeze reviewed source and complete mandatory checks for that commit. Prepare and verify assets, then obtain explicit distribution approval before creating a tag, draft or immutable pre-release. Only the published immutable candidate qualifies through the release installer. Local snapshots and prepared attachments provide development evidence.
+
+    Record integrated results and independent review before asking for merge authority. After merge, verify `main` ancestry, tree, required checks and rebuilt provenance. Requalify affected paths if the tree or packaged behavior changed. Stable publication requires a separate decision. For routine releases without pre-merge acceptance, use reviewed `main` source for both channels.
 
 ## Reuse pinned packaging inputs
 
