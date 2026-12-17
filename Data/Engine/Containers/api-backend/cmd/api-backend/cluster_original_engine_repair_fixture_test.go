@@ -182,7 +182,8 @@ func (h *originalRepairAPIFixture) exercise(t *testing.T, mu *sync.Mutex, f auto
 				mu.Lock()
 				h.failed = false
 				mu.Unlock()
-				if mode == "host readback after k3s restart" {
+				// Exercise both applied and independently confirmed unapplied readbacks after drift.
+				if cycle == 0 && (mode == "host readback after k3s restart" || mode == "host retry succeeds" || mode == "host three unapplied") {
 					mu.Lock()
 					labels["borealis.io/application-state"] = "active"
 					for k, v := range clusterRoleLabels(true) {

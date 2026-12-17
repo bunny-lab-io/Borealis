@@ -248,7 +248,7 @@ func exerciseReturningAPIStorage(t *testing.T, f automaticRecoveryPostgresFixtur
 	}
 }
 
-func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgresFixture, incident clusterAutomaticRecoveryRecord, owner string, verifyExit bool) {
+func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgresFixture, incident clusterAutomaticRecoveryRecord, owner, mode string) {
 	t.Helper()
 	c := f.c.controller
 	db := c.store.db
@@ -284,70 +284,80 @@ func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgre
 	if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'volume_uid'=$3 AND details_json::jsonb->>'pod_uid' IS NOT NULL`, op.ID, recoveryAgentsOfflineEvent, a.PVUID).Scan(&deferred); err != nil || deferred != 1 {
 		t.Fatal("all-offline deferral must retain one verified storage read", deferred, err)
 	}
-	guid := strings.ToUpper(newClusterUUID())
-	var site int64
-	if err := db.QueryRowContext(f.ctx, `INSERT INTO engine.sites(name) VALUES($1) RETURNING id`, guid).Scan(&site); err != nil {
-		t.Fatal(err)
-	}
-	worker := schedulerK3sSiteWorkerGUID(site)
-	t.Cleanup(func() {
-		f.exec(t, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, worker)
-		f.exec(t, `DELETE FROM engine.device_sites WHERE device_hostname=$1`, guid)
-		f.exec(t, `DELETE FROM engine.devices WHERE guid=$1`, guid)
-		f.exec(t, `DELETE FROM engine.sites WHERE id=$1`, site)
-	})
-	f.exec(t, `INSERT INTO engine.devices(guid,hostname,status,last_seen,ssl_key_fingerprint) VALUES($1,$1,'active',$2,$3)`, guid, time.Now().Unix(), fault.agentFingerprint)
-	f.exec(t, `INSERT INTO engine.device_sites(device_hostname,site_id) VALUES($1,$2)`, guid, site)
-	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
-		t.Fatal("online Agent without a worker treated as offline")
-	}
-	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "1")
-	snapshot := schedulerAdmissionSnapshot(site)
-	pod := siteWorkerPodNameForSite(site)
-	snapshot["name"], snapshot["node_name"] = pod, "admission-test-03"
-	placement := schedulerWorkerPlacement(snapshot)
-	placement["route_generation"] = 1
-	f.exec(t, `INSERT INTO engine.job_scheduler_worker_routes(worker_guid,site_id,container_name,route_name,route_path_prefix,route_file_path,upstream_scheme,upstream_host,upstream_port,status,generation,metadata_json,created_at,updated_at) VALUES($1,$2,$3,$3,$5,'','http','10.43.11.11',58432,'active',1,$4,1,1)`, worker, site, pod, marshalClusterJSON(map[string]any{schedulerWorkerPlacementKey: placement}), schedulerDefaultRouteRoot+"/"+worker)
-	fault.wrongAgentKey.Store(true)
-	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
-		t.Fatal("accepted signature from an unrelated device")
-	}
-	fault.wrongAgentKey.Store(false)
-	for range 2 {
+	// A new installation has no device, site assignment or route to probe.
+	// Complete the same return path before creating any Agent fixture.
+	var guid string
+	if mode == "host no enrollments" {
+		var devices int
+		if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.devices`).Scan(&devices); err != nil || devices != 0 {
+			t.Fatal("expected empty enrollment inventory", devices, err)
+		}
+	} else {
+		guid = strings.ToUpper(newClusterUUID())
+		var site int64
+		if err := db.QueryRowContext(f.ctx, `INSERT INTO engine.sites(name) VALUES($1) RETURNING id`, guid).Scan(&site); err != nil {
+			t.Fatal(err)
+		}
+		worker := schedulerK3sSiteWorkerGUID(site)
+		t.Cleanup(func() {
+			f.exec(t, `DELETE FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1`, worker)
+			f.exec(t, `DELETE FROM engine.device_sites WHERE device_hostname=$1`, guid)
+			f.exec(t, `DELETE FROM engine.devices WHERE guid=$1`, guid)
+			f.exec(t, `DELETE FROM engine.sites WHERE id=$1`, site)
+		})
+		f.exec(t, `INSERT INTO engine.devices(guid,hostname,status,last_seen,ssl_key_fingerprint) VALUES($1,$1,'active',$2,$3)`, guid, time.Now().Unix(), fault.agentFingerprint)
+		f.exec(t, `INSERT INTO engine.device_sites(device_hostname,site_id) VALUES($1,$2)`, guid, site)
+		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
+			t.Fatal("online Agent without a worker treated as offline")
+		}
+		t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "1")
+		snapshot := schedulerAdmissionSnapshot(site)
+		pod := siteWorkerPodNameForSite(site)
+		snapshot["name"], snapshot["node_name"] = pod, "admission-test-03"
+		placement := schedulerWorkerPlacement(snapshot)
+		placement["route_generation"] = 1
+		f.exec(t, `INSERT INTO engine.job_scheduler_worker_routes(worker_guid,site_id,container_name,route_name,route_path_prefix,route_file_path,upstream_scheme,upstream_host,upstream_port,status,generation,metadata_json,created_at,updated_at) VALUES($1,$2,$3,$3,$5,'','http','10.43.11.11',58432,'active',1,$4,1,1)`, worker, site, pod, marshalClusterJSON(map[string]any{schedulerWorkerPlacementKey: placement}), schedulerDefaultRouteRoot+"/"+worker)
+		fault.wrongAgentKey.Store(true)
+		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
+			t.Fatal("accepted signature from an unrelated device")
+		}
+		fault.wrongAgentKey.Store(false)
+		for range 2 {
+			if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var events int
+		if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'device_guid'=$3 AND details_json::jsonb->>'worker_guid'=$4`, op.ID, recoveryAgentPathEvent, guid, worker).Scan(&events); err != nil || events != 1 {
+			t.Fatalf("confirmed return evidence: count=%d err=%v", events, err)
+		}
+		// The incident and device remain the same while a replacement worker
+		// receives a new route generation. The old proof cannot qualify that path.
+		placement["route_generation"] = 2
+		f.exec(t, `UPDATE engine.job_scheduler_worker_routes SET generation=2,metadata_json=$2 WHERE worker_guid=$1`, worker, marshalClusterJSON(map[string]any{schedulerWorkerPlacementKey: placement}))
+		fault.wrongAgentKey.Store(true)
+		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
+			t.Fatal("prior worker proof hid an invalid signature after reassignment")
+		}
+		fault.wrongAgentKey.Store(false)
 		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
 			t.Fatal(err)
 		}
-	}
-	var events int
-	if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'device_guid'=$3 AND details_json::jsonb->>'worker_guid'=$4`, op.ID, recoveryAgentPathEvent, guid, worker).Scan(&events); err != nil || events != 1 {
-		t.Fatalf("confirmed return evidence: count=%d err=%v", events, err)
-	}
-	// The incident and device remain the same while a replacement worker
-	// receives a new route generation. The old proof cannot qualify that path.
-	placement["route_generation"] = 2
-	f.exec(t, `UPDATE engine.job_scheduler_worker_routes SET generation=2,metadata_json=$2 WHERE worker_guid=$1`, worker, marshalClusterJSON(map[string]any{schedulerWorkerPlacementKey: placement}))
-	fault.wrongAgentKey.Store(true)
-	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err == nil {
-		t.Fatal("prior worker proof hid an invalid signature after reassignment")
-	}
-	fault.wrongAgentKey.Store(false)
-	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'route_generation'='2'`, op.ID, recoveryAgentPathEvent).Scan(&events); err != nil || events != 1 {
-		t.Fatal("replacement worker proof missing", events, err)
-	}
-	var state string
-	if err := db.QueryRowContext(f.ctx, `SELECT application_state FROM engine.cluster_nodes WHERE id=$1`, node.ID).Scan(&state); err != nil || state != "drained" {
-		t.Fatalf("agent check changed placement: state=%q err=%v", state, err)
-	}
-	if !verifyExit {
-		return
-	}
-	// No enrolled device is reachable when this member finishes recovery.
-	f.exec(t, `UPDATE engine.devices SET last_seen=0 WHERE guid=$1`, guid)
-	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
-		t.Fatal(err)
+		if err := db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'route_generation'='2'`, op.ID, recoveryAgentPathEvent).Scan(&events); err != nil || events != 1 {
+			t.Fatal("replacement worker proof missing", events, err)
+		}
+		var state string
+		if err := db.QueryRowContext(f.ctx, `SELECT application_state FROM engine.cluster_nodes WHERE id=$1`, node.ID).Scan(&state); err != nil || state != "drained" {
+			t.Fatalf("agent check changed placement: state=%q err=%v", state, err)
+		}
+		if mode == "host surviving edge" {
+			return
+		}
+		// No enrolled device is reachable when this member finishes recovery.
+		f.exec(t, `UPDATE engine.devices SET last_seen=0 WHERE guid=$1`, guid)
+		if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The controller observes infrastructure every two seconds, even between
 	// five-second return probes. One failed replica observation breaks the soak.
@@ -382,6 +392,9 @@ func exerciseReturningAgentAfterOffline(t *testing.T, f automaticRecoveryPostgre
 	fault.returnedActive.Store(true)
 	if err := probe.verifyMaintenanceArtifact(f.ctx, op, node, client); err != nil || readState() != originalDeferredAgentCheck {
 		t.Fatal("offline device changed completed restore", err)
+	}
+	if mode == "host no enrollments" {
+		return
 	}
 	f.exec(t, `UPDATE engine.devices SET last_seen=floor(extract(epoch from clock_timestamp()))::bigint WHERE guid=$1`, guid)
 	fault.wrongAgentKey.Store(true)

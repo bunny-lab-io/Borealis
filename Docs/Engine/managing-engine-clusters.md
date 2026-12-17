@@ -21,6 +21,8 @@ Start with one healthy standalone Engine and add two clean Ubuntu hosts through 
 
 In **Cluster Management → Nodes**, select a **Site Workers** count to see that Engine’s sites, connected Agents, worker status, Pod names and restart counts. Opening another Engine closes the previous detail. A dash means the current count is unavailable. A worker being removed shows **Terminating** with a dash for active devices until its replacement reports connections.
 
+For a planned outage of the entire installation, save the [shutdown, cancellation and resume procedure](#prepare-for-a-planned-shutdown) before you lose access to Cluster Management.
+
 ### Before installing the first Engine
 
 Only **Enterprise Clustered** can enable a new cluster. Provide at least **16 vCPUs and 46.86 GB of guest-visible RAM per Engine**. Homelab and Small Business are standalone profiles. Joining hosts inherit the first Engine’s tuning and must pass capacity checks against their available resources.
@@ -694,6 +696,17 @@ For a reboot of **one member of a healthy three-Engine cluster**, enter maintena
 
 A **whole-installation checkpoint** takes the WebUI, Agent connections and job processing offline. Save these instructions and the observations below on a separate machine before starting. Arrange console access to every participating Engine and have the Aegis unlock material available. A standalone Engine also has a service outage during a reboot. Its PostgreSQL runs in a StatefulSet until cluster conversion.
 
+**Who makes the shutdown decision?** The administrator verifies readiness at an Engine console. Cluster Management shows membership and operations while services are running. A green cluster health indicator alone cannot confirm that writes have stopped or storage has detached.
+
+Keep a checklist with the offline copy of this guide. Use one row per participating Engine, workload or volume. Record the original value, any change you made and the last verified step. On a converted installation, also save the current database setting before changing it.
+
+```bash
+sudo k3s kubectl -n borealis get clusters.postgresql.cnpg.io/borealis-postgres \
+  -o 'go-template={{index .metadata.annotations "cnpg.io/hibernation"}}{{"\n"}}'
+```
+
+If you cannot establish the starting state or the identity of a participant, leave the Engines running. If you have already started preparing, follow **Resume or cancel** below. An interrupted command requires a fresh observation of its effect before any retry.
+
 1. **Check the starting state.** Record the exact participating hosts, original database identity, bound database and artifact volumes, and available independent backup. Verify there is no active cluster operation, rollout, backup or unresolved job dispatch. Pause new work and wait for existing work to settle. Confirm every admitted host can start K3s on boot with `systemctl is-enabled k3s`. A disabled unit blocks an unattended restart. Keep power on if the current installation cannot meet the restart conditions.
 2. **Record what to restore.** At an Engine console with cluster administration access, list the nodes, workloads and storage. Keep the output off the Engines. Record each application's desired replica count, existing cordons and database setting, including whether the hibernation annotation is absent. Restrict changes to this installation's named resources.
 
@@ -722,7 +735,11 @@ A **whole-installation checkpoint** takes the WebUI, Agent connections and job p
 5. **Decide whether it is safe to power off.** Check all the recorded data volumes by their handle in `sudo k3s kubectl -n longhorn-system get volumes.longhorn.io`. Each must be `detached`. Check `sudo k3s kubectl get volumeattachments.storage.k8s.io` for remaining attachments to the recorded PVs. **Ready to power off** means the intended members are cordoned, clients and database are stopped, and every serving volume is detached with no remaining attachment. An unknown or different result keeps the installation powered on. Preserve the recorded state through the shutdown.
 6. **Capture the set.** Shut down each guest normally. Wait until the hypervisor confirms all participating guests are powered off before capturing the first snapshot. On shared storage, take one snapshot at a time. Record and verify the identity of every member of this set. Preserve the existing clean installation baselines.
 
-**Resume or cancel.** If shutdown has begun, start all original participating Engines from the same set and wait for Kubernetes quorum. If you cancel before shutdown, use the running cluster. Compare the node, workload and volume identities with the saved inventory. Reverse only the changes already made. Uncordon only nodes cordoned for this checkpoint. Restore the standalone StatefulSet's recorded replicas if you have a standalone Engine.
+#### Resume or cancel a planned shutdown
+
+If you stopped before making changes, confirm the recorded services and work queues are still healthy before releasing paused work. If preparation was interrupted, compare actual state to your checklist, including any partially stopped workloads. Keep new work paused until the checks below pass.
+
+If shutdown has begun, start all original participating Engines from the same set and wait for Kubernetes quorum. If you cancel before shutdown, use the running cluster. Compare the node, workload and volume identities with the saved inventory. Reverse only the changes already made. Uncordon only nodes cordoned for this checkpoint. Restore the standalone StatefulSet's recorded replicas if you have a standalone Engine.
 
 On a converted Engine or cluster, wait for CloudNativePG before restoring the previous hibernation setting. Kubernetes can report a node as Ready while the database operator is still starting. If the annotation was originally absent and you set it to `on`, run the following checks and resume command.
 
@@ -778,9 +795,9 @@ Returning from maintenance uses the reverse safety order.
 
 Borealis starts node workloads while the node remains application-drained, waits for ready endpoints and the minimum-ready soak, restores role eligibility, verifies WireGuard and role-aware health through another soak, and only then clears drain. During each endpoint readiness soak, the controller checks the returning Engine every five seconds. Loss of readiness or an observation gap longer than fifteen seconds interrupts the soak and keeps the Engine drained.
 
-After an unexpected power loss, the controller keeps the original Engine drained while it checks the surviving VIP and WireGuard owner, returning services, database replication, shared storage and Agent traffic. A Kubernetes cordon keeps the Engine drained. The controller also waits for reported disk, memory or process ID pressure to clear. After five uninterrupted healthy minutes it queues the normal maintenance exit. A failed check, controller restart, or observation gap longer than fifteen seconds starts a new observation window. When all Agents are offline, the Engine can return to service after its infrastructure checks pass. Borealis records confirmation separately when an enrolled Agent reconnects.
+After an unexpected power loss, the controller keeps the original Engine drained while it checks the surviving VIP and WireGuard owner, returning services, database replication, shared storage and Agent traffic. A Kubernetes cordon keeps the Engine drained. The controller also waits for reported disk, memory or process ID pressure to clear. After five uninterrupted healthy minutes it queues the normal maintenance exit. A failed check, controller restart, or observation gap longer than fifteen seconds starts a new observation window. When no Agents are enrolled or all are offline, the Engine can return to service after its infrastructure checks and continuous health interval pass. Borealis defers device verification until an enrolled Agent is reachable. A recently active Agent with an unverified route or signature still blocks verification.
 
-When creating a site worker, Borealis asks Kubernetes to prefer an eligible Engine with fewer managed site workers across all sites. The scheduler also checks the worker's resource requests and the host's scheduling restrictions. This preference allows the remaining Engines to accept work during maintenance and a restored Engine to receive new workers. Running jobs keep their current assignment. [Kubernetes topology spread](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)
+When creating a site worker, Borealis asks Kubernetes to prefer an eligible Engine with fewer managed site workers across all sites. The scheduler also checks the worker's resource requests and the host's scheduling restrictions. This preference allows the remaining Engines to accept work during maintenance and a restored Engine to receive new workers. Running jobs keep their current assignment. This preference affects new placements. A returning Engine can remain idle even when another Engine already hosts several healthy workers. [Kubernetes topology spread](https://kubernetes.io/docs/concepts/scheduling-eviction/topology-spread-constraints/)
 
 If role restoration, its health check or its soak fails, the member stays drained. The controller keeps the operation open while it withdraws role eligibility. On a multi-member cluster it also waits for a surviving Virtual IP owner with a ready WireGuard deployment. After withdrawal completes, a retry starts with preflight and repeats the readiness checks.
 

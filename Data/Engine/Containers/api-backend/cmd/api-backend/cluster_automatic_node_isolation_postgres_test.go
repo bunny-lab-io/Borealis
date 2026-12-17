@@ -12,7 +12,7 @@ import (
 )
 
 func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
-	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host storage trial", "host replacement after startup", "host replacement after storage", "host surviving edge", "host automatic exit", "host takeover", "host foreign pod", "host ambiguous readback", "host readback after k3s restart", "host three preflight failures", "host retry succeeds", "host three unapplied", "host crash before publication", "host three unconfirmed deliveries", "host terminating job", "host power off after grant", "host power off during readback", "host power off after failed readbacks"} {
+	for _, mode := range []string{"normal", "lost response", "same-name replacement", "different drain", "peer unavailable", "lease takeover", "operator recovery", "replaced after reserve", "missing after lost response", "proxy 404", "redirect", "malformed receipt", "manual recovery", "original returns", "wrong Ubuntu machine", "original roles drift", "host receipt", "host storage trial", "host replacement after startup", "host replacement after storage", "host surviving edge", "host automatic exit", "host no enrollments", "host takeover", "host foreign pod", "host ambiguous readback", "host readback after k3s restart", "host three preflight failures", "host retry succeeds", "host three unapplied", "host crash before publication", "host three unconfirmed deliveries", "host terminating job", "host power off after grant", "host power off during readback", "host power off after failed readbacks"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newAutomaticRecoveryPostgresFixture(t)
 			r := f.reserve(t)
@@ -65,7 +65,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 				if c.store.db.Stats().InUse != 0 {
 					t.Error("SQL connection held during Kubernetes request")
 				}
-				if (mode == "host surviving edge" || mode == "host automatic exit") && req.Method == http.MethodGet {
+				if (mode == "host surviving edge" || mode == "host automatic exit" || mode == "host no enrollments") && req.Method == http.MethodGet {
 					role, roleNode := "wireguard-tunnel", edgeOwner
 					matchPath := edgePath
 					for _, app := range []string{"traefik-edge", "wireguard-tunnel", "job-scheduler"} {
@@ -353,7 +353,7 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 							exerciseReturningAPIStorage(t, f, r, runner)
 							exercisePoweredOffRepair(t, f, r, c, originalAPIStorageVerified)
 							return
-						case "host surviving edge", "host automatic exit":
+						case "host surviving edge", "host automatic exit", "host no enrollments":
 							exerciseReturningAPIStorage(t, f, r, runner)
 							for _, path := range []string{edgePath, "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip"} {
 								mu.Lock()
@@ -424,8 +424,8 @@ func TestAutomaticNodeIsolationPostgresFencesAndAcknowledgement(t *testing.T) {
 							if err := c.store.db.QueryRowContext(f.ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'vip_owner'=$3 AND details_json::jsonb->>'original_database_writer_verified'='true' AND details_json::jsonb->>'streaming_standbys_verified'='2' AND (details_json::jsonb->>'elapsed_ms')::bigint>0`, r.OperationID, survivingEdgeVerified, edgeOwner).Scan(&count); err != nil || count != 1 {
 								t.Fatal(count, err)
 							}
-							exerciseReturningAgentAfterOffline(t, f, r, edgeOwner, mode == "host automatic exit")
-							if mode != "host automatic exit" {
+							exerciseReturningAgentAfterOffline(t, f, r, edgeOwner, mode)
+							if mode == "host surviving edge" {
 								exercisePoweredOffRepair(t, f, r, c, survivingEdgeVerified)
 							}
 							return
