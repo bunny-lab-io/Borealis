@@ -18,7 +18,7 @@ func TestClusterSSHArtifactDispatch(t *testing.T) {
 	keys := sshIdentitySourceMaterial(t, t.TempDir())
 	// Transport seam only. Production native sender rejects these inert objects.
 	inputs := &clusterbootstrap.PreparationInputs{}
-	for _, mode := range []string{"complete", "lost acknowledgement", "incomplete publication", "resume host", "resume artifacts", "prefix rejects artifacts", "authority loss", "cleanup loss", "resume k3s", "prefix rejects k3s", "k3s lost acknowledgement", "incomplete k3s"} {
+	for _, mode := range []string{"complete", "recover partial images", "reject uncertain images", "lost acknowledgement", "incomplete publication", "resume host", "resume artifacts", "prefix rejects artifacts", "authority loss", "cleanup loss", "resume k3s", "prefix rejects k3s", "k3s lost acknowledgement", "incomplete k3s"} {
 		t.Run(mode, func(t *testing.T) {
 			artifacts := &clusterbootstrap.PreparationArtifacts{}
 			pg := clusterbootstrap.PostgresImageRepository + "@sha256:" + strings.Repeat("a", 64)
@@ -26,7 +26,8 @@ func TestClusterSSHArtifactDispatch(t *testing.T) {
 			if mode == "resume host" {
 				step = "prepare_host"
 			}
-			if mode == "resume artifacts" || mode == "prefix rejects artifacts" {
+			recovering := mode == "recover partial images" || mode == "reject uncertain images"
+			if recovering || mode == "resume artifacts" || mode == "prefix rejects artifacts" {
 				step = "stage_images"
 			}
 			if mode == "resume k3s" || mode == "prefix rejects k3s" {
@@ -77,7 +78,7 @@ func TestClusterSSHArtifactDispatch(t *testing.T) {
 								return clusterbootstrap.ErrMutationUnknown
 							}
 						}
-						if action == "artifacts proof" && mode == "incomplete publication" {
+						if action == "artifacts proof" && (mode == "incomplete publication" || recovering && (len(calls) == 1 || mode == "reject uncertain images")) {
 							return clusterbootstrap.ErrMutationUnknown
 						}
 						if action == "k3s" && (mode == "k3s lost acknowledgement" || mode == "incomplete k3s") || action == "k3s proof" && mode == "incomplete k3s" {
@@ -87,13 +88,19 @@ func TestClusterSSHArtifactDispatch(t *testing.T) {
 					},
 				}, nil
 			}
-			err := dispatchClusterSSHPrejoinArtifacts(context.Background(), connect, inputs, artifacts, pg, expected, source.Binding, keys, []byte("private fixture"), check)
-			success := mode == "complete" || mode == "lost acknowledgement" || mode == "resume host" || mode == "resume artifacts" || mode == "resume k3s" || mode == "k3s lost acknowledgement"
+			ctx := context.Background()
+			if recovering {
+				ctx = context.WithValue(ctx, clusterSSHRecoveryCapacityKey{}, func(context.Context, bool, bool) error { return nil })
+			}
+			err := dispatchClusterSSHPrejoinArtifacts(ctx, connect, inputs, artifacts, pg, expected, source.Binding, keys, []byte("private fixture"), check)
+			success := mode == "recover partial images" || mode == "complete" || mode == "lost acknowledgement" || mode == "resume host" || mode == "resume artifacts" || mode == "resume k3s" || mode == "k3s lost acknowledgement"
 			if (err == nil) != success || opened != closed {
 				t.Fatal("wrong outcome/cleanup", err, opened, closed)
 			}
 			want := []string{"source", "source proof", "account", "account proof", "directory", "directory proof", "keys", "keys proof", "host", "host proof", "artifacts", "artifacts proof"}
 			switch mode {
+			case "recover partial images", "reject uncertain images":
+				want = []string{"artifacts proof", "artifacts", "artifacts proof"}
 			case "resume host":
 				want = []string{"host proof", "artifacts", "artifacts proof"}
 			case "resume artifacts":

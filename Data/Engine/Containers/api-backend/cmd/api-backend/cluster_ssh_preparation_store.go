@@ -324,6 +324,12 @@ func (s *postgresOperatorStore) completeClusterSSHPreparationVersion(ctx context
 	if version == 2 {
 		message = "Pre-join shared identity activated and target Nodes independently verified; admission remains disabled."
 	}
+	if a, ok := automaticPair(first.payload); ok && version == 2 {
+		message = "Cluster expansion recovered automatically. Both joining hosts and their preparation receipts were verified. Admission checks follow."
+		if err := insertClusterAudit(ctx, tx, first.Lease.Holder, "ssh_pair_recovered", first.Lease.OperationID, "succeeded", map[string]any{"recovery_attempt": a.Attempt, "target_count": len(targets)}, now); err != nil {
+			return err
+		}
+	}
 	if insertClusterEvent(ctx, tx, first.Lease.OperationID, "", first.Source.ClusterID, "ssh_preparation_complete",
 		clusterSSHPreparationCompleteStep, message,
 		map[string]any{"attempt": first.Lease.OperationAttempt, "confirmation_sha256": confirmation, "target_count": len(targets)}, now) != nil || tx.Commit() != nil {

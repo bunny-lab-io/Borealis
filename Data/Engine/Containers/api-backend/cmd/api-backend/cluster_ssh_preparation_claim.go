@@ -203,13 +203,13 @@ func (s *postgresOperatorStore) claimSSHPreparation(ctx context.Context, operati
 	if err != nil {
 		return fail()
 	}
-	if pairRecoveryOffset(work.Payload) == 2 {
+	if pairRecoveryOffset(work.Payload) > 0 {
 		if _, err := pairExecutionDeadline(work.Payload, confirmation, clusterSSHPreparationWorkerBudget(true, len(work.Authorization.Targets)), time.Now()); err != nil {
 			return fail()
 		}
 	}
 	if clusterbootstrap.IsPairExecutor() {
-		if pairRecoveryOffset(work.Payload) != 2 || clusterbootstrap.CheckPairExecutorPlan(operation.ID, confirmation.PlanSHA256) != nil {
+		if !manualPair(work.Payload) || clusterbootstrap.CheckPairExecutorPlan(operation.ID, confirmation.PlanSHA256) != nil {
 			return fail()
 		}
 		if _, err := pairSourceBoot(work.Payload, work.Proof.Source, true); err != nil {
@@ -263,6 +263,9 @@ func (s *postgresOperatorStore) claimSSHPreparation(ctx context.Context, operati
 		return fail()
 	}
 	offset := pairRecoveryOffset(work.Payload)
+	if a, ok := automaticPair(work.Payload); ok && (time.Now().Unix() < a.After || time.Now().Unix() >= a.After+int64(pairReadinessWindow/time.Second)) {
+		return fail()
+	}
 	step := "qualification_complete"
 	if offset > 0 {
 		if !fenced || qualification.Version != 2 {

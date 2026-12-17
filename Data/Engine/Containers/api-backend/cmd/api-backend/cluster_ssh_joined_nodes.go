@@ -30,7 +30,7 @@ func readClusterSSHJoinedTargets(parent context.Context, authority clusterSSHPre
 	before, err := authority(ctx)
 	if err != nil || !validClusterSSHPreparationLease(before.Lease) || before.Recovery != nil || before.IdentitySource == nil || before.Baseline.Validate() != nil ||
 		validateClusterSSHInspectionCohort(before.Cohort, before.Source) != nil || !validClusterSSHPreparationDigest(before.PayloadSHA256) ||
-		before.Lease.ControllerHolder != before.Cohort.ControllerHolder || before.Lease.OperationID != before.Cohort.OperationID || before.Lease.OperationAttempt != before.Cohort.Attempt || before.K3sVersion != clusterbootstrap.K3sPins().Version {
+		before.Lease.ControllerHolder != pairExecutionHolder(before.Cohort.ControllerHolder, before.payload) || before.Lease.OperationID != before.Cohort.OperationID || before.Lease.OperationAttempt != before.Cohort.Attempt || before.K3sVersion != clusterbootstrap.K3sPins().Version {
 		return fail()
 	}
 	for _, id := range []string{before.Source.ClusterID, before.Source.KubeSystemUID, before.IdentitySource.ClusterID, before.IdentitySource.SourceID, before.IdentitySource.SourceUID} {

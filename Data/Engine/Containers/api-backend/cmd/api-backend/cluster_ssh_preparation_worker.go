@@ -99,7 +99,7 @@ func (w *clusterSSHPreparationWorker) prepare(parent context.Context, work clust
 		target, reserved := proof.Cohort.Targets[i], authorization.Targets[i]
 		credentialHash, err := clusterSSHPreparationDigest([]string{claim.Sealed.generation, claim.Sealed.ciphertext})
 		if !validClusterSSHPreparationLease(claim.Lease) || claim.Lease.OperationID != proof.Cohort.OperationID ||
-			claim.Lease.OperationAttempt != proof.Cohort.Attempt || claim.Lease.ControllerHolder != proof.Cohort.ControllerHolder ||
+			claim.Lease.OperationAttempt != proof.Cohort.Attempt || claim.Lease.ControllerHolder != pairExecutionHolder(proof.Cohort.ControllerHolder, work.Payload) ||
 			claim.Lease.TargetID != target.Binding.TargetID || claim.Lease.Generation != reserved.QualificationGeneration+1+pairRecoveryOffset(work.Payload) ||
 			claim.Sealed.binding != target.Binding || err != nil || !pairCredentialMatches(work.Payload, authorization, i, credentialHash) {
 			return clusterbootstrap.ErrPreparationConfig

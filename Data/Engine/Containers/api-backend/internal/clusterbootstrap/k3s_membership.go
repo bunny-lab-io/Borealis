@@ -61,6 +61,15 @@ func ParseK3sMembershipIdentity(raw []byte, identity K3sJoinedNodeIdentity, peer
 	return parseK3sMembership(raw, identity.Address, peers, localName)
 }
 
+// ParseSingleSourceMembership is restricted to the original, pre-admission
+// voter. Joining and prepared evidence still require their larger cohorts.
+func ParseSingleSourceMembership(raw []byte, request MembershipObservationRequest, name string) (K3sMembership, error) {
+	if request.BeforeAdmission == nil || !request.Valid() || name != request.Nodes[0].MemberName {
+		return K3sMembership{}, ErrPreparationConfig
+	}
+	return parseMembershipCount(raw, request.Nodes[0].Node.Address, request.BeforeAdmission.PeerAddresses, name, 1, 1)
+}
+
 // Complete native JSON must be validated before a membership observer projects
 // Node/namespace fields. Reuse the existing bounded duplicate/alias walker.
 func ParseK3sObservationObject(raw []byte) (map[string]json.RawMessage, error) {
@@ -68,13 +77,16 @@ func ParseK3sObservationObject(raw []byte) (map[string]json.RawMessage, error) {
 }
 
 func parseK3sMembership(raw []byte, localAddress string, peers []string, localName string) (K3sMembership, error) {
+	return parseMembershipCount(raw, localAddress, peers, localName, 2, 3)
+}
+func parseMembershipCount(raw []byte, localAddress string, peers []string, localName string, minMembers, maxMembers int) (K3sMembership, error) {
 	fail := func() (K3sMembership, error) { return K3sMembership{}, ErrPreparationConfig }
 	object, err := sourceJSONObject(raw, 64<<10)
 	if err != nil || len(object) != 1 {
 		return fail()
 	}
 	var entries []json.RawMessage
-	if json.Unmarshal(object["members"], &entries) != nil || len(entries) < 2 || len(entries) > 3 {
+	if json.Unmarshal(object["members"], &entries) != nil || len(entries) < minMembers || len(entries) > maxMembers {
 		return fail()
 	}
 	result := K3sMembership{}

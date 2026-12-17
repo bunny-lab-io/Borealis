@@ -227,8 +227,13 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 					local.Address = node.Node.Address
 				}
 			}
-			value, err := clusterbootstrap.ParseK3sMembershipIdentity(raw, local, request.Prepared[0].Expected.PeerAddresses, localName)
-			if err != nil || len(value.Members) != 3 || !value.Voting {
+			var value clusterbootstrap.K3sMembership
+			if request.BeforeAdmission != nil {
+				value, err = clusterbootstrap.ParseSingleSourceMembership(raw, clusterbootstrap.MembershipObservationRequest(request), localName)
+			} else {
+				value, err = clusterbootstrap.ParseK3sMembershipIdentity(raw, local, request.Prepared[0].Expected.PeerAddresses, localName)
+			}
+			if err != nil || len(value.Members) != len(request.Nodes) || !value.Voting {
 				return clusterbootstrap.K3sMembership{}, errBootstrapSource
 			}
 			for _, member := range value.Members {

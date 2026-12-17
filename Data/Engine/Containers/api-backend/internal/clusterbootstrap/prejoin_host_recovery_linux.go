@@ -47,7 +47,16 @@ func (j *MutationJournal) continuePrejoinHostClassLocked(ctx context.Context, in
 	if partial != prejoinHostConfiguredDigest(input) && partial != prejoinHostFirewallDigest(input) && partial != prejoinHostFreshDigest(input) && partial != prejoinHostRepositoryDigest(input) {
 		return "", ErrMutationJournal
 	}
-	const step = "prepare_host"
+	return j.continuePrejoinFilesLocked(ctx, "prepare_host", input, partial, configured, complete)
+}
+
+func artifactPrefixDigest(input string) string {
+	d := sha256.Sum256([]byte("verified-inert-archive-prefix-v1\x00" + input))
+	return hex.EncodeToString(d[:])
+}
+
+func (j *MutationJournal) continuePrejoinFilesLocked(ctx context.Context, step, input, partial string, configured func(context.Context) error, complete func(context.Context, *os.File) (string, error)) (string, error) {
+
 	if j.authority(ctx) != nil {
 		return "", ErrSessionAuthority
 	}
@@ -61,7 +70,11 @@ func (j *MutationJournal) continuePrejoinHostClassLocked(ctx context.Context, in
 	if previous.Executor == j.executor {
 		return "", ErrMutationUnknown
 	}
-	if len(j.state.Steps) != 5 {
+	if step == "stage_images" {
+		if partial != artifactPrefixDigest(input) || len(j.state.Steps) != 6 || j.state.Steps["prepare_host"].State != "applied" {
+			return "", ErrMutationJournal
+		}
+	} else if step != "prepare_host" || len(j.state.Steps) != 5 {
 		return "", ErrMutationJournal
 	}
 	for _, prior := range []string{"stage_source", "prepare_runtime_identity", "prepare_identity_root", "install_identity"} {

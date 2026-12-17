@@ -29,7 +29,7 @@ type clusterSSHPairResume struct {
 // restart time. Automatic reconciliation continues to use the original grant.
 func pairExecutionDeadline(payload string, confirmation clusterSSHPreparationConfirmation, maximum time.Duration, now time.Time) (time.Time, error) {
 	start := confirmation.ConfirmedAt
-	if pairRecoveryOffset(payload) == 2 {
+	if manualPair(payload) {
 		var record struct {
 			Resume clusterSSHPairResume `json:"ssh_pair_resume"`
 		}
@@ -50,7 +50,7 @@ func pairCredentialMatches(payload string, approved clusterSSHPreparationAuthori
 		return false
 	}
 	t := approved.Targets[index]
-	if pairRecoveryOffset(payload) != 2 {
+	if !manualPair(payload) {
 		return digest == t.CredentialSHA256
 	}
 	var record struct {

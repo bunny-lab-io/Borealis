@@ -137,7 +137,45 @@ func (t prejoinArtifactTargets) publishWithSource(ctx context.Context, plan prej
 	if imageBoundary(ctx, check) != nil || imageBoundary(ctx, sourceProof) != nil || t.fresh(ctx, plan, input, check) != nil || t.directories(ctx, check) != nil {
 		return ErrImageArchive
 	}
+	return t.publishSuffix(ctx, plan, input, current, check, sourceProof, 0)
+}
+
+// A retained prefix may contain only inert, digest-verified archives. Never
+// overwrite a file or infer absence from a failed stat or a partial temp file.
+func (t prejoinArtifactTargets) archivePrefix(ctx context.Context, plan prejoinArtifactPlan, input string, check func(context.Context) error) (int, error) {
+	const dir = "var/lib/rancher/k3s/agent/images"
+	if len(plan.files) != 37 || plan.published || imageBoundary(ctx, check) != nil {
+		return 0, ErrImageArchive
+	}
+	n := 0
+	for i, f := range plan.files {
+		root, path := t.destination(f)
+		if !artifactPathAbsent(root, filepath.Join(filepath.Dir(path), prejoinArtifactPending(input, f.path))) {
+			return 0, ErrImageArchive
+		}
+		if artifactPathAbsent(root, path) {
+			continue
+		}
+		if i != n || filepath.Dir(f.path) != dir || f.mode != 0600 {
+			return 0, ErrImageArchive
+		}
+		n++
+	}
+	info, err := t.system.Lstat(filepath.Join(dir, K3sImportCacheName))
+	if err != nil || !ValidK3sImportCache(info, false) {
+		return 0, ErrImageArchive
+	}
+	if err := t.verifyFiles(ctx, plan.files[:n], input, check, false, false); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func (t prejoinArtifactTargets) publishSuffix(ctx context.Context, plan prejoinArtifactPlan, input string, current, check, sourceProof func(context.Context) error, skip int) error {
 	for i, file := range plan.files {
+		if i < skip {
+			continue
+		}
 		root, path := t.destination(file)
 		// Inert archives and the inactive K3s executable never read or change
 		// the checkout. Their input streams have independent catalog digests.
@@ -186,13 +224,16 @@ func (t prejoinArtifactTargets) provePhase(ctx context.Context, plan prejoinArti
 	if t.system == nil || t.source == nil || len(plan.files) != 37 || !digestPattern.MatchString(plan.digest) || !digestPattern.MatchString(input) || imageBoundary(ctx, check) != nil {
 		return ErrImageArchive
 	}
+	return t.verifyFiles(ctx, plan.files, input, check, running, plan.published)
+}
+func (t prejoinArtifactTargets) verifyFiles(ctx context.Context, files []prejoinArtifactFile, input string, check func(context.Context) error, running, published bool) error {
 	// Exact pre-start K3s tree: no token, datastore, extra archive or subdirectory.
 	want := map[string]map[string]bool{"var/lib/rancher/k3s": {"agent": true}, "var/lib/rancher/k3s/agent": {"images": true}, "var/lib/rancher/k3s/agent/images": {}}
 	if running {
 		delete(want, "var/lib/rancher/k3s")
 		delete(want, "var/lib/rancher/k3s/agent")
 	}
-	for _, file := range plan.files {
+	for _, file := range files {
 		if filepath.Dir(file.path) == "var/lib/rancher/k3s/agent/images" {
 			want[filepath.Dir(file.path)][filepath.Base(file.path)] = false
 		}
@@ -238,11 +279,11 @@ func (t prejoinArtifactTargets) provePhase(ctx context.Context, plan prejoinArti
 			return ErrImageArchive
 		}
 	}
-	for _, file := range plan.files {
+	for _, file := range files {
 		root, path := t.destination(file)
 		// Only archives already journaled as applied can use metadata here.
 		// Imported image digests are checked before paired application admission.
-		hash := !plan.published || filepath.Dir(file.path) != "var/lib/rancher/k3s/agent/images"
+		hash := !published || filepath.Dir(file.path) != "var/lib/rancher/k3s/agent/images"
 		if imageBoundary(ctx, check) != nil || checkPrejoinArtifactFile(ctx, root, path, file, hash) != nil || !artifactPathAbsent(root, filepath.Join(filepath.Dir(path), prejoinArtifactPending(input, file.path))) {
 			return ErrImageArchive
 		}

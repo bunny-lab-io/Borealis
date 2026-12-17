@@ -7,7 +7,8 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 )
 
-func TestStoppedPairFreshAccessPostgres(t *testing.T) {
+func approvedPairFixture(t *testing.T, automatic bool) (sshPreparationAuthorityFixture, clusterSSHPreparationConfirmation, clusterSSHQueueSource, clusterSSHPreparationAuthorization) {
+	t.Helper()
 	f, a := newSSHPreparationClaimFixture(t, false)
 	store := f.c.store
 	source, err := readClusterSSHQueueSource(f.ctx, store.db)
@@ -24,6 +25,9 @@ func TestStoppedPairFreshAccessPostgres(t *testing.T) {
 	}
 	cpu := sshPreparationTargetCPUFixture(clusterSSHPreparationApprovalSnapshot{work: clusterSSHPreparationWork{Proof: proof}})
 	install := &clusterSSHPairInstallation{Inspection: a.InspectionSHA256, Configuration: strings.Repeat("c", 64), PostgresImage: clusterbootstrap.PostgresImageRepository + "@sha256:" + strings.Repeat("a", 64), Targets: cpu, Packages: sshPreparationTargetPackagesFixture(cpu), Manifests: map[string]string{}}
+	if automatic {
+		install.RestartDigest = strings.Repeat("b", 64)
+	}
 	for name := range pairManifestLimits("noble") {
 		install.Manifests[name] = "sha256:" + strings.Repeat("a", 64)
 	}
@@ -57,6 +61,12 @@ func TestStoppedPairFreshAccessPostgres(t *testing.T) {
 	f.op.Payload["ssh_preparation_readiness"] = ready
 	f.op.Payload["ssh_qualification"] = report
 	f.exec(t, `UPDATE engine.cluster_operations SET payload_json=$2 WHERE id=$1`, f.op.ID, marshalClusterJSON(f.op.Payload))
+	return f, c, source, a
+}
+
+func TestStoppedPairFreshAccessPostgres(t *testing.T) {
+	f, c, source, a := approvedPairFixture(t, false)
+	store := f.c.store
 	prior, err := store.claimFencedSSHPreparation(f.ctx, f.op, f.c.holder, newClusterUUID())
 	if err != nil {
 		t.Fatal("initial claim", err)

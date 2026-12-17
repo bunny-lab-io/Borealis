@@ -180,13 +180,30 @@ func newClusterSSHSourceBroker(store *postgresOperatorStore, runner *kubernetesC
 			defer cancel()
 			return store.loadClusterSSHPreparationAuthority(ctx, request.Lease, request.Baseline, request.sealed())
 		}
-		return runner.readSSHStoragePreparationSnapshotFor(ctx, authority, request.Joining, request.snapshotTimeout(), func(ctx context.Context, window int64) ([]int64, error) {
+		value, err := runner.readSSHStoragePreparationSnapshotFor(ctx, authority, request.Joining, request.snapshotTimeout(), func(ctx context.Context, window int64) ([]int64, error) {
 			return readClusterSSHWorkerCensus(ctx, store.db, window)
 		}, func(phase string) {
 			if request.Joining || request.Lease.isNetworkQualification() {
 				store.recordSSHWorkerStorageFailure(ctx, request.Lease, phase)
 			}
 		})
+		if err == nil && request.Joining {
+			a, e := authority(ctx)
+			if e != nil {
+				return clusterSSHPreparationSnapshot{}, e
+			}
+			if _, auto := automaticPair(a.payload); auto {
+				var allocated bool
+				if e := store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'worker_sha256'=$3)`, a.Lease.OperationID, sshPreparationAllocated, sshPreparationFenceDigest(a.Lease.Holder)).Scan(&allocated); e != nil {
+					return clusterSSHPreparationSnapshot{}, e
+				}
+				if !allocated && !runner.verifyPairOriginalVoter(ctx, a, value, authority) {
+					store.recordSSHWorkerStorageFailure(ctx, a.Lease, "pair source original Kubernetes and etcd voter proof unavailable")
+					return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
+				}
+			}
+		}
+		return value, err
 	}
 	b.readJoined = func(ctx context.Context, request clusterSSHSourceBrokerRequest) (clusterSSHJoinedTargets, error) {
 		if !clusterControllerEligible() || runner == nil || runner.kube == nil || runner.controllerHolder != holder ||

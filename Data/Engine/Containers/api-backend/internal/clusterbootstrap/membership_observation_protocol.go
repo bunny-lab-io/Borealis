@@ -127,7 +127,7 @@ func ParseMembershipActionRequest(raw []byte) (MembershipObservationRequest, err
 }
 
 func (o MembershipObservation) Valid(request MembershipObservationRequest) bool {
-	if !request.Valid() || o.Source != request.Source || o.RequestSHA256 != request.SHA256() || len(o.Membership.Members) != 3 || !o.Membership.Voting {
+	if !request.Valid() || o.Source != request.Source || o.RequestSHA256 != request.SHA256() || len(o.Membership.Members) != len(request.Nodes) || !o.Membership.Voting {
 		return false
 	}
 	wantProof := uint8(0)
@@ -265,12 +265,14 @@ type MembershipObserver struct {
 }
 
 type MembershipObservationRequest struct {
-	Source        engineidentity.Binding
-	Network       SourceNetwork
-	KubeSystemUID string
-	Nodes         []MembershipNodeExpectation
-	Prepared      []MembershipPreparedTarget
-	Observer      *MembershipObserver `json:",omitempty"`
+	// A distinct read-only one-voter proof. Never a prepared admission receipt.
+	BeforeAdmission *PreparationExpected `json:"before_admission,omitempty"`
+	Source          engineidentity.Binding
+	Network         SourceNetwork
+	KubeSystemUID   string
+	Nodes           []MembershipNodeExpectation
+	Prepared        []MembershipPreparedTarget
+	Observer        *MembershipObserver `json:",omitempty"`
 	// Explicit observers require the retained original-source cohort. Its
 	// disjoint union with Prepared must be exactly Nodes. Only the original
 	// controller can authenticate this historical partition from its SQL proof.
@@ -339,7 +341,15 @@ func (r MembershipObservationRequest) Valid() bool {
 		return sessionUUID.MatchString(value) && value != "00000000-0000-0000-0000-000000000000"
 	}
 	if !uuid(r.Source.ClusterID) || !uuid(r.Source.SourceID) || !uuid(r.Source.SourceUID) || !uuid(r.KubeSystemUID) ||
-		r.Network.Validate() != nil || !uuid(r.ObserverUID()) || r.ObserverUID() != r.Network.NodeUID || r.Network.K3sVersion != K3sPins().Version || len(r.Nodes) != 3 || len(r.Prepared) < 1 || len(r.Prepared) > 2 {
+		r.Network.Validate() != nil || !uuid(r.ObserverUID()) || r.ObserverUID() != r.Network.NodeUID || r.Network.K3sVersion != K3sPins().Version {
+		return false
+	}
+	if e := r.BeforeAdmission; e != nil {
+		if r.Observer != nil || r.PreparedAdmission || len(r.Nodes) != 1 || r.Prepared != nil || r.RequiredListenerProofVersion != MembershipQuorumProofVersion ||
+			e.Validate() != nil || e.Target.ClusterID != r.Source.ClusterID || e.KubeSystemUID != r.KubeSystemUID || e.K3sVersion != r.Network.K3sVersion || e.PodCIDR != r.Network.PodCIDR || e.ServiceCIDR != r.Network.ServiceCIDR || !slices.Contains(e.PeerAddresses, r.Nodes[0].Node.Address) || e.Target.Address == r.Nodes[0].Node.Address {
+			return false
+		}
+	} else if len(r.Nodes) != 3 || len(r.Prepared) < 1 || len(r.Prepared) > 2 {
 		return false
 	}
 	names, uids, addresses, machines, boots := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}

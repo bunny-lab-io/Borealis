@@ -8,7 +8,7 @@ import (
 )
 
 func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
-	for _, mode := range []string{"complete", "lost acknowledgement", "partial effect", "source tamper", "host proof loss", "wrong postgres", "missing host"} {
+	for _, mode := range []string{"complete", "lost acknowledgement", "partial effect", "two archives", "altered archive", "source tamper", "host proof loss", "wrong postgres", "missing host"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			p, j, ledger, parent, install, material := prejoinHostFixture(t)
@@ -37,14 +37,26 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 				if mode == "lost acknowledgement" && state.State == "applied" {
 					lost = true
 				}
-				if !injected && (mode == "partial effect" || mode == "source tamper") {
+				prefix := mode == "two archives" || mode == "altered archive"
+				if !injected && (prefix || mode == "partial effect" || mode == "source tamper") {
 					entries, _ := os.ReadDir(filepath.Join(system, "var/lib/rancher/k3s/agent/images"))
+					if prefix {
+						count := 0
+						for _, f := range entries {
+							if filepath.Ext(f.Name()) == ".tar" {
+								count++
+							}
+						}
+						if count != 2 {
+							return check(ctx)
+						}
+					}
 					if len(entries) > 0 {
 						injected = true
 						if state.State != "intent" {
 							t.Fatal("effect preceded durable intent")
 						}
-						if mode == "partial effect" {
+						if prefix || mode == "partial effect" {
 							lost = true
 						} else if os.WriteFile(filepath.Join(parent, "Borealis/Engine.sh"), []byte("changed"), 0755) != nil {
 							t.Fatal("tamper fixture")
@@ -99,6 +111,29 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 			}
 			if !complete && readMutationFixture(t, ledger).Steps["stage_images"].State != "intent" {
 				t.Fatal("partial state settled")
+			}
+			if mode == "two archives" || mode == "altered archive" {
+				files, _ := filepath.Glob(filepath.Join(system, "var/lib/rancher/k3s/agent/images/*.tar"))
+				if len(files) != 2 {
+					t.Fatalf("retained %d", len(files))
+				}
+				before, _ := os.Stat(files[0])
+				if mode == "altered archive" {
+					if os.WriteFile(files[0], []byte("bad"), 0600) != nil {
+						t.Fatal("tamper")
+					}
+				}
+				_, err = p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, pg, hostProof, parent, system, false)
+				after, _ := os.Stat(files[0])
+				if !os.SameFile(before, after) || (err == nil) != (mode == "two archives") {
+					t.Fatalf("prefix continuation: %v", err)
+				}
+				if err == nil {
+					j = reopenSourcePublication(t, p, j, ledger)
+					if _, err = p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, pg, hostProof, parent, system, true); err != nil {
+						t.Fatal(err)
+					}
+				}
 			}
 			if _, err := p.preparePrejoinHost(ctx, j, install, material, actions, parent, true); err == nil {
 				t.Fatal("artifact phase admitted by host proof")

@@ -35,7 +35,7 @@ func newClusterSSHJoiningProjection(authority clusterSSHPreparationAuthorityRead
 		current, err := authority(ctx)
 		if err != nil || !validClusterSSHPreparationLease(current.Lease) || current.Recovery != nil || current.IdentitySource == nil || current.Baseline.Validate() != nil ||
 			validateClusterSSHInspectionCohort(current.Cohort, current.Source) != nil || current.K3sVersion != clusterbootstrap.K3sPins().Version || !validClusterSSHPreparationDigest(current.PayloadSHA256) ||
-			current.Lease.ControllerHolder != current.Cohort.ControllerHolder || current.Lease.OperationID != current.Cohort.OperationID || current.Lease.OperationAttempt != current.Cohort.Attempt {
+			current.Lease.ControllerHolder != pairExecutionHolder(current.Cohort.ControllerHolder, current.payload) || current.Lease.OperationID != current.Cohort.OperationID || current.Lease.OperationAttempt != current.Cohort.Attempt {
 			return fail()
 		}
 		for _, id := range []string{current.Source.ClusterID, current.Source.KubeSystemUID, current.IdentitySource.ClusterID, current.IdentitySource.SourceID, current.IdentitySource.SourceUID} {

@@ -1551,7 +1551,12 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 		       AND EXISTS (
 		         SELECT 1 FROM engine.cluster_onboarding_targets t
 		         WHERE t.operation_id=o.id GROUP BY t.operation_id
-		         HAVING bool_and(t.state='running' AND t.current_step='stage_source'
+		         HAVING bool_and(t.state='queued' AND t.current_step IN ('qualification_complete','pair_reconcile')
+                     AND o.payload_json::jsonb#>>'{ssh_qualification,installation,restart_sha256}' IS NOT NULL AND COALESCE(o.error_text,'')=''
+                     AND (t.credential_state='required'
+                        OR COALESCE(o.payload_json::jsonb#>>'{ssh_pair_auto,controller}',o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}')<>$3
+                        OR COALESCE(o.payload_json::jsonb#>>'{ssh_pair_auto,after}',o.payload_json::jsonb#>>'{ssh_preparation_confirmation,confirmed_at}')::bigint+$4::bigint<=extract(epoch FROM statement_timestamp())))
+                    OR bool_and(t.state='running' AND t.current_step='stage_source'
 		           AND ((t.lease_holder<>'' AND t.lease_expires_at>0
 		             AND t.lease_expires_at<=extract(epoch FROM statement_timestamp()))
 		             OR (t.credential_state='required' AND t.lease_holder='' AND t.lease_expires_at=0))))))
@@ -1562,15 +1567,15 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
            AND NOT (o.kind='ssh_onboarding' AND o.current_step='recover_ssh_preparation')
 		   AND NOT (o.kind='ssh_onboarding' AND COALESCE(o.error_text,'') IN ($1,$2))
 		 `
-	args := []any{clusterSSHPreparedAdmissionRunning, clusterSSHPreparedAdmissionBlocked}
+	args := []any{clusterSSHPreparedAdmissionRunning, clusterSSHPreparedAdmissionBlocked, c.holder, int64(pairReadinessWindow / time.Second)}
 	if clusterbootstrap.IsPairExecutor() {
 		pin, err := clusterbootstrap.RecoveryPair()
 		if err != nil {
 			return operation, false, err
 		}
-		query += ` AND o.id=$3 AND o.kind='ssh_onboarding' AND o.state='running' AND c.hmr_state='inactive'
+		query += ` AND o.id=$5 AND o.kind='ssh_onboarding' AND o.state='running' AND c.hmr_state='inactive'
  AND o.current_step IN ('prepare_ssh_targets','apply_membership','verify_quorum','activate_member_boot') AND (o.current_step='activate_member_boot' OR coalesce(o.error_text,'')='')
- AND o.payload_json::jsonb#>>'{ssh_pair_resume,plan_sha256}'=$4 AND o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}'=$5`
+ AND o.payload_json::jsonb#>>'{ssh_pair_resume,plan_sha256}'=$6 AND o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}'=$7`
 		args = append(args, pin.Operation, pin.Plan, c.holder)
 	}
 	err = tx.QueryRowContext(ctx, query+" FOR UPDATE OF o SKIP LOCKED", args...).Scan(&operation.ID, &operation.Kind, &operation.State, &operation.CurrentStep, &targetNodeID, &targetRelease, &targetSHA, &payloadJSON, &operation.Attempt)

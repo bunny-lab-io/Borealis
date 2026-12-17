@@ -642,3 +642,49 @@ func TestMembershipFailureCSIWireCodes(t *testing.T) {
 		}
 	}
 }
+
+func TestMembershipObservationSingleVoterRecovery(t *testing.T) {
+	r, o := membershipProtocolFixture(t, false)
+	r.BeforeAdmission = &r.Prepared[0].Expected
+	r.Prepared = nil
+	r.Nodes = r.Nodes[:1]
+	r.RequireListenerProof = true
+	r.RequiredListenerProofVersion = MembershipQuorumProofVersion
+	encoded, e := EncodeMembershipObservationRequest(r)
+	if e != nil {
+		t.Fatal(e)
+	}
+	r, e = DecodeMembershipObservationRequest(encoded)
+	if e != nil {
+		t.Fatal(e)
+	}
+	name := r.Nodes[0].MemberName
+	member := `{"ID":17,"name":"` + name + `","peerURLs":["https://192.168.3.250:2380"],"clientURLs":["https://192.168.3.250:2379"]}`
+	raw := []byte(`{"members":[` + member + `]}`)
+	o.Membership, e = ParseSingleSourceMembership(raw, r, name)
+	if e != nil {
+		t.Fatal(e)
+	}
+	o.RequestSHA256 = r.SHA256()
+	o.Quorum = &MembershipQuorumRead{ClusterID: 5, MemberID: 17}
+	o.ListenerProofVersion = MembershipQuorumProofVersion
+	if !o.Valid(r) {
+		t.Fatal("original voter")
+	}
+	if _, e = ParseK3sMembership(raw, *r.BeforeAdmission, name); e == nil {
+		t.Fatal("one voter accepted at join")
+	}
+	for _, tail := range []string{`,{"ID":18,"peerURLs":["https://192.168.3.251:2380"],"isLearner":true}`, `,{"ID":18,"name":"other-12345678","peerURLs":["https://192.168.3.251:2380"],"clientURLs":["https://192.168.3.251:2379"]}`} {
+		if _, e = ParseSingleSourceMembership([]byte(`{"members":[`+member+tail+`]}`), r, name); e == nil {
+			t.Fatal("additional member")
+		}
+	}
+	o.Quorum = nil
+	if o.Valid(r) {
+		t.Fatal("missing quorum")
+	}
+	r.PreparedAdmission = true
+	if r.Valid() {
+		t.Fatal("admission bypass")
+	}
+}

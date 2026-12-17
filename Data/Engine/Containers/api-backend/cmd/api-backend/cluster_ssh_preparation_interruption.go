@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"time"
@@ -63,7 +64,7 @@ func (s *postgresOperatorStore) openSSHPreparationAllocation(ctx context.Context
 	}
 	if err := tx.QueryRowContext(ctx, `SELECT encode(sha256(convert_to(payload_json,'UTF8')),'hex') FROM engine.cluster_operations WHERE id=$1 AND kind='ssh_onboarding' AND state='running'
  AND current_step='prepare_ssh_targets' AND attempt=$2 AND COALESCE(error_text,'')='' AND NOT(payload_json::jsonb ? 'ssh_preparation')
- AND payload_json::jsonb #>> '{ssh_preparation_authorization,controller_holder}'=$3 FOR UPDATE`,
+ AND COALESCE(payload_json::jsonb #>> '{ssh_pair_auto,controller}',payload_json::jsonb #>> '{ssh_preparation_authorization,controller_holder}')=$3 FOR UPDATE`,
 		first.OperationID, first.OperationAttempt, first.ControllerHolder).Scan(&payloadDigest); err != nil {
 		return errClusterConflict
 	}
@@ -193,11 +194,7 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 	}
 	var original struct {
 		Approval     clusterSSHPreparationAuthorization `json:"ssh_preparation_authorization"`
-		Confirmation struct {
-			Identity struct {
-				Node string `json:"source_node_id"`
-			} `json:"identity_source"`
-		} `json:"ssh_preparation_confirmation"`
+		Confirmation clusterSSHPreparationConfirmation  `json:"ssh_preparation_confirmation"`
 	}
 	if json.Unmarshal([]byte(payload), &original) != nil || original.Approval.OperationID != op.ID || original.Approval.Attempt != op.Attempt ||
 		len(original.Approval.Targets) < 1 || len(original.Approval.Targets) > 2 {
@@ -219,8 +216,16 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 	offset := pairRecoveryOffset(payload)
 	report, pairErr := pairReport(payload)
 	pair := pairErr == nil && report.Ready
-	safe := offset == 0 && validClusterSSHPreparationDigest(claimDigest) && (!allocated || returned)
+	var now int64
+	if err := tx.QueryRowContext(ctx, "SELECT floor(extract(epoch from clock_timestamp()))::bigint").Scan(&now); err != nil {
+		return err
+	}
+	automatic := pair && validClusterSSHPreparationDigest(report.Installation.RestartDigest) && !manualPair(payload)
+	// New approvals retain intent even across a failure in read-only inventory.
+	safe := !automatic && offset == 0 && validClusterSSHPreparationDigest(claimDigest) && (!allocated || returned)
 	credentialsCurrent := true
+	sameClaim := validClusterSSHPreparationDigest(claimDigest)
+	pending := 0
 	block := sshPreparationInspect
 	// Credential cleanup locks credential rows before changing target rows.
 	if _, err := tx.ExecContext(ctx, `SELECT p.target_id FROM engine.cluster_onboarding_credentials p JOIN engine.cluster_onboarding_targets t ON t.id=p.target_id
@@ -232,20 +237,34 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 		return errClusterConflict
 	}
 	for i, target := range original.Approval.Targets {
-		var holder, access string
+		var holder, access, state, step string
 		var generation int64
-		err := tx.QueryRowContext(ctx, `SELECT lease_holder,credential_state,lease_generation FROM engine.cluster_onboarding_targets
- WHERE operation_id=$1 AND id=$2 AND operation_attempt=$3 AND cluster_id=$4 AND ordinal=$5 AND state='running' AND current_step='stage_source'
- AND lease_expires_at<=extract(epoch FROM clock_timestamp()) FOR UPDATE`, op.ID, target.TargetID, op.Attempt, cluster, i+1).Scan(&holder, &access, &generation)
+		err := tx.QueryRowContext(ctx, `SELECT lease_holder,credential_state,lease_generation,state,current_step FROM engine.cluster_onboarding_targets
+ WHERE operation_id=$1 AND id=$2 AND operation_attempt=$3 AND cluster_id=$4 AND ordinal=$5 AND ((state='running' AND current_step='stage_source') OR (state='queued' AND current_step IN ('pair_reconcile','qualification_complete')))
+ AND lease_expires_at<=extract(epoch FROM clock_timestamp()) FOR UPDATE`, op.ID, target.TargetID, op.Attempt, cluster, i+1).Scan(&holder, &access, &generation, &state, &step)
 		if err != nil {
 			return errClusterConflict
+		}
+		if state == "queued" {
+			if !automatic || holder != "" || (step == "pair_reconcile") != (offset > 0) {
+				return errClusterConflict
+			}
+			if access == "required" {
+				credentialsCurrent = false
+				block = sshPreparationAccess
+			} else if access != "available" || generation != target.QualificationGeneration+offset {
+				return errClusterConflict
+			}
+			pending++
+			continue
 		}
 		switch access {
 		case "available":
 			if holder == "" || generation != target.QualificationGeneration+1+offset {
 				return errClusterConflict
 			}
-			safe = safe && sshPreparationFenceDigest(holder) == claimDigest
+			sameClaim = sameClaim && sshPreparationFenceDigest(holder) == claimDigest
+			safe = safe && sameClaim
 		case "required":
 			credentialsCurrent = false
 			if holder != "" || generation != target.QualificationGeneration+2+offset {
@@ -259,7 +278,7 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 	if original.Approval.ControllerHolder != c.holder {
 		var onSource bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_nodes WHERE id=$1 AND node_name=$2
- AND membership_state='Active' AND application_state='active')`, original.Confirmation.Identity.Node, os.Getenv("BOREALIS_ENGINE_NODE_NAME")).Scan(&onSource); err != nil {
+ AND membership_state='Active' AND application_state='active')`, original.Confirmation.IdentitySource.SourceID, os.Getenv("BOREALIS_ENGINE_NODE_NAME")).Scan(&onSource); err != nil {
 			return err
 		}
 		if !onSource {
@@ -267,7 +286,43 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 			block = sshPreparationOwner
 		}
 	}
-	now := time.Now().Unix()
+	if pending != 0 && pending != 2 {
+		return errClusterConflict
+	}
+	if reason == clusterSSHPairStopReason {
+		return nil
+	}
+	var retry pairAutomatic
+
+	eligible := false
+	if automatic && credentialsCurrent && block == sshPreparationInspect && reason == "" {
+		deadline, e := pairExecutionDeadline(payload, original.Confirmation, clusterSSHPreparationWorkerBudget(true, 2), time.Unix(now, 0))
+		retry = nextPairRecovery(offset, now, c.holder)
+		if pending == 2 {
+			current, ok := automaticPair(payload)
+			if offset == 0 && !ok {
+				current = pairAutomatic{Controller: original.Approval.ControllerHolder, After: original.Confirmation.ConfirmedAt}
+			} else if !ok {
+				return errClusterConflict
+			}
+			if e != nil || now >= current.After+int64(pairReadinessWindow/time.Second) {
+				block = "Expansion readiness deadline reached. Keep the original reservations and review source availability, access and the last verified checkpoint."
+			} else if current.Controller == c.holder {
+				return nil
+			} else {
+				current.Controller = c.holder
+				return c.bindQueuedPair(ctx, tx, op, cluster, current, now)
+			}
+		} else if !sameClaim {
+			return errClusterConflict
+		} else if offset >= pairRecoveryAttempts {
+			block = fmt.Sprintf("Automatic expansion recovery exhausted after %d attempts. Keep both hosts reserved. Review Cluster Events, both journals and actual membership before recovery.", pairRecoveryAttempts)
+		} else if e != nil || deadline.Unix() <= retry.After {
+			block = "Expansion authorization expired. Keep both hosts reserved and review the original approval."
+		} else {
+			eligible = true
+		}
+	}
 	if safe {
 		if _, err = tx.ExecContext(ctx, `DELETE FROM engine.cluster_onboarding_credentials WHERE target_id IN(SELECT id FROM engine.cluster_onboarding_targets WHERE operation_id=$1)`, op.ID); err != nil {
 			return err
@@ -288,10 +343,10 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 		if err = insertClusterAudit(ctx, tx, c.holder, "ssh_preparation_inventory_failed", op.ID, "failed", map[string]any{"attempt": op.Attempt}, now); err != nil {
 			return err
 		}
-	} else if pair && offset == 0 && allocated && credentialsCurrent && original.Approval.ControllerHolder == c.holder && reason == "" && validClusterSSHPreparationDigest(claimDigest) {
+	} else if eligible || !automatic && pair && offset == 0 && allocated && credentialsCurrent && original.Approval.ControllerHolder == c.holder && reason == "" && validClusterSSHPreparationDigest(claimDigest) {
 		// An expired lease never proves absence. Reissue only the identical
 		// plan, with a higher fence; native progress and membership decide
-		// which effects may proceed. A second interruption remains reserved.
+		// which effects may proceed. The original confirmation clock is unchanged.
 		result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets t SET state='queued',current_step='pair_reconcile',lease_holder='',lease_expires_at=0,updated_at=$2
         FROM engine.cluster_onboarding_credentials p,engine.aegis_cipher_state a
         WHERE t.operation_id=$1 AND t.state='running' AND p.target_id=t.id AND a.id=1 AND p.aegis_generation=a.verification_token
@@ -303,13 +358,19 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 		if err != nil || count != 2 {
 			return errClusterConflict
 		}
+		if eligible {
+			if err := c.bindQueuedPair(ctx, tx, op, cluster, retry, now); err != nil {
+				return err
+			}
+			return nil
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET payload_json=(payload_json::jsonb || '{"ssh_pair_reconciliation":1}'::jsonb)::text,updated_at=$2 WHERE id=$1`, op.ID, now); err != nil {
 			return err
 		}
 		if err := insertClusterEvent(ctx, tx, op.ID, "", cluster, "ssh_pair_reconciliation", "running", "Inspect both retained journals and actual membership under a new ownership generation.", map[string]any{"attempt": op.Attempt}, now); err != nil {
 			return err
 		}
-	} else if reason != block && reason != clusterSSHPairStopReason {
+	} else if reason == "" {
 		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET error_text=$2,updated_at=$3 WHERE id=$1`, op.ID, block, now); err != nil {
 			return err
 		}
@@ -320,6 +381,30 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 	var live int
 	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM engine.cluster_application_leases WHERE name=$1 AND holder=$2 AND expires_at>extract(epoch FROM clock_timestamp())`, clusterControllerLeaseName, c.holder).Scan(&live); err != nil {
 		return errClusterControllerLeaseLost
+	}
+	return tx.Commit()
+}
+
+// A queued generation has no execution lease. Bind it to the currently
+// elected controller without refreshing any grant or readiness deadline.
+func (c *clusterController) bindQueuedPair(ctx context.Context, tx *sql.Tx, op clusterControllerOperation, cluster string, a pairAutomatic, now int64) error {
+	raw, e := json.Marshal(a)
+	if e != nil {
+		return e
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET payload_json=(payload_json::jsonb || jsonb_build_object('ssh_pair_auto',$2::jsonb) || CASE WHEN $4=0 THEN '{}'::jsonb ELSE '{"ssh_pair_reconciliation":1}'::jsonb END)::text,updated_at=$3 WHERE id=$1`, op.ID, string(raw), now, a.Attempt)
+	if err != nil {
+		return err
+	}
+	message := fmt.Sprintf("Expansion interrupted. Both joining hosts remain reserved. Automatic check %d of %d can start from %s when dependencies are ready. Borealis will verify the original plan, membership and journals. %d checks remain after this one.", a.Attempt, pairRecoveryAttempts, time.Unix(a.After, 0).UTC().Format(time.RFC3339), pairRecoveryAttempts-a.Attempt)
+	if a.Attempt == 0 {
+		message = "Controller changed before preparation. Verifying the original approval and both reserved hosts."
+	}
+	if err = insertClusterEvent(ctx, tx, op.ID, "", cluster, "ssh_pair_reconciliation", "running", message, map[string]any{"attempt": op.Attempt, "recovery_attempt": a.Attempt, "not_before": a.After}, now); err != nil {
+		return err
+	}
+	if err = c.requireLeaseOwnership(ctx, tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }

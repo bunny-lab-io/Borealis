@@ -78,7 +78,7 @@ func validateClusterSSHNetworkClaims(a clusterSSHPreparationAuthority, baseline 
 		target := a.Cohort.Targets[i]
 		if !validClusterSSHObservationLease(claim.Lease) || claim.Lease.OperationID != a.Cohort.OperationID ||
 			claim.Lease.OperationStep != a.Lease.OperationStep || claim.Lease.Step != a.Lease.Step ||
-			claim.Lease.OperationAttempt != a.Cohort.Attempt || claim.Lease.ControllerHolder != a.Cohort.ControllerHolder ||
+			claim.Lease.OperationAttempt != a.Cohort.Attempt || claim.Lease.ControllerHolder != a.Lease.ControllerHolder ||
 			claim.Lease.TargetID != target.Binding.TargetID || claim.Lease.Generation <= target.Generation ||
 			!claim.Sealed.binding.valid() || claim.Sealed.binding != target.Binding || claim.Sealed.generation == "" ||
 			claim.Sealed.generation != claims[0].Sealed.generation || len(claim.Sealed.generation) > 16<<10 ||
@@ -107,7 +107,9 @@ func newClusterSSHNetworkTargetAuthority(baseline clusterbootstrap.Expected, cla
 				return clusterSSHPreparationAuthority{}, clusterbootstrap.ErrPreparationConfig
 			}
 			value, err := read(ctx)
-			if err != nil || value.Lease != claim.Lease || validateClusterSSHNetworkClaims(value, baseline, claims) != nil {
+			// Validate the execution holder against the private approval before
+			// projecting it away. Both public claims must match this verified lease.
+			if err != nil || value.Lease != claim.Lease || value.Lease.ControllerHolder != pairExecutionHolder(value.Cohort.ControllerHolder, value.payload) || validateClusterSSHNetworkClaims(value, baseline, claims) != nil {
 				return clusterSSHPreparationAuthority{}, clusterbootstrap.ErrPreparationConfig
 			}
 			common := value

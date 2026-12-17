@@ -125,7 +125,8 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 			return nil
 		}
 	}
-	if !reconcile {
+	continuing := step == "stage_images" && j.state.Steps[step].State == "intent"
+	if !reconcile && !continuing {
 		if _, exists := j.state.Steps[step]; exists {
 			return "", ErrMutationUnknown
 		}
@@ -297,7 +298,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 			if provePlan(ctx, running) != nil || !reconcile && runtime.CheckFresh(ctx) != nil {
 				return ErrMutationUnknown
 			}
-		} else if !reconcile && (targets.fresh(ctx, plan, artifactInput, boundary) != nil || proveHost(ctx) != nil) {
+		} else if !reconcile && !continuing && (targets.fresh(ctx, plan, artifactInput, boundary) != nil || proveHost(ctx) != nil) {
 			return ErrMutationUnknown
 		}
 		prove := func(ctx context.Context, hostLock *os.File, afterStart bool) (string, error) {
@@ -415,7 +416,8 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		if reconcile {
 			result, err = j.reconcileLocked(ctx, step, input, func(ctx context.Context) (string, error) { return prove(ctx, j.lock, false) }, "applied")
 		} else {
-			result, err = j.applyLocked(ctx, step, input, func(ctx context.Context, hostLock *os.File) (string, error) {
+			skip := 0
+			mutate := func(ctx context.Context, hostLock *os.File) (string, error) {
 				if proveSource(ctx) != nil || proveHost(ctx) != nil {
 					return "", ErrMutationUnknown
 				}
@@ -435,13 +437,34 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 						return "", ErrMutationUnknown
 					}
 				} else {
-					publishErr = targets.publishWithSource(ctx, plan, artifactInput, j.authority, boundary, verifySourceContents)
+					if continuing {
+						publishErr = targets.publishSuffix(ctx, plan, artifactInput, j.authority, boundary, verifySourceContents, skip)
+					} else {
+						publishErr = targets.publishWithSource(ctx, plan, artifactInput, j.authority, boundary, verifySourceContents)
+					}
 					if publishErr != nil {
 						return "", ErrMutationUnknown
 					}
 				}
 				return prove(ctx, hostLock, start != nil)
-			})
+			}
+			if continuing {
+				verify := func(ctx context.Context) error {
+					if proveSource(ctx) != nil || proveHost(ctx) != nil {
+						return ErrMutationUnknown
+					}
+					n, e := targets.archivePrefix(ctx, plan, input, boundary)
+					if e != nil || (skip >= 0 && n != skip) {
+						return ErrMutationUnknown
+					}
+					skip = n
+					return nil
+				}
+				skip = -1
+				result, err = j.continuePrejoinFilesLocked(ctx, step, input, artifactPrefixDigest(input), verify, mutate)
+			} else {
+				result, err = j.applyLocked(ctx, step, input, mutate)
+			}
 		}
 		if err != nil {
 			return err

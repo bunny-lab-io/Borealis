@@ -271,6 +271,11 @@ func (s *postgresOperatorStore) loadClusterSSHPreparationAuthority(ctx context.C
 				return fail()
 			}
 			if fencedPreparation {
+				if _, auto := automaticPair(payload); auto {
+					if _, err := pairExecutionDeadline(payload, confirmation, clusterSSHPreparationWorkerBudget(true, len(authorization.Targets)), time.Unix(now, 0)); err != nil {
+						return fail()
+					}
+				}
 				for _, target := range authorization.Targets {
 					if generations[target.TargetID] != target.QualificationGeneration+1+pairRecoveryOffset(payload) {
 						return fail()
@@ -329,7 +334,7 @@ func parseClusterSSHPreparationInspection(payload []byte, lease clusterSSHTarget
 	}
 	hash := sha256.Sum256(canonical)
 	if digest != hex.EncodeToString(hash[:]) || proof.Version != 1 || proof.Cohort.OperationID != lease.OperationID || proof.Cohort.Attempt != lease.OperationAttempt ||
-		proof.Cohort.ControllerHolder != lease.ControllerHolder || count != len(proof.Cohort.Targets) || validateClusterSSHInspectionCohort(proof.Cohort, proof.Source) != nil {
+		pairExecutionHolder(proof.Cohort.ControllerHolder, string(payload)) != lease.ControllerHolder || count != len(proof.Cohort.Targets) || validateClusterSSHInspectionCohort(proof.Cohort, proof.Source) != nil {
 		return fail()
 	}
 	return proof, version, nil

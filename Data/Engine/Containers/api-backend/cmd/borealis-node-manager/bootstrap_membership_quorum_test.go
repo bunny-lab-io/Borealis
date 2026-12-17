@@ -150,7 +150,7 @@ func TestBootstrapMembershipQuorumParser(t *testing.T) {
 }
 
 func TestBootstrapMembershipQuorumNative(t *testing.T) {
-	for _, mode := range []string{"valid source", "valid target", "valid admitted target", "valid second admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
+	for _, mode := range []string{"valid single voter", "recovery with learner", "valid source", "valid target", "valid admitted target", "valid second admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
 		t.Run(mode, func(t *testing.T) {
 			index := 0
 			if mode == "valid target" || strings.Contains(mode, "admitted") {
@@ -216,6 +216,23 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 				if mode == "admitted stale UID" {
 					metadata["uid"] = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 				}
+			}
+			if mode == "valid single voter" || mode == "recovery with learner" {
+				request.BeforeAdmission = &request.Prepared[0].Expected
+				request.Observer = nil
+				request.OriginalSourceNodeUIDs = nil
+				request.Nodes = request.Nodes[:1]
+				request.Prepared = nil
+				retained := []any{}
+				for _, entry := range members["members"].([]any) {
+					if entry.(map[string]any)["name"] == request.Nodes[0].MemberName {
+						retained = append(retained, entry)
+					}
+				}
+				if mode == "recovery with learner" {
+					retained = append(retained, map[string]any{"ID": 77, "peerURLs": []string{"https://" + request.BeforeAdmission.Target.Address + ":2380"}, "isLearner": true})
+				}
+				members["members"] = retained
 			}
 			localID := uint64(0)
 			for _, raw := range members["members"].([]any) {

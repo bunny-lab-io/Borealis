@@ -99,7 +99,7 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 		value, err := authority(ctx)
 		if err != nil || ctx.Err() != nil || value.Baseline.Validate() != nil || !validClusterSSHObservationLease(value.Lease) ||
 			validateClusterSSHInspectionCohort(value.Cohort, value.Source) != nil ||
-			value.Lease.OperationID != value.Cohort.OperationID || value.Lease.ControllerHolder != value.Cohort.ControllerHolder || value.Lease.OperationAttempt != value.Cohort.Attempt ||
+			value.Lease.OperationID != value.Cohort.OperationID || value.Lease.ControllerHolder != pairExecutionHolder(value.Cohort.ControllerHolder, value.payload) || value.Lease.OperationAttempt != value.Cohort.Attempt ||
 			!slices.ContainsFunc(value.Cohort.Targets, func(target clusterSSHInspectedTarget) bool {
 				return target.Binding.TargetID == value.Lease.TargetID && value.Lease.Generation > target.Generation
 			}) {

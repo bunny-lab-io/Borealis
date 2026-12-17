@@ -104,6 +104,10 @@ Own one coherent engineering objective, including necessary diagnosis and correc
 
 For substantive work, use **Observe → Diagnose → Adapt → Verify → Discuss**. Apply this cycle when tests, source, runtime, or CI contradict the plan. See [Direct Operator Collaboration and Self-Correction](#direct-operator-collaboration-and-self-correction).
 
+### Autonomous recovery
+
+Design ordinary interruptions to recover under the original, still-valid approval. Reconcile durable intent, actual effects and current exclusive authority before continuing. Independently verify and audit recovery. Default to at most five consecutive unsuccessful safe recovery attempts per incident, with durable accounting, bounded backoff and a separate readiness deadline. Controller replacement never refreshes authority or the budget. Stop unsafe mutation immediately. Escalate when authority, evidence or safe attempts are exhausted. See `Docs/Reference/architecture-overview.md`.
+
 ## Where to Read
 * Start at `Docs/index.md`.
 * Use index table of contents to find domain documentation, testing guidance, runtime docs, API docs, and operation runbooks.

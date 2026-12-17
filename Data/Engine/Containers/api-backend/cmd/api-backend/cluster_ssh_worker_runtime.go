@@ -138,7 +138,8 @@ func (s *postgresOperatorStore) pendingClusterSSHPreparation(ctx context.Context
  FROM engine.cluster_operations o,engine.cluster_state c,engine.cluster_application_leases l,engine.cluster_nodes n
  WHERE o.kind='ssh_onboarding' AND o.state='running' AND o.current_step=$1 AND COALESCE(o.error_text,'')=''
  AND c.id=1 AND c.active_operation_id=o.id AND l.name=$2 AND l.holder<>'' AND l.expires_at>extract(epoch FROM clock_timestamp())
- AND o.payload_json::jsonb->'ssh_preparation_authorization'->>'controller_holder'=l.holder
+ AND COALESCE(o.payload_json::jsonb#>>'{ssh_pair_auto,controller}',o.payload_json::jsonb->'ssh_preparation_authorization'->>'controller_holder')=l.holder
+ AND COALESCE((o.payload_json::jsonb#>>'{ssh_pair_auto,after}')::bigint,0)<=extract(epoch from clock_timestamp())
  AND n.id=o.payload_json::jsonb->'ssh_preparation_confirmation'->'identity_source'->>'source_node_id'
  AND n.node_name=$3 AND n.membership_state='Active'
  AND EXISTS(SELECT 1 FROM engine.cluster_onboarding_targets t WHERE t.operation_id=o.id)

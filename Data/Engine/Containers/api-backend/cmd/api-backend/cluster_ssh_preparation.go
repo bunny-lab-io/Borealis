@@ -25,7 +25,7 @@ func buildClusterSSHPreparationExpected(cohort clusterSSHInspectionCohort, sourc
 		return clusterbootstrap.PreparationExpected{}, clusterbootstrap.ErrPreparationConfig
 	}
 	if baseline.Validate() != nil || validateClusterSSHInspectionCohort(cohort, source) != nil ||
-		lease.ControllerHolder != cohort.ControllerHolder || lease.OperationID != cohort.OperationID || lease.OperationAttempt != cohort.Attempt ||
+		lease.ControllerHolder != pairExecutionHolder(cohort.ControllerHolder, payload...) || lease.OperationID != cohort.OperationID || lease.OperationAttempt != cohort.Attempt ||
 		!validClusterSSHObservationLease(lease) {
 		return fail()
 	}

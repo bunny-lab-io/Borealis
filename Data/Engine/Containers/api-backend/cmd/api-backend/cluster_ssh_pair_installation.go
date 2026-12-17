@@ -22,6 +22,7 @@ var clusterSSHPairCheckCodes = []string{"source_inputs", "host_profile", "replic
 // Public installation inputs frozen by the qualification report. The digest
 // of that report is already part of the operator's exact confirmation.
 type clusterSSHPairInstallation struct {
+	RestartDigest   string                                `json:"restart_sha256,omitempty"`
 	Inspection      string                                `json:"inspection_sha256"`
 	Configuration   string                                `json:"configuration_sha256"`
 	Manifests       map[string]string                     `json:"manifests"`
@@ -40,7 +41,7 @@ func pairManifestLimits(suites ...string) map[string]int64 {
 	return limits
 }
 func (p *clusterSSHPairInstallation) valid() bool {
-	if p == nil || !validClusterSSHPreparationDigest(p.Inspection) || !validClusterSSHPreparationDigest(p.Configuration) || !clusterbootstrap.ValidPostgresImageReference(p.PostgresImage) || len(p.Targets) != 2 || len(p.Demand) != 2 || len(p.SystemDiskBytes) != 2 || !validClusterSSHPreparationPackages(p.Targets, p.Packages) {
+	if p == nil || (p.RestartDigest != "" && !validClusterSSHPreparationDigest(p.RestartDigest)) || !validClusterSSHPreparationDigest(p.Inspection) || !validClusterSSHPreparationDigest(p.Configuration) || !clusterbootstrap.ValidPostgresImageReference(p.PostgresImage) || len(p.Targets) != 2 || len(p.Demand) != 2 || len(p.SystemDiskBytes) != 2 || !validClusterSSHPreparationPackages(p.Targets, p.Packages) {
 		return false
 	}
 	var suites []string
@@ -105,6 +106,10 @@ func inspectClusterSSHPair(ctx context.Context, work clusterSSHQualificationWork
 		return err
 	}
 	p := &clusterSSHPairInstallation{Inspection: inspection, PostgresImage: value.Storage.Requirements.PostgresImage.Resolved, Manifests: map[string]string{}}
+	p.RestartDigest, err = pairRestartDigest(work.Baseline, work.Proof, inspection, value.Expected.K3sVersion, value)
+	if err != nil {
+		return fail
+	}
 	p.Configuration, err = clusterSSHPreparationConfigurationReceiptFromSettings(work.Baseline, work.Proof, inspection, value.Expected.K3sVersion, value.Settings, value.Observation, value.Sources)
 	if err != nil {
 		return err
@@ -358,7 +363,17 @@ func pairConfigurationMatches(a clusterSSHPreparationAuthority, v clusterSSHPrep
 		networks[0].BootID = inputSource.Members[0].BootID
 	}
 	digest, err := clusterSSHPreparationConfigurationReceiptFromSettings(a.Baseline, clusterSSHParentProof{Version: 1, Cohort: a.Cohort, Source: inputSource}, p.Inspection, a.K3sVersion, v.Settings, v.Observation, networks)
-	return err == nil && digest == p.Configuration && v.Storage.Requirements.PostgresImage.Resolved == p.PostgresImage
+	if err != nil || v.Storage.Requirements.PostgresImage.Resolved != p.PostgresImage {
+		return false
+	}
+	if digest == p.Configuration {
+		return true
+	}
+	if _, ok := automaticPair(a.payload); !ok || !validClusterSSHPreparationDigest(p.RestartDigest) {
+		return false
+	}
+	stable, err := pairRestartDigest(a.Baseline, clusterSSHParentProof{Version: 1, Cohort: a.Cohort, Source: inputSource}, p.Inspection, a.K3sVersion, v)
+	return err == nil && stable == p.RestartDigest
 }
 
 func checkedPairReadiness(raw json.RawMessage, a clusterSSHPreparationAuthorization, report *clusterSSHQualificationReport) bool {
@@ -401,7 +416,7 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 	fail := func(stage string) (clusterSSHPreparationSnapshot, error) {
 		return clusterSSHPreparationSnapshot{}, fmt.Errorf("pair source %s: %w", stage, clusterbootstrap.ErrPreparationConfig)
 	}
-	recovery := joining && pairRecoveryOffset(a.payload) == 1
+	recovery := joining && pairRecoveryOffset(a.payload) > 0 && !manualPair(a.payload)
 	readStorage := r.kube.getClusterSSHStorageJSON
 	if recovery {
 		readStorage = r.kube.recoveryReplicaInventoryRead(a, owner)
@@ -529,7 +544,7 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 	return v, nil
 }
 
-// A single, controller-issued recovery pass consumes a strictly newer generation.
+// Each controller-issued recovery consumes a strictly newer generation.
 // Invalid or legacy markers cannot advance a claim.
 func pairRecoveryOffset(payload string) int64 {
 	var record struct {
@@ -540,6 +555,9 @@ func pairRecoveryOffset(payload string) int64 {
 	}
 	if json.Unmarshal([]byte(payload), &record) != nil || (record.Repeat != 1 && record.Repeat != 2) || record.Readiness.Version != 5 {
 		return 0
+	}
+	if a, ok := automaticPair(payload); ok {
+		return a.Attempt
 	}
 	return int64(record.Repeat)
 }

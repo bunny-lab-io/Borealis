@@ -237,7 +237,14 @@ func (r *kubernetesClusterStepRunner) readSSHPreparedMembership(ctx context.Cont
 		return clusterSSHMembershipReceipt{}, errClusterConflict
 	}
 	payload, err := clusterbootstrap.EncodeMembershipObservationRequest(request)
-	if err != nil || operationID != request.Prepared[0].Expected.Target.OperationID || r == nil || r.kube == nil || r.namespace != "borealis" || r.controllerHolder == "" || !clusterUUIDRE.MatchString(operationID) || !borealisOperatorImmutableImageRefPattern.MatchString(r.actionImage) || check == nil || ctx.Err() != nil {
+	if err != nil {
+		return fail("valid_membership_request")
+	}
+	expected := request.BeforeAdmission
+	if expected == nil {
+		expected = &request.Prepared[0].Expected
+	}
+	if operationID != expected.Target.OperationID || r == nil || r.kube == nil || r.namespace != "borealis" || r.controllerHolder == "" || !clusterUUIDRE.MatchString(operationID) || !borealisOperatorImmutableImageRefPattern.MatchString(r.actionImage) || check == nil || ctx.Err() != nil {
 		return fail("valid_membership_request")
 	}
 	request, err = clusterbootstrap.DecodeMembershipObservationRequest(payload)
@@ -370,4 +377,45 @@ func (c *kubernetesAPIClient) preparedMembershipJobJSON(ctx context.Context, met
 		}
 	}
 	return json.Unmarshal(raw, out)
+}
+
+// Read the unprojected Node list and the local etcd member list before
+// allocating a replacement worker. A registered or learning peer is not
+// a clean one-voter source and requires native membership reconciliation.
+func (r *kubernetesClusterStepRunner) verifyPairOriginalVoter(ctx context.Context, a clusterSSHPreparationAuthority, v clusterSSHPreparationSnapshot, owner clusterSSHPreparationAuthorityRead) bool {
+	if len(a.Source.Members) != 1 || a.IdentitySource == nil || len(v.Sources) != 1 {
+		return false
+	}
+	s := a.Source.Members[0]
+	var list struct {
+		Items []struct {
+			Metadata struct {
+				Name, UID   string
+				Annotations map[string]string
+			}
+		}
+	}
+	check := func() bool {
+		current, err := owner(ctx)
+		if err != nil || current.Lease != a.Lease || current.PayloadSHA256 != a.PayloadSHA256 {
+			return false
+		}
+		list.Items = nil
+		if r.kube.getClusterSSHPreparationJSON(ctx, "/api/v1/nodes", &list) != nil || len(list.Items) != 1 {
+			return false
+		}
+		m := list.Items[0].Metadata
+		return m.Name == s.Name && m.UID == s.NodeUID && m.Annotations["etcd.k3s.cattle.io/removed-node-name"] == ""
+	}
+	if !check() {
+		return false
+	}
+	node := clusterbootstrap.K3sJoinedNode{NodeUID: s.NodeUID, Hostname: s.Name, MachineID: s.MachineID, BootID: s.BootID, Address: s.Address, K3sVersion: a.K3sVersion, Ready: true}
+	name := list.Items[0].Metadata.Annotations["etcd.k3s.cattle.io/node-name"]
+	request := clusterbootstrap.MembershipObservationRequest{BeforeAdmission: &v.Expected, Source: *a.IdentitySource, Network: v.Sources[0], KubeSystemUID: a.Source.KubeSystemUID, Nodes: []clusterbootstrap.MembershipNodeExpectation{{Node: node, MemberName: name}}, RequireListenerProof: true, RequiredListenerProofVersion: clusterbootstrap.MembershipQuorumProofVersion}
+	receipt, err := r.readSSHPreparedMembership(ctx, a.Lease.OperationID, request, func() bool {
+		current, e := owner(ctx)
+		return e == nil && current.Lease == a.Lease && current.PayloadSHA256 == a.PayloadSHA256
+	})
+	return err == nil && receipt.Observation.Valid(request) && check() && list.Items[0].Metadata.Annotations["etcd.k3s.cattle.io/node-name"] == name
 }

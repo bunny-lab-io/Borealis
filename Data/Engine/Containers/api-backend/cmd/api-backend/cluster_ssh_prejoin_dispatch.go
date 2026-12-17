@@ -611,6 +611,16 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		if err == nil && boundaryErr == nil {
 			return nil
 		}
+		if boundaryErr == nil && index == 5 && parent.Value(clusterSSHRecoveryCapacityKey{}) != nil {
+			// A failed proof alone grants nothing. The native transaction requires
+			// a newer owner, stopped producers and an exact inert archive prefix.
+			if _, boundaryErr = run(steps[index][0]); boundaryErr == nil {
+				if err, b := run(steps[index][1]); err == nil && b == nil {
+					return nil
+				}
+			}
+			return fail
+		}
 		if boundaryErr == nil && index == 1 {
 			// Only the native fresh-claim/group-only contract can transfer
 			// intent before completing the missing user. Ambiguous completion
