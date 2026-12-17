@@ -89,6 +89,21 @@ func TestPressurePostgres(t *testing.T) {
 		}
 		return tx.Commit()
 	}
+	checkIdle := func(want int) {
+		tx, err := m.beginWorkerRouteMutation(owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rollbackQuietly(tx)
+		eligible, err := idlePressurePods(owner, tx, []map[string]any{s})
+		if err != nil || len(eligible) != want {
+			t.Fatal("idle filter", err, len(eligible), want)
+		}
+		if pressureCohort(owner, tx, nil) {
+			t.Fatal("accepted unverified cohort")
+		}
+	}
+	checkIdle(1)
 	if move(ctx) == nil {
 		t.Fatal("stale owner")
 	}
@@ -98,11 +113,13 @@ func TestPressurePostgres(t *testing.T) {
 		}
 	}
 	query(`UPDATE engine.job_scheduler_workers SET claimed_count=1 WHERE worker_guid=$1`)
+	checkIdle(0)
 	if move(owner) == nil {
 		t.Fatal("claimed")
 	}
 	query(`UPDATE engine.job_scheduler_workers SET claimed_count=0 WHERE worker_guid=$1`)
 	query(`UPDATE engine.job_scheduler_worker_routes SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_admission}','{"version":1,"operations":{"a":{"kind":"shell"}}}')::text WHERE worker_guid=$1`)
+	checkIdle(0)
 	if move(owner) == nil {
 		t.Fatal("interactive or uncertain")
 	}

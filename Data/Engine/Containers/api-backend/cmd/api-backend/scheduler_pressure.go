@@ -36,9 +36,11 @@ func metricTime(m map[string]any, now time.Time) (time.Time, bool) {
 	window, w := time.ParseDuration(cleanText(m["window"]))
 	return at, e == nil && w == nil && window > 0 && window <= 45*time.Second && !at.After(now) && now.Sub(at) <= 45*time.Second
 }
+
 func quantities(m map[string]any) usage {
 	return usage{parseKubernetesCPUQuantityCores(m["cpu"]), float64(parseKubernetesByteQuantity(m["memory"]))}
 }
+
 func (u usage) valid() bool { return u[0] > 0 && u[1] > 0 && !math.IsInf(u[0], 0) }
 func observedEngine(n, m map[string]any, now time.Time) (engineLoad, bool) {
 	meta, spec, status := nestedMap(n, "metadata"), nestedMap(n, "spec"), nestedMap(n, "status")
@@ -88,7 +90,7 @@ func proposeMove(src, dst engineLoad, used, limit usage, uid string) movePlan {
 		return movePlan{}
 	}
 	for i := range used {
-		if (dst.Used[i]+limit[i])/dst.Capacity[i] > .70 || used[i] > src.Used[i] {
+		if (dst.Used[i]+max(used[i], limit[i]))/dst.Capacity[i] > .70 || used[i] > src.Used[i] {
 			return movePlan{}
 		}
 	}
@@ -100,9 +102,11 @@ func proposeMove(src, dst engineLoad, used, limit usage, uid string) movePlan {
 	}
 	return movePlan{}
 }
+
 func (p movePlan) same(q movePlan) bool {
 	return p.UID != "" && p.UID == q.UID && p.From == q.From && p.To == q.To && p.Resource == q.Resource
 }
+
 func (w *pressureWindow) observe(p movePlan, at time.Time) bool {
 	if p.UID == "" {
 		*w = pressureWindow{}
@@ -117,6 +121,7 @@ func (w *pressureWindow) observe(p movePlan, at time.Time) bool {
 	}
 	return w.samples >= 4 && at.Sub(w.first) >= 90*time.Second
 }
+
 func (p movePlan) cooling(now time.Time) bool { return p.Verified > 0 && now.Unix()-p.Verified < 600 }
 
 func (p movePlan) recovered(pod map[string]any, src engineLoad) bool {
@@ -258,6 +263,37 @@ func pressureAgents(ctx context.Context, tx *sql.Tx, site, since int64) ([]strin
 	return agents, rows.Err()
 }
 
+// Exclude busy sites before ranking. Re-read under the admission lock at
+// withdrawal because a session or grant can start after this observation.
+func idlePressurePods(ctx context.Context, tx *sql.Tx, pods []map[string]any) ([]map[string]any, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT r.metadata_json FROM engine.job_scheduler_worker_routes r
+ JOIN engine.job_scheduler_workers w USING(worker_guid,site_id)
+ WHERE r.status='active' AND w.status IN ('running','idle') AND w.claimed_count=0
+ AND NOT EXISTS(SELECT 1 FROM engine.job_scheduler_work_items q WHERE q.site_id=r.site_id AND q.status IN ('queued','running'))`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	idle := map[string]bool{}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		var fields map[string]any
+		if schedulerAdmissionEmpty(raw) && json.Unmarshal([]byte(raw), &fields) == nil {
+			idle[cleanText(nestedMap(fields, schedulerWorkerPlacementKey)["pod_uid"])] = true
+		}
+	}
+	var eligible []map[string]any
+	for _, pod := range pods {
+		if idle[cleanText(pod["uid"])] {
+			eligible = append(eligible, pod)
+		}
+	}
+	return eligible, rows.Err()
+}
+
 func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOperatorClient, pods []map[string]any) {
 	if len(pods) == 0 {
 		m.pressure = pressureWindow{}
@@ -303,7 +339,7 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 				}
 				agents, err := pressureAgents(ctx, tx, site, max(now.Unix()-120, coerceInt64(p["created_at"])+1))
 				if err != nil || !agentsReturned(pending.Agents, agents) {
-					return
+					continue
 				}
 				pending.Verified = now.Unix()
 				pending.Agents = nil
@@ -326,6 +362,13 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return
 	}
+	if pod != nil {
+		eligible, err := idlePressurePods(ctx, tx, pods)
+		if err != nil {
+			return
+		}
+		plan, pod, at = pressureCandidate(loads, eligible, now)
+	}
 	if pod == nil {
 		for _, n := range loads {
 			if n.Used[0] >= .85*n.Capacity[0] || n.Used[1] >= .85*n.Capacity[1] {
@@ -335,6 +378,7 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 		return
 	}
 	if !pressureCohort(ctx, tx, loads) {
+		log.Printf("capacity constrained source=%s no verified healthy idle cohort", plan.From)
 		return
 	}
 	if !m.pressure.observe(plan, at) {
