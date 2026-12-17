@@ -143,7 +143,7 @@ Use `shared-engine` for dependencies that support host deployment, build orchest
 | webui-frontend | react 19.2.8 | [MIT](https://spdx.org/licenses/MIT.html) |
 | webui-frontend | react-color 2.19.3 | [MIT](https://spdx.org/licenses/MIT.html) |
 | webui-frontend | react-dom 19.2.8 | [MIT](https://spdx.org/licenses/MIT.html) |
-| webui-frontend | react-router-dom ^7.0.0 | [MIT](https://spdx.org/licenses/MIT.html) |
+| webui-frontend | react-router-dom ^7.0.0 (locked to 7.18.3 with react-router 7.18.3) | [MIT](https://spdx.org/licenses/MIT.html) |
 | webui-frontend | react-resizable 3.2.0 | [MIT](https://spdx.org/licenses/MIT.html) |
 | webui-frontend | react-markdown 8.0.7 | [MIT](https://spdx.org/licenses/MIT.html) |
 | webui-frontend | reactflow 11.11.4 | [MIT](https://spdx.org/licenses/MIT.html) |
