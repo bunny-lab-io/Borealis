@@ -150,7 +150,7 @@ func TestBootstrapMembershipQuorumParser(t *testing.T) {
 }
 
 func TestBootstrapMembershipQuorumNative(t *testing.T) {
-	for _, mode := range []string{"valid single voter", "recovery with learner", "valid source", "valid target", "valid admitted target", "valid second admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
+	for _, mode := range []string{"valid single voter", "valid recovering two", "valid recovering three", "recovering extra voter", "recovering learner", "recovering renamed", "recovery with learner", "valid source", "valid target", "valid admitted target", "valid second admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
 		t.Run(mode, func(t *testing.T) {
 			index := 0
 			if mode == "valid target" || strings.Contains(mode, "admitted") {
@@ -217,15 +217,37 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 					metadata["uid"] = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 				}
 			}
-			if mode == "valid single voter" || mode == "recovery with learner" {
+			if mode == "valid single voter" || mode == "recovery with learner" || strings.Contains(mode, "recovering") {
 				request.BeforeAdmission = &request.Prepared[0].Expected
 				request.Observer = nil
 				request.OriginalSourceNodeUIDs = nil
-				request.Nodes = request.Nodes[:1]
+				count := 1
+				if strings.Contains(mode, "recovering") {
+					request.RecoveringPair = true
+					count = 2
+					if mode == "valid recovering three" {
+						count = 3
+					}
+				}
+				request.Nodes = request.Nodes[:count]
 				request.Prepared = nil
 				retained := []any{}
 				for _, entry := range members["members"].([]any) {
-					if entry.(map[string]any)["name"] == request.Nodes[0].MemberName {
+					member := entry.(map[string]any)
+					if mode == "recovering extra voter" {
+						retained = append(retained, entry)
+						continue
+					}
+					for i, n := range request.Nodes {
+						if member["name"] != n.MemberName {
+							continue
+						}
+						if i == 1 && mode == "recovering learner" {
+							member["isLearner"] = true
+						}
+						if i == 1 && mode == "recovering renamed" {
+							member["name"] = n.Node.Hostname + "-deadbeef"
+						}
 						retained = append(retained, entry)
 					}
 				}

@@ -265,7 +265,10 @@ type MembershipObserver struct {
 }
 
 type MembershipObservationRequest struct {
-	// A distinct read-only one-voter proof. Never a prepared admission receipt.
+	// Read-only original voter proof. Recovery may include already joined,
+	// drained peers only after the controller verifies the inspection cohort.
+	// Neither mode is a prepared admission receipt.
+	RecoveringPair  bool                 `json:"recovering_pair,omitempty"`
 	BeforeAdmission *PreparationExpected `json:"before_admission,omitempty"`
 	Source          engineidentity.Binding
 	Network         SourceNetwork
@@ -345,11 +348,18 @@ func (r MembershipObservationRequest) Valid() bool {
 		return false
 	}
 	if e := r.BeforeAdmission; e != nil {
-		if r.Observer != nil || r.PreparedAdmission || len(r.Nodes) != 1 || r.Prepared != nil || r.RequiredListenerProofVersion != MembershipQuorumProofVersion ||
+		if len(r.Nodes) < 1 || len(r.Nodes) > 3 || r.RecoveringPair != (len(r.Nodes) > 1) || r.Nodes[0].Node.NodeUID != r.Source.SourceUID ||
+			r.Observer != nil || r.PreparedAdmission || r.Prepared != nil || r.RequiredListenerProofVersion != MembershipQuorumProofVersion ||
 			e.Validate() != nil || e.Target.ClusterID != r.Source.ClusterID || e.KubeSystemUID != r.KubeSystemUID || e.K3sVersion != r.Network.K3sVersion || e.PodCIDR != r.Network.PodCIDR || e.ServiceCIDR != r.Network.ServiceCIDR || !slices.Contains(e.PeerAddresses, r.Nodes[0].Node.Address) || e.Target.Address == r.Nodes[0].Node.Address {
 			return false
 		}
-	} else if len(r.Nodes) != 3 || len(r.Prepared) < 1 || len(r.Prepared) > 2 {
+		for _, peer := range r.Nodes[1:] {
+			n := peer.Node
+			if !slices.Contains(e.PeerAddresses, n.Address) || n.Address == e.Target.Address && (n.Hostname != e.Target.Hostname || n.MachineID != e.Target.MachineID || n.BootID != e.TargetBootID) {
+				return false
+			}
+		}
+	} else if r.RecoveringPair || len(r.Nodes) != 3 || len(r.Prepared) < 1 || len(r.Prepared) > 2 {
 		return false
 	}
 	names, uids, addresses, machines, boots := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}

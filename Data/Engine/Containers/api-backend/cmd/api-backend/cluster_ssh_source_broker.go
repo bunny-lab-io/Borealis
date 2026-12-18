@@ -197,9 +197,11 @@ func newClusterSSHSourceBroker(store *postgresOperatorStore, runner *kubernetesC
 				if e := store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type=$2 AND details_json::jsonb->>'worker_sha256'=$3)`, a.Lease.OperationID, sshPreparationAllocated, sshPreparationFenceDigest(a.Lease.Holder)).Scan(&allocated); e != nil {
 					return clusterSSHPreparationSnapshot{}, e
 				}
-				if !allocated && !runner.verifyPairOriginalVoter(ctx, a, value, authority) {
-					store.recordSSHWorkerStorageFailure(ctx, a.Lease, "pair source original Kubernetes and etcd voter proof unavailable")
-					return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
+				if !allocated {
+					if reason := runner.verifyPairOriginalVoter(ctx, a, value, authority); reason != "" {
+						store.recordSSHWorkerStorageFailure(ctx, a.Lease, reason)
+						return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
+					}
 				}
 			}
 		}

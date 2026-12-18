@@ -64,7 +64,7 @@ func ParseK3sMembershipIdentity(raw []byte, identity K3sJoinedNodeIdentity, peer
 // ParseSingleSourceMembership is restricted to the original, pre-admission
 // voter. Joining and prepared evidence still require their larger cohorts.
 func ParseSingleSourceMembership(raw []byte, request MembershipObservationRequest, name string) (K3sMembership, error) {
-	if request.BeforeAdmission == nil || !request.Valid() || name != request.Nodes[0].MemberName {
+	if request.RecoveringPair || request.BeforeAdmission == nil || !request.Valid() || name != request.Nodes[0].MemberName {
 		return K3sMembership{}, ErrPreparationConfig
 	}
 	return parseMembershipCount(raw, request.Nodes[0].Node.Address, request.BeforeAdmission.PeerAddresses, name, 1, 1)

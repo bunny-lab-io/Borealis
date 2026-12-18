@@ -91,6 +91,10 @@ func sshMembershipPod(t *testing.T, job map[string]any, request clusterbootstrap
 	container := anySlice(sourceActionMap(sourceActionMap(sourceActionMap(job, "spec"), "template"), "spec")["containers"])[0].(map[string]any)
 	args := clusterStringSlice(container["args"])
 	result := sshMembershipResultFixture(request)
+	if request.RequiredListenerProofVersion == clusterbootstrap.MembershipQuorumProofVersion {
+		result.ListenerProofVersion = clusterbootstrap.MembershipQuorumProofVersion
+		result.Quorum = &clusterbootstrap.MembershipQuorumRead{ClusterID: 42, MemberID: result.Membership.LocalID}
+	}
 	encoded, err := clusterbootstrap.EncodeMembershipObservationResult(result, request)
 	if err != nil {
 		t.Fatal(err)
@@ -351,6 +355,122 @@ func TestClusterSSHPreparedMembershipNativeAnnotations(t *testing.T) {
 			}
 			if !success && (nodes != nil || targets != nil) {
 				t.Fatal("partial observation escaped")
+			}
+		})
+	}
+}
+
+// Recovery can observe a subset of the approved pair. That observation
+// cannot satisfy the prepared receipt gate for normal admission.
+func TestClusterSSHPairRecoveryMembershipNodes(t *testing.T) {
+	for _, mode := range []string{"source", "first", "second", "both", "active", "foreign", "removed", "wrong boot", "wrong version", "namespace drift"} {
+		t.Run(mode, func(t *testing.T) {
+			a, p, uids := sshMembershipAuthorityFixture(t, false)
+			if mode == "source" || mode == "second" {
+				delete(uids, a.Cohort.Targets[0].Binding.TargetID)
+			}
+			if mode != "both" && mode != "second" {
+				delete(uids, a.Cohort.Targets[1].Binding.TargetID)
+			}
+			get := func(ctx context.Context, path string, out any) error {
+				obj := sshMembershipNativeFixture(a, uids, path)
+				if path == "/api/v1/nodes" && len(uids) > 0 {
+					item := anySlice(obj["items"])[1].(map[string]any)
+					m := clusterSSHStorageMap(item, "metadata")
+					info := clusterSSHStorageMap(clusterSSHStorageMap(item, "status"), "nodeInfo")
+					switch mode {
+					case "active":
+						clusterSSHStorageMap(m, "labels")["borealis.io/application-state"] = "active"
+					case "foreign":
+						m["name"] = "another-engine"
+					case "removed":
+						clusterSSHStorageMap(m, "annotations")["etcd.k3s.cattle.io/removed-node-name"] = "removed"
+					case "wrong boot":
+						info["bootID"] = newClusterUUID()
+					case "wrong version":
+						info["kubeletVersion"] = "v1.20.0"
+					}
+				} else if mode == "namespace drift" {
+					clusterSSHStorageMap(obj, "metadata")["uid"] = newClusterUUID()
+				}
+				raw, _ := json.Marshal(obj)
+				return json.Unmarshal(raw, out)
+			}
+			nodes, targets, err := readSSHMembershipNodes(context.Background(), get, a.Cohort, a.Source, a.K3sVersion, nil)
+			valid := mode == "source" || mode == "first" || mode == "second" || mode == "both"
+			if valid != (err == nil) || valid && (len(nodes) != len(uids)+1 || len(targets) != len(uids)) {
+				t.Fatal("unexpected recovery roster", err)
+			}
+			if _, _, err := readClusterSSHPreparedMembershipNodes(context.Background(), get, p); (err == nil) != (mode == "both") {
+				t.Fatal("prepared membership gate", err)
+			}
+		})
+	}
+}
+
+func TestClusterSSHPairReplacementVoterProof(t *testing.T) {
+	for _, mode := range []string{"source", "partial", "full", "uid drift", "lease drift"} {
+		t.Run(mode, func(t *testing.T) {
+			a, p, uids := sshMembershipAuthorityFixture(t, false)
+			if mode != "full" {
+				delete(uids, a.Cohort.Targets[1].Binding.TargetID)
+			}
+			if mode == "source" {
+				delete(uids, a.Cohort.Targets[0].Binding.TargetID)
+			}
+			v := clusterSSHPreparationSnapshot{Expected: p.receipt.Targets[0].Prejoin.Expected, Sources: []clusterbootstrap.SourceNetwork{sshSourceNetworkFixture(a.Source.Members[0], a.K3sVersion)}}
+			var job map[string]any
+			var request clusterbootstrap.MembershipObservationRequest
+			podUID := newClusterUUID()
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				enc := json.NewEncoder(w)
+				switch {
+				case r.Method == "GET" && (r.URL.Path == "/api/v1/nodes" || r.URL.Path == "/api/v1/namespaces/kube-system"):
+					if mode == "uid drift" && job != nil {
+						uids[a.Cohort.Targets[0].Binding.TargetID] = newClusterUUID()
+					}
+					_ = enc.Encode(sshMembershipNativeFixture(a, uids, r.URL.Path))
+				case r.Method == "POST" && job == nil:
+					if json.NewDecoder(r.Body).Decode(&job) != nil {
+						t.Error("invalid observation job")
+						return
+					}
+					spec := nestedMap(nestedMap(nestedMap(job, "spec"), "template"), "spec")
+					args := clusterStringSlice(anySlice(spec["containers"])[0].(map[string]any)["args"])
+					var err error
+					request, err = clusterbootstrap.DecodeMembershipObservationRequest(args[1])
+					if err != nil || request.BeforeAdmission == nil || request.RecoveringPair != (len(uids) > 0) || len(request.Nodes) != 1+len(uids) {
+						t.Error("wrong recovery cohort")
+						return
+					}
+					sourceActionMap(job, "metadata")["uid"] = newClusterUUID()
+					job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
+					w.WriteHeader(http.StatusCreated)
+					_ = enc.Encode(job)
+				case r.Method == "GET" && strings.HasPrefix(r.URL.Path, "/apis/batch/"):
+					_ = enc.Encode(job)
+				case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/pods"):
+					_ = enc.Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "items": []any{sshMembershipPod(t, job, request, podUID)}, "metadata": map[string]any{}})
+				default:
+					t.Error("unexpected request", r.Method, r.URL.Path)
+					w.WriteHeader(400)
+				}
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis", controllerHolder: "controller", actionImage: "registry.example/api@sha256:" + strings.Repeat("a", 64), jobPollInterval: time.Millisecond}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			reads := 0
+			reason := runner.verifyPairOriginalVoter(ctx, a, v, func(context.Context) (clusterSSHPreparationAuthority, error) {
+				reads++
+				current := a
+				if mode == "lease drift" && reads >= 3 {
+					current.Lease.Generation++
+				}
+				return current, nil
+			})
+			if (reason == "") == strings.HasSuffix(mode, "drift") || reads < 3 {
+				t.Fatalf("unexpected proof %q reads=%d", reason, reads)
 			}
 		})
 	}

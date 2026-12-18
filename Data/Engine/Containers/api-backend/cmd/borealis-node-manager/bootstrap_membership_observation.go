@@ -228,7 +228,11 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 				}
 			}
 			var value clusterbootstrap.K3sMembership
-			if request.BeforeAdmission != nil {
+			if request.RecoveringPair {
+				// The exact count, voting state and every name/address pair
+				// are checked below against the controller's Node observation.
+				value, err = clusterbootstrap.ParseK3sMembershipIdentity(raw, local, request.BeforeAdmission.PeerAddresses, localName)
+			} else if request.BeforeAdmission != nil {
 				value, err = clusterbootstrap.ParseSingleSourceMembership(raw, clusterbootstrap.MembershipObservationRequest(request), localName)
 			} else {
 				value, err = clusterbootstrap.ParseK3sMembershipIdentity(raw, local, request.Prepared[0].Expected.PeerAddresses, localName)

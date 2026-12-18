@@ -141,6 +141,27 @@ func readClusterSSHPreparedMembershipNodesForPhase(ctx context.Context, getJSON 
 			return clusterbootstrap.K3sJoinedNode{}, errClusterConflict
 		}
 	}
+	nodes, targets, err := readSSHMembershipNodes(ctx, getJSON, a.proof.Cohort, observed, a.version, parseTarget)
+	if err != nil || len(nodes) != 3 || len(targets) != len(a.receipt.Targets) {
+		return fail()
+	}
+	for _, target := range a.receipt.Targets {
+		receipt := target.Prejoin.Receipt
+		if targets[target.TargetID] != receipt.Node || !slices.Contains(nodes, clusterbootstrap.MembershipNodeExpectation{Node: receipt.Node, MemberName: receipt.MemberName}) {
+			return fail()
+		}
+	}
+	return nodes, targets, nil
+}
+
+// Both paths bind the etcd annotations to the same strict NodeList that
+// verified source and inspected target identities. Only admission accepts
+// the phase-specific parser for targets that are no longer drained.
+func readSSHMembershipNodes(ctx context.Context, getJSON func(context.Context, string, any) error, cohort clusterSSHInspectionCohort, observed clusterSSHSourceCohort, version string,
+	parseTarget func([]byte, clusterSSHInspectedTarget) (clusterbootstrap.K3sJoinedNode, error)) ([]clusterbootstrap.MembershipNodeExpectation, map[string]clusterbootstrap.K3sJoinedNode, error) {
+	fail := func() ([]clusterbootstrap.MembershipNodeExpectation, map[string]clusterbootstrap.K3sJoinedNode, error) {
+		return nil, nil, errClusterConflict
+	}
 	var raw json.RawMessage
 	targets, err := observeClusterSSHJoinedNodesWithParser(ctx, func(ctx context.Context, path string, out any) error {
 		if path != "/api/v1/nodes" {
@@ -150,19 +171,14 @@ func readClusterSSHPreparedMembershipNodesForPhase(ctx context.Context, getJSON 
 			return err
 		}
 		return json.Unmarshal(raw, out)
-	}, a.proof.Cohort, observed, a.version, parseTarget)
-	if err != nil || len(targets) != len(a.receipt.Targets) {
+	}, cohort, observed, version, parseTarget)
+	if err != nil {
 		return fail()
-	}
-	for _, target := range a.receipt.Targets {
-		if targets[target.TargetID] != target.Prejoin.Receipt.Node {
-			return fail()
-		}
 	}
 	var list struct {
 		Items []json.RawMessage `json:"items"`
 	}
-	if json.Unmarshal(raw, &list) != nil || len(list.Items) != 3 {
+	if json.Unmarshal(raw, &list) != nil || len(list.Items) != len(observed.Members)+len(targets) {
 		return fail()
 	}
 	nodes := []clusterbootstrap.MembershipNodeExpectation{}
@@ -196,19 +212,14 @@ func readClusterSSHPreparedMembershipNodesForPhase(ctx context.Context, getJSON 
 		for _, source := range observed.Members {
 			if source.Name == name {
 				info := clusterSSHStorageMap(status, "nodeInfo")
-				if !clusterNativeObservationFieldNames(info, "kubeletVersion", "architecture", "operatingSystem") || info["kubeletVersion"] != a.version || info["architecture"] != "amd64" || info["operatingSystem"] != "linux" {
+				if !clusterNativeObservationFieldNames(info, "kubeletVersion", "architecture", "operatingSystem") || info["kubeletVersion"] != version || info["architecture"] != "amd64" || info["operatingSystem"] != "linux" {
 					return fail()
 				}
-				node = clusterbootstrap.K3sJoinedNode{NodeUID: source.NodeUID, Hostname: source.Name, MachineID: source.MachineID, BootID: source.BootID, Address: source.Address, K3sVersion: a.version, Ready: true}
+				node = clusterbootstrap.K3sJoinedNode{NodeUID: source.NodeUID, Hostname: source.Name, MachineID: source.MachineID, BootID: source.BootID, Address: source.Address, K3sVersion: version, Ready: true}
 			}
 		}
 		if node.Hostname == "" || !node.Ready {
 			return fail()
-		}
-		for _, target := range a.receipt.Targets {
-			if node.NodeUID == target.Prejoin.Receipt.Node.NodeUID && memberName != target.Prejoin.Receipt.MemberName {
-				return fail()
-			}
 		}
 		nodes = append(nodes, clusterbootstrap.MembershipNodeExpectation{Node: node, MemberName: memberName})
 	}
@@ -379,43 +390,45 @@ func (c *kubernetesAPIClient) preparedMembershipJobJSON(ctx context.Context, met
 	return json.Unmarshal(raw, out)
 }
 
-// Read the unprojected Node list and the local etcd member list before
-// allocating a replacement worker. A registered or learning peer is not
-// a clean one-voter source and requires native membership reconciliation.
-func (r *kubernetesClusterStepRunner) verifyPairOriginalVoter(ctx context.Context, a clusterSSHPreparationAuthority, v clusterSSHPreparationSnapshot, owner clusterSSHPreparationAuthorityRead) bool {
-	if len(a.Source.Members) != 1 || a.IdentitySource == nil || len(v.Sources) != 1 {
-		return false
-	}
-	s := a.Source.Members[0]
-	var list struct {
-		Items []struct {
-			Metadata struct {
-				Name, UID   string
-				Annotations map[string]string
-			}
-		}
+// A joined peer is never projected away. Bracket the native quorum read
+// with current SQL ownership and identical, complete Kubernetes observations.
+func (r *kubernetesClusterStepRunner) verifyPairOriginalVoter(ctx context.Context, a clusterSSHPreparationAuthority, v clusterSSHPreparationSnapshot, owner clusterSSHPreparationAuthorityRead) string {
+	if len(a.Source.Members) != 1 || len(a.Cohort.Targets) != 2 || a.IdentitySource == nil || len(v.Sources) != 1 {
+		return "pair recovery cohort unavailable"
 	}
 	check := func() bool {
 		current, err := owner(ctx)
-		if err != nil || current.Lease != a.Lease || current.PayloadSHA256 != a.PayloadSHA256 {
-			return false
-		}
-		list.Items = nil
-		if r.kube.getClusterSSHPreparationJSON(ctx, "/api/v1/nodes", &list) != nil || len(list.Items) != 1 {
-			return false
-		}
-		m := list.Items[0].Metadata
-		return m.Name == s.Name && m.UID == s.NodeUID && m.Annotations["etcd.k3s.cattle.io/removed-node-name"] == ""
+		return err == nil && current.Lease == a.Lease && current.PayloadSHA256 == a.PayloadSHA256
 	}
-	if !check() {
-		return false
+	read := func() []clusterbootstrap.MembershipNodeExpectation {
+		if !check() {
+			return nil
+		}
+		nodes, _, err := readSSHMembershipNodes(ctx, r.kube.getClusterSSHNodeCohortJSON, a.Cohort, a.Source, a.K3sVersion, nil)
+		if err != nil {
+			return nil
+		}
+		for i, n := range nodes {
+			if n.Node.NodeUID == a.IdentitySource.SourceUID {
+				nodes[0], nodes[i] = nodes[i], nodes[0]
+				return nodes
+			}
+		}
+		return nil
 	}
-	node := clusterbootstrap.K3sJoinedNode{NodeUID: s.NodeUID, Hostname: s.Name, MachineID: s.MachineID, BootID: s.BootID, Address: s.Address, K3sVersion: a.K3sVersion, Ready: true}
-	name := list.Items[0].Metadata.Annotations["etcd.k3s.cattle.io/node-name"]
-	request := clusterbootstrap.MembershipObservationRequest{BeforeAdmission: &v.Expected, Source: *a.IdentitySource, Network: v.Sources[0], KubeSystemUID: a.Source.KubeSystemUID, Nodes: []clusterbootstrap.MembershipNodeExpectation{{Node: node, MemberName: name}}, RequireListenerProof: true, RequiredListenerProofVersion: clusterbootstrap.MembershipQuorumProofVersion}
-	receipt, err := r.readSSHPreparedMembership(ctx, a.Lease.OperationID, request, func() bool {
-		current, e := owner(ctx)
-		return e == nil && current.Lease == a.Lease && current.PayloadSHA256 == a.PayloadSHA256
-	})
-	return err == nil && receipt.Observation.Valid(request) && check() && list.Items[0].Metadata.Annotations["etcd.k3s.cattle.io/node-name"] == name
+	nodes := read()
+	if nodes == nil {
+		return "pair recovery ownership or drained Kubernetes cohort unavailable"
+	}
+	request := clusterbootstrap.MembershipObservationRequest{BeforeAdmission: &v.Expected, RecoveringPair: len(nodes) > 1,
+		Source: *a.IdentitySource, Network: v.Sources[0], KubeSystemUID: a.Source.KubeSystemUID, Nodes: nodes,
+		RequireListenerProof: true, RequiredListenerProofVersion: clusterbootstrap.MembershipQuorumProofVersion}
+	receipt, err := r.readSSHPreparedMembership(ctx, a.Lease.OperationID, request, check)
+	if err != nil || !receipt.Observation.Valid(request) {
+		return fmt.Sprintf("pair recovery native quorum proof unavailable for %d expected voters", len(nodes))
+	}
+	if !slices.Equal(nodes, read()) || !check() {
+		return "pair recovery Kubernetes cohort or ownership changed"
+	}
+	return ""
 }

@@ -249,7 +249,7 @@ The replacement workflow retains its surviving-source selection and readiness ch
 
 #### Expand from One Node to Three
 
-Normal `1 -> 3` expansion requires a complete pair of joining nodes.  Temporary even K3s membership during pair admission does not disable healthy existing nodes.
+Expansion from one to three Engines requires both joining hosts. If a restart interrupts preparation after the first host joins, keep both voting servers online. A two-voter cluster needs both votes. Borealis checks the existing operation and joined hosts before resuming. Follow **Cluster Events** and keep the joining hosts reserved.
 
 Joining hosts may use a restrictive administrator umask. The node-manager installer preserves its existing authentication token and restores the group access required by cluster action Jobs.
 
@@ -2372,7 +2372,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     The controller locks the active operation and both targets after lease expiry. The operation payload retains the elected holder, retry number and earliest claim time. Delays of 15, 30, 60, 120 and 120 seconds limit retries. A three-minute claim window covers the observed 111-second source recovery with margin. The original authorization and credential deadlines take precedence. Queued controller changes do not consume attempts or reset the clock.
 
-    Before resuming pre-admission work, verify one original Kubernetes server and one voting etcd member with quorum. Unexpected membership needs separate membership reconciliation. Reconcile each journal against the actual host. For partial image staging, require stopped prior executors, a newer claim, the same inputs and an exact verified prefix before publishing only missing files. A successful preparation event still requires independent admission checks.
+    Before allocating a replacement preparation worker, verify the original source and its quorum. With no joins, require exactly one Node and one voter. For a partial or complete join, `RecoveringPair` requires the original source and only Ready, application-drained targets from the approved SSH cohort. Compare the complete Node identities and etcd annotations before and after native membership and linearizable quorum reads under the same lease. Reject learners, removed or foreign members, roster changes and ownership drift. This observation grants no admission authority. Reconcile each journal against the actual host. For partial image staging, require stopped prior executors, a newer claim, the same inputs and an exact verified prefix before publishing only missing files. A successful preparation event still requires independent admission checks.
 
     ### Remote mutation journal foundation
 

@@ -688,3 +688,57 @@ func TestMembershipObservationSingleVoterRecovery(t *testing.T) {
 		t.Fatal("admission bypass")
 	}
 }
+
+func TestMembershipObservationRecoveryCohort(t *testing.T) {
+	for _, count := range []int{2, 3} {
+		r, o := membershipProtocolFixture(t, false)
+		r.BeforeAdmission = &r.Prepared[0].Expected
+		r.Prepared = nil
+		r.Nodes = r.Nodes[:count]
+		r.RequireListenerProof = true
+		r.RequiredListenerProofVersion = MembershipQuorumProofVersion
+		if r.Valid() {
+			t.Fatal("ordinary source proof accepted peers")
+		}
+		r.RecoveringPair = true
+		wire, err := EncodeMembershipObservationRequest(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err = DecodeMembershipObservationRequest(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o.RequestSHA256 = r.SHA256()
+		o.ListenerProofVersion = MembershipQuorumProofVersion
+		o.Quorum = &MembershipQuorumRead{ClusterID: 5, MemberID: o.Membership.LocalID}
+		o.Membership.Members = o.Membership.Members[:count]
+		if !o.Valid(r) {
+			t.Fatal("expected matching quorum")
+		}
+		o.Membership.Members[1].Learner = true
+		if o.Valid(r) {
+			t.Fatal("learner accepted")
+		}
+		o.Membership.Members[1].Learner = false
+		o.Quorum = nil
+		if o.Valid(r) {
+			t.Fatal("no quorum")
+		}
+		for mode, change := range map[string]func(*MembershipObservationRequest){
+			"wrong boot":   func(v *MembershipObservationRequest) { v.Nodes[1].Node.BootID = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" },
+			"wrong peer":   func(v *MembershipObservationRequest) { v.Nodes[1].Node.Address = "192.168.3.40" },
+			"wrong source": func(v *MembershipObservationRequest) { v.Nodes[0], v.Nodes[1] = v.Nodes[1], v.Nodes[0] },
+			"weak proof": func(v *MembershipObservationRequest) {
+				v.RequiredListenerProofVersion = MembershipLocalEtcdProofVersion
+			},
+			"admission": func(v *MembershipObservationRequest) { v.PreparedAdmission = true },
+		} {
+			v, _ := DecodeMembershipObservationRequest(wire)
+			change(&v)
+			if v.Valid() {
+				t.Fatal(mode)
+			}
+		}
+	}
+}
