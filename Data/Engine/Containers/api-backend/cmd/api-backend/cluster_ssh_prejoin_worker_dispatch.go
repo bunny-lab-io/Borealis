@@ -305,12 +305,19 @@ func withClusterSSHPrejoinWorkerInputs(parent context.Context, claim clusterSSHN
 			reportClusterSSHPrejoinCheck(ctx, "input snapshot before target storage")
 			return fail
 		}
-		checkCapacity := func(caller context.Context, configured, joined bool) error {
+		checkCapacity := func(caller context.Context, packagesDone, joined bool) error {
 			selected := checks
-			selected.configuredTarget = configured
+			selected.packagesDone = packagesDone
 			selected.joinedTarget = joined
 			if storage(caller, value.payload, expected, capacity, selected) != nil {
-				reportClusterSSHPrejoinCheck(caller, "target filesystem capacity")
+				scope := "package and installation paths"
+				if packagesDone {
+					scope = "remaining installation paths"
+				}
+				if joined {
+					scope = "joined storage and remaining installation paths"
+				}
+				reportClusterSSHPrejoinCheck(caller, "target filesystem capacity for "+scope)
 				return fail
 			}
 			return check(caller)

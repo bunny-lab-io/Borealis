@@ -297,12 +297,21 @@ func TestClusterSSHPrejoinWorkerStorageSourceOwnership(t *testing.T) {
 
 func TestConfiguredTargetRetainsCapacityWithoutFreshPackagePaths(t *testing.T) {
 	initial := []clusterSSHFilesystemDemand{{Path: "/etc", Bytes: 80, Entries: 2}, {Path: "/usr", Bytes: 250, Entries: 20}, {Path: "/var", Bytes: 100, Entries: 2}, {Path: "/var/lib/rancher/k3s", Bytes: 700, Entries: 5}, {Path: "/opt/Borealis", Bytes: 100, Entries: 2}}
+	// K3s binaries, systemd units and join configuration still have their own path checks.
+	for _, path := range []string{"/usr/local/bin", "/etc/systemd/system", "/etc/rancher/k3s"} {
+		initial = append(initial, clusterSSHFilesystemDemand{Path: path, Bytes: 42, Entries: 2})
+	}
 	saved := slices.Clone(initial)
 	remaining, err := clusterSSHConfiguredTargetDemand(initial)
 	if err != nil || !slices.Equal(initial, saved) {
 		t.Fatal(err)
 	}
-	want := []clusterSSHFilesystemDemand{{Path: "/opt/Borealis", Bytes: 100, Entries: 2}, {Path: "/var/lib/rancher/k3s", Bytes: 1130 + clusterSSHPreparationTransientBytes, Entries: 29 + clusterSSHPreparationTransientEntries}}
+	want := []clusterSSHFilesystemDemand{
+		{Path: "/etc/rancher/k3s", Bytes: 42, Entries: 2},
+		{Path: "/etc/systemd/system", Bytes: 42, Entries: 2},
+		{Path: "/opt/Borealis", Bytes: 100, Entries: 2},
+		{Path: "/usr/local/bin", Bytes: 42, Entries: 2},
+		{Path: "/var/lib/rancher/k3s", Bytes: 1130 + clusterSSHPreparationTransientBytes, Entries: 29 + clusterSSHPreparationTransientEntries}}
 	if !slices.Equal(remaining, want) {
 		t.Fatal("unexpected configured target capacity", remaining)
 	}

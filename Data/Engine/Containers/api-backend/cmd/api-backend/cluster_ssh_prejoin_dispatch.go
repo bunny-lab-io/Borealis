@@ -606,14 +606,36 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail
 		}
 	}
+	capacity, recovery := parent.Value(clusterSSHRecoveryCapacityKey{}).(func(context.Context, bool, bool) error)
+	if recovery && capacity == nil {
+		return fail
+	}
+	needsCapacity := phase == prepareBeforeJoin && recovery
+	// A continuation may write before the common post-proof gate. Charge it
+	// here once, under the same fenced claim and before its first write.
+	checkCapacity := func(packagesDone, joined bool) error {
+		if !needsCapacity {
+			return nil
+		}
+		if capacity(checkCtx, packagesDone, joined) != nil {
+			return fail
+		}
+		needsCapacity = false
+		return nil
+	}
 	proveStep := func(index int) error {
 		err, boundaryErr := run(steps[index][1])
 		if err == nil && boundaryErr == nil {
 			return nil
 		}
-		if boundaryErr == nil && index == 5 && parent.Value(clusterSSHRecoveryCapacityKey{}) != nil {
+		if boundaryErr == nil && index == 5 && recovery {
 			// A failed proof alone grants nothing. The native transaction requires
 			// a newer owner, stopped producers and an exact inert archive prefix.
+			// The journal requires applied prepare_host before stage_images.
+			// Native suffix publication re-proves the host and cannot install packages.
+			if checkCapacity(true, false) != nil {
+				return fail
+			}
 			if _, boundaryErr = run(steps[index][0]); boundaryErr == nil {
 				if err, b := run(steps[index][1]); err == nil && b == nil {
 					return nil
@@ -635,6 +657,10 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			}
 		}
 		if boundaryErr == nil && index == 4 {
+			// An unresolved host may still require a package transaction.
+			if checkCapacity(false, false) != nil {
+				return fail
+			}
 			// Fixed native continuation requires a fresh claim and independent
 			// configured-host proof. Delivery ambiguity still needs complete proof.
 			if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
@@ -756,19 +782,15 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail
 		}
 	}
-	capacity, recovery := parent.Value(clusterSSHRecoveryCapacityKey{}).(func(context.Context, bool, bool) error)
-	qualify := phase == prepareBeforeJoin && recovery
-	// Earlier cursors may still require package or artifact allocation, even
-	// while reconciling a partially completed host. Check before any such work.
-	if qualify && retained < 7 && capacity(checkCtx, false, false) != nil {
+	// Keep the full package preflight until the native host or a later
+	// phase has been proved. A cursor alone never proves completion.
+	if retained < 4 && checkCapacity(false, false) != nil {
 		return fail
 	}
 	if retained >= 0 && proveStep(retained) != nil {
 		return fail
 	}
-	// The native proof has now independently established the actual configured
-	// or running prefix. A cursor alone can never select the narrower path set.
-	if qualify && retained >= 7 && capacity(checkCtx, true, retained >= 8) != nil {
+	if checkCapacity(true, retained >= 8) != nil {
 		return fail
 	}
 	for index := retained + 1; index < end; index++ {

@@ -20,6 +20,15 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 		phase           clusterSSHInstallPhase
 		success, starts bool
 	}{
+		{"pending packages", "install_identity", prepareBeforeJoin, true, false},
+		{"unresolved host no space", "prepare_host", prepareBeforeJoin, false, false},
+		{"prepared host", "prepare_host", prepareBeforeJoin, true, false},
+		{"prepared images", "stage_images", prepareBeforeJoin, true, false},
+		{"partial images", "stage_images", prepareBeforeJoin, true, false},
+		{"partial images no space", "stage_images", prepareBeforeJoin, false, false},
+		{"installed k3s", "install_k3s", prepareBeforeJoin, true, false},
+		{"unknown k3s", "install_k3s", prepareBeforeJoin, false, false},
+		{"installed k3s no space", "install_k3s", prepareBeforeJoin, false, false},
 		{"configured", "configure_k3s", prepareBeforeJoin, true, false},
 		{"joined", "configure_k3s", joinDrainedServer, true, true},
 		{"lost join acknowledgement", "start_k3s", joinDrainedServer, true, false},
@@ -51,6 +60,11 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 					close: func() error { closed++; return nil },
 					run: func(_ context.Context, name string, _ *clusterbootstrap.PreparationInputs, _ clusterbootstrap.PreparationExpected, _ engineidentity.Binding, _ *engineidentity.Material, _ []byte, _ func(context.Context) error) error {
 						actions = append(actions, name)
+						if name == "host proof" && tc.name == "unresolved host no space" ||
+							name == "artifacts proof" && strings.HasPrefix(tc.name, "partial images") && len(actions) == 1 ||
+							name == "k3s proof" && tc.name == "unknown k3s" {
+							return clusterbootstrap.ErrMutationUnknown
+						}
 						return nil
 					},
 				}
@@ -89,10 +103,42 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 				return consume(ctx, join, check)
 			}
 			var receipt clusterbootstrap.PrejoinPreparationReceipt
-			err := dispatchClusterSSHPrejoinPhase(context.WithValue(context.Background(), clusterSSHPairManifestKey{}, map[string]string{}), connect, &clusterbootstrap.PreparationInputs{}, &clusterbootstrap.PreparationArtifacts{},
+			ctx := context.WithValue(context.Background(), clusterSSHPairManifestKey{}, map[string]string{})
+			if tc.phase == prepareBeforeJoin {
+				ctx = context.WithValue(ctx, clusterSSHRecoveryCapacityKey{}, func(_ context.Context, packagesDone, joined bool) error {
+					// RC11 Noble hosts have a statd-owned /var/lib/nfs/sm after
+					// installation. The fresh package-directory check rejects it.
+					if joined || packagesDone != (tc.cursor != "install_identity" && tc.name != "unresolved host no space") {
+						t.Fatal("incorrect filesystem scope", tc.cursor, packagesDone, joined)
+					}
+					actions = append(actions, "capacity")
+					if strings.HasSuffix(tc.name, "no space") {
+						return clusterbootstrap.ErrPreparationConfig
+					}
+					return nil
+				})
+			}
+			err := dispatchClusterSSHPrejoinPhase(ctx, connect, &clusterbootstrap.PreparationInputs{}, &clusterbootstrap.PreparationArtifacts{},
 				clusterbootstrap.PostgresImageRepository+"@sha256:"+strings.Repeat("a", 64), expected, source, keys, nil, check, acquire, true, &receipt, tc.phase)
 			if (err == nil) != tc.success || opened != closed || cursors != 1 || slices.Contains(actions, "start") != tc.starts {
 				t.Fatal("incorrect phase or repeated join", err, actions)
+			}
+			if tc.phase == prepareBeforeJoin {
+				want := map[string]string{
+					"pending packages":         "capacity,keys proof,host,artifacts,k3s,configuration",
+					"unresolved host no space": "host proof,capacity",
+					"prepared host":            "host proof,capacity,artifacts,k3s,configuration",
+					"prepared images":          "artifacts proof,capacity,k3s,configuration",
+					"partial images":           "artifacts proof,capacity,artifacts,artifacts proof,k3s,configuration",
+					"partial images no space":  "artifacts proof,capacity",
+					"installed k3s":            "k3s proof,capacity,configuration",
+					"unknown k3s":              "k3s proof",
+					"installed k3s no space":   "k3s proof,capacity",
+					"configured":               "configuration proof,capacity",
+				}
+				if strings.Join(actions, ",") != want[tc.name] {
+					t.Fatal("unexpected recovery order", actions)
+				}
 			}
 			if tc.name == "joined" && slices.Contains(actions, "start proof") {
 				t.Fatal("repeated successful journaled start", actions)

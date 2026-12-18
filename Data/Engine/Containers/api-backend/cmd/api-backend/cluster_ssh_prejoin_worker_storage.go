@@ -68,7 +68,7 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 			return fail
 		}
 		recovering := pairRecoveryOffset(payload) > 0
-		if checks.configuredTarget {
+		if checks.packagesDone {
 			if !recovering {
 				return fail
 			}
@@ -103,7 +103,7 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 		}
 		var disk *clusterSSHRecoveryDisk
 		if checks.joinedTarget {
-			if !recovering || !checks.configuredTarget || checks.recoveryDisk == nil {
+			if !recovering || !checks.packagesDone || checks.recoveryDisk == nil {
 				return fail
 			}
 			disk, err = checks.recoveryDisk(ctx)
@@ -128,7 +128,7 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 			selection := make([]clusterSSHTargetFilesystemSelection, len(claims))
 			for i, claim := range claims {
 				selection[i] = clusterSSHTargetFilesystemSelection{TargetID: claim.Lease.TargetID, Paths: slices.Clone(paths), RequirePersistent: true,
-					RequirePackageCopies: i == index && !checks.configuredTarget && expected.TargetPackages != nil && len(expected.TargetPackages.Missing) > 0}
+					RequirePackageCopies: i == index && !checks.packagesDone && expected.TargetPackages != nil && len(expected.TargetPackages.Missing) > 0}
 				if i == index && disk != nil {
 					selection[i].RecoveryDiskPath = storage.Requirements.Policy.DefaultPath
 				}
@@ -151,7 +151,7 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 				// a second time while preparing this selected target.
 				var budgets []clusterSSHStorageBudget
 				var err error
-				if checks.configuredTarget {
+				if checks.packagesDone {
 					budgets, err = calculateClusterSSHStorageForDisk(storage.Requirements, targets[index].Storage, capacity.Target, disk)
 				} else {
 					budgets, err = calculateClusterSSHPreparationStorageCapacity(storage.Requirements, targets[index].Storage, capacity.Target, expected.TargetPackages)
@@ -179,7 +179,7 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 	}
 }
 
-// No package transaction is eligible after the configured prefix. Preserve the
+// No package transaction is eligible after the prepared host prefix. Preserve the
 // byte and inode allowance conservatively on the persistent K3s destination,
 // including the existing transient reserve. Kubelet pod mounts elsewhere under
 // /var and dpkg-owned service directories no longer describe future writes.
