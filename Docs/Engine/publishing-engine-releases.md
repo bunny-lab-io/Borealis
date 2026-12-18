@@ -1,6 +1,6 @@
 # Publishing Engine Releases
 
-Use a release candidate (RC) to test Borealis before publishing a stable version. GitHub calls an RC a **pre-release**. Each release has its own Git tag, installer and verified files.
+Test changes first with a private development build. Use a release candidate (RC) to verify the published installation path once the intended behavior works in a representative live environment. GitHub calls an RC a **pre-release**. Each release has its own Git tag, installer and verified files.
 
 ## Choose Release Channel
 
@@ -164,6 +164,22 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
     | `BOREALIS_BUILD_INPUTS_OFFLINE=1` | Require these inputs to be present before packaging |
 
     Derive the budgets from available capacity after accounting for the running Engine, retained releases, build workspace and expanded outputs. The packagers verify each input against the checked-out pin and still run their native archive checks. A missing offline input or damaged object stops packaging. Build outputs are independent files. Existing release publication and deployment checks apply.
+
+    ### Development before publication
+
+    Use the private catalog for integration and recovery trials. A fix starts another development iteration. Create no release, draft or tag. Require separate operator authorization for live actions and eventual distribution. Record failures and interventions alongside successful observations.
+
+    1. Verify the PR head and mandatory checks. Select a compatible installed base or a validated untagged fresh base and a distinct validated descendant. Review their diff. Use a clean source mirror with both commits and any retained release ancestor. Keep credentials outside the worker.
+    2. Build all five families using the command below with `--base-sha "$SERVING_COMMIT"`. Use the matching packagers. Record both commits, the tree, the full `dev-` identity, manifest digest and component digests. Run both checks below before guest reuse. The proof root contains the candidate directory.
+    3. Import the verified generation on the original coordinator using the procedure below. For a fresh host configure the catalog before installing the exact base with `sudo bash Engine.sh --network-mode local --dev-commit "$SERVING_COMMIT"`. Verify production serving, identities and checkpoint recovery. Convert through Cluster Management and confirm one voter, no learners and healthy storage before promotion.
+    4. Promote through Cluster Management. Compare serving revision, node-manager, image manifests and actual workload digests with the selected package before paired admission. Record any retained image references. Joining hosts consume coordinator artifacts without a workstation service. For subsequent iterations build against the actual serving commit.
+    5. Retain the serving and rollback generations, active operation inputs and required evidence. Retire temporary worker staging only after verified import and independent retention. Stop unused workers. Never delete catalog objects by age or remove a generation while references are uncertain.
+
+    ```bash
+    python3 Tests/tools/build_engine_development.py verify "$BUILD_OUTPUT/$CANDIDATE" &&
+    "$VERIFIER" development-candidate-proof --repository bunny-lab-io/Borealis \
+      --source-sha "$LOCAL_COMMIT" --candidate "$CANDIDATE" --root "$BUILD_OUTPUT"
+    ```
 
     ### Package a local development revision
 
