@@ -171,7 +171,7 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
 
     1. Verify the PR head and mandatory checks. Select a compatible installed base or a validated untagged fresh base and a distinct validated descendant. Review their diff. Use a clean source mirror with both commits and any retained release ancestor. Keep credentials outside the worker.
     2. Build all five families using the command below with `--base-sha "$SERVING_COMMIT"`. Use the matching packagers. Record both commits, the tree, the full `dev-` identity, manifest digest and component digests. Run both checks below before guest reuse. The proof root contains the candidate directory.
-    3. Import the verified generation on the original coordinator using the procedure below. For a fresh host configure the catalog before installing the exact base with `sudo bash Engine.sh --network-mode local --dev-commit "$SERVING_COMMIT"`. Verify production serving, identities and checkpoint recovery. Convert through Cluster Management and confirm one voter, no learners and healthy storage before promotion.
+    3. For a fresh host create the empty catalog and opt-in file described below before installing the exact base with `sudo bash Engine.sh --network-mode local --dev-commit "$SERVING_COMMIT"`. Verify production serving, identities and checkpoint recovery. Import the verified generation on the original coordinator with its installed helper. Convert through Cluster Management and confirm one voter, no learners and healthy storage before promotion.
     4. Promote through Cluster Management. Compare serving revision, node-manager, image manifests and actual workload digests with the selected package before paired admission. Record any retained image references. Joining hosts consume coordinator artifacts without a workstation service. For subsequent iterations build against the actual serving commit.
     5. Retain the serving and rollback generations, active operation inputs and required evidence. Retire temporary worker staging only after verified import and independent retention. Stop unused workers. Never delete catalog objects by age or remove a generation while references are uncertain.
 
@@ -191,6 +191,17 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
       --source "$SOURCE_REPO" --revision "$LOCAL_COMMIT" --output "$BUILD_OUTPUT"
     ```
 
+    For a managed development deployment, use this complete build command in place of the joining-only example. Set `ARCHIVES` to the frozen host package input directory. Use the repository Python dependencies, including PyYAML, for packaging, verification and import.
+
+    ```bash
+    mkdir -p "$BUILD_OUTPUT" &&
+    python3 Tests/tools/build_engine_development.py build \
+      --source "$SOURCE_REPO" --revision "$LOCAL_COMMIT" \
+      --base-sha "$SERVING_COMMIT" --archives "$ARCHIVES" --output "$BUILD_OUTPUT"
+    ```
+
+    Use the printed directory name as `CANDIDATE`. Verify the history prerequisite from your source checkout with `git bundle verify "$BUILD_OUTPUT/$CANDIDATE/upgrade/borealis-node-development-history.bundle"`. Confirm that the prerequisite is the serving commit and the candidate ref points to the selected descendant.
+
     To reuse a retained immutable release, add `--reuse-release "$RETAINED_RELEASE"`. Unchanged roles retain their original image reference and digest. The packager compares their tracked build inputs and file modes before reuse.
 
     For an offline WebUI rebuild, mount the verified Linux AMD64 Node OCI layout and the npm download cache read-only under `/build-inputs/webui`. Name the layout directory for the pinned Node manifest SHA-256 and the cache directory for the frozen frontend `package-lock.json` SHA-256. Seed the latter using the locked public packages on the same platform with lifecycle scripts disabled. The build worker runs the normal dependency installation and production compilation offline. A missing or damaged required package stops the build.
@@ -202,6 +213,8 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
     A coordinator running the development-aware API, controller and native helper can select a local snapshot under **Cluster Management**. For an existing member, build with `--base-sha "$SERVING_COMMIT"` as well as the target revision. This packages the fast-forward Git history and binds deployment compatibility to the snapshot. A joining-only package omits this history and cannot be selected for an existing member.
 
     For a fresh source installation, build one complete candidate with a distinct descendant revision and the exact installation commit as its base. Both commits must contain readers for every inventory in the candidate. Verify the candidate with the matched native helper before installation. Configure the catalog opt-in before the first deployment. During Enable Cluster the Engine verifies a compatible immutable release ancestor through GitHub and records its version for the first managed update. The verified update still requires the usual consent, outage acknowledgement and health gates.
+
+    The importing account needs its own cache path and all four budget variables from **Reuse pinned packaging inputs**. Check `df -h` and `df -i` for the staging and cache filesystems. A filesystem reporting zero available inodes fails the capacity check even with free bytes. Use a budgeted workspace with measurable inode headroom. Verify reader access through the read-only catalog mount. The private cache parent should remain inaccessible to the application.
 
     On a lab Engine explicitly enabled for development, the administrator creates `/var/lib/borealis-artifacts/candidates` with owner root, group 64646 and mode 0750. Use the private, budgeted artifact store on the same filesystem. Import the chosen output with the installed trusted packager and native verifier. Run the import outside the build account.
 
