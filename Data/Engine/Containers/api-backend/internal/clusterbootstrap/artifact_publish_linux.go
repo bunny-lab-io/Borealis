@@ -49,7 +49,7 @@ func ValidArtifactPublicationCode(code string) bool {
 		return false
 	}
 	switch code[12:] {
-	case "input", "parents", "custody", "source", "scratch_open", "reserve", "copy", "sync", "staged_digest", "rename", "final_digest", "close":
+	case "input", "parents", "custody", "source", "scratch_open", "archive_prefix", "reserve", "copy", "sync", "staged_digest", "rename", "final_digest", "close":
 		return true
 	}
 	return false
@@ -60,13 +60,13 @@ func publishPrejoinArtifactFile(ctx context.Context, root *os.Root, file prejoin
 }
 
 func publishPrejoinArtifactFileAt(ctx context.Context, root *os.Root, file prejoinArtifactFile, destination, input string, check func(context.Context) error) (result error) {
-	return publishPrejoinArtifactFileGuarded(ctx, root, file, destination, input, check, check, check)
+	return publishPrejoinArtifactFileGuarded(ctx, root, file, destination, input, check, check, check, nil)
 }
 
 // Full source-content proof belongs at publication boundaries. Per-chunk checks
 // retain current authority/custody and pinned parents without rehashing the
 // entire source archive/tree for every block of a multi-gigabyte artifact.
-func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file prejoinArtifactFile, destination, input string, current, check, sourceProof func(context.Context) error) (result error) {
+func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file prejoinArtifactFile, destination, input string, current, check, sourceProof func(context.Context) error, reserved os.FileInfo) (result error) {
 	stage := artifactPublicationCheck("input")
 	defer func() {
 		if result != nil {
@@ -141,10 +141,8 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 	}
 	parentPath := filepath.Dir(destination)
 	pending := prejoinArtifactPending(input, file.path)
-	for _, path := range []string{destination, filepath.Join(parentPath, pending)} {
-		if _, err := root.Lstat(path); !os.IsNotExist(err) {
-			return ErrImageArchive
-		}
+	if !artifactPathAbsent(root, destination) || reserved == nil && !artifactPathAbsent(root, filepath.Join(parentPath, pending)) {
+		return ErrImageArchive
 	}
 	parent, err := root.OpenRoot(parentPath)
 	if err != nil {
@@ -174,7 +172,18 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 		return ErrImageArchive
 	}
 	stage = "scratch_open"
-	f, err := parent.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	flags := os.O_CREATE | os.O_EXCL | os.O_RDWR | syscall.O_NOFOLLOW
+	if reserved != nil {
+		if destination != file.path || !artifactPathAbsent(root, destination) {
+			return ErrImageArchive
+		}
+		info, err := emptyArchiveReservation(ctx, parent, pending, file, boundary)
+		if err != nil || !sameReservation(info, reserved) || boundary(ctx) != nil {
+			return ErrImageArchive
+		}
+		flags = os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	}
+	f, err := parent.OpenFile(pending, flags, 0600)
 	if err != nil {
 		return ErrImageArchive
 	}
@@ -189,6 +198,12 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 	// Retain partial evidence on failure. No cleanup can erase an uncertain
 	// durable intent or a complete retained file belonging to another producer.
 	stage = "reserve"
+	if reserved != nil {
+		held, err := f.Stat()
+		if err != nil || !sameReservation(held, reserved) || boundary(ctx) != nil {
+			return ErrImageArchive
+		}
+	}
 	if reserveImageFile(f, file.size) != nil {
 		return ErrImageArchive
 	}
@@ -237,4 +252,44 @@ func (w *artifactBoundedWriter) Write(raw []byte) (int, error) {
 	n, err := w.output.Write(raw)
 	w.remaining -= int64(n)
 	return n, err
+}
+
+// The old producer must already be fenced. Size alone proves nothing because
+// fallocate reserves the full archive before the first stream write.
+func emptyArchiveReservation(ctx context.Context, root *os.Root, path string, file prejoinArtifactFile, check func(context.Context) error) (os.FileInfo, error) {
+	if filepath.Dir(file.path) != "var/lib/rancher/k3s/agent/images" || file.mode != 0600 || file.size < 1 || file.size > MaxImageArchiveBytes || imageBoundary(ctx, check) != nil {
+		return nil, ErrImageArchive
+	}
+	info, err := root.Lstat(path)
+	if err != nil || checkPrejoinArtifactFile(ctx, root, path, file, false) != nil {
+		return nil, ErrImageArchive
+	}
+	f, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, ErrImageArchive
+	}
+	defer f.Close()
+	held, err := f.Stat()
+	if err != nil || !sameReservation(info, held) {
+		return nil, ErrImageArchive
+	}
+	var buf, zeros [32768]byte
+	for left := file.size; left > 0; {
+		b := buf[:min(left, int64(len(buf)))]
+		if _, err := io.ReadFull(contextReader{ctx, f}, b); err != nil || !bytes.Equal(b, zeros[:len(b)]) {
+			return nil, ErrImageArchive
+		}
+		left -= int64(len(b))
+	}
+	after, err := root.Lstat(path)
+	if err != nil || !sameReservation(info, after) || imageBoundary(ctx, check) != nil {
+		return nil, ErrImageArchive
+	}
+	return info, nil
+}
+func sameReservation(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return os.SameFile(a, b) && a.Mode() == b.Mode() && a.Size() == b.Size() && a.Sys().(*syscall.Stat_t).Ctim == b.Sys().(*syscall.Stat_t).Ctim
 }

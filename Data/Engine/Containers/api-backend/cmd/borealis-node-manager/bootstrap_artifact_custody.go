@@ -13,7 +13,7 @@ import (
 )
 
 func bootstrapArtifactAction(action string) bool {
-	return action == "publish_prejoin_artifacts" || action == "reconcile_prejoin_artifacts" || bootstrapK3sAction(action) || bootstrapK3sConfigurationAction(action) || bootstrapK3sStartupAction(action)
+	return action == "publish_prejoin_artifacts" || action == "continue_prejoin_artifacts" || action == "reconcile_prejoin_artifacts" || bootstrapK3sAction(action) || bootstrapK3sConfigurationAction(action) || bootstrapK3sStartupAction(action)
 }
 
 func bootstrapPreparedManagerPhase(action string, initial bool) bool {

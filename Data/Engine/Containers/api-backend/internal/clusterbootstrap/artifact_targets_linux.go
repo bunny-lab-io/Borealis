@@ -137,43 +137,56 @@ func (t prejoinArtifactTargets) publishWithSource(ctx context.Context, plan prej
 	if imageBoundary(ctx, check) != nil || imageBoundary(ctx, sourceProof) != nil || t.fresh(ctx, plan, input, check) != nil || t.directories(ctx, check) != nil {
 		return ErrImageArchive
 	}
-	return t.publishSuffix(ctx, plan, input, current, check, sourceProof, 0)
+	return t.publishSuffix(ctx, plan, input, current, check, sourceProof, archiveContinuation{})
 }
 
-// A retained prefix may contain only inert, digest-verified archives. Never
-// overwrite a file or infer absence from a failed stat or a partial temp file.
-func (t prejoinArtifactTargets) archivePrefix(ctx context.Context, plan prejoinArtifactPlan, input string, check func(context.Context) error) (int, error) {
+// Only the next inert archive may have an empty fallocate reservation.
+// Never accept it as a publication or replace a file containing unknown bytes.
+type archiveContinuation struct {
+	skip     int
+	reserved os.FileInfo
+}
+
+func (t prejoinArtifactTargets) archivePrefix(ctx context.Context, plan prejoinArtifactPlan, input string, check func(context.Context) error) (archiveContinuation, error) {
 	const dir = "var/lib/rancher/k3s/agent/images"
+	var prefix archiveContinuation
 	if len(plan.files) != 37 || plan.published || imageBoundary(ctx, check) != nil {
-		return 0, ErrImageArchive
+		return prefix, ErrImageArchive
 	}
-	n := 0
+	pending := ""
 	for i, f := range plan.files {
 		root, path := t.destination(f)
-		if !artifactPathAbsent(root, filepath.Join(filepath.Dir(path), prejoinArtifactPending(input, f.path))) {
-			return 0, ErrImageArchive
+		next := i == prefix.skip && root == t.system && filepath.Dir(path) == dir && f.mode == 0600
+		scratch := filepath.Join(filepath.Dir(path), prejoinArtifactPending(input, f.path))
+		if !artifactPathAbsent(root, scratch) {
+			if !next || !artifactPathAbsent(root, path) {
+				return prefix, ErrImageArchive
+			}
+			info, err := emptyArchiveReservation(ctx, root, scratch, f, check)
+			if err != nil {
+				return prefix, err
+			}
+			prefix.reserved = info
+			pending = filepath.Base(scratch)
 		}
 		if artifactPathAbsent(root, path) {
 			continue
 		}
-		if i != n || filepath.Dir(f.path) != dir || f.mode != 0600 {
-			return 0, ErrImageArchive
+		if !next || pending != "" {
+			return prefix, ErrImageArchive
 		}
-		n++
+		prefix.skip++
 	}
 	info, err := t.system.Lstat(filepath.Join(dir, K3sImportCacheName))
 	if err != nil || !ValidK3sImportCache(info, false) {
-		return 0, ErrImageArchive
+		return prefix, ErrImageArchive
 	}
-	if err := t.verifyFiles(ctx, plan.files[:n], input, check, false, false); err != nil {
-		return 0, err
-	}
-	return n, nil
+	return prefix, t.verifyFiles(ctx, plan.files[:prefix.skip], input, check, false, false, pending)
 }
 
-func (t prejoinArtifactTargets) publishSuffix(ctx context.Context, plan prejoinArtifactPlan, input string, current, check, sourceProof func(context.Context) error, skip int) error {
+func (t prejoinArtifactTargets) publishSuffix(ctx context.Context, plan prejoinArtifactPlan, input string, current, check, sourceProof func(context.Context) error, prefix archiveContinuation) error {
 	for i, file := range plan.files {
-		if i < skip {
+		if i < prefix.skip {
 			continue
 		}
 		root, path := t.destination(file)
@@ -192,7 +205,11 @@ func (t prejoinArtifactTargets) publishSuffix(ctx context.Context, plan prejoinA
 		if root == t.source {
 			checkCheckout = sourceProof
 		}
-		if err := publishPrejoinArtifactFileGuarded(ctx, root, file, path, input, current, checkDestination, checkCheckout); err != nil {
+		var reserved os.FileInfo
+		if i == prefix.skip {
+			reserved = prefix.reserved
+		}
+		if err := publishPrejoinArtifactFileGuarded(ctx, root, file, path, input, current, checkDestination, checkCheckout, reserved); err != nil {
 			var check artifactPublicationCheck
 			if errors.As(err, &check) {
 				return &ArtifactPublicationFailure{ordinal: i + 1, check: check}
@@ -224,11 +241,14 @@ func (t prejoinArtifactTargets) provePhase(ctx context.Context, plan prejoinArti
 	if t.system == nil || t.source == nil || len(plan.files) != 37 || !digestPattern.MatchString(plan.digest) || !digestPattern.MatchString(input) || imageBoundary(ctx, check) != nil {
 		return ErrImageArchive
 	}
-	return t.verifyFiles(ctx, plan.files, input, check, running, plan.published)
+	return t.verifyFiles(ctx, plan.files, input, check, running, plan.published, "")
 }
-func (t prejoinArtifactTargets) verifyFiles(ctx context.Context, files []prejoinArtifactFile, input string, check func(context.Context) error, running, published bool) error {
+func (t prejoinArtifactTargets) verifyFiles(ctx context.Context, files []prejoinArtifactFile, input string, check func(context.Context) error, running, published bool, pending string) error {
 	// Exact pre-start K3s tree: no token, datastore, extra archive or subdirectory.
 	want := map[string]map[string]bool{"var/lib/rancher/k3s": {"agent": true}, "var/lib/rancher/k3s/agent": {"images": true}, "var/lib/rancher/k3s/agent/images": {}}
+	if pending != "" {
+		want["var/lib/rancher/k3s/agent/images"][pending] = false
+	}
 	if running {
 		delete(want, "var/lib/rancher/k3s")
 		delete(want, "var/lib/rancher/k3s/agent")

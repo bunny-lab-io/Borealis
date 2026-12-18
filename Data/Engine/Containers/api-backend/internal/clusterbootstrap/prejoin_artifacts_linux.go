@@ -9,6 +9,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
 	"slices"
 )
 
@@ -23,6 +24,30 @@ func (p *PreparationInputs) PublishPrejoinArtifacts(ctx context.Context, j *Muta
 		return "", ErrMutationJournal
 	}
 	return p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, postgresReference, proveHost, "/opt", "/", false)
+}
+
+// ContinuePrejoinArtifacts is restricted to a retained intent from an older
+// claim. A complete cohort is reconciled without any publication. An incomplete
+// cohort must pass the journal's double proof under both native fences.
+func (p *PreparationInputs) ContinuePrejoinArtifacts(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, artifacts *PreparationArtifacts, postgresReference string, proveHost func(context.Context) error) (string, error) {
+	if os.Geteuid() != 0 || install.UID != PreparationRuntimeID || install.GID != PreparationRuntimeID {
+		return "", ErrMutationJournal
+	}
+	return p.continueArtifacts(ctx, j, install, material, artifacts, postgresReference, proveHost, "/opt", "/")
+}
+
+func (p *PreparationInputs) continueArtifacts(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, artifacts *PreparationArtifacts, postgresReference string, proveHost func(context.Context) error, parent, systemPath string) (string, error) {
+	if j == nil {
+		return "", ErrMutationJournal
+	}
+	j.mu.Lock()
+	record := j.state.Steps["stage_images"]
+	valid := len(j.state.Steps) == 6 && record.State == "intent" && record.Binding.Generation < j.state.Owner.Generation && record.Executor != j.executor
+	j.mu.Unlock()
+	if !valid {
+		return "", ErrMutationUnknown
+	}
+	return p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, postgresReference, proveHost, parent, systemPath, false)
 }
 
 // ReconcilePrejoinArtifacts reads all 37 files after prior producers stop. It
@@ -413,10 +438,13 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 			return nil
 		}
 		var err error
-		if reconcile {
+		// The last file may already have been published before the receipt was
+		// lost. Only full independent reconciliation can settle that outcome.
+		manifestRoot, manifestPath := targets.destination(prejoinArtifactFile{path: prejoinImageManifest})
+		if reconcile || continuing && !artifactPathAbsent(manifestRoot, manifestPath) {
 			result, err = j.reconcileLocked(ctx, step, input, func(ctx context.Context) (string, error) { return prove(ctx, j.lock, false) }, "applied")
 		} else {
-			skip := 0
+			var prefix archiveContinuation
 			mutate := func(ctx context.Context, hostLock *os.File) (string, error) {
 				if proveSource(ctx) != nil || proveHost(ctx) != nil {
 					return "", ErrMutationUnknown
@@ -438,7 +466,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 					}
 				} else {
 					if continuing {
-						publishErr = targets.publishSuffix(ctx, plan, artifactInput, j.authority, boundary, verifySourceContents, skip)
+						publishErr = targets.publishSuffix(ctx, plan, artifactInput, j.authority, boundary, verifySourceContents, prefix)
 					} else {
 						publishErr = targets.publishWithSource(ctx, plan, artifactInput, j.authority, boundary, verifySourceContents)
 					}
@@ -454,13 +482,14 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 						return ErrMutationUnknown
 					}
 					n, e := targets.archivePrefix(ctx, plan, input, boundary)
-					if e != nil || (skip >= 0 && n != skip) {
+					if e != nil || (prefix.skip >= 0 && (n.skip != prefix.skip || !sameReservation(n.reserved, prefix.reserved))) {
+						publishErr = &ArtifactPublicationFailure{ordinal: min(n.skip+1, len(plan.files)), check: "archive_prefix"}
 						return ErrMutationUnknown
 					}
-					skip = n
+					prefix = n
 					return nil
 				}
-				skip = -1
+				prefix.skip = -1
 				result, err = j.continuePrejoinFilesLocked(ctx, step, input, artifactPrefixDigest(input), verify, mutate)
 			} else {
 				result, err = j.applyLocked(ctx, step, input, mutate)

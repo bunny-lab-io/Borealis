@@ -173,6 +173,11 @@ func (client *Client) PublishPrejoinArtifacts(ctx context.Context, inputs *clust
 	return client.preparationWithArtifactsResult(ctx, inputs, expected, "publish_prejoin_artifacts", &source, material, artifacts, postgresReference, sudoPassword, check, nil)
 }
 
+func (client *Client) ContinuePrejoinArtifacts(ctx context.Context, inputs *clusterbootstrap.PreparationInputs, expected clusterbootstrap.PreparationExpected,
+	source engineidentity.Binding, material *engineidentity.Material, artifacts *clusterbootstrap.PreparationArtifacts, postgresReference string, sudoPassword []byte, check func(context.Context) error) error {
+	return client.preparationWithArtifactsResult(ctx, inputs, expected, "continue_prejoin_artifacts", &source, material, artifacts, postgresReference, sudoPassword, check, nil)
+}
+
 func (client *Client) ReconcilePrejoinArtifacts(ctx context.Context, inputs *clusterbootstrap.PreparationInputs, expected clusterbootstrap.PreparationExpected,
 	source engineidentity.Binding, material *engineidentity.Material, artifacts *clusterbootstrap.PreparationArtifacts, postgresReference string, sudoPassword []byte, check func(context.Context) error) error {
 	return client.preparationWithArtifactsResult(ctx, inputs, expected, "reconcile_prejoin_artifacts", &source, material, artifacts, postgresReference, sudoPassword, check, nil)
@@ -189,7 +194,7 @@ func (client *Client) ReconcilePrejoinK3s(ctx context.Context, inputs *clusterbo
 }
 
 func artifactPreparationAction(action string) bool {
-	return action == "publish_prejoin_artifacts" || action == "reconcile_prejoin_artifacts" || action == "install_prejoin_k3s" || action == "reconcile_prejoin_k3s" || action == "configure_prejoin_k3s" || action == "reconcile_prejoin_k3s_configuration" || action == "start_prepared_k3s" || action == "reconcile_prepared_k3s_start" || action == "verify_prepared_images" || action == "reconcile_prepared_images" || action == "activate_prejoin_identity" || action == "reconcile_prejoin_identity_activation"
+	return action == "publish_prejoin_artifacts" || action == "continue_prejoin_artifacts" || action == "reconcile_prejoin_artifacts" || action == "install_prejoin_k3s" || action == "reconcile_prejoin_k3s" || action == "configure_prejoin_k3s" || action == "reconcile_prejoin_k3s_configuration" || action == "start_prepared_k3s" || action == "reconcile_prepared_k3s_start" || action == "verify_prepared_images" || action == "reconcile_prepared_images" || action == "activate_prejoin_identity" || action == "reconcile_prejoin_identity_activation"
 }
 
 func (client *Client) preparationWithArtifactsResult(ctx context.Context, inputs *clusterbootstrap.PreparationInputs, expected clusterbootstrap.PreparationExpected,

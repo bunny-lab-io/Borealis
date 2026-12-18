@@ -211,7 +211,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				if installErr != nil {
 					return errors.Join(report(request, "installation_binding", installErr), report(request, "journal_close", journal.Close()))
 				}
-				if request.Action == "publish_prejoin_artifacts" {
+				if request.Action == "publish_prejoin_artifacts" || request.Action == "continue_prejoin_artifacts" {
 					checkInstallation, checkQuiesced := install.Check, install.Quiesced
 					install.Check = func() error { return report(request, "installation_custody", checkInstallation()) }
 					install.Quiesced = func() error { return report(request, "target_quiescence", checkQuiesced()) }
@@ -268,6 +268,9 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 							})
 						},
 						join, bootstrapNativeK3sStartActions(expected, install.Binding, join, guard, executor, authority, false))
+				case "continue_prejoin_artifacts":
+					_, err = inputs.ContinuePrejoinArtifacts(ctx, journal, install, material, assets, request.PostgresReference,
+						func(ctx context.Context) error { return proveBootstrapPreparedHost(ctx, expected, authority) })
 				case "publish_prejoin_artifacts":
 					_, err = inputs.PublishPrejoinArtifacts(ctx, journal, install, material, assets, request.PostgresReference,
 						func(ctx context.Context) error { return proveBootstrapPreparedHost(ctx, expected, authority) })

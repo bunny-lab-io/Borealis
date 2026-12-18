@@ -53,6 +53,10 @@ func (j *MutationJournal) preparationProgressLocked(ctx context.Context, sourceI
 			return invalid, ErrMutationJournal
 		}
 		progress.Step, previous = step, record
+		// This selects a native inspection path, never a completion receipt.
+		if step == "stage_images" && record.State == "intent" && j.state.Owner.Generation > record.Binding.Generation {
+			progress.Step = "stage_images_intent"
+		}
 		if record.State == "not_applied" {
 			progress.Step = "source_absent"
 		}

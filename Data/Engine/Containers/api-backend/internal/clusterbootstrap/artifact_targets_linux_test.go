@@ -231,3 +231,67 @@ func TestPreparationArtifactTargets(t *testing.T) {
 		}
 	})
 }
+
+func TestArchiveReservationBoundaries(t *testing.T) {
+	ctx := context.Background()
+	check := func(context.Context) error { return nil }
+	for _, mode := range []string{"wrong size", "wrong mode", "linked", "foreign scratch", "wrong ordinal", "two reservations", "lost authority", "replaced", "changed"} {
+		t.Run(mode, func(t *testing.T) {
+			targets, plan, input := artifactTargetsFixture(t)
+			if err := targets.directories(ctx, check); err != nil {
+				t.Fatal(err)
+			}
+			f := plan.files[0]
+			if mode == "wrong ordinal" {
+				f = plan.files[1]
+			}
+			scratch := filepath.Join(filepath.Dir(f.path), prejoinArtifactPending(input, f.path))
+			if mode == "foreign scratch" {
+				scratch += "x"
+			}
+			zero := make([]byte, f.size)
+			put := func(path string, b []byte) {
+				t.Helper()
+				if err := targets.system.WriteFile(path, b, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			put(scratch, zero)
+			current := check
+			switch mode {
+			case "wrong size":
+				put(scratch, zero[:len(zero)-1])
+			case "wrong mode":
+				if err := targets.system.Chmod(scratch, 0644); err != nil {
+					t.Fatal(err)
+				}
+			case "linked":
+				if err := targets.system.Link(scratch, "other"); err != nil {
+					t.Fatal(err)
+				}
+			case "two reservations":
+				put(filepath.Join(filepath.Dir(f.path), prejoinArtifactPending(input, plan.files[1].path)), zero)
+			case "lost authority":
+				current = func(context.Context) error { return ErrSessionAuthority }
+			}
+			prefix, err := targets.archivePrefix(ctx, plan, input, current)
+			if mode == "replaced" || mode == "changed" {
+				if err != nil || prefix.reserved == nil {
+					t.Fatal("missing retained reservation", err)
+				}
+				if mode == "replaced" {
+					if err := targets.system.Rename(scratch, "old"); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					zero[len(zero)-1] = 1
+				}
+				put(scratch, zero)
+				err = targets.publishSuffix(ctx, plan, input, current, check, check, prefix)
+			}
+			if err == nil || !artifactPathAbsent(targets.system, f.path) || artifactPathAbsent(targets.system, scratch) {
+				t.Fatal("unsafe continuation", err)
+			}
+		})
+	}
+}

@@ -24,8 +24,8 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 		{"unresolved host no space", "prepare_host", prepareBeforeJoin, false, false},
 		{"prepared host", "prepare_host", prepareBeforeJoin, true, false},
 		{"prepared images", "stage_images", prepareBeforeJoin, true, false},
-		{"partial images", "stage_images", prepareBeforeJoin, true, false},
-		{"partial images no space", "stage_images", prepareBeforeJoin, false, false},
+		{"partial images", "stage_images_intent", prepareBeforeJoin, true, false},
+		{"partial images no space", "stage_images_intent", prepareBeforeJoin, false, false},
 		{"installed k3s", "install_k3s", prepareBeforeJoin, true, false},
 		{"unknown k3s", "install_k3s", prepareBeforeJoin, false, false},
 		{"installed k3s no space", "install_k3s", prepareBeforeJoin, false, false},
@@ -61,7 +61,7 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 					run: func(_ context.Context, name string, _ *clusterbootstrap.PreparationInputs, _ clusterbootstrap.PreparationExpected, _ engineidentity.Binding, _ *engineidentity.Material, _ []byte, _ func(context.Context) error) error {
 						actions = append(actions, name)
 						if name == "host proof" && tc.name == "unresolved host no space" ||
-							name == "artifacts proof" && strings.HasPrefix(tc.name, "partial images") && len(actions) == 1 ||
+
 							name == "k3s proof" && tc.name == "unknown k3s" {
 							return clusterbootstrap.ErrMutationUnknown
 						}
@@ -129,8 +129,8 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 					"unresolved host no space": "host proof,capacity",
 					"prepared host":            "host proof,capacity,artifacts,k3s,configuration",
 					"prepared images":          "artifacts proof,capacity,k3s,configuration",
-					"partial images":           "artifacts proof,capacity,artifacts,artifacts proof,k3s,configuration",
-					"partial images no space":  "artifacts proof,capacity",
+					"partial images":           "capacity,artifacts continuation,artifacts proof,k3s,configuration",
+					"partial images no space":  "capacity",
 					"installed k3s":            "k3s proof,capacity,configuration",
 					"unknown k3s":              "k3s proof",
 					"installed k3s no space":   "k3s proof,capacity",

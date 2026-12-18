@@ -2,13 +2,14 @@ package clusterbootstrap
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
 func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
-	for _, mode := range []string{"complete", "lost acknowledgement", "partial effect", "two archives", "altered archive", "source tamper", "host proof loss", "wrong postgres", "missing host"} {
+	for _, mode := range []string{"complete", "lost acknowledgement", "published intent", "partial effect", "two archives", "reserved archive", "foreign bytes", "altered archive", "source tamper", "host proof loss", "wrong postgres", "missing host"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			p, j, ledger, parent, install, material := prejoinHostFixture(t)
@@ -37,7 +38,7 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 				if mode == "lost acknowledgement" && state.State == "applied" {
 					lost = true
 				}
-				prefix := mode == "two archives" || mode == "altered archive"
+				prefix := mode == "two archives" || mode == "reserved archive" || mode == "foreign bytes" || mode == "altered archive"
 				if !injected && (prefix || mode == "partial effect" || mode == "source tamper") {
 					entries, _ := os.ReadDir(filepath.Join(system, "var/lib/rancher/k3s/agent/images"))
 					if prefix {
@@ -77,6 +78,23 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 				return nil
 			}
 			result, err := p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, pg, hostProof, parent, system, false)
+			if mode == "published intent" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				record := j.state.Steps["stage_images"]
+				record.State, record.ResultSHA256 = "intent", ""
+				j.state.Steps["stage_images"] = record
+				if err := j.persist(ctx); err != nil {
+					t.Fatal(err)
+				}
+				j = reopenSourcePublication(t, p, j, ledger)
+				got, err := p.continueArtifacts(ctx, j, install, material, artifacts, pg, hostProof, parent, system)
+				if err != nil || got != result || len(j.state.History) != 0 {
+					t.Fatal("already published cohort was not settled by proof", err)
+				}
+				return
+			}
 			if (err == nil) != (mode == "complete") {
 				t.Fatal("wrong publication outcome", err)
 			}
@@ -95,6 +113,9 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 				t.Fatal("wrong durable outcome", record.State)
 			}
 			j.check = check
+			if _, err := p.continueArtifacts(ctx, j, install, material, artifacts, pg, hostProof, parent, system); err == nil {
+				t.Fatal("original executor continued itself")
+			}
 			if _, err := p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, pg, hostProof, parent, system, false); err == nil {
 				t.Fatal("write replayed")
 			}
@@ -102,6 +123,13 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 				t.Fatal("producer reconciled itself")
 			}
 			j = reopenSourcePublication(t, p, j, ledger)
+			cursor, err := p.InspectPreparationProgress(ctx, j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !complete && cursor.Step != "stage_images_intent" || complete && cursor.Step != "stage_images" {
+				t.Fatal("wrong inspection cursor", cursor)
+			}
 			got, err := p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, pg, hostProof, parent, system, true)
 			if (err == nil) != complete {
 				t.Fatal("wrong independent proof", err)
@@ -112,21 +140,60 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 			if !complete && readMutationFixture(t, ledger).Steps["stage_images"].State != "intent" {
 				t.Fatal("partial state settled")
 			}
-			if mode == "two archives" || mode == "altered archive" {
+			if mode == "two archives" || mode == "reserved archive" || mode == "foreign bytes" || mode == "altered archive" {
 				files, _ := filepath.Glob(filepath.Join(system, "var/lib/rancher/k3s/agent/images/*.tar"))
 				if len(files) != 2 {
 					t.Fatalf("retained %d", len(files))
 				}
 				before, _ := os.Stat(files[0])
+				var reserved os.FileInfo
+				var destination string
+				if mode == "reserved archive" || mode == "foreign bytes" {
+					plan, err := artifacts.publicationPlan(ctx, check)
+					if err != nil {
+						t.Fatal(err)
+					}
+					next := plan.files[2]
+					destination = filepath.Join(system, next.path)
+					name := filepath.Join(filepath.Dir(destination), prejoinArtifactPending(record.InputSHA256, next.path))
+					f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0600)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := reserveImageFile(f, next.size); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "foreign bytes" {
+						if _, err := f.WriteAt([]byte("foreign"), next.size-7); err != nil {
+							t.Fatal(err)
+						}
+					}
+					reserved, err = f.Stat()
+					if err != nil || f.Close() != nil {
+						t.Fatal("reservation fixture")
+					}
+				}
 				if mode == "altered archive" {
 					if os.WriteFile(files[0], []byte("bad"), 0600) != nil {
 						t.Fatal("tamper")
 					}
 				}
-				_, err = p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, pg, hostProof, parent, system, false)
+				_, err = p.continueArtifacts(ctx, j, install, material, artifacts, pg, hostProof, parent, system)
+				if mode == "foreign bytes" {
+					var failure *ArtifactPublicationFailure
+					if !errors.As(err, &failure) || failure.Error() != "artifact_03_archive_prefix" || !ValidArtifactPublicationCode(failure.Error()) {
+						t.Fatal("missing reservation diagnostic", err)
+					}
+				}
 				after, _ := os.Stat(files[0])
-				if !os.SameFile(before, after) || (err == nil) != (mode == "two archives") {
+				if !os.SameFile(before, after) || (err == nil) != (mode == "two archives" || mode == "reserved archive") {
 					t.Fatalf("prefix continuation: %v", err)
+				}
+				if mode == "reserved archive" {
+					final, err := os.Stat(destination)
+					if err != nil || !os.SameFile(reserved, final) {
+						t.Fatal("replaced reservation")
+					}
 				}
 				if err == nil {
 					j = reopenSourcePublication(t, p, j, ledger)

@@ -35,6 +35,7 @@ type clusterSSHPrejoinClient interface {
 	ResumeRepositoryPrejoinHost(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
 	ReconcilePrejoinHost(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
 	PublishPrejoinArtifacts(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, *clusterbootstrap.PreparationArtifacts, string, []byte, func(context.Context) error) error
+	ContinuePrejoinArtifacts(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, *clusterbootstrap.PreparationArtifacts, string, []byte, func(context.Context) error) error
 	ReconcilePrejoinArtifacts(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, *clusterbootstrap.PreparationArtifacts, string, []byte, func(context.Context) error) error
 	InstallPrejoinK3s(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, *clusterbootstrap.PreparationArtifacts, string, []byte, func(context.Context) error) error
 	ReconcilePrejoinK3s(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, *clusterbootstrap.PreparationArtifacts, string, []byte, func(context.Context) error) error
@@ -610,7 +611,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 	if recovery && capacity == nil {
 		return fail
 	}
-	needsCapacity := phase == prepareBeforeJoin && recovery
+	needsCapacity := (phase == prepareBeforeJoin || progress.Step == "stage_images_intent") && recovery
 	// A continuation may write before the common post-proof gate. Charge it
 	// here once, under the same fenced claim and before its first write.
 	checkCapacity := func(packagesDone, joined bool) error {
@@ -627,21 +628,6 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		err, boundaryErr := run(steps[index][1])
 		if err == nil && boundaryErr == nil {
 			return nil
-		}
-		if boundaryErr == nil && index == 5 && recovery {
-			// A failed proof alone grants nothing. The native transaction requires
-			// a newer owner, stopped producers and an exact inert archive prefix.
-			// The journal requires applied prepare_host before stage_images.
-			// Native suffix publication re-proves the host and cannot install packages.
-			if checkCapacity(true, false) != nil {
-				return fail
-			}
-			if _, boundaryErr = run(steps[index][0]); boundaryErr == nil {
-				if err, b := run(steps[index][1]); err == nil && b == nil {
-					return nil
-				}
-			}
-			return fail
 		}
 		if boundaryErr == nil && index == 1 {
 			// Only the native fresh-claim/group-only contract can transfer
@@ -735,7 +721,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		retained = 3
 	case "prepare_host":
 		retained = 4
-	case "stage_images":
+	case "stage_images", "stage_images_intent":
 		if artifacts == nil {
 			return fail
 		}
@@ -786,6 +772,19 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 	// phase has been proved. A cursor alone never proves completion.
 	if retained < 4 && checkCapacity(false, false) != nil {
 		return fail
+	}
+	// A retained intent is not a failed SSH session. Request the guarded
+	// native continuation under renewed capacity and authority, then require
+	// independent complete proof even if its acknowledgement was lost.
+	if progress.Step == "stage_images_intent" {
+		if !recovery || checkCapacity(true, false) != nil {
+			return fail
+		}
+		if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+			return c.ContinuePrejoinArtifacts(checkCtx, inputs, e, source, material, artifacts, postgresReference, sudo, check)
+		}); boundaryErr != nil {
+			return fail
+		}
 	}
 	if retained >= 0 && proveStep(retained) != nil {
 		return fail

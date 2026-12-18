@@ -27,7 +27,9 @@ func TestClusterSSHArtifactDispatch(t *testing.T) {
 				step = "prepare_host"
 			}
 			recovering := mode == "recover partial images" || mode == "reject uncertain images"
-			if recovering || mode == "resume artifacts" || mode == "prefix rejects artifacts" {
+			if recovering {
+				step = "stage_images_intent"
+			} else if mode == "resume artifacts" || mode == "prefix rejects artifacts" {
 				step = "stage_images"
 			}
 			if mode == "resume k3s" || mode == "prefix rejects k3s" {
@@ -100,7 +102,7 @@ func TestClusterSSHArtifactDispatch(t *testing.T) {
 			want := []string{"source", "source proof", "account", "account proof", "directory", "directory proof", "keys", "keys proof", "host", "host proof", "artifacts", "artifacts proof"}
 			switch mode {
 			case "recover partial images", "reject uncertain images":
-				want = []string{"artifacts proof", "artifacts", "artifacts proof"}
+				want = []string{"artifacts continuation", "artifacts proof"}
 			case "resume host":
 				want = []string{"host proof", "artifacts", "artifacts proof"}
 			case "resume artifacts":

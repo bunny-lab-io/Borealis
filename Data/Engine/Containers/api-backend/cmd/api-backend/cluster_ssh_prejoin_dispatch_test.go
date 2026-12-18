@@ -134,6 +134,13 @@ func (c *sshPrejoinDispatchTestClient) PublishPrejoinArtifacts(ctx context.Conte
 	return c.run(ctx, "artifacts", p, e, source, keys, sudo, check)
 }
 
+func (c *sshPrejoinDispatchTestClient) ContinuePrejoinArtifacts(ctx context.Context, p *clusterbootstrap.PreparationInputs, e clusterbootstrap.PreparationExpected, source engineidentity.Binding, keys *engineidentity.Material, artifacts *clusterbootstrap.PreparationArtifacts, postgres string, sudo []byte, check func(context.Context) error) error {
+	if artifacts == nil || !clusterbootstrap.ValidPostgresImageReference(postgres) {
+		return clusterbootstrap.ErrImageArchive
+	}
+	return c.run(ctx, "artifacts continuation", p, e, source, keys, sudo, check)
+}
+
 func (c *sshPrejoinDispatchTestClient) ReconcilePrejoinArtifacts(ctx context.Context, p *clusterbootstrap.PreparationInputs, e clusterbootstrap.PreparationExpected, source engineidentity.Binding, keys *engineidentity.Material, artifacts *clusterbootstrap.PreparationArtifacts, postgres string, sudo []byte, check func(context.Context) error) error {
 	if artifacts == nil || !clusterbootstrap.ValidPostgresImageReference(postgres) {
 		return clusterbootstrap.ErrImageArchive

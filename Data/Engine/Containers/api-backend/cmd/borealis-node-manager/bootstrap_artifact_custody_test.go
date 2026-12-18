@@ -10,7 +10,7 @@ import (
 )
 
 func TestBootstrapArtifactCustody(t *testing.T) {
-	for _, mode := range []string{"fresh", "directory prefix", "archive prefix", "all archives", "binary scratch", "binary chmod", "binary final", "early binary", "foreign archive", "duplicate role", "extra token", "unsafe parent", "unsafe archive", "linked archive", "foreign scratch", "two scratch", "binary plus scratch", "host changed", "earlier action", "existing fresh", "installed service", "runtime service", "runtime fresh service"} {
+	for _, mode := range []string{"fresh", "directory prefix", "archive prefix", "all archives", "binary scratch", "binary chmod", "binary final", "early binary", "foreign archive", "duplicate role", "extra token", "unsafe parent", "unsafe archive", "linked archive", "foreign scratch", "two scratch", "binary plus scratch", "host changed", "earlier action", "existing fresh", "continue reservation", "installed service", "runtime service", "runtime fresh service"} {
 		t.Run(mode, func(t *testing.T) {
 			root := bootstrapHostCustodyFixture(t)
 			expected := bootstrapHostFilesFixture()
@@ -39,7 +39,7 @@ func TestBootstrapArtifactCustody(t *testing.T) {
 			if mode == "archive prefix" {
 				write(filepath.Join(images, name), []byte("inert"), 0600)
 			}
-			if mode != "fresh" && mode != "directory prefix" && mode != "archive prefix" && mode != "early binary" {
+			if mode != "fresh" && mode != "directory prefix" && mode != "archive prefix" && mode != "continue reservation" && mode != "early binary" {
 				for _, role := range clusterbootstrap.ImageRoles() {
 					write(filepath.Join(images, "borealis-"+role+"-"+strings.Repeat("a", 16)+".tar"), []byte("inert"), 0600)
 				}
@@ -109,11 +109,15 @@ func TestBootstrapArtifactCustody(t *testing.T) {
 				if mode == "runtime fresh service" {
 					action, initial = "install_prejoin_k3s", true
 				}
+			case "continue reservation":
+				action, initial = "continue_prejoin_artifacts", true
+				write(filepath.Join(images, name), []byte("inert"), 0600)
+				write(filepath.Join(images, scratch), make([]byte, 32), 0600)
 			case "existing fresh":
 				action, initial = "publish_prejoin_artifacts", true
 			}
 			err := verifyBootstrapArtifactPaths(root, expected, action, initial)
-			valid := mode == "fresh" || mode == "directory prefix" || mode == "archive prefix" || mode == "all archives" || mode == "binary scratch" || mode == "binary chmod" || mode == "binary final" || mode == "runtime service"
+			valid := mode == "continue reservation" || mode == "fresh" || mode == "directory prefix" || mode == "archive prefix" || mode == "all archives" || mode == "binary scratch" || mode == "binary chmod" || mode == "binary final" || mode == "runtime service"
 			if (err == nil) != valid {
 				t.Fatal("incorrect bounded custody", err)
 			}
