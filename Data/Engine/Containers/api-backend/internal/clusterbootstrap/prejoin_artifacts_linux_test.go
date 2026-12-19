@@ -145,18 +145,19 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 				if len(files) != 2 {
 					t.Fatalf("retained %d", len(files))
 				}
-				before, _ := os.Stat(files[0])
+				plan, err := artifacts.publicationPlan(ctx, check)
+				if err != nil {
+					t.Fatal(err)
+				}
+				first := filepath.Join(system, plan.files[0].path)
+				before, _ := os.Stat(first)
 				var reserved os.FileInfo
-				var destination string
+				var destination, pending string
 				if mode == "reserved archive" || mode == "foreign bytes" {
-					plan, err := artifacts.publicationPlan(ctx, check)
-					if err != nil {
-						t.Fatal(err)
-					}
 					next := plan.files[2]
 					destination = filepath.Join(system, next.path)
-					name := filepath.Join(filepath.Dir(destination), prejoinArtifactPending(record.InputSHA256, next.path))
-					f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0600)
+					pending = filepath.Join(filepath.Dir(destination), prejoinArtifactPending(record.InputSHA256, next.path))
+					f, err := os.OpenFile(pending, os.O_CREATE|os.O_RDWR|os.O_EXCL, 0600)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -174,18 +175,29 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 					}
 				}
 				if mode == "altered archive" {
-					if os.WriteFile(files[0], []byte("bad"), 0600) != nil {
+					if os.WriteFile(first, []byte("bad"), 0600) != nil {
 						t.Fatal("tamper")
 					}
 				}
 				_, err = p.continueArtifacts(ctx, j, install, material, artifacts, pg, hostProof, parent, system)
 				if mode == "foreign bytes" {
 					var failure *ArtifactPublicationFailure
-					if !errors.As(err, &failure) || failure.Error() != "artifact_03_archive_prefix" || !ValidArtifactPublicationCode(failure.Error()) {
+					if !errors.As(err, &failure) || failure.Error() != "artifact_03_reservation_nonzero" || !ValidArtifactPublicationCode(failure.Error()) {
 						t.Fatal("missing reservation diagnostic", err)
 					}
+					held, statErr := os.Stat(pending)
+					_, finalErr := os.Stat(destination)
+					if statErr != nil || !sameReservation(reserved, held) || !os.IsNotExist(finalErr) || readMutationFixture(t, ledger).Steps["stage_images"].State != "intent" {
+						t.Fatal("nonzero reservation changed or uncertain work settled")
+					}
 				}
-				after, _ := os.Stat(files[0])
+				if mode == "altered archive" {
+					var failure *ArtifactPublicationFailure
+					if !errors.As(err, &failure) || failure.Error() != "artifact_01_retained_file" || !ValidArtifactPublicationCode(failure.Error()) {
+						t.Fatal("wrong retained file diagnostic", err)
+					}
+				}
+				after, _ := os.Stat(first)
 				if !os.SameFile(before, after) || (err == nil) != (mode == "two archives" || mode == "reserved archive") {
 					t.Fatalf("prefix continuation: %v", err)
 				}

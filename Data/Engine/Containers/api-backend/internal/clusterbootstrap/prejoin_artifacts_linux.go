@@ -521,7 +521,13 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 					}
 					n, e := targets.archivePrefix(ctx, plan, input, boundary)
 					if e != nil || (prefix.skip >= 0 && (n.skip != prefix.skip || !sameReservation(n.reserved, prefix.reserved))) {
-						publishErr = &ArtifactPublicationFailure{ordinal: min(n.skip+1, len(plan.files)), check: "archive_prefix"}
+						// The number of matched names is not the failing file's index.
+						var failure *ArtifactPublicationFailure
+						if errors.As(e, &failure) {
+							publishErr = failure
+						} else {
+							publishErr = &ArtifactPublicationFailure{ordinal: min(n.skip+1, len(plan.files)), check: "archive_prefix"}
+						}
 						return ErrMutationUnknown
 					}
 					prefix = n

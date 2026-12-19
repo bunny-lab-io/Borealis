@@ -49,7 +49,7 @@ func ValidArtifactPublicationCode(code string) bool {
 		return false
 	}
 	switch code[12:] {
-	case "input", "parents", "custody", "source", "scratch_open", "archive_prefix", "reserve", "copy", "sync", "staged_digest", "rename", "final_digest", "close":
+	case "input", "parents", "custody", "source", "scratch_open", "archive_prefix", "retained_file", "reservation_nonzero", "reserve", "copy", "sync", "staged_digest", "rename", "final_digest", "close":
 		return true
 	}
 	return false
@@ -276,8 +276,11 @@ func emptyArchiveReservation(ctx context.Context, root *os.Root, path string, fi
 	var buf, zeros [32768]byte
 	for left := file.size; left > 0; {
 		b := buf[:min(left, int64(len(buf)))]
-		if _, err := io.ReadFull(contextReader{ctx, f}, b); err != nil || !bytes.Equal(b, zeros[:len(b)]) {
+		if _, err := io.ReadFull(contextReader{ctx, f}, b); err != nil {
 			return nil, ErrImageArchive
+		}
+		if !bytes.Equal(b, zeros[:len(b)]) {
+			return nil, errors.Join(ErrImageArchive, artifactPublicationCheck("reservation_nonzero"))
 		}
 		left -= int64(len(b))
 	}

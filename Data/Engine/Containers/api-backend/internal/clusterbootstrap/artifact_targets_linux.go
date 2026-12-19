@@ -164,6 +164,10 @@ func (t prejoinArtifactTargets) archivePrefix(ctx context.Context, plan prejoinA
 			}
 			info, err := emptyArchiveReservation(ctx, root, scratch, f, check)
 			if err != nil {
+				var reason artifactPublicationCheck
+				if errors.As(err, &reason) {
+					return prefix, &ArtifactPublicationFailure{ordinal: i + 1, check: reason}
+				}
 				return prefix, err
 			}
 			prefix.reserved = info
@@ -299,12 +303,18 @@ func (t prejoinArtifactTargets) verifyFiles(ctx context.Context, files []prejoin
 			return ErrImageArchive
 		}
 	}
-	for _, file := range files {
+	for i, file := range files {
 		root, path := t.destination(file)
 		// Only archives already journaled as applied can use metadata here.
 		// Imported image digests are checked before paired application admission.
 		hash := !published || filepath.Dir(file.path) != "var/lib/rancher/k3s/agent/images"
-		if imageBoundary(ctx, check) != nil || checkPrejoinArtifactFile(ctx, root, path, file, hash) != nil || !artifactPathAbsent(root, filepath.Join(filepath.Dir(path), prejoinArtifactPending(input, file.path))) {
+		if imageBoundary(ctx, check) != nil {
+			return ErrImageArchive
+		}
+		if checkPrejoinArtifactFile(ctx, root, path, file, hash) != nil {
+			return &ArtifactPublicationFailure{ordinal: i + 1, check: "retained_file"}
+		}
+		if !artifactPathAbsent(root, filepath.Join(filepath.Dir(path), prejoinArtifactPending(input, file.path))) {
 			return ErrImageArchive
 		}
 	}
