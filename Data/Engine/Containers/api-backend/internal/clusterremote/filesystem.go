@@ -110,12 +110,13 @@ func (c *PackageCopyDemand) Valid() bool {
 }
 
 type FilesystemEvidence struct {
-	RecoveryDiskUUID string               `json:"recovery_disk_uuid,omitempty"`
-	MountNamespace   uint64               `json:"mount_namespace"`
-	Receipt          string               `json:"receipt"`
-	Paths            []FilesystemPath     `json:"paths"`
-	Filesystems      []FilesystemCapacity `json:"filesystems"`
-	PackageCopies    *PackageCopyDemand   `json:"package_copies,omitempty"`
+	MountNamespace uint64               `json:"mount_namespace"`
+	Receipt        string               `json:"receipt"`
+	Paths          []FilesystemPath     `json:"paths"`
+	Filesystems    []FilesystemCapacity `json:"filesystems"`
+	PackageCopies  *PackageCopyDemand   `json:"package_copies,omitempty"`
+	// The native observer appends the disk identity after the base evidence.
+	RecoveryDiskUUID string `json:"recovery_disk_uuid,omitempty"`
 }
 
 func (v FilesystemEvidence) Clone() FilesystemEvidence {

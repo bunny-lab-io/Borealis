@@ -1,6 +1,7 @@
 package clusterremote
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os/exec"
@@ -34,6 +35,11 @@ func TestFilesystemPersistentNative(t *testing.T) {
 				}
 				if json.Unmarshal(out, &value) != nil || value.Version != version || value.Evidence.validate(paths) != nil {
 					t.Fatal("invalid native persistent evidence")
+				}
+				// InspectFilesystem requires exact canonical bytes after decoding.
+				canonical, marshalErr := json.Marshal(value)
+				if marshalErr != nil || !bytes.Equal(canonical, bytes.TrimSpace(out)) {
+					t.Fatal("native evidence differs from canonical SSH wire")
 				}
 				if mode == "recovery disk" && value.Evidence.RecoveryDiskUUID != "12345678-1234-1234-1234-123456789abc" {
 					t.Fatal("missing recovered disk identity")
@@ -167,7 +173,7 @@ def fixture_snapshot(paths):
     return {'version':3,'machine_id':'a'*32,'boot_id':'11111111-1111-4111-8111-111111111111','evidence':{
         'mount_namespace':21,'receipt':('b' if mode=='mount drift' and snapshots>1 else 'a')*64,
         'paths':[{'path':p,'ancestor':'/' if p in ('/etc','/usr','/var') else '/opt' if p.startswith('/opt') else '/var/lib','inode':123+i,'mount_id':29,'mount_root':'/','mount_point':'/','filesystem':'0000000000000001'} for i,p in enumerate(paths)],
-        'filesystems':[{'id':'0000000000000001','device':'8:1','type':kind,'total_bytes':100<<30,'allocation_unit':4096,'total_inodes':1000000,'available_inodes':800000,'available_bytes':(30 if mode=='lower availability' and snapshots>2 else 70)<<30}]}}
+        'filesystems':[{'id':'0000000000000001','device':'8:1','type':kind,'total_bytes':100<<30,'available_bytes':(30 if mode=='lower availability' and snapshots>2 else 70)<<30,'allocation_unit':4096,'total_inodes':1000000,'available_inodes':800000}]}}
 fs_snapshot = fixture_snapshot
 def value(signature, data): return {'type':signature,'data':data}
 unit_props={name:value('s',v) for name,v in {'Id':'-.mount','LoadState':'loaded','ActiveState':'active','SubState':'mounted','FragmentPath':'/run/systemd/generator/-.mount','SourcePath':'/etc/fstab','UnitFileState':'generated'}.items()}
