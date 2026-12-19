@@ -115,11 +115,13 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				var proof clusterbootstrap.PrejoinProofFailure
 				if errors.As(err, &proof) && clusterbootstrap.ValidPrejoinProofCode(proof.Error()) {
 					stage = bootstrapSourceStage(proof)
-					fmt.Fprintln(os.Stderr, "borealis-prejoin-check", stage)
 				}
 				var specific bootstrapSourceStage
 				if errors.As(err, &specific) {
 					stage = specific
+				}
+				if clusterbootstrap.ValidPrejoinProofCode(string(stage)) {
+					fmt.Fprintln(os.Stderr, "borealis-prejoin-check", stage)
 				}
 				if _, validErr := request.Expected(); validErr != nil {
 					return

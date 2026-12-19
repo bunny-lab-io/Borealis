@@ -22,7 +22,8 @@ func (e PrejoinProofFailure) Error() string { return string(e) }
 // ValidPrejoinProofCode also bounds the untrusted remote stderr channel.
 func ValidPrejoinProofCode(code string) bool {
 	switch code {
-	case "proof_source", "proof_host", "proof_archives", "proof_inputs",
+	case "engine_processes_command_bounds", "identity_processes_command_bounds",
+		"proof_source", "proof_host", "proof_archives", "proof_inputs",
 		"proof_join_binding", "proof_installation", "proof_join_files",
 		"proof_start_config", "proof_start_observation", "proof_start_identity",
 		"proof_journal", "proof_final_result", "proof_identity_fence":

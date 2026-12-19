@@ -529,7 +529,11 @@ func identityRuntimeKnownHostConsumer(process string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, 16<<10+1))
+	// A concurrent clusterremote inspection can carry a 120 KiB shell
+	// program. Bound the whole command including its launcher and reject
+	// overflow before classifying any prefix.
+	const maxCommandBytes = 128 << 10
+	raw, readErr := io.ReadAll(io.LimitReader(file, maxCommandBytes+1))
 	closeErr := file.Close()
 	if closeErr == nil && exitedProcTask(process, readErr) {
 		return false, os.ErrNotExist
@@ -540,22 +544,21 @@ func identityRuntimeKnownHostConsumer(process string) (bool, error) {
 	if readErr != nil {
 		return false, readErr
 	}
-	if len(raw) > 16<<10 {
+	if len(raw) > maxCommandBytes {
 		return false, identityProcessCheck("command_bounds")
 	}
-	arguments := bytes.Split(bytes.TrimSuffix(raw, []byte{0}), []byte{0})
-	if len(arguments) == 0 {
-		return false, nil
-	}
-	entrypoint := string(arguments[0])
-	if entrypoint == "/usr/local/bin/borealis-api-backend" || entrypoint == "/usr/local/bin/borealis-job-scheduler" ||
-		entrypoint == "/usr/local/bin/borealis-site-worker" {
+	// Scan every argument without allocating a slice per NUL separator.
+	entry, rest, _ := bytes.Cut(raw, []byte{0})
+	switch string(entry) {
+	case "/usr/local/bin/borealis-api-backend", "/usr/local/bin/borealis-job-scheduler", "/usr/local/bin/borealis-site-worker":
 		return true, nil
 	}
-	for index := 0; index+1 < len(arguments); index++ {
-		if string(arguments[index]) == "-m" && string(arguments[index+1]) == "Data.Engine.services.job_scheduler.worker" {
+	module := string(entry) == "-m"
+	for arg := range bytes.SplitSeq(rest, []byte{0}) {
+		if module && string(arg) == "Data.Engine.services.job_scheduler.worker" {
 			return true, nil
 		}
+		module = string(arg) == "-m"
 	}
 	return false, nil
 }

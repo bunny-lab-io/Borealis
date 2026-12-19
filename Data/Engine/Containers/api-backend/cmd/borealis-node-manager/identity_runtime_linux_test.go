@@ -291,6 +291,36 @@ func TestExitedProcTaskAfterOpen(t *testing.T) {
 	}
 }
 
+func TestIdentityRuntimeLongInspectionCommand(t *testing.T) {
+	process := t.TempDir()
+	if err := os.Symlink("/usr/bin/python3", filepath.Join(process, "exe")); err != nil {
+		t.Fatal(err)
+	}
+	// A concurrent persistent filesystem inspection passes its fixed program
+	// as an argument. Exercise the command budget used by clusterremote.
+	long := strings.Repeat("x", 120<<10)
+	for _, tc := range []struct {
+		name, command  string
+		consumer, over bool
+	}{
+		{"inspection", "/usr/bin/python3\x00-I\x00-B\x00-c\x00" + long + "\x00", false, false},
+		{"late module", "python3\x00" + long + "\x00-m\x00Data.Engine.services.job_scheduler.worker\x00", true, false},
+		{"worker", "/usr/local/bin/borealis-site-worker\x00" + long + "\x00", true, false},
+		{"limit", strings.Repeat("x", (128<<10)-1) + "\x00", false, false},
+		{"oversize", strings.Repeat("x", 128<<10) + "\x00", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(filepath.Join(process, "cmdline"), []byte(tc.command), 0600); err != nil {
+				t.Fatal(err)
+			}
+			known, err := identityRuntimeKnownHostConsumer(process)
+			if known != tc.consumer || (err != nil) != tc.over || tc.over && !errors.Is(err, identityProcessCheck("command_bounds")) {
+				t.Fatalf("consumer=%v, error=%v", known, err)
+			}
+		})
+	}
+}
+
 func TestIdentityRuntimeMountAndProcessProof(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "secrets")
 	if err := os.Mkdir(root, 0o750); err != nil {
