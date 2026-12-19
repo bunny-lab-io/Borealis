@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -28,7 +29,7 @@ func sshJoinBrokerFixture(t *testing.T) (*clusterSSHJoinBroker, clusterSSHJoinBr
 
 func TestClusterSSHJoinBrokerBoundary(t *testing.T) {
 	for _, mode := range []string{"complete", "replay", "wrong owner", "qualification", "expired", "future", "different claim", "source substitution", "wrong key", "response key", "tamper", "query", "media", "busy", "full cache", "private error", "invalid frame", "trailing frame", "cancel", "nil store"} {
-		t.Run(mode, func(t *testing.T) {
+		testBoundary := func(t *testing.T) {
 			b, request, _, frame := sshJoinBrokerFixture(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -144,7 +145,10 @@ func TestClusterSSHJoinBrokerBoundary(t *testing.T) {
 					t.Fatal("request replayed source Job")
 				}
 			}
-		})
+		}
+		// Keep Unix seconds fixed between sealing and validation. Otherwise
+		// the +91s rejection case can become a valid +90s request in transit.
+		t.Run(mode, func(t *testing.T) { synctest.Test(t, testBoundary) })
 	}
 }
 
