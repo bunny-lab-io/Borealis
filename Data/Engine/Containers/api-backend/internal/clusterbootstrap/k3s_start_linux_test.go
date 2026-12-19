@@ -68,7 +68,7 @@ func TestPreparedK3sStartReceipt(t *testing.T) {
 }
 
 func TestPreparedK3sStartJournal(t *testing.T) {
-	for _, mode := range []string{"complete", "lost acknowledgement", "pending", "missing configuration"} {
+	for _, mode := range []string{"complete", "final observation unavailable", "lost acknowledgement", "pending", "missing configuration"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			p, j, ledger, parent, install, identity := prejoinHostFixture(t)
@@ -143,7 +143,12 @@ func TestPreparedK3sStartJournal(t *testing.T) {
 				}
 				return nil
 			}
+			failFinal := mode == "final observation unavailable"
 			phase.actions.Prove = func(context.Context) (K3sStartedObservation, error) {
+				if failFinal && readMutationFixture(t, ledger).Steps["start_k3s"].State == "applied" {
+					failFinal = false
+					return K3sStartedObservation{}, errors.New("private observation detail")
+				}
 				if !started {
 					return K3sStartedObservation{}, ErrMutationUnknown
 				}
@@ -167,7 +172,13 @@ func TestPreparedK3sStartJournal(t *testing.T) {
 				return
 			}
 			record := readMutationFixture(t, ledger).Steps["start_k3s"]
-			if calls != 1 || (record.State == "applied") != (mode == "complete") || mode == "complete" && record.ResultSHA256 != result {
+			if mode == "final observation unavailable" {
+				var proof PrejoinProofFailure
+				if !errors.Is(err, ErrMutationUnknown) || !errors.As(err, &proof) || proof != "proof_start_observation" || strings.Contains(err.Error(), "private") || result != "" {
+					t.Fatalf("missing or unsafe initial diagnostic: %v", err)
+				}
+			}
+			if calls != 1 || (record.State == "applied") != (mode == "complete" || mode == "final observation unavailable") || mode == "complete" && record.ResultSHA256 != result {
 				t.Fatal("wrong durable result")
 			}
 			if _, err := run(false); err == nil || calls != 1 {

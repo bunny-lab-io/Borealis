@@ -321,7 +321,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 	// fence can turn a failed observation into permission to repeat a write.
 	var proofErr error
 	failed := func(code PrejoinProofFailure, err error) bool {
-		if err != nil && proofErr == nil && reconcile && (start != nil || join != nil) && images == nil {
+		if err != nil && proofErr == nil && (start != nil || join != nil) && images == nil {
 			proofErr = code
 		}
 		return err != nil
