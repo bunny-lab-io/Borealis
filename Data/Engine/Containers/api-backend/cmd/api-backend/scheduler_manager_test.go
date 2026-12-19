@@ -23,6 +23,20 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+func TestSchedulerWallClockMinute(t *testing.T) {
+	due := time.Date(2026, 12, 12, 18, 3, 0, 0, time.UTC)
+	for _, test := range []struct{ now, want time.Time }{
+		{due.Add(-2 * time.Minute), due.Add(-time.Minute)},
+		{due.Add(-time.Nanosecond), due},
+		{due, due.Add(time.Minute)},
+		{due.Add(18 * time.Second), due.Add(time.Minute)},
+	} {
+		if got := nextScheduledMinute(test.now); !got.Equal(test.want) {
+			t.Errorf("next tick after %v = %v, want %v", test.now, got, test.want)
+		}
+	}
+}
+
 func TestSchedulerCandidateCannotAcquireLeadership(t *testing.T) {
 	t.Setenv("BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "false")
 	if schedulerLeadershipEligible() {
@@ -266,7 +280,7 @@ func TestSchedulerManagerRouteYAMLIncludesRemoteDesktop(t *testing.T) {
 	content := schedulerRouteYAML(route)
 	for _, expected := range []string{
 		"borealis-site-worker-worker-1-remote-desktop",
-		"PathPrefix(`/_borealis/site-workers/worker-1/remote-desktop/vnc`)",
+		"(Path(`/_borealis/site-workers/worker-1/remote-desktop/vnc`) || PathPrefix(`/_borealis/site-workers/worker-1/remote-desktop/vnc/`))",
 		"\"http://127.0.0.1:61001\"",
 	} {
 		if !strings.Contains(content, expected) {
@@ -283,8 +297,8 @@ func TestSchedulerManagerRouteYAMLIncludesHostnameAliases(t *testing.T) {
 	content := schedulerRouteYAML(route)
 
 	for _, expected := range []string{
-		"Host(`engine.example.test`,`alias.example.test`) && PathPrefix(`/_borealis/site-workers/worker-1`)",
-		"Host(`engine.example.test`,`alias.example.test`) && PathPrefix(`/_borealis/site-workers/worker-1/remote-desktop/vnc`)",
+		"(Host(`engine.example.test`) || Host(`alias.example.test`)) && (Path(`/_borealis/site-workers/worker-1`) || PathPrefix(`/_borealis/site-workers/worker-1/`))",
+		"(Host(`engine.example.test`) || Host(`alias.example.test`)) && (Path(`/_borealis/site-workers/worker-1/remote-desktop/vnc`) || PathPrefix(`/_borealis/site-workers/worker-1/remote-desktop/vnc/`))",
 	} {
 		if !strings.Contains(content, expected) {
 			t.Fatalf("route yaml missing %q:\n%s", expected, content)
@@ -706,7 +720,7 @@ func TestSchedulerManagerAgentMaintenanceErrorText(t *testing.T) {
 	}
 }
 
-func TestSchedulerManagerRunsScheduledWorkflowWorkItem(t *testing.T) {
+func TestSchedulerManagerRejectsUnownedScheduledWorkflowWorkItem(t *testing.T) {
 	var received map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/internal/job-scheduler/workflow/start" {
@@ -742,15 +756,11 @@ func TestSchedulerManagerRunsScheduledWorkflowWorkItem(t *testing.T) {
 		},
 	}
 
-	if err := manager.runGlobalWorkItem(context.Background(), item); err != nil {
-		t.Fatalf("run global workflow item: %v", err)
+	if err := manager.runGlobalWorkItem(context.Background(), item); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatalf("unowned workflow dispatch error=%v", err)
 	}
-	if received["workflow_guid"] != "wf-123" || received["source_type"] != "scheduled_job" {
-		t.Fatalf("unexpected workflow payload %#v", received)
-	}
-	metadata, ok := received["source_metadata"].(map[string]any)
-	if !ok || metadata["scheduled_job_id"] == nil || metadata["scheduled_job_run_id"] == nil {
-		t.Fatalf("missing source metadata %#v", received)
+	if received != nil {
+		t.Fatalf("unowned workflow reached API: %#v", received)
 	}
 }
 

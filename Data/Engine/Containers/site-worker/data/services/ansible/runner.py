@@ -169,6 +169,7 @@ class EngineAnsibleRunner:
         scheduled_run_id: Optional[int] = None,
         scheduled_job_run_row_id: Optional[int] = None,
         connection: str = "local",
+        worker_admission: Optional[tuple] = None,
     ) -> str:
         run_id = uuid.uuid4().hex
         worker = threading.Thread(
@@ -191,6 +192,7 @@ class EngineAnsibleRunner:
                 "scheduled_run_id": scheduled_run_id,
                 "scheduled_job_run_row_id": scheduled_job_run_row_id,
                 "connection": connection,
+                "worker_admission": worker_admission,
             },
             name=f"ansible-run-{run_id[:12]}",
             daemon=True,
@@ -199,8 +201,12 @@ class EngineAnsibleRunner:
         return run_id
 
     def _run_playbook_with_slot(self, **kwargs: Any) -> None:
+        admission = kwargs.pop("worker_admission", None)
         with self._run_slots:
-            self._run_playbook(**kwargs)
+            terminal = self._run_playbook(**kwargs)
+            if admission is not None and terminal is not None:
+                owner, ticket = admission
+                owner.complete_local(ticket, status="Completed" if terminal == RUN_STATUS_SUCCESS else "Failed")
 
     # ------------------------------------------------------------------
     # Path helpers
@@ -717,41 +723,19 @@ class EngineAnsibleRunner:
         run_id: str,
         hostname: str,
         activity_id: Optional[int],
-        scheduled_run_id: Optional[int],
         status: str,
         stdout_text: str,
         stderr_text: str,
         finished_ts: int,
         recap_payload: Optional[Mapping[str, Any]] = None,
     ) -> None:
-        error_text = ""
-        if status != RUN_STATUS_SUCCESS:
-            error_text = (stderr_text or stdout_text or "Ansible playbook execution failed").strip()
         conn = self._conn()
         try:
             cur = conn.cursor()
             if activity_id is not None:
                 cur.execute(
-                    "UPDATE activity_history SET status=?, stdout=?, stderr=? WHERE id=?",
-                    (status, stdout_text, stderr_text, int(activity_id)),
-                )
-            if scheduled_run_id is not None:
-                cur.execute(
-                    """
-                    UPDATE scheduled_job_runs
-                       SET status=?,
-                           finished_ts=?,
-                           updated_at=?,
-                           error=?
-                     WHERE id=?
-                    """,
-                    (
-                        status,
-                        int(finished_ts),
-                        int(finished_ts),
-                        error_text[:512],
-                        int(scheduled_run_id),
-                    ),
+                    "UPDATE activity_history SET status=?, stdout=?, stderr=?, finished_at=?, updated_at=? WHERE id=?",
+                    (status, stdout_text, stderr_text, finished_ts, finished_ts, int(activity_id)),
                 )
             cur.execute(
                 """
@@ -800,7 +784,7 @@ class EngineAnsibleRunner:
         scheduled_run_id: Optional[int],
         scheduled_job_run_row_id: Optional[int],
         connection: str,
-    ) -> None:
+    ) -> Optional[str]:
         start_ts = _now_ts()
         effective_run_row_id = scheduled_job_run_row_id if scheduled_job_run_row_id is not None else scheduled_run_id
         self._record_recap_start(
@@ -963,7 +947,6 @@ class EngineAnsibleRunner:
                 run_id=run_id,
                 hostname=hostname,
                 activity_id=activity_id,
-                scheduled_run_id=effective_run_row_id,
                 status=status,
                 stdout_text=stdout_text,
                 stderr_text=stderr_text,
@@ -984,3 +967,6 @@ class EngineAnsibleRunner:
                         workspace.get("control_path_dir"),
                         exc_info=True,
                     )
+        # Timeout/error alone is not termination. Keep uncertain ownership if
+        # the actual child still exists after the existing cleanup path.
+        return status if process is None or process.poll() is not None else None

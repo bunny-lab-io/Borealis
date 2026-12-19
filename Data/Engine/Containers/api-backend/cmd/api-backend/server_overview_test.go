@@ -334,6 +334,48 @@ func TestCollectOverviewPublicEdgePayloadReadsInternalLocalCA(t *testing.T) {
 	}
 }
 
+func TestClusterLocalEnrollmentAndOverviewUseServingTrust(t *testing.T) {
+	peer, shared := t.TempDir(), t.TempDir()
+	t.Setenv("BOREALIS_ENGINE_DEPLOYMENT_PROFILE", "internal-only")
+	t.Setenv("BOREALIS_LOCAL_CA_ENABLED", "1")
+	t.Setenv("BOREALIS_LOCAL_CA_CERT_PATH", filepath.Join(peer, "ca.crt"))
+	t.Setenv("BOREALIS_LOCAL_TLS_CERT_PATH", filepath.Join(peer, "tls.crt"))
+	t.Setenv("BOREALIS_CLUSTER_LOCAL_TRUST_DIR", shared)
+	validUntil := time.Now().Add(365 * 24 * time.Hour)
+	peerCA := testOverviewCertificatePEM(t, "Peer CA", validUntil)
+	clusterCA := testOverviewCertificatePEM(t, "Cluster CA", validUntil)
+	for path, cert := range map[string][]byte{
+		filepath.Join(peer, "ca.crt"):    peerCA,
+		filepath.Join(peer, "tls.crt"):   testOverviewCertificatePEM(t, "peer.test", validUntil),
+		filepath.Join(shared, "ca.crt"):  clusterCA,
+		filepath.Join(shared, "tls.crt"): testOverviewCertificatePEM(t, "cluster.test", validUntil),
+	} {
+		if err := os.WriteFile(path, cert, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://cluster.test", nil)
+	installer := siteInstallMetadata(req)["engine_ca"].(map[string]any)
+	overview := collectOverviewPublicEdgePayload()
+	want := base64.StdEncoding.EncodeToString(clusterCA)
+	if installer["pem_b64"] != want || overview["local_ca"].(map[string]any)["pem_b64"] != want {
+		t.Fatal("expected the installed cluster CA in both enrollment and overview")
+	}
+	rows := overview["certificates"].([]any)
+	if len(rows) != 1 || rows[0].(map[string]any)["path"] != filepath.Join(shared, "tls.crt") {
+		t.Fatal("overview did not read the projected serving certificate")
+	}
+	if overviewLocalCACertPath() != filepath.Join(peer, "ca.crt") || overviewLocalTLSCertPath() != filepath.Join(peer, "tls.crt") {
+		t.Fatal("backup paths must still refer to the local certificate/key pairs")
+	}
+	if err := os.Remove(filepath.Join(shared, "ca.crt")); err != nil {
+		t.Fatal(err)
+	}
+	if siteInstallMetadata(req)["engine_ca"].(map[string]any)["installable"] != false {
+		t.Fatal("missing cluster CA must not advertise the peer CA for installation")
+	}
+}
+
 func TestOverviewEngineNetworkModeMapsPublicAndLocal(t *testing.T) {
 	t.Setenv("BOREALIS_ENGINE_NETWORK_MODE", "local")
 	if got := overviewEngineNetworkMode(); got != "local" {

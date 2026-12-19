@@ -436,7 +436,7 @@ def _parse_api_groups(raw: Optional[Any]) -> Tuple[str, ...]:
     return tuple(dict.fromkeys(cleaned))
 
 
-def load_runtime_config(overrides: Optional[Mapping[str, Any]] = None) -> EngineSettings:
+def load_runtime_config(overrides: Optional[Mapping[str, Any]] = None, *, load_session_key: bool = True) -> EngineSettings:
     """Resolve Engine configuration values.
 
     Parameters
@@ -597,7 +597,9 @@ def load_runtime_config(overrides: Optional[Mapping[str, Any]] = None) -> Engine
     public_base_url = str(public_base_url_raw).strip() or None
 
     configured_secret = runtime_config.get("SECRET_KEY")
-    if configured_secret and str(configured_secret).strip():
+    if not load_session_key:
+        secret_key = ""
+    elif configured_secret and str(configured_secret).strip():
         secret_key = str(configured_secret).strip()
     else:
         secret_path = Path(

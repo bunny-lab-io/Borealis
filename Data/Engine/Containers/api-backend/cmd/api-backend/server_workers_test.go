@@ -202,6 +202,22 @@ func TestDockerInspectStorageLimitPrefersDiskQuota(t *testing.T) {
 	}
 }
 
+func TestMergeK3sSiteWorkerMetadataTerminatingPod(t *testing.T) {
+	row := map[string]any{"docker_state": "Running"}
+	worker := map[string]any{
+		"deletion_timestamp": "2026-12-13T19:41:00Z",
+		"kubernetes_phase":   "Running",
+		"ready":              true,
+	}
+	mergeK3sSiteWorkerMetadata(row, worker)
+	if row["ready"] != false || row["docker_state"] != "Terminating" || row["kubernetes_phase"] != "Running" {
+		t.Fatalf("terminating worker reported as serving or lost its native phase: %#v", row)
+	}
+	if _, exposed := row["deletion_timestamp"]; exposed || worker["ready"] != true {
+		t.Fatal("public projection exposed or modified private lifecycle evidence")
+	}
+}
+
 func TestMergeK3sSiteWorkerMetadataAttachesMetrics(t *testing.T) {
 	row := map[string]any{
 		"worker_guid":    "worker-1",

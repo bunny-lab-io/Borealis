@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -239,7 +240,7 @@ func fetchWorkerAgentSocketSnapshot(ctx context.Context, auth *authService, rout
 		AgentIDs:  map[string]struct{}{},
 		GUIDs:     map[string]struct{}{},
 	}
-	if auth == nil || route == nil {
+	if auth == nil || auth.workerInventorySigner == nil || route == nil || route.SiteID <= 0 || route.WorkerGUID == "" || (clusterWorkerRoutesEnabled() && route.podUID == "") {
 		return snapshot
 	}
 	target := workerInternalURL(route, "/agents")
@@ -251,17 +252,33 @@ func fetchWorkerAgentSocketSnapshot(ctx context.Context, auth *authService, rout
 		return snapshot
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
-	resp, err := http.DefaultClient.Do(req)
+	now := time.Now().Unix()
+	signer := auth.workerInventorySigner
+	token, err := signJWT(map[string]any{"alg": "EdDSA", "kid": signer.keyID, "typ": "JWT"}, map[string]any{
+		"aud": "borealis-worker-inventory", "sub": route.WorkerGUID, "site_id": route.SiteID, "pod_uid": route.podUID,
+		"iat": now, "exp": now + 10,
+	}, signer.privateKey)
+	if err != nil {
+		return snapshot
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := newRecoveryPodHTTPClient(3 * time.Second).Do(req)
 	if err != nil {
 		return snapshot
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode != http.StatusOK {
 		return snapshot
 	}
+	// Inventory carries four short fields per registered socket. Bound a
+	// single worker response before decoding it in the Engine process.
+	const maxSnapshotBytes = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxSnapshotBytes+1))
 	var payload map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+	if err != nil || len(raw) > maxSnapshotBytes || json.Unmarshal(raw, &payload) != nil {
+		return snapshot
+	}
+	if payload["worker_guid"] != route.WorkerGUID || schedulerPlacementSiteID(payload["site_id"]) != route.SiteID {
 		return snapshot
 	}
 	agents, _ := payload["agents"].(map[string]any)

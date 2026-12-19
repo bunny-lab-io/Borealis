@@ -9,7 +9,7 @@ Turn the provided RMM competitor CSV into a Borealis roadmap analysis that is gr
 - `Partial but still a gap` means Borealis has adjacent primitives, hidden plumbing, or legacy code, but not a clean supported feature on the main path.
 - `Absent` means no shipped/operator-facing implementation was found.
 - Ignored rows: company metadata, staffing, pricing, trials, implementation costs, and other non-product comparisons.
-- Lens: roadmap priorities for the current Borealis single-node MSP/production target, not a pure procurement scorecard.
+- Lens: roadmap priorities for the current Borealis single-node managed-service-provider deployment, not a pure procurement scorecard.
 
 ## Quick Conclusion
 Borealis already has real strengths in automation, remote access, technician tooling, product security, directory-backed authentication, site-scoped RBAC, and Windows software management. The biggest roadmap gaps are the features MSPs use every day to replace incumbent RMM stacks:

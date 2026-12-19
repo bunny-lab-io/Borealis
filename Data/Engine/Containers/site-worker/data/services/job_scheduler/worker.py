@@ -28,6 +28,14 @@ def _prepatch_eventlet_if_requested() -> None:
     except Exception:
         os.environ["BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE"] = "threading"
         os.environ.pop(_EVENTLET_PREPATCH_ENV, None)
+        return
+
+    if os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1":
+        # Psycopg detects gevent automatically, but its binary poll blocks
+        # Eventlet's socket loop while an established query waits for a writer.
+        from psycopg import waiting
+
+        waiting.wait = waiting.wait_select
 
 
 _prepatch_eventlet_if_requested()
@@ -36,10 +44,12 @@ import threading
 import time
 from typing import Any, Dict, Mapping, Optional
 
+import psycopg
 import requests
+from sqlalchemy.exc import OperationalError as PoolOperationalError
 
-from Data.Engine import database
-from Data.Engine.config import initialise_engine_logger, load_runtime_config
+from Data.Engine.config import ENGINE_SECRET_PATH, initialise_engine_logger, load_runtime_config
+from Data.Engine.identity_consumer import acquire_identity_consumer, require_worker_signing_masks
 from Data.Engine.db import dbapi as sqlite3
 from Data.Engine.services.ansible import EngineAnsibleRunner
 
@@ -52,10 +62,15 @@ from .queue import (
     site_worker_remote_ops_port,
     stop_worker,
 )
-from .security import INTERNAL_TOKEN_HEADER, internal_token
+from .security import INTERNAL_TOKEN_HEADER, read_worker_internal_token
+from .worker_admission import WorkerAdmission
 from .worker_socket import SiteWorkerSocketRuntime
 
 LANE_AGENT_SOCKETS = "agent_sockets"
+
+# No close at main() return: background key users may still be alive. Kernel
+# process teardown releases the shared directory lock, including on SIGKILL.
+_identity_consumer_fd: Optional[int] = None
 
 _TRANSIENT_HEARTBEAT_DB_ERRORS = (
     "deadlock detected",
@@ -92,7 +107,12 @@ def _now_ts() -> int:
 
 def _db_factory(database_url: str):
     def _factory():
-        return sqlite3.connect(database_url, timeout=30)
+        try:
+            return sqlite3.connect(database_url, timeout=30)
+        except (psycopg.OperationalError, PoolOperationalError) as exc:
+            # Checkout precedes the DB adapter's query error mapping. Preserve
+            # the cause for heartbeat classification and never retry work here.
+            raise sqlite3.OperationalError("worker database checkout unavailable") from exc
 
     return _factory
 
@@ -184,15 +204,16 @@ def _commit_worker_heartbeat(
     lanes,
     task_links,
     idle_since: Optional[int],
-    claimed_count: int,
+    claimed_count: Optional[int],
     container_name: str = "",
+    native_owner: Optional[WorkerAdmission] = None,
     max_attempts: int = 3,
     sleep_fn=time.sleep,
 ) -> bool:
     attempt = 1
     while True:
         try:
-            heartbeat_worker(
+            accepted = heartbeat_worker(
                 conn,
                 worker_guid=worker_guid,
                 status=status,
@@ -201,9 +222,10 @@ def _commit_worker_heartbeat(
                 idle_since=idle_since,
                 claimed_count=claimed_count,
                 container_name=container_name,
+                native_owner=native_owner,
             )
             conn.commit()
-            return True
+            return accepted
         except Exception as exc:
             _rollback_quietly(conn)
             if not _is_transient_heartbeat_db_error(exc):
@@ -231,15 +253,12 @@ def _api_base_url() -> str:
     return str(os.environ.get("BOREALIS_INTERNAL_API_BASE_URL") or "http://127.0.0.1:5000").rstrip("/")
 
 
-def _headers(secret: str) -> Dict[str, str]:
-    return {INTERNAL_TOKEN_HEADER: internal_token(secret)}
-
-
-def _get_internal(secret: str, path: str, *, timeout: float = 15.0) -> Dict[str, Any]:
-    response = requests.get(f"{_api_base_url()}{path}", headers=_headers(secret), timeout=timeout)
-    response.raise_for_status()
-    payload = response.json()
-    return dict(payload or {}) if isinstance(payload, Mapping) else {}
+def _get_internal(token: str, path: str, *, timeout: float = 15.0) -> Dict[str, Any]:
+    with requests.get(f"{_api_base_url()}{path}", headers={INTERNAL_TOKEN_HEADER: token}, timeout=timeout, allow_redirects=False) as response:
+        if response.status_code != 200:
+            raise requests.HTTPError(f"Scheduler lookup returned HTTP {response.status_code}")
+        payload = response.json()
+    return dict(payload) if isinstance(payload, Mapping) else {}
 
 
 def _service_log(logger):
@@ -290,23 +309,24 @@ def _agent_online_window_seconds() -> int:
         return 300
 
 
-def _online_site_device_count(secret: str, *, site_id: int, window_seconds: Optional[int] = None) -> int:
-    if int(site_id or 0) <= 0:
-        return 0
+def _online_site_device_count(token: str, *, site_id: int, window_seconds: Optional[int] = None) -> Optional[int]:
+    if site_id <= 0:
+        return None
     window = int(window_seconds or _agent_online_window_seconds())
     try:
         payload = _get_internal(
-            secret,
-            f"/api/internal/job-scheduler/online-sites?site_id={int(site_id)}&window_seconds={window}",
+            token,
+            f"/api/internal/job-scheduler/online-sites?site_id={site_id}&window_seconds={window}",
             timeout=10.0,
         )
-    except Exception:
-        return 0
-    counts = payload.get("site_online_device_counts") if isinstance(payload.get("site_online_device_counts"), Mapping) else {}
-    try:
-        return max(0, int(counts.get(str(int(site_id))) or 0))
-    except Exception:
-        return 0
+    except (requests.RequestException, ValueError):
+        return None
+    counts = payload.get("site_online_device_counts")
+    if not isinstance(counts, Mapping) or any(key != str(site_id) for key in counts):
+        return None
+    # The scheduler omits sites with zero online devices from a successful response.
+    count = counts.get(str(site_id), 0)
+    return count if type(count) is int and count >= 0 else None
 
 
 def _agent_socket_task_links(connected_device_count: int) -> list[Dict[str, Any]]:
@@ -345,10 +365,14 @@ def _lanes_with_agent_sockets(lanes: list[str], connected_device_count: int, onl
 
 
 def main() -> None:
-    settings = load_runtime_config()
+    global _identity_consumer_fd
+    secret_path = os.path.expanduser(os.environ.get("BOREALIS_ENGINE_SECRET_PATH") or str(ENGINE_SECRET_PATH))
+    identity_root = os.path.dirname(os.path.abspath(secret_path))
+    _identity_consumer_fd = acquire_identity_consumer(identity_root)
+    require_worker_signing_masks(identity_root)
+    token = read_worker_internal_token(identity_root)
+    settings = load_runtime_config(load_session_key=False)
     logger = initialise_engine_logger(settings, name="borealis.site_worker")
-    secret = str(settings.secret_key or "")
-    database.initialise_engine_database(settings.database_url, logger=logger)
     db_factory = _db_factory(settings.database_url)
     worker_guid = str(os.environ.get("BOREALIS_SITE_WORKER_GUID") or "").strip()
     site_id = int(str(os.environ.get("BOREALIS_SITE_WORKER_SITE_ID") or "0").strip() or "0")
@@ -378,9 +402,10 @@ def main() -> None:
         site_id=site_id,
         host=remote_ops_bind_host,
         port=remote_ops_port,
+        shell_port=settings.wireguard_shell_port,
         guacamole_host=remote_ops_bind_host,
         guacamole_port=remote_desktop_port,
-        internal_secret=settings.secret_key,
+        internal_bearer=token,
         internal_api_base_url=_api_base_url(),
         db_conn_factory=db_factory,
         logger=logger.getChild("remote_ops"),
@@ -388,46 +413,49 @@ def main() -> None:
     )
     _attach_ansible_runner(socket_runtime, logger, db_factory)
     socket_runtime.start()
-    conn = _connect_worker_db_with_retry(
-        logger,
-        db_factory,
-        worker_guid=worker_guid,
-        purpose="register",
-    )
-    try:
-        register_worker(
-            conn,
+    # K3s publishes placement from observed Pod identity, even on a single Engine.
+    if not socket_runtime.native_worker:
+        conn = _connect_worker_db_with_retry(
+            logger,
+            db_factory,
             worker_guid=worker_guid,
-            container_name=container_name,
-            site_id=site_id,
-            status=WORKER_STATUS_RUNNING,
-            upstream_host=remote_ops_host,
-            upstream_port=remote_ops_port,
-            route_metadata=_remote_ops_route_metadata(
-                worker_guid=worker_guid,
-                host=remote_ops_host,
-                port=remote_ops_port,
-                remote_desktop_port=remote_desktop_port,
-            ),
+            purpose="register",
         )
-        conn.commit()
-    finally:
-        conn.close()
-    idle_since = None
-
-    def connected_device_count() -> int:
         try:
-            return socket_runtime.registered_device_count()
-        except Exception:
-            return 0
-
-    def online_device_count(_conn: sqlite3.Connection) -> int:
-        return _online_site_device_count(secret, site_id=site_id)
+            register_worker(
+                conn,
+                worker_guid=worker_guid,
+                container_name=container_name,
+                site_id=site_id,
+                status=WORKER_STATUS_RUNNING,
+                upstream_host=remote_ops_host,
+                upstream_port=remote_ops_port,
+                route_metadata=_remote_ops_route_metadata(
+                    worker_guid=worker_guid,
+                    host=remote_ops_host,
+                    port=remote_ops_port,
+                    remote_desktop_port=remote_desktop_port,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    idle_since = None
 
     exit_reason = "shutdown"
     try:
         while True:
-            agent_device_count = connected_device_count()
+            socket_runtime.reconcile_agent_connections()
+            try:
+                agent_device_count = socket_runtime.registered_device_count()
+            except Exception:
+                agent_device_count = None
+            online_device_total = 0 if agent_device_count else _online_site_device_count(token, site_id=site_id)
+            confirmed_idle = agent_device_count == 0 and online_device_total == 0
+            if not confirmed_idle:
+                idle_since = None
+            elif idle_since is None:
+                idle_since = _now_ts()
             try:
                 conn = db_factory()
             except Exception as exc:
@@ -441,25 +469,23 @@ def main() -> None:
                     continue
                 raise
             try:
-                online_device_total = online_device_count(conn) if agent_device_count <= 0 else 0
-                if agent_device_count > 0 or online_device_total > 0:
-                    idle_since = None
-                elif idle_since is None:
-                    idle_since = _now_ts()
                 _commit_worker_heartbeat(
                     logger,
                     conn,
                     worker_guid=worker_guid,
-                    status=WORKER_STATUS_RUNNING if (agent_device_count > 0 or online_device_total > 0) else WORKER_STATUS_IDLE,
-                    lanes=_lanes_with_agent_sockets([], agent_device_count, online_device_total),
-                    task_links=_agent_socket_task_links(agent_device_count) + _agent_online_task_links(online_device_total),
-                    idle_since=None if online_device_total > 0 else idle_since,
-                    claimed_count=0,
+                    status=WORKER_STATUS_IDLE if confirmed_idle else WORKER_STATUS_RUNNING,
+                    lanes=_lanes_with_agent_sockets([], agent_device_count or 0, online_device_total or 0),
+                    task_links=_agent_socket_task_links(agent_device_count or 0) + _agent_online_task_links(online_device_total or 0),
+                    idle_since=idle_since,
+                    # Active ownership belongs to durable admission, not
+                    # connected-device heartbeat or idle status.
+                    claimed_count=None,
+                    native_owner=socket_runtime.admission if socket_runtime.native_worker else None,
                     container_name=container_name,
                 )
             finally:
                 conn.close()
-            if idle_since is not None and (_now_ts() - idle_since) >= idle_ttl:
+            if not socket_runtime.native_worker and idle_since is not None and (_now_ts() - idle_since) >= idle_ttl:
                 exit_reason = "idle_ttl"
                 logger.info(
                     "site worker idle ttl reached; exiting worker_guid=%s site_id=%s idle_seconds=%s",
@@ -484,12 +510,13 @@ def main() -> None:
             site_id,
             exit_reason,
         )
-        _stop_worker_quietly(
-            logger,
-            db_factory,
-            worker_guid=worker_guid,
-            container_name=container_name,
-        )
+        if not socket_runtime.native_worker:
+            _stop_worker_quietly(
+                logger,
+                db_factory,
+                worker_guid=worker_guid,
+                container_name=container_name,
+            )
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+import GridDetailRow from "../GridDetailRow.jsx";
 import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { useLoaderData, useNavigate } from "react-router-dom";
 import {
@@ -78,9 +79,7 @@ const SITE_WORKER_REFRESH_MS = 5000;
 const SITE_CONNECTION_STABILITY_GRACE_SECONDS = 20;
 const BASE_ROW_HEIGHT = 56;
 const INSTALL_LINK_DETAIL_ROW_HEIGHT = 116;
-const NAV_SUBSECTION_ROW_BG = "#0f141c";
 const SITE_DESCRIPTION_SUBTEXT_COLOR = "rgba(148,163,184,0.72)";
-const INSTALL_LINK_HEADER_BG = "#123a5a";
 const INSTALL_LINK_STATUS_TONES = {
   upToDate: { label: "Up-to-Date", color: "#34d399" },
   compiling: { label: "Compiling...", color: "#fbbf24" },
@@ -1259,7 +1258,7 @@ export async function loadSiteListPageData(request) {
       rows: Array.isArray(data?.sites) ? data.sites : [],
       siteWorkerPayload: {},
       installServerUrl,
-      installEngineCA,
+      installEngineCA: installEngineCA || (requiresEngineCA ? { required: true } : null),
       installServerIPFallback,
       agentInstallArtifact: data?.agent_install_artifact || null,
       initialError: "",
@@ -1865,7 +1864,7 @@ function AssignedTasksCell(params) {
 }
 
 function escapePowerShellDoubleQuoted(value) {
-  return String(value || "").replace(/`/g, "``").replace(/"/g, '`"');
+  return String(value || "").replace(/[`"$]/g, (ch) => "`" + ch);
 }
 
 function escapeShellDoubleQuoted(value) {
@@ -2106,39 +2105,69 @@ export function buildInstallCommand(osId, serverUrl, enrollmentCode, engineCA = 
   const engineDownloadUrl = engineInstallDownloadUrl(osId, normalizedServerUrl, options?.downloads);
   const engineCAB64 = installEngineCAB64(engineCA);
   const normalizedServerIPFallback = normalizeInstallServerIPFallback({ server_ip_fallback: serverIPFallback });
-  if (!normalizedServerUrl || !normalizedEnrollmentCode) {
-    return "";
-  }
-  if (engineCA?.required && !engineCAB64) {
-    return "";
+  if (!normalizedServerUrl || !normalizedEnrollmentCode || !engineDownloadUrl) return "";
+  if (engineCA?.required && (!engineCAB64 || !normalizedServerIPFallback)) return "";
+
+  let resolveTarget = "";
+  if (engineCAB64) {
+    try {
+      const engine = new URL(normalizedServerUrl);
+      const download = new URL(engineDownloadUrl);
+      if (engine.protocol !== "https:" || engine.origin !== download.origin || download.username || download.password) return "";
+      if (normalizedServerIPFallback) {
+        resolveTarget = `${engine.hostname}:${engine.port || "443"}:${normalizedServerIPFallback}`;
+      }
+    } catch {
+      return "";
+    }
   }
 
   if (osId === "windows") {
-    if (engineCA?.required && !normalizedServerIPFallback) {
-      return "";
+    const args = `--server-url ${quotePowerShellValue(normalizedServerUrl)} --site-enrollment-code ${quotePowerShellValue(normalizedEnrollmentCode)}`;
+    const url = quotePowerShellValue(engineDownloadUrl);
+    const agent = '$borealisAgent = Join-Path $env:TEMP "Borealis-Agent.exe"; ';
+    if (!engineCAB64) {
+      return agent + `Invoke-WebRequest -ErrorAction Stop -UseBasicParsing -Uri ${url} -OutFile $borealisAgent; & $borealisAgent ${args}`;
     }
-    if (!engineDownloadUrl) return "";
-    const caArg = engineCAB64 ? ` --trusted-engine-ca-b64 ${quotePowerShellValue(engineCAB64)}` : "";
-    const serverIPFallbackArg = engineCAB64 && normalizedServerIPFallback ? ` --server-ip-fallback ${quotePowerShellValue(normalizedServerIPFallback)}` : "";
-    return `$borealisAgent = Join-Path $env:TEMP "Borealis-Agent.exe"; ` +
-      `Invoke-WebRequest -UseBasicParsing -Uri ${quotePowerShellValue(engineDownloadUrl)} -OutFile $borealisAgent; ` +
-      `& $borealisAgent --server-url ${quotePowerShellValue(normalizedServerUrl)} ` +
-      `--site-enrollment-code ${quotePowerShellValue(normalizedEnrollmentCode)}${caArg}${serverIPFallbackArg}`;
+    const fetch = 'curl.exe -q -fsSL --max-redirs 0 --cacert $caFile';
+    const fallback = resolveTarget
+      ? `if ($LASTEXITCODE -eq 6) { ${fetch} --resolve ${quotePowerShellValue(resolveTarget)} -o $borealisAgent -- $url }; ` : "";
+    const fallbackArg = normalizedServerIPFallback ? ` --server-ip-fallback ${quotePowerShellValue(normalizedServerIPFallback)}` : "";
+    return `& { $ErrorActionPreference = "Stop"; ${agent}$url = ${url}; $ca = ${quotePowerShellValue(engineCAB64)}; ` +
+      '$caFile = [IO.Path]::GetTempFileName(); try { [IO.File]::WriteAllBytes($caFile, [Convert]::FromBase64String($ca)); ' +
+      `${fetch} -o $borealisAgent -- $url; ${fallback}if ($LASTEXITCODE -ne 0) { throw "Agent download failed (curl $LASTEXITCODE)" }; ` +
+      `& $borealisAgent ${args} --trusted-engine-ca-b64 $ca${fallbackArg} } finally { [IO.File]::Delete($caFile) } }`;
   }
 
   if (osId === "linux") {
-    if (engineCA?.required && !normalizedServerIPFallback) {
-      return "";
+    // Pass API values as positional arguments. The script itself contains no interpolated shell input.
+    const steps = [
+      "set -eu",
+      'dir=$(mktemp -d)',
+      'cleanup() { rm -f -- "$dir/ca.pem" "$dir/Borealis-Agent"; rmdir -- "$dir"; }',
+      "trap cleanup EXIT",
+      'agent="$dir/Borealis-Agent"',
+    ];
+    let fetch = 'curl -q -fsSL';
+    let args = '--server-url "$2" --site-enrollment-code "$3"';
+    const values = [engineDownloadUrl, normalizedServerUrl, normalizedEnrollmentCode];
+    if (engineCAB64) {
+      values.push(engineCAB64);
+      steps.push('printf %s "$4" | base64 -d > "$dir/ca.pem"');
+      fetch += ' --max-redirs 0 --cacert "$dir/ca.pem"';
+      args += ' --trusted-engine-ca-b64 "$4"';
     }
-    if (!engineDownloadUrl) return "";
-    const caArg = engineCAB64 ? ` --trusted-engine-ca-b64 "${escapeShellDoubleQuoted(engineCAB64)}"` : "";
-    const serverIPFallbackArg = engineCAB64 && normalizedServerIPFallback ? ` --server-ip-fallback "${escapeShellDoubleQuoted(normalizedServerIPFallback)}"` : "";
-    const launchArgs = `--server-url "${escapeShellDoubleQuoted(normalizedServerUrl)}" ` +
-      `--site-enrollment-code "${escapeShellDoubleQuoted(normalizedEnrollmentCode)}"${caArg}${serverIPFallbackArg} --install-service`;
-    return `curl -fsSL "${escapeShellDoubleQuoted(engineDownloadUrl)}" -o /tmp/Borealis-Agent; ` +
-      `chmod 700 /tmp/Borealis-Agent; ` +
-      `sudo /tmp/Borealis-Agent ${launchArgs}`;
+    if (resolveTarget) {
+      values.push(normalizedServerIPFallback, resolveTarget);
+      steps.push(`if ${fetch} -o "$agent" -- "$1"; then :; else rc=$?; [ "$rc" -eq 6 ] || exit "$rc"; ${fetch} --resolve "$6" -o "$agent" -- "$1"; fi`);
+      args += ' --server-ip-fallback "$5"';
+    } else {
+      steps.push(`${fetch} -o "$agent" -- "$1"`);
+    }
+    steps.push('chmod 700 "$agent"', `sudo "$agent" ${args} --install-service`);
+    return `sh -c '${steps.join("; ")}' sh ${values.map((value) => `"${escapeShellDoubleQuoted(value)}"`).join(" ")}`;
   }
+
   return "";
 }
 
@@ -2321,109 +2350,8 @@ export function InstallLinksDetailRow(params) {
     context.agentInstallArtifact || null
   );
   const columnDefs = useMemo(() => buildInstallLinkDetailColumnDefs(), []);
-  const defaultColDef = useMemo(() => ({
-    sortable: false,
-    filter: false,
-    resizable: true,
-    suppressHeaderMenuButton: true,
-    suppressHeaderContextMenu: true,
-  }), []);
-
-  return (
-    <Box
-      sx={{
-        width: "100%",
-        height: "100%",
-        px: 0,
-        py: 0,
-        overflow: "hidden",
-        "@keyframes installLinkDrawerSlideDown": {
-          "0%": { opacity: 0, transform: "translateY(-12px)", clipPath: "inset(0 0 100% 0)" },
-          "100%": { opacity: 1, transform: "translateY(0)", clipPath: "inset(0 0 0 0)" },
-        },
-      }}
-    >
-      <Box
-        sx={{
-          width: "100%",
-          height: "100%",
-          minWidth: 0,
-          borderRadius: 0,
-          border: "none",
-          background: NAV_SUBSECTION_ROW_BG,
-          boxShadow: "none",
-          overflow: "hidden",
-          transformOrigin: "top center",
-          animation: "installLinkDrawerSlideDown 180ms ease-out",
-          willChange: "transform, opacity, clip-path",
-        }}
-      >
-        <Box
-          className={themeClassName}
-          sx={{
-            height: "100%",
-            minHeight: INSTALL_LINK_DETAIL_ROW_HEIGHT,
-            "--ag-font-family": gridFontFamily,
-            "--ag-icon-font-family": iconFontFamily,
-            "& .ag-root-wrapper": {
-              border: "none",
-              borderRadius: 0,
-              background: NAV_SUBSECTION_ROW_BG,
-            },
-            "& .ag-header": {
-              minHeight: "32px !important",
-              backgroundColor: INSTALL_LINK_HEADER_BG,
-              borderBottom: "1px solid rgba(125,211,252,0.22)",
-            },
-            "& .ag-header-cell-label": {
-              color: "#e2e8f0",
-              fontSize: "0.68rem",
-              fontWeight: 900,
-              letterSpacing: "0.03em",
-              textTransform: "uppercase",
-            },
-            "& .ag-header-cell-resize::after": {
-              backgroundColor: "rgba(226,232,240,0.26)",
-            },
-            "& .ag-row, & .ag-row-even, & .ag-row-odd": {
-              color: SITE_DESCRIPTION_SUBTEXT_COLOR,
-              borderColor: "rgba(255,255,255,0.04)",
-              backgroundColor: `${NAV_SUBSECTION_ROW_BG} !important`,
-            },
-            "& .ag-row-hover": {
-              backgroundColor: "rgba(88,166,255,0.12) !important",
-            },
-            "& .ag-cell": {
-              display: "flex",
-              alignItems: "center",
-              px: 1.2,
-            },
-            "& .ag-cell-value": {
-              width: "100%",
-              height: "100%",
-              display: "flex",
-              alignItems: "center",
-            },
-          }}
-        >
-          <AgGridReact
-            rowData={rowData}
-            columnDefs={columnDefs}
-            defaultColDef={defaultColDef}
-            rowHeight={42}
-            headerHeight={32}
-            suppressCellFocus
-            suppressContextMenu
-            preventDefaultOnContextMenu
-            getRowId={(rowParams) => String(rowParams.data?.id || "")}
-            onCellContextMenu={(rowParams) => context.openInstallLinkContextMenu?.(rowParams.event, rowParams.data, rowParams.node, rowParams)}
-            context={context}
-            theme={myTheme}
-          />
-        </Box>
-      </Box>
-    </Box>
-  );
+  return <GridDetailRow rowData={rowData} columnDefs={columnDefs} theme={myTheme} context={context}
+    onCellContextMenu={(rowParams) => context.openInstallLinkContextMenu?.(rowParams.event, rowParams.data, rowParams.node, rowParams)} />;
 }
 
 function SiteInstallLinkRevokeDialog({ target, saving, onCancel, onConfirm }) {
@@ -2703,7 +2631,7 @@ export default function SiteList() {
       }
       setRows(Array.isArray(data?.sites) ? data.sites : []);
       setInstallServerUrl(nextInstallServerUrl);
-      setInstallEngineCA(nextInstallEngineCA);
+      setInstallEngineCA(nextInstallEngineCA || (requiresEngineCA ? { required: true } : null));
       setInstallServerIPFallback(nextInstallServerIPFallback);
       setAgentInstallArtifact(data?.agent_install_artifact || null);
       setLoadError("");

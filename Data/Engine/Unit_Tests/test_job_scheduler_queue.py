@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import inspect
 import logging
+import sqlite3 as sqlite_native
 import time
 from pathlib import Path
 
@@ -113,6 +114,20 @@ def _work_item_row(conn, work_id: int):
     return cur.fetchone()
 
 
+def test_worker_heartbeat_leaves_missing_schema_for_deployment(tmp_path: Path) -> None:
+    raw = sqlite_native.connect(tmp_path / "uninitialized.sqlite3")
+    conn = sqlite3.Connection(raw, dialect="sqlite")
+    statements = []
+    raw.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="no such table"):
+            heartbeat_worker(conn, worker_guid="fixture", status="running")
+        assert not any(sql.lstrip().upper().startswith(("CREATE", "ALTER", "DROP")) for sql in statements)
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0] == 0
+    finally:
+        conn.close()
+
+
 def test_site_worker_source_excludes_go_owned_work_item_claims(tmp_path: Path) -> None:
     conn = _connect_queue_db(tmp_path)
     now = int(time.time())
@@ -174,6 +189,7 @@ def test_site_worker_source_excludes_go_owned_work_item_claims(tmp_path: Path) -
         conn.commit()
 
         worker_source = inspect.getsource(site_worker)
+        assert "initialise_engine_database" not in worker_source
         assert "claim_next_work_item" not in worker_source
         assert "WORK_KIND_ONBOARDING_RUN" not in worker_source
         assert "_run_onboarding_item" not in worker_source
@@ -211,6 +227,7 @@ def test_site_worker_heartbeat_retries_transient_db_deadlock(monkeypatch) -> Non
         calls.append(kwargs)
         if len(calls) == 1:
             raise sqlite3.Error("deadlock detected")
+        return True
 
     monkeypatch.setattr(site_worker, "heartbeat_worker", fake_heartbeat)
 
@@ -472,9 +489,9 @@ def test_worker_route_upsert_writes_and_removes_traefik_route_file(tmp_path: Pat
         assert route_file.exists()
         route_text = route_file.read_text(encoding="utf-8")
         assert "borealis-site-worker-worker-route-file" in route_text
-        assert "Host(`engine.example.test`,`alias.example.test`)" in route_text
-        assert "PathPrefix(`/_borealis/site-workers/worker-route-file`)" in route_text
-        assert "PathPrefix(`/_borealis/site-workers/worker-route-file/remote-desktop/vnc`)" in route_text
+        assert "(Host(`engine.example.test`) || Host(`alias.example.test`))" in route_text
+        assert "(Path(`/_borealis/site-workers/worker-route-file`) || PathPrefix(`/_borealis/site-workers/worker-route-file/`))" in route_text
+        assert "(Path(`/_borealis/site-workers/worker-route-file/remote-desktop/vnc`) || PathPrefix(`/_borealis/site-workers/worker-route-file/remote-desktop/vnc/`))" in route_text
         assert 'url: "http://127.0.0.1:58123"' in route_text
         assert 'url: "http://127.0.0.1:61234"' in route_text
         assert "stripPrefix:" in route_text
@@ -840,3 +857,70 @@ def test_requeue_work_item_preserves_attempt_count_and_clears_lease(tmp_path: Pa
         assert int(row[9]) >= int(row[10])
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(("payload", "expected"), [
+    ({"site_online_device_counts": {}}, 0),
+    ({"site_online_device_counts": {"7": 4}}, 4),
+    ({}, None),
+    ({"site_online_device_counts": {"8": 4}}, None),
+    ({"site_online_device_counts": {"7": -1}}, None),
+    ({"site_online_device_counts": {"7": True}}, None),
+])
+def test_worker_idle_requires_valid_site_count(monkeypatch, payload, expected):
+    monkeypatch.setattr(site_worker, "_get_internal", lambda *a, **kw: payload)
+    assert site_worker._online_site_device_count("fixture", site_id=7) == expected
+
+
+def test_worker_restarts_idle_interval_after_scheduler_outage(monkeypatch):
+    from unittest.mock import Mock
+
+    clock = iter([1000, 1301, 1304, 1605])
+    now = [next(clock)]
+    borrowed = []
+    observations = []
+    lookups = []
+    runtime = Mock(native_worker=False)
+    runtime.registered_device_count.return_value = 0
+
+    def open_heartbeat_db():
+        assert not borrowed
+        conn = Mock()
+        borrowed.append(conn)
+        conn.close.side_effect = borrowed.clear
+        return conn
+
+    def get_count(url, *, headers, timeout, allow_redirects):
+        assert not borrowed
+        assert not allow_redirects
+        lookups.append(now[0])
+        response = Mock()
+        response.status_code = 307 if now[0] == 1301 else 200
+        response.json.return_value = {"site_online_device_counts": {}}
+        from contextlib import nullcontext
+        return nullcontext(response)
+
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_GUID", "fixture")
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SITE_ID", "7")
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_IDLE_TTL_SECONDS", "300")
+    monkeypatch.setattr(site_worker, "acquire_identity_consumer", Mock())
+    monkeypatch.setattr(site_worker, "require_worker_signing_masks", Mock())
+    monkeypatch.setattr(site_worker, "read_worker_internal_token", Mock(return_value="fixture"))
+    monkeypatch.setattr(site_worker, "load_runtime_config", Mock(return_value=Mock(secret_key="fixture", database_url="fixture")))
+    monkeypatch.setattr(site_worker, "initialise_engine_logger", Mock())
+    monkeypatch.setattr(site_worker, "_db_factory", lambda url: open_heartbeat_db)
+    monkeypatch.setattr(site_worker, "SiteWorkerSocketRuntime", Mock(return_value=runtime))
+    monkeypatch.setattr(site_worker, "_attach_ansible_runner", Mock())
+    monkeypatch.setattr(site_worker, "register_worker", Mock())
+    monkeypatch.setattr(site_worker, "_stop_worker_quietly", Mock())
+    monkeypatch.setattr(site_worker, "_now_ts", lambda: now[0])
+    monkeypatch.setattr(site_worker.time, "sleep", lambda seconds: now.__setitem__(0, next(clock)))
+    monkeypatch.setattr(site_worker.requests, "get", get_count)
+    monkeypatch.setattr(site_worker, "_commit_worker_heartbeat",
+                        lambda *args, **kw: observations.append((kw["status"], kw["idle_since"])))
+
+    site_worker.main()
+    assert lookups == [1000, 1301, 1304, 1605]
+    assert observations == [(WORKER_STATUS_IDLE, 1000), (WORKER_STATUS_RUNNING, None),
+                            (WORKER_STATUS_IDLE, 1304), (WORKER_STATUS_IDLE, 1304)]
+    assert not borrowed

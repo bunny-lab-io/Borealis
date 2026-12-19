@@ -15,6 +15,12 @@ Borealis has two main runtime sides: the Engine server and the Agent clients. Th
 !!! info "Operator mental model"
     Treat the Engine as the control plane and Agents as workers. Operators use the web UI; Agents phone home, report state, and execute approved work.
 
+## Automatic recovery
+
+After an interruption, Borealis should check what actually happened, recover exclusive control and continue the original approved operation where safe. It should verify the result and record the outcome. A missing response leaves the outcome unknown until an independent check resolves it.
+
+The default is up to five consecutive failed recovery attempts for the same incident. Wait separately for dependencies within a deadline and increase the delay between attempts. Preserve the count across restarts and leadership changes. Stop immediately if authority expires, ownership conflicts or identity, quorum or data integrity is uncertain. Ask an administrator for help when safe recovery is exhausted or requires a new decision.
+
 ## Core Components
 - Engine API backend: Go HTTP and realtime runtime that owns public APIs, scheduling contracts, VPN orchestration, and VNC proxying; isolated retained Python workers own approved automation paths.
 - WebUI frontend: React single page app served by the WebUI container (Vite in dev, static build in prod).
