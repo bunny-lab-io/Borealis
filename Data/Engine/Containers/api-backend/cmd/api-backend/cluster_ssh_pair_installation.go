@@ -428,6 +428,7 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 		return readStorage(ctx, path, out)
 	}
 	if joining {
+		ctx = context.WithValue(ctx, joiningHeartbeatWritersKey{}, make(joiningHeartbeatWriters))
 		get = newClusterSSHJoiningProjection(owner, get)
 	}
 	original, err := observeClusterSSHSourceCohort(ctx, get, a.Source)

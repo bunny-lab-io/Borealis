@@ -66,6 +66,7 @@ func collectClusterSSHStorageTrace(ctx context.Context, source clusterSSHSourceC
 		return fail("source members")
 	}
 	result := clusterSSHStorageObservation{receipts: map[string][32]byte{}, usage: map[string]clusterSSHStorageUsage{}}
+	writers, _ := ctx.Value(joiningHeartbeatWritersKey{}).(joiningHeartbeatWriters)
 	read := func(path string) (map[string]any, error) {
 		reason = ""
 		var raw json.RawMessage
@@ -84,7 +85,7 @@ func collectClusterSSHStorageTrace(ctx context.Context, source clusterSSHSourceC
 			reason = " invalid object"
 			return nil, err
 		}
-		digest, usage, err := clusterSSHStorageTelemetryReceipt(path, object, digest)
+		digest, usage, err := clusterSSHStorageTelemetryReceipt(path, object, digest, writers)
 		if err != nil {
 			reason = " invalid telemetry"
 			return nil, err

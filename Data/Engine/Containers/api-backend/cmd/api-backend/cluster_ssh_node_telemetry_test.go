@@ -105,3 +105,66 @@ func TestClusterSSHStorageNodeTelemetry(t *testing.T) {
 		})
 	}
 }
+
+func TestClusterSSHJoiningVoterHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pass bool
+	}{
+		{"heartbeat", true}, {"unregistered", false}, {"foreign manager", false}, {"changed ownership", false}, {"changed vote", false}, {"old heartbeat", false}, {"other write", false}, {"extra fields", false}, {"local write", false}, {"transition", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := sshJoiningStorageFixture(t, false)
+			target := f.a.Cohort.Targets[0]
+			list := f.objects["/api/v1/nodes"]
+			if tc.name != "unregistered" {
+				list["items"] = append(list["items"].([]any), sshJoinedNodeFixture(target, f.a.K3sVersion, newClusterUUID()))
+			}
+			name := f.a.Source.Members[0].Name
+			node := f.objects["/api/v1/nodes/"+name]
+			meta := clusterSSHStorageMap(node, "metadata")
+			const before = "2026-12-19T05:19:52Z"
+			const after = "2026-12-19T05:21:52Z"
+			voter := map[string]any{"type": "EtcdIsVoter", "status": "True", "lastHeartbeatTime": before}
+			clusterSSHStorageMap(node, "status")["conditions"] = []any{voter}
+			fields := map[string]any{"f:lastHeartbeatTime": map[string]any{}}
+			entry := map[string]any{"manager": "k3s-supervisor@" + target.Report.Hostname, "time": before, "operation": "Update", "apiVersion": "v1", "subresource": "status", "fieldsType": "FieldsV1", "fieldsV1": map[string]any{"f:status": map[string]any{"f:conditions": map[string]any{`k:{"type":"EtcdIsVoter"}`: fields}}}}
+			local := map[string]any{
+				"manager": "k3s-supervisor@" + name, "time": "2026-12-19T04:34:42Z", "operation": "Update", "apiVersion": "v1", "subresource": "status", "fieldsType": "FieldsV1",
+				"fieldsV1": map[string]any{"f:status": map[string]any{"f:conditions": map[string]any{`k:{"type":"EtcdIsVoter"}`: map[string]any{"f:status": map[string]any{}}}}},
+			}
+			meta["managedFields"] = []any{local, entry}
+			if tc.name == "foreign manager" {
+				entry["manager"] = "k3s-supervisor@foreign"
+			}
+			if tc.name == "extra fields" {
+				fields["f:reason"] = map[string]any{}
+			}
+			consumed := false
+			err := withClusterSSHSourceStorage(context.Background(), f.authority, newClusterSSHJoiningProjection(f.authority, f.get), func(ctx context.Context, s clusterSSHStorageRequirements, c clusterSSHPreparationChecks) error {
+				consumed = true
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				voter["lastHeartbeatTime"], entry["time"], meta["resourceVersion"] = after, after, "201"
+				switch tc.name {
+				case "local write":
+					local["time"] = after
+				case "transition":
+					voter["lastTransitionTime"] = after
+				case "changed ownership":
+					fields["f:reason"] = map[string]any{}
+				case "changed vote":
+					voter["status"] = "False"
+				case "old heartbeat":
+					voter["lastHeartbeatTime"] = "2026-12-19T05:17:52Z"
+				case "other write":
+					voter["lastHeartbeatTime"] = before
+				}
+				return nil
+			})
+			if !consumed || (err == nil) != tc.pass {
+				t.Fatalf("consumed=%v err=%v", consumed, err)
+			}
+		})
+	}
+}

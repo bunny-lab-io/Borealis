@@ -147,6 +147,7 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 			case <-ctx.Done():
 				return clusterbootstrap.ErrPreparationConfig
 			}
+			ctx = context.WithValue(ctx, joiningHeartbeatWritersKey{}, make(joiningHeartbeatWriters))
 			checkSource := func() error {
 				observed, err := observeClusterSSHSourceCohort(ctx, get, expected.Source)
 				if err != nil || !reflect.DeepEqual(observed, expected.Source) {

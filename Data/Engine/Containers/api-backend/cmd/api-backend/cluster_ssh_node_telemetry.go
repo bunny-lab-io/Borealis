@@ -69,7 +69,42 @@ func clusterSSHRequiredPackageOrder(status map[string]any, update *clusterSSHSto
 	return nil
 }
 
-func clusterSSHKubeNodeReceipt(name string, object map[string]any, exact [32]byte) ([32]byte, *clusterSSHStorageUsage, error) {
+// K3s can delegate the source Node's EtcdIsVoter heartbeat to a
+// registering supervisor. Only a verified peer owning exactly that clock
+// may supply its matching write time. The full field set stays in the receipt.
+func joiningVoterHeartbeatWriter(meta, condition map[string]any, writers joiningHeartbeatWriters) (string, bool) {
+	if len(writers) == 0 {
+		return "", true
+	}
+	fields, _ := meta["managedFields"].([]any)
+	heartbeat, _ := condition["lastHeartbeatTime"].(string)
+	selected := ""
+	for _, raw := range fields {
+		entry, _ := raw.(map[string]any)
+		manager, _ := entry["manager"].(string)
+		if !writers[manager] || entry["subresource"] != "status" || entry["operation"] != "Update" || entry["apiVersion"] != "v1" || entry["fieldsType"] != "FieldsV1" {
+			continue
+		}
+		owned := clusterSSHStorageMap(entry, "fieldsV1")
+		for _, key := range []string{"f:status", "f:conditions", `k:{"type":"EtcdIsVoter"}`, "f:lastHeartbeatTime"} {
+			if len(owned) != 1 {
+				owned = nil
+				break
+			}
+			owned = clusterSSHStorageMap(owned, key)
+		}
+		if owned == nil || len(owned) != 0 || heartbeat == "" || entry["time"] != heartbeat {
+			continue
+		}
+		if selected != "" {
+			return "", false
+		}
+		selected = manager
+	}
+	return selected, true
+}
+
+func clusterSSHKubeNodeReceipt(name string, object map[string]any, exact [32]byte, writers joiningHeartbeatWriters) ([32]byte, *clusterSSHStorageUsage, error) {
 	id, ok := clusterSSHStorageMetadata(object, "v1", "Node", "")
 	if !ok || id.Name != name {
 		return exact, nil, clusterbootstrap.ErrPreparationConfig
@@ -89,6 +124,11 @@ func clusterSSHKubeNodeReceipt(name string, object map[string]any, exact [32]byt
 			case "Ready", "MemoryPressure", "DiskPressure", "PIDPressure":
 			case "EtcdIsVoter":
 				writer = supervisor + "/status"
+				if peer, ok := joiningVoterHeartbeatWriter(meta, c, writers); !ok {
+					return exact, nil, clusterbootstrap.ErrPreparationConfig
+				} else if peer != "" {
+					writer = peer + "/status"
+				}
 			default:
 				continue
 			}

@@ -73,11 +73,11 @@ func (s clusterSSHStorageObservation) sameInputs(prior clusterSSHStorageObservat
 
 // Hash the stable inputs and retain recognized telemetry for the next recheck.
 // Downstream validators still receive the original object.
-func clusterSSHStorageTelemetryReceipt(path string, object map[string]any, exact [32]byte) ([32]byte, *clusterSSHStorageUsage, error) {
+func clusterSSHStorageTelemetryReceipt(path string, object map[string]any, exact [32]byte, writers joiningHeartbeatWriters) ([32]byte, *clusterSSHStorageUsage, error) {
 	var kind, name string
 	switch {
 	case strings.HasPrefix(path, "/api/v1/nodes/"):
-		return clusterSSHKubeNodeReceipt(strings.TrimPrefix(path, "/api/v1/nodes/"), object, exact)
+		return clusterSSHKubeNodeReceipt(strings.TrimPrefix(path, "/api/v1/nodes/"), object, exact, writers)
 	case strings.HasPrefix(path, clusterSSHStorageVolumePrefix):
 		kind, name = "Volume", strings.TrimPrefix(path, clusterSSHStorageVolumePrefix)
 	case strings.HasPrefix(path, clusterSSHInstanceNodePrefix):

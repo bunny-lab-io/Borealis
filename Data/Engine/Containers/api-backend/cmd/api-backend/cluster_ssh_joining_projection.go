@@ -6,6 +6,11 @@ import (
 	"encoding/json"
 )
 
+// A single synchronous source read can identify the supervisor writing
+// another Node's voter heartbeat. Never infer authority from managedFields.
+type joiningHeartbeatWritersKey struct{}
+type joiningHeartbeatWriters map[string]bool
+
 // Only the explicit joining path wraps controller-native reads. It preserves
 // all other paths and freezes current authority before projecting approved
 // registering targets out of original-source inventory. The caller still owns
@@ -98,6 +103,13 @@ func newClusterSSHJoiningProjection(authority clusterSSHPreparationAuthorityRead
 		wire, err := json.Marshal(map[string]any{"items": originals})
 		if err != nil || json.Unmarshal(wire, out) != nil {
 			return fail()
+		}
+		if writers, _ := ctx.Value(joiningHeartbeatWritersKey{}).(joiningHeartbeatWriters); writers != nil {
+			for _, target := range frozen.Cohort.Targets {
+				if nodes[target.Binding.TargetID] != "" {
+					writers["k3s-supervisor@"+target.Report.Hostname] = true
+				}
+			}
 		}
 		digest, registered = before, nodes
 		return nil
