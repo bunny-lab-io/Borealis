@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -182,6 +183,22 @@ func TestPreparedK3sStartJournal(t *testing.T) {
 			}
 			defer fresh.Close()
 			phase.material = fresh
+			if mode == "complete" {
+				// A rejected successor proof must preserve the applied receipt
+				// without replaying startup or exposing the underlying diagnostic.
+				original := phase.actions.Prove
+				phase.actions.Prove = func(context.Context) (K3sStartedObservation, error) {
+					return K3sStartedObservation{}, errors.New("private observation detail")
+				}
+				_, proofErr := run(true)
+				if !errors.Is(proofErr, ErrMutationUnknown) || !strings.Contains(proofErr.Error(), "proof_start_observation") || strings.Contains(proofErr.Error(), "private") {
+					t.Fatalf("missing or unsafe successor diagnostic: %v", proofErr)
+				}
+				if calls != 1 || readMutationFixture(t, ledger).Steps["start_k3s"].ResultSHA256 != record.ResultSHA256 {
+					t.Fatal("failed proof changed the prior effect")
+				}
+				phase.actions.Prove = original
+			}
 			result, err = run(true)
 			if (err == nil) != (mode != "pending") || calls != 1 {
 				t.Fatal("wrong independent start proof", err)

@@ -556,6 +556,10 @@ func TestArtifactPublicationStderrRetainsOnlyKnownCheck(t *testing.T) {
 		overflow   bool
 	}{
 		{"private unrelated detail\nborealis-publication-check artifact_23_custody\n", "artifact_23_custody", false},
+		{"borealis-prejoin-check proof_start_observation\n", "proof_start_observation", false},
+		{"borealis-prejoin-check proof_start_observation secret\n", "other_output_redacted", false},
+		{"borealis-prejoin-check proof_unknown\n", "other_output_redacted", false},
+		{"borealis-prejoin-check proof_start_observation\n", "output_limit", true},
 		{"borealis-publication-check artifact_37_final_digest\n", "artifact_37_final_digest", false},
 		{"borealis-publication-check artifact_00_source\n", "other_output_redacted", false},
 		{"borealis-publication-check artifact_38_source\n", "other_output_redacted", false},

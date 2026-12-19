@@ -112,6 +112,11 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				fmt.Fprintln(os.Stderr, "borealis-publication-check", stage)
 			}
 			firstFailure.Do(func() {
+				var proof clusterbootstrap.PrejoinProofFailure
+				if errors.As(err, &proof) && clusterbootstrap.ValidPrejoinProofCode(proof.Error()) {
+					stage = bootstrapSourceStage(proof)
+					fmt.Fprintln(os.Stderr, "borealis-prejoin-check", stage)
+				}
 				var specific bootstrapSourceStage
 				if errors.As(err, &specific) {
 					stage = specific
@@ -211,7 +216,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				if installErr != nil {
 					return errors.Join(report(request, "installation_binding", installErr), report(request, "journal_close", journal.Close()))
 				}
-				if request.Action == "publish_prejoin_artifacts" || request.Action == "continue_prejoin_artifacts" {
+				if request.Action == "publish_prejoin_artifacts" || request.Action == "continue_prejoin_artifacts" || request.Action == "reconcile_prejoin_k3s_configuration" || request.Action == "reconcile_prepared_k3s_start" {
 					checkInstallation, checkQuiesced := install.Check, install.Quiesced
 					install.Check = func() error { return report(request, "installation_custody", checkInstallation()) }
 					install.Quiesced = func() error { return report(request, "target_quiescence", checkQuiesced()) }

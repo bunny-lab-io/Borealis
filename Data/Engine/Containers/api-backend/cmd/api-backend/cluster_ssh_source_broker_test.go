@@ -516,7 +516,17 @@ func TestClusterSSHSourceBrokerEncryptedReadAndRetainedObservation(t *testing.T)
 			read := client.snapshotRead(authority, r.Lease, r.Baseline, r.sealed())
 			for i := 0; i < 2; i++ {
 				started := time.Now()
-				value, err := read(context.Background())
+				ctx := context.WithValue(context.Background(), clusterSSHPrejoinDiagnosticKey{}, &clusterSSHPrejoinDiagnostic{})
+				value, err := read(ctx)
+				if i == 1 && (mode == "storage receipt changed" || mode == "storage requirements changed") {
+					want := "source snapshot retained_storage_observation"
+					if mode == "storage requirements changed" {
+						want = "source snapshot retained_storage_requirements"
+					}
+					if d := clusterSSHPrejoinRejectionFor(ctx); d == nil || d.Check != want {
+						t.Fatalf("wrong retained storage diagnostic: %+v", d)
+					}
+				}
 				expected, settings := value.Expected, value.Settings
 				wantOK := mode == "fresh repeated" || ((mode == "instance memory changed" || mode == "instance CPU policy changed") && i == 0) || ((mode == "Plugin main changed" || mode == "Plugin registrar changed" || mode == "Plugin liveness changed" || mode == "Snapshotter resources changed" || mode == "Snapshotter replicas changed" || mode == "Snapshotter observed changed" || mode == "Resizer resources changed" || mode == "Resizer replicas changed" || mode == "Resizer observed changed" || mode == "Provisioner resources changed" || mode == "Provisioner replicas changed" || mode == "Provisioner observed changed" || mode == "Attacher resources changed" || mode == "Attacher replicas changed" || mode == "Attacher observed changed" || mode == "driver resources changed" || mode == "driver replicas changed" || mode == "driver observed changed" || mode == "driver wait changed" || mode == "UI resources changed" || mode == "UI replicas changed" || mode == "UI observed changed" || mode == "prepull resources changed" || mode == "manager resources changed" || mode == "kube-vip resources changed" || mode == "cainjector resources changed" || mode == "cainjector replicas changed" || mode == "webhook resources changed" || mode == "webhook replicas changed" || mode == "cert-manager resources changed" || mode == "cert-manager replicas changed" || mode == "snapshot resources changed" || mode == "snapshot replicas changed" || mode == "upgrade resources changed" || mode == "upgrade replicas changed" || mode == "operator resources changed" || mode == "operator replicas changed" || mode == "census changed" || mode == "worker policy changed" || mode == "workers changed" || mode == "worker identity changed" || mode == "postgres resources changed" || mode == "applications changed" || mode == "CSI peer process changed" || mode == "CSI peer and Pod changed" || mode == "kubelet CSI inode changed" || mode == "kubelet CSI mount changed" || mode == "kubelet CSI ancestry changed" || mode == "kubelet process changed" || mode == "kubelet listener changed" || mode == "kubelet root changed coherently" || mode == "secret changed" || mode == "link changed" || mode == "postgres image changed" || mode == "bootstrap image changed" || mode == "storage receipt changed" || mode == "storage requirements changed" || mode == "volume images changed" || mode == "replica images changed" || mode == "provisioner runtime changed" || mode == "resizer runtime changed" || mode == "snapshotter runtime changed" || mode == "CSI socket path changed" || mode == "attacher runtime changed" || mode == "UI runtime changed" || mode == "cert-manager runtime changed" || mode == "snapshot runtime changed" || mode == "CNPG runtime changed" || mode == "upgrade runtime changed" || mode == "driver runtime changed" || mode == "driver init changed") && i == 0)
 				if wantOK {

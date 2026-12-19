@@ -13,6 +13,24 @@ import (
 	"slices"
 )
 
+// PrejoinProofFailure identifies the failed read without retaining input,
+// subprocess output or private errors across the identity fence.
+type PrejoinProofFailure string
+
+func (e PrejoinProofFailure) Error() string { return string(e) }
+
+// ValidPrejoinProofCode also bounds the untrusted remote stderr channel.
+func ValidPrejoinProofCode(code string) bool {
+	switch code {
+	case "proof_source", "proof_host", "proof_archives", "proof_inputs",
+		"proof_join_binding", "proof_installation", "proof_join_files",
+		"proof_start_config", "proof_start_observation", "proof_start_identity",
+		"proof_journal", "proof_final_result", "proof_identity_fence":
+		return true
+	}
+	return false
+}
+
 // PublishPrejoinArtifacts stages the complete immutable cohort without running
 // K3s, its installer, image import or any identity consumer. The native host
 // proof must independently recheck prepared packages/services/firewall while
@@ -299,11 +317,20 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 	running := start != nil || images != nil
 	result := ""
 	var publishErr error
+	// Preserve the first failed predicate. Neither the proof nor the outer
+	// fence can turn a failed observation into permission to repeat a write.
+	var proofErr error
+	failed := func(code PrejoinProofFailure, err error) bool {
+		if err != nil && proofErr == nil && reconcile && (start != nil || join != nil) && images == nil {
+			proofErr = code
+		}
+		return err != nil
+	}
 	work := func(identityLock *os.File, markerPresent bool, release func() error) error {
 		identity.markerReleased = activate && !markerPresent
 		// Both fences stay held. Artifact publication starts no child; the
 		// fixed runtime adapter must borrow both descriptors for daemon-reload.
-		if proveSource(ctx) != nil || proveHost(ctx) != nil {
+		if failed("proof_source", proveSource(ctx)) || failed("proof_host", proveHost(ctx)) {
 			return ErrMutationUnknown
 		}
 		if images != nil {
@@ -311,12 +338,16 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 				return ErrMutationUnknown
 			}
 		} else if start != nil {
-			if provePlan(ctx, running) != nil || start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || start.actions.Configured(ctx) != nil ||
+			if failed("proof_archives", provePlan(ctx, running)) ||
+				failed("proof_join_binding", start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority)) ||
+				failed("proof_start_config", start.actions.Configured(ctx)) ||
 				!reconcile && (provePlan(ctx, false) != nil || start.actions.CheckFresh(ctx) != nil) {
 				return ErrMutationUnknown
 			}
 		} else if join != nil {
-			if provePlan(ctx, running) != nil || join.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || join.actions.Installed(ctx) != nil || !reconcile && join.actions.CheckFresh(ctx) != nil {
+			if failed("proof_archives", provePlan(ctx, running)) ||
+				failed("proof_join_binding", join.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority)) ||
+				failed("proof_installation", join.actions.Installed(ctx)) || !reconcile && join.actions.CheckFresh(ctx) != nil {
 				return ErrMutationUnknown
 			}
 		} else if runtime != nil {
@@ -327,7 +358,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 			return ErrMutationUnknown
 		}
 		prove := func(ctx context.Context, hostLock *os.File, afterStart bool) (string, error) {
-			if proveSource(ctx) != nil {
+			if failed("proof_source", proveSource(ctx)) {
 				return "", ErrMutationUnknown
 			}
 			// Only the original acknowledged start can refresh systemd. The
@@ -337,8 +368,8 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 					return "", errors.Join(ErrMutationUnknown, err)
 				}
 			}
-			if proveHost(ctx) != nil || provePlan(ctx, running) != nil ||
-				p.Verify(ctx, p.configuration.wire.Expected, j.authority) != nil {
+			if failed("proof_host", proveHost(ctx)) || failed("proof_archives", provePlan(ctx, running)) ||
+				failed("proof_inputs", p.Verify(ctx, p.configuration.wire.Expected, j.authority)) {
 				return "", ErrMutationUnknown
 			}
 			if runtime != nil && runtime.Prove(ctx) != nil {
@@ -363,16 +394,23 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 				return result, err
 			}
 			if start != nil {
-				if start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || start.actions.Configured(ctx) != nil {
+				if failed("proof_join_binding", start.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority)) ||
+					failed("proof_start_config", start.actions.Configured(ctx)) {
 					return "", ErrMutationUnknown
 				}
 				observation, err := start.actions.Prove(ctx)
-				if err != nil || proveSource(ctx) != nil || start.actions.Configured(ctx) != nil {
+				if failed("proof_start_observation", err) ||
+					failed("proof_source", proveSource(ctx)) ||
+					failed("proof_start_config", start.actions.Configured(ctx)) {
 					return "", ErrMutationUnknown
 				}
-				return observation.result(p.configuration.wire.Expected, input)
+				digest, err := observation.result(p.configuration.wire.Expected, input)
+				failed("proof_start_identity", err)
+				return digest, err
 			}
-			if join != nil && (join.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority) != nil || join.actions.Installed(ctx) != nil || join.actions.Prove(ctx) != nil) {
+			if join != nil && (failed("proof_join_binding", join.material.Verify(ctx, p.configuration.wire.Expected, install.Binding, j.authority)) ||
+				failed("proof_installation", join.actions.Installed(ctx)) ||
+				failed("proof_join_files", join.actions.Prove(ctx))) {
 				return "", ErrMutationUnknown
 			}
 			return input, nil
@@ -495,11 +533,12 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 				result, err = j.applyLocked(ctx, step, input, mutate)
 			}
 		}
-		if err != nil {
+		if failed("proof_journal", err) {
 			return err
 		}
 		final, err := prove(ctx, j.lock, false)
 		if err != nil || final != result {
+			failed("proof_final_result", ErrMutationUnknown)
 			return ErrMutationUnknown
 		}
 		return nil
@@ -511,7 +550,8 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 	}
 	if err != nil {
 		// Keep the journal's uncertain outcome and the independent observation.
-		return "", errors.Join(ErrMutationUnknown, publishErr)
+		failed("proof_identity_fence", err)
+		return "", errors.Join(ErrMutationUnknown, publishErr, proofErr)
 	}
 	if receipt != nil {
 		*receipt = completedReceipt

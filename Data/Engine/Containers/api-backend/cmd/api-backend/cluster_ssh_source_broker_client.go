@@ -164,7 +164,10 @@ func (c *clusterSSHSourceBrokerClient) snapshotReadFor(authority clusterSSHPrepa
 		case retained != "" && !slices.Equal(retainedSources, value.Sources):
 			return fail("retained_networks")
 		case retained != "" && !reflect.DeepEqual(retainedStorage, value.Storage):
-			return fail("retained_storage")
+			if !reflect.DeepEqual(retainedStorage.Requirements, value.Storage.Requirements) {
+				return fail("retained_storage_requirements")
+			}
+			return fail("retained_storage_observation")
 		case retained != "" && !slices.Equal(retainedSites, value.DesiredWorkerSites):
 			return fail("retained_worker_sites")
 		}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -135,6 +136,16 @@ func TestPrejoinK3sConfigurationIntentAndIndependentProof(t *testing.T) {
 			}
 			defer fresh.Close()
 			phase.material = fresh
+			if mode == "complete" {
+				former := phase.actions.Prove
+				phase.actions.Prove = func(context.Context) error { return ErrMutationUnknown }
+				_, failure := p.prejoinArtifactPhaseTransactionWithJoin(ctx, j, install, identity, artifacts, artifacts.postgresReference, host.Prove, parent, system, true, nil, phase)
+				var code PrejoinProofFailure
+				if !errors.As(failure, &code) || code != "proof_join_files" || calls != 1 {
+					t.Fatal("configuration failure lost its check or replayed a write", failure)
+				}
+				phase.actions.Prove = former
+			}
 			result, err := p.prejoinArtifactPhaseTransactionWithJoin(ctx, j, install, identity, artifacts, artifacts.postgresReference, host.Prove, parent, system, true, nil, phase)
 			if (err == nil) != configured || configured && result != record.InputSHA256 || calls != 1 {
 				t.Fatal("wrong independent configuration proof", err)

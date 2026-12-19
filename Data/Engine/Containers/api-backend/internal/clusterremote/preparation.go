@@ -373,6 +373,9 @@ func preparationStderrClass(output *boundedOutput) string {
 	defer output.mu.Unlock()
 	if !output.overflow {
 		for _, line := range strings.Split(output.buffer.String(), "\n") {
+			if code, ok := strings.CutPrefix(line, "borealis-prejoin-check "); ok && clusterbootstrap.ValidPrejoinProofCode(code) {
+				return code
+			}
 			if code, ok := strings.CutPrefix(line, "borealis-publication-check "); ok && clusterbootstrap.ValidArtifactPublicationCode(code) {
 				return code
 			}
