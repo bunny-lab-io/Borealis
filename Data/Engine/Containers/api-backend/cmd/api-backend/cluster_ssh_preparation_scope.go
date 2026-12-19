@@ -10,6 +10,7 @@ import (
 )
 
 type clusterSSHPreparationChecks struct {
+	approvedPair bool
 	joinedTarget bool
 	recoveryDisk func(context.Context) (*clusterSSHRecoveryDisk, error)
 	packagesDone bool // no package writes remain in this recovery phase

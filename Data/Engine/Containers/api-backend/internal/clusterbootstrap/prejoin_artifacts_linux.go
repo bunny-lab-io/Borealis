@@ -543,6 +543,15 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		if failed("proof_journal", err) {
 			return err
 		}
+		// A fresh mutation returns its post-action proof under the host and
+		// identity locks. applyLocked has persisted that exact result. Keep
+		// the authority fence, without repeating the entire proof after fsync.
+		if !reconcile && !continuing {
+			if failed("proof_final_result", j.authority(ctx)) {
+				return ErrMutationUnknown
+			}
+			return nil
+		}
 		final, err := prove(ctx, j.lock, false)
 		if err != nil || final != result {
 			failed("proof_final_result", ErrMutationUnknown)

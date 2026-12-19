@@ -1111,6 +1111,16 @@ Before upgrading from a release without this ownership protocol, let active work
 
 ??? example "Detailed Codex Breakdown"
 
+    ### Paired installation and recovery boundaries
+
+    - **Qualification** measures both hosts, software conflicts, application and Worker sizing, package demand, image staging, scratch space and persistent storage headroom. The operation binds the v2 qualification report, v5 readiness receipt, approved configuration and artifact manifests. Requalify a replacement target or materially different request.
+    - **Execution** reads the approved plan. Check the current claim, generation, credential expiry, pinned host and path ownership before privileged effects. Verify bytes at trust boundaries. Report allocation, permission and I/O failures at the affected destination. Free space naturally falls during installation.
+    - **Serving safety** checks current membership, database, bound volumes, CSI and VIP custody when acquiring the source. Controllers may move or replace these resources independently of the worker. Check quorum again before membership transitions.
+    - **Outcome verification** records completed actions in the target journal. Read back asynchronous changes and uncertain acknowledgements before issuing another mutation. A registered joining disk requires a targeted comparison with its current Longhorn UUID and approved filesystem before continuation. A prior capacity total cannot prove present ownership.
+    - **Recovery** retains the operation, valid approval deadlines and retry budget across controller replacement. Fence the previous owner and verify uncertain effects. Reuse completed work. Escalate unsafe divergence without replay.
+    - **Monitoring** follows quorum, replication, storage, VIP, Workers, Agents and pressure continuously. Verify final operational health independently of installation success.
+
+
     For development qualification, follow the reusable laboratory procedure in `AGENTS.md`. Verify actual placement and baseline custody first. Use private builds before release qualification. Keep addresses in examples separate from live inventory.
 
     ### Aegis continuity during shared storage recovery

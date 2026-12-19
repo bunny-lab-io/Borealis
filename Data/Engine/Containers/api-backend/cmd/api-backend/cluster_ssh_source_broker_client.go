@@ -143,6 +143,12 @@ func (c *clusterSSHSourceBrokerClient) snapshotReadFor(authority clusterSSHPrepa
 		if !request.validSource(time.Now()) {
 			return fail("request_binding")
 		}
+		approved, capacityErr := clusterSSHPreparationCapacityReadiness(before.payload)
+		executing := joining && approved != nil && approved.Version == 5
+		validStorage := validClusterSSHStorageSnapshot
+		if executing {
+			validStorage = validClusterSSHServingStorage
+		}
 		value, err := c.fetch(ctx, request)
 		switch {
 		case err != nil:
@@ -153,7 +159,7 @@ func (c *clusterSSHSourceBrokerClient) snapshotReadFor(authority clusterSSHPrepa
 			return fail("observation_digest")
 		case validateClusterSSHSourceNetworks(before, value.Sources) != nil:
 			return fail("source_network_binding")
-		case !validClusterSSHStorageSnapshot(value.Storage, before.Source):
+		case !validStorage(value.Storage, before.Source):
 			return fail("storage_snapshot_binding")
 		case !value.Storage.Requirements.KubeVIP.matchesNetworks(value.Sources):
 			return fail("vip_network_binding")
@@ -171,11 +177,15 @@ func (c *clusterSSHSourceBrokerClient) snapshotReadFor(authority clusterSSHPrepa
 		case retained != "" && !slices.Equal(retainedSites, value.DesiredWorkerSites):
 			return fail("retained_worker_sites")
 		}
-		if _, _, ok := clusterSSHDesiredWorkerWorkloadBudget(value); !ok {
+		if executing {
+			report, err := pairReport(before.payload)
+			if err != nil || capacityErr != nil || !pairConfigurationMatches(before, value, report.Installation) {
+				return fail("approved installation configuration")
+			}
+			value.approvedPair = true
+		} else if _, _, ok := clusterSSHDesiredWorkerWorkloadBudget(value); !ok {
 			return fail("workload_budget")
-		}
-		approved, capacityErr := clusterSSHPreparationCapacityReadiness(before.payload)
-		if approved != nil && approved.Version == 5 || lease.isNetworkQualification() && len(before.Cohort.Targets) == 2 {
+		} else if approved != nil && approved.Version == 5 || lease.isNetworkQualification() && len(before.Cohort.Targets) == 2 {
 			if capacityErr != nil || len(value.QualificationCPU) != 2 || value.CapacitySHA256 != "" || len(value.CapacityTargets) != 0 {
 				return fail("pair workload sizing")
 			}
@@ -213,6 +223,12 @@ func (c *clusterSSHSourceBrokerClient) snapshotReadFor(authority clusterSSHPrepa
 		before.Cohort.ObservedAt, after.Cohort.ObservedAt = 0, 0
 		if !reflect.DeepEqual(before, after) {
 			return fail("retained_authority")
+		}
+		// Execution is bound to the plan and current owner above. A second
+		// read for a registered disk compares that identity at its caller.
+		if value.approvedPair {
+			value.started = started
+			return value, nil
 		}
 		retained = value.Observation
 		retainedSources = slices.Clone(value.Sources)

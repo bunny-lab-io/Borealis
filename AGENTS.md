@@ -127,6 +127,12 @@ For substantive work, use **Observe → Diagnose → Adapt → Verify → Discus
 
 Design ordinary interruptions to recover under the original, still-valid approval. Reconcile durable intent, actual effects and current exclusive authority before continuing. Independently verify and audit recovery. Default to at most five consecutive unsuccessful safe recovery attempts per incident, with durable accounting, bounded backoff and a separate readiness deadline. Controller replacement never refreshes authority or the budget. Stop unsafe mutation immediately. Escalate when authority, evidence or safe attempts are exhausted. See `Docs/Reference/architecture-overview.md`.
 
+## Deployment qualification and recovery
+
+Observe once. Qualify once. Approve once. Execute the approved plan. Verify meaningful outcomes. Reconcile uncertain work. Self-heal when necessary.
+
+Bind initial sizing, prerequisites, targets and artifact identities to the durable operation. Installation, elapsed time and controller replacement do not by themselves invalidate qualification. Check current authority and immediate safety at mutation boundaries. Reconcile the affected journal entry before retrying uncertain effects. Monitor health independently. For each repeated expensive observation, document the failure it prevents, why the plan and action result are insufficient, and the required frequency. Test invocation counts alongside rejection cases. See [Managing Engine Clusters](Docs/Engine/managing-engine-clusters.md).
+
 ## Where to Read
 * Start at `Docs/index.md`.
 * Use index table of contents to find domain documentation, testing guidance, runtime docs, API docs, and operation runbooks.

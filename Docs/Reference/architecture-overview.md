@@ -41,6 +41,12 @@ The default is up to five consecutive failed recovery attempts for the same inci
 - VNC: operator calls `/api/vnc/establish`, Engine creates or joins a collaboration session, waits for agent listener readiness, then proxies Apache Guacamole WebSocket traffic through local `guacd` to the agent VNC server.
 - Notifications: operator or services call `/api/notifications/notify`, WebUI receives `borealis_notification` events.
 
+## Deployment and recovery
+
+Borealis qualifies the environment once and records the approved installation plan. It checks who may execute each action and verifies the outcome. After an interruption it reconciles uncertain work and continues from verified progress while approval remains valid. Continuous health monitoring guides recovery without turning normal changes in resource use into a new installation decision.
+
+See [Managing Engine Clusters](../Engine/managing-engine-clusters.md) for paired onboarding.
+
 ??? example "Detailed Codex Breakdown"
 
     ### API endpoints

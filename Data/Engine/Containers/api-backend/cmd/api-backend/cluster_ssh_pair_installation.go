@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"reflect"
@@ -460,7 +461,7 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 		return fail("inherited configuration")
 	}
 	trace, _ := ctx.Value(storageTraceKey{}).(storageTrace)
-	storage, rejected := collectClusterSSHStorageTrace(ctx, a.Source, get, trace)
+	storage, rejected := collectClusterSSHStorageFor(ctx, a.Source, get, trace, joining)
 	if rejected != "" {
 		return fail("storage inventory: " + rejected)
 	}
@@ -468,21 +469,16 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 	digest := usage.observation
 	usage.observation = ""
 	v := clusterSSHPreparationSnapshot{Expected: expected, Settings: secret.Settings(), Observation: secret.ObservationSHA256(), Sources: network, Storage: clusterSSHStorageSnapshot{usage, digest}}
-	if !validClusterSSHStorageSnapshot(v.Storage, a.Source) || !usage.KubeVIP.matchesNetworks(network) || !usage.csiSocketMatchesNetworks(network) {
+	validStorage := validClusterSSHStorageSnapshot
+	if joining {
+		validStorage = validClusterSSHServingStorage
+	}
+	if !validStorage(v.Storage, a.Source) || !usage.KubeVIP.matchesNetworks(network) || !usage.csiSocketMatchesNetworks(network) {
 		return fail("storage policy")
 	}
 	cfg, err := clusterbootstrap.NewPreparationConfiguration(expected, v.Settings)
 	if err != nil {
 		return fail("inherited profile")
-	}
-	apps, err := cfg.ProfileApplicationLimits()
-	workers, workerErr := cfg.ProfileWorkerLimits()
-	if err != nil || workerErr != nil || !clusterSSHPreparationProfileMatches(clusterSSHPreparationConfigurationProjection{Applications: apps, Workers: workers}, usage) {
-		return fail("active profile")
-	}
-	v.DesiredWorkerSites, err = census(ctx, usage.WorkerPolicy.OnlineWindow)
-	if err != nil || !clusterSSHWorkerCensusValid(v.DesiredWorkerSites) {
-		return fail("worker census")
 	}
 	readNode := func(path string) (map[string]any, error) {
 		var raw json.RawMessage
@@ -492,51 +488,70 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 		obj, _, err := clusterSSHStorageObject(raw)
 		return obj, err
 	}
-	cpu, memory, ok := clusterSSHDesiredWorkerWorkloadBudget(v)
-	if !ok {
-		return fail("workload sizing")
-	}
-	if !enterpriseClusterSourceEligible() || v.Settings["BOREALIS_CLUSTER_SIZING_RANK"] != "2" {
-		return fail("paired installation requires an Enterprise Clustered source with 16 vCPUs and 46.86 GB guest-visible RAM")
-	}
-	for i, t := range a.Cohort.Targets {
-		if !enterpriseClusterHost(uint64(t.Report.CPUCount), t.Report.MemoryKiB/1024) {
-			return fail(fmt.Sprintf("target %d Enterprise Clustered minimum: 16 vCPUs and 46.86 GB guest-visible RAM (observed %d vCPUs, %d KiB)", i+1, t.Report.CPUCount, t.Report.MemoryKiB))
+	if joining {
+		// The approved pair already includes the site budget and both host
+		// profiles. Only an actual registration introduces a new disk identity.
+		report, err := pairReport(a.payload)
+		if err != nil || !pairConfigurationMatches(a, v, report.Installation) {
+			return fail("approved configuration or database image")
 		}
-		available := uint64(t.Report.CPUCount) * 1000
-		instance, err := clusterSSHInstanceCPUForHost(readNode, t.Report.Hostname, available, usage.LonghornInstanceManagerResources)
-		if err != nil {
-			return fail(fmt.Sprintf("target %d Longhorn instance CPU policy", i+1))
-		}
-		if _, err := pairTargetCapacity(i, cpu, memory, instance.RequestMilli, available, t.Report.MemoryKiB); err != nil {
-			return clusterSSHPreparationSnapshot{}, err
-		}
-		if recovery && t.Binding.TargetID == a.Lease.TargetID && instance.Present {
+		if recovery {
 			_, registered, err := projectClusterSSHJoiningNodes(ctx, a, r.kube.getClusterSSHPreparationJSON)
 			if err != nil {
 				return fail("registered target identity")
 			}
 			if uid := registered[a.Lease.TargetID]; uid != "" {
-				obj, err := readNode(clusterSSHInstanceNodePrefix + t.Report.Hostname)
-				if err != nil {
-					return fail("registered target Longhorn node")
-				}
-				report, err := pairReport(a.payload)
-				if err != nil || i >= len(report.Storage) {
+				i := slices.IndexFunc(a.Cohort.Targets, func(t clusterSSHInspectedTarget) bool { return t.Binding.TargetID == a.Lease.TargetID })
+				if i < 0 || i >= len(report.Storage) {
 					return fail("approved target filesystem")
 				}
-				v.RecoveryDisk, err = clusterSSHRegisteredDisk(obj, t.Report.Hostname, uid, t.Binding.TargetID, instance.NodeUID, usage.Policy.DefaultPath, report.Storage[i])
-				if err != nil {
-					return fail("registered target Longhorn disk or reservations")
+				t := a.Cohort.Targets[i]
+				obj, err := readNode(clusterSSHInstanceNodePrefix + t.Report.Hostname)
+				if err != nil && !errors.Is(err, errClusterSSHPreparationLonghornNodeAbsent) {
+					return fail("registered target Longhorn node")
+				}
+				if err == nil {
+					id, ok := clusterSSHStorageMetadata(obj, "longhorn.io/v1beta2", "Node", "longhorn-system")
+					if !ok {
+						return fail("registered target Longhorn identity")
+					}
+					v.RecoveryDisk, err = clusterSSHRegisteredDisk(obj, t.Report.Hostname, uid, t.Binding.TargetID, id.UID, usage.Policy.DefaultPath, report.Storage[i])
+					if err != nil {
+						return fail("registered target Longhorn disk or reservations")
+					}
 				}
 			}
 		}
-		v.QualificationCPU = append(v.QualificationCPU, instance)
-	}
-	if joining {
-		report, err := pairReport(a.payload)
-		if err != nil || !pairConfigurationMatches(a, v, report.Installation) {
-			return fail("approved configuration or database image")
+	} else {
+		apps, err := cfg.ProfileApplicationLimits()
+		workers, workerErr := cfg.ProfileWorkerLimits()
+		if err != nil || workerErr != nil || !clusterSSHPreparationProfileMatches(clusterSSHPreparationConfigurationProjection{Applications: apps, Workers: workers}, usage) {
+			return fail("active profile")
+		}
+		v.DesiredWorkerSites, err = census(ctx, usage.WorkerPolicy.OnlineWindow)
+		if err != nil || !clusterSSHWorkerCensusValid(v.DesiredWorkerSites) {
+			return fail("worker census")
+		}
+		cpu, memory, ok := clusterSSHDesiredWorkerWorkloadBudget(v)
+		if !ok {
+			return fail("workload sizing")
+		}
+		if !enterpriseClusterSourceEligible() || v.Settings["BOREALIS_CLUSTER_SIZING_RANK"] != "2" {
+			return fail("paired installation requires an Enterprise Clustered source with 16 vCPUs and 46.86 GB guest-visible RAM")
+		}
+		for i, t := range a.Cohort.Targets {
+			if !enterpriseClusterHost(uint64(t.Report.CPUCount), t.Report.MemoryKiB/1024) {
+				return fail(fmt.Sprintf("target %d Enterprise Clustered minimum: 16 vCPUs and 46.86 GB guest-visible RAM (observed %d vCPUs, %d KiB)", i+1, t.Report.CPUCount, t.Report.MemoryKiB))
+			}
+			available := uint64(t.Report.CPUCount) * 1000
+			instance, err := clusterSSHInstanceCPUForHost(readNode, t.Report.Hostname, available, usage.LonghornInstanceManagerResources)
+			if err != nil {
+				return fail(fmt.Sprintf("target %d Longhorn instance CPU policy", i+1))
+			}
+			if _, err := pairTargetCapacity(i, cpu, memory, instance.RequestMilli, available, t.Report.MemoryKiB); err != nil {
+				return clusterSSHPreparationSnapshot{}, err
+			}
+			v.QualificationCPU = append(v.QualificationCPU, instance)
 		}
 	}
 	current, err := owner(ctx)

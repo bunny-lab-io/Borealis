@@ -48,6 +48,7 @@ type clusterSSHSourceNetworkRead func(context.Context, clusterSSHSourceMember) (
 // its controller transport supplies fresh InspectSourceNetwork receipts.
 // Current claims and bootstrap receiver still cannot enter a mutating phase.
 type clusterSSHPreparationSnapshot struct {
+	approvedPair       bool                                     // local only, validated by the authenticated broker client
 	RecoveryDisk       *clusterSSHRecoveryDisk                  `json:"recovery_disk,omitempty"`
 	QualificationCPU   []clusterSSHPreparationTargetInstanceCPU `json:"qualification_cpu,omitempty"`
 	DesiredWorkerSites []int64                                  `json:"desired_worker_sites"`
@@ -289,8 +290,9 @@ func withClusterSSHPreparationSourceFor(parent context.Context, scratchParent st
 		}
 		inputCheck := newClusterSSHPreparationInputCheck(config, read)
 		checks := clusterSSHPreparationChecks{
-			Inputs:    clusterSSHPreparationBoundary(ctx, leaseCheck, inputCheck),
-			Authority: clusterSSHPreparationBoundary(ctx, leaseCheck, func(context.Context) error { return nil }),
+			approvedPair: initial.approvedPair,
+			Inputs:       clusterSSHPreparationBoundary(ctx, leaseCheck, inputCheck),
+			Authority:    clusterSSHPreparationBoundary(ctx, leaseCheck, func(context.Context) error { return nil }),
 		}
 		if joining {
 			// This source was acquired for an immutable plan. File readers verify
@@ -343,12 +345,6 @@ func withClusterSSHPreparationSourceFor(parent context.Context, scratchParent st
 		if err := inputs.BindHostPackages(ctx, expected, packageBytes, checkBytes); err != nil {
 			_ = packageBytes.Close()
 			reportClusterSSHPrejoinCheck(ctx, "host package binding")
-			return err
-		}
-		mark("host_package_demand")
-		packageDemand, err := packages.demands(ctx, packageBytes, checkBytes)
-		if err != nil {
-			reportClusterSSHPrejoinCheck(ctx, "host package demand")
 			return err
 		}
 		mark("join_broker")
@@ -439,6 +435,26 @@ func withClusterSSHPreparationSourceFor(parent context.Context, scratchParent st
 				*shared = clusterSSHSharedArtifacts{expected.Source, initial.Storage.Requirements.PostgresImage.Resolved, artifacts, postgresImage, inventory, externalInventory, k3s}
 				defer func() { *shared = clusterSSHSharedArtifacts{} }()
 			}
+		}
+		if initial.approvedPair {
+			if !joining || packages.refresh(ctx) != nil || owner(ctx) != nil {
+				return clusterbootstrap.ErrSessionAuthority
+			}
+			mark("target_handoff")
+			if err := consume(ctx, inputs, artifacts, initial.Storage.Requirements.PostgresImage.Resolved, clusterSSHPreparedImageCapacity{}, expected, checks); err != nil {
+				return err
+			}
+			finalSnapshotPassed = owner(ctx) == nil
+			if !finalSnapshotPassed {
+				return clusterbootstrap.ErrSessionAuthority
+			}
+			return nil
+		}
+		mark("host_package_demand")
+		packageDemand, err := packages.demands(ctx, packageBytes, checkBytes)
+		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "host package demand")
+			return err
 		}
 		mark("filesystem_demands")
 		appDemand, err := inventory.demands()

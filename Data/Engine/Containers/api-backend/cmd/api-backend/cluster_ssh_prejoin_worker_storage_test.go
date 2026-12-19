@@ -21,6 +21,9 @@ func sshPrejoinWorkerCapacityFixture() clusterSSHPreparedImageCapacity {
 
 func sshPrejoinWorkerStorageFixture(t *testing.T) (*sshNetworkTargetsFixture, clusterSSHPrejoinSource, string) {
 	t.Helper()
+	return sshWorkerPlanFixture(t, false)
+}
+func sshWorkerPlanFixture(t *testing.T, pair bool) (*sshNetworkTargetsFixture, clusterSSHPrejoinSource, string) {
 	f := newSSHNetworkTargetsFixture(t, false, "filesystem")
 	_, process, _ := existingIdentitySourceFixture(t)
 	m := f.a.Source.Members[0]
@@ -52,6 +55,16 @@ func sshPrejoinWorkerStorageFixture(t *testing.T) (*sshNetworkTargetsFixture, cl
 	receipts[4] = projection.ConfigurationSHA256
 	readiness := clusterSSHPreparationReadiness(plan, receipts)
 	readiness.Version, readiness.Targets, readiness.Capacity, readiness.Packages = 4, targets, &projection, sshPreparationTargetPackagesFixture(targets)
+	if pair {
+		report = pairPlanFixture(t, authorization, targets, true)
+		authorization.QualificationSHA256, _ = clusterSSHPreparationDigest(report)
+		confirmation = sshPreparationConfirmationFixture(t, &authorization, proof.Source)
+		var err error
+		readiness, err = pairReadiness(authorization, report.Installation)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	digest, _ := clusterSSHPreparationDigest(proof)
 	f.a.payload = marshalClusterJSON(map[string]any{"baseline_release": f.a.Baseline.Release, "baseline_sha": f.a.Baseline.SourceSHA, "source_k3s_version": f.a.K3sVersion, "target_count": len(f.a.Cohort.Targets),
 		"ssh_inspection": map[string]any{"proof": proof, "sha256": digest, "qualification_required": true}, "ssh_preparation_authorization": authorization, "ssh_qualification": report, "ssh_preparation_confirmation": confirmation, "ssh_preparation_readiness": readiness})
@@ -85,9 +98,10 @@ func sshPrejoinWorkerStorageWire(t *testing.T, raw []byte, available uint64, pac
 // Runs the production worker input composition and claimed SSH filesystem
 // reader. Only acquisition/native mutation and external SSH are test doubles.
 func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
-	for _, mode := range []string{"first target", "second target", "missing capacity", "missing storage", "missing check", "shortage", "final fitting decrease", "final shortage", "profile drift", "stale native", "wrong cohort", "wrong selected", "CPU drift", "scope cleanup", "expiry", "source drift", "native writes", "source cleanup"} {
+	for _, mode := range []string{"approved pair", "approved pair revoked", "first target", "second target", "missing capacity", "missing storage", "missing check", "shortage", "final fitting decrease", "final shortage", "profile drift", "stale native", "wrong cohort", "wrong selected", "CPU drift", "scope cleanup", "expiry", "source drift", "native writes", "source cleanup"} {
 		t.Run(mode, func(t *testing.T) {
-			f, source, confirmation := sshPrejoinWorkerStorageFixture(t)
+			pair := strings.HasPrefix(mode, "approved pair")
+			f, source, confirmation := sshWorkerPlanFixture(t, pair)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			selected := 0
@@ -164,6 +178,13 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 			acquire := func(ctx context.Context, consume clusterSSHPrejoinWorkerSourceConsumer) error {
 				defer func() { acquisitionClosed = true }()
 				switch mode {
+				case "approved pair", "approved pair revoked":
+					ready, err := clusterSSHPreparationCapacityReadiness(f.a.payload)
+					if err != nil || ready == nil || ready.Version != 5 {
+						t.Fatal("invalid approval")
+					}
+					checks.approvedPair = true
+					capacity = clusterSSHPreparedImageCapacity{}
 				case "missing capacity":
 					capacity = clusterSSHPreparedImageCapacity{}
 				case "missing storage":
@@ -187,7 +208,7 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 			var escaped clusterSSHPreparationChecks
 			native := func(ctx context.Context, _ *clusterbootstrap.PreparationInputs, _ *clusterbootstrap.PreparationArtifacts, _ string,
 				e clusterbootstrap.PreparationExpected, supplied clusterSSHPreparationChecks) (clusterbootstrap.PrejoinPreparationReceipt, error) {
-				if !storageClosed || acquisitionClosed || !reflect.DeepEqual(e, expected) {
+				if storageClosed == pair || acquisitionClosed || !reflect.DeepEqual(e, expected) {
 					t.Fatal("native mutation preceded joined storage proof or escaped acquisition")
 				}
 				f.assertClosed(t)
@@ -196,12 +217,15 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 			}
 			result, err := dispatchClusterSSHPrejoinWorker(ctx, claim, f.a.Baseline, confirmation, source,
 				f.deps.authority(claim), acquire, storage, native, func(ctx context.Context) error {
-					if mode == "source drift" && storageClosed {
+					if mode == "approved pair revoked" || mode == "source drift" && storageClosed {
 						return errors.New("approved plan revoked")
 					}
 					return ctx.Err()
 				})
-			success := mode == "final fitting decrease" || mode == "first target" || mode == "second target" || mode == "native writes"
+			if pair && (storageClosed || reads != [2]int{}) {
+				t.Fatalf("approved worker requalified storage: %v", reads)
+			}
+			success := mode == "approved pair" || mode == "final fitting decrease" || mode == "first target" || mode == "second target" || mode == "native writes"
 			if (err == nil) != success || nativeCalled != (success || mode == "source cleanup") {
 				t.Fatalf("incorrect native/storage boundary: error=%v native=%v", err, nativeCalled)
 			}
@@ -318,5 +342,27 @@ func TestConfiguredTargetRetainsCapacityWithoutFreshPackagePaths(t *testing.T) {
 	initial[0].Bytes = clusterSSHCapacityLimit
 	if _, err := clusterSSHConfiguredTargetDemand(initial); err == nil {
 		t.Fatal("capacity overflow accepted")
+	}
+}
+
+func TestPairRegisteredDiskUsesIdentity(t *testing.T) {
+	d := &clusterSSHRecoveryDisk{UUID: newClusterUUID(), Path: "/var/lib/longhorn", Filesystem: "aaaaaaaaaaaaaaaa", Maximum: 1 << 30}
+	e := clusterremote.FilesystemEvidence{RecoveryDiskUUID: d.UUID, Paths: []clusterremote.FilesystemPath{{Path: d.Path, Ancestor: d.Path, Filesystem: d.Filesystem}}, Filesystems: []clusterremote.FilesystemCapacity{{ID: d.Filesystem, TotalBytes: d.Maximum, AvailableBytes: 1}}}
+	if !matchesPairRegisteredFilesystem(e, d) {
+		t.Fatal("availability fluctuation invalidated disk")
+	}
+	e.RecoveryDiskUUID = newClusterUUID()
+	if matchesPairRegisteredFilesystem(e, d) {
+		t.Fatal("substituted disk")
+	}
+	e.RecoveryDiskUUID = d.UUID
+	e.Paths[0].Ancestor = "/"
+	if matchesPairRegisteredFilesystem(e, d) {
+		t.Fatal("missing mount")
+	}
+	e.Paths[0].Ancestor = d.Path
+	e.Filesystems[0].ID = "bbbbbbbbbbbbbbbb"
+	if matchesPairRegisteredFilesystem(e, d) {
+		t.Fatal("substituted filesystem")
 	}
 }

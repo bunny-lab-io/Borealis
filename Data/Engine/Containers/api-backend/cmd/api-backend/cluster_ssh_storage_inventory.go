@@ -58,6 +58,13 @@ func collectClusterSSHStorage(ctx context.Context, source clusterSSHSourceCohort
 }
 func collectClusterSSHStorageTrace(ctx context.Context, source clusterSSHSourceCohort,
 	getJSON func(context.Context, string, any) error, trace storageTrace) (clusterSSHStorageObservation, string) {
+	return collectClusterSSHStorageFor(ctx, source, getJSON, trace, false)
+}
+
+// Execution needs the serving database, bound volumes, CSI custody and VIP.
+// The application and add-on resource census belongs to qualification only.
+func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCohort,
+	getJSON func(context.Context, string, any) error, trace storageTrace, executing bool) (clusterSSHStorageObservation, string) {
 	var reason string
 	fail := func(check string) (clusterSSHStorageObservation, string) {
 		return clusterSSHStorageObservation{}, check + reason
@@ -123,21 +130,23 @@ func collectClusterSSHStorageTrace(ctx context.Context, source clusterSSHSourceC
 		}
 		return items, err
 	}
-	applications, err := observeClusterSSHApplicationResources(read)
-	if err != nil {
-		return fail("application resource limits")
+	if !executing {
+		applications, err := observeClusterSSHApplicationResources(read)
+		if err != nil {
+			return fail("application resource limits")
+		}
+		result.Requirements.Applications = applications
+		workers, err := observeClusterSSHSiteWorkerResources(readList, source)
+		if err != nil {
+			return fail("site worker resources")
+		}
+		result.Requirements.SiteWorkers = workers
+		policy, err := observeClusterSSHWorkerPolicy(read)
+		if err != nil {
+			return fail("worker policy")
+		}
+		result.Requirements.WorkerPolicy = policy
 	}
-	result.Requirements.Applications = applications
-	workers, err := observeClusterSSHSiteWorkerResources(readList, source)
-	if err != nil {
-		return fail("site worker resources")
-	}
-	result.Requirements.SiteWorkers = workers
-	policy, err := observeClusterSSHWorkerPolicy(read)
-	if err != nil {
-		return fail("worker policy")
-	}
-	result.Requirements.WorkerPolicy = policy
 	cluster, err := read(clusterSSHStoragePostgresPath)
 	if err != nil {
 		return fail("PostgreSQL cluster")
@@ -321,13 +330,15 @@ func collectClusterSSHStorageTrace(ctx context.Context, source clusterSSHSourceC
 	if err != nil {
 		return fail("Longhorn storage policy")
 	}
-	result.Requirements.CertManagerImages, err = observeClusterSSHCertManagerImages(read)
-	if err != nil {
-		return fail("cert-manager images")
-	}
-	result.Requirements.CertManagerImages, result.Requirements.CertManagerResources, result.Requirements.CertManagerWebhookResources, result.Requirements.CertManagerCainjectorResources, err = observeClusterSSHCertManagerRuntime(read, readList, source, result.Requirements.CertManagerImages)
-	if err != nil {
-		return fail("cert-manager runtime")
+	if !executing {
+		result.Requirements.CertManagerImages, err = observeClusterSSHCertManagerImages(read)
+		if err != nil {
+			return fail("cert-manager images")
+		}
+		result.Requirements.CertManagerImages, result.Requirements.CertManagerResources, result.Requirements.CertManagerWebhookResources, result.Requirements.CertManagerCainjectorResources, err = observeClusterSSHCertManagerRuntime(read, readList, source, result.Requirements.CertManagerImages)
+		if err != nil {
+			return fail("cert-manager runtime")
+		}
 	}
 	result.Requirements.LonghornDriverImages, result.Requirements.LonghornDriverResources, err = observeClusterSSHLonghornDriverImages(read, readList, source)
 	if err != nil {
@@ -345,37 +356,39 @@ func collectClusterSSHStorageTrace(ctx context.Context, source clusterSSHSourceC
 	if err != nil {
 		return fail("Longhorn CSI plugin")
 	}
-	result.Requirements.LonghornManagerImages, result.Requirements.LonghornManagerResources, err = observeClusterSSHLonghornManagerImages(read, readList, source, result.Requirements.LonghornDriverImages)
-	if err != nil {
-		return fail("Longhorn manager")
-	}
-	result.Requirements.LonghornInstanceManagerResources, err = observeClusterSSHInstanceManagers(read, readList, source, result.Requirements.LonghornManagerImages, pinnedPostgresNodes)
-	if err != nil {
-		return fail("Longhorn instance managers")
-	}
-	result.Requirements.LonghornUIImage, result.Requirements.LonghornUIResolved, result.Requirements.LonghornUIResources, err = observeClusterSSHLonghornUIImage(read, readList, source)
-	if err != nil {
-		return fail("Longhorn UI")
-	}
-	result.Requirements.SystemUpgradeImages, result.Requirements.SystemUpgradeResources, err = observeClusterSSHSystemUpgradeImages(read, readList, source)
-	if err != nil {
-		return fail("system upgrade controller")
-	}
-	result.Requirements.CNPGOperatorImage, err = observeClusterSSHCNPGOperatorImage(read, result.Requirements.PostgresImage.Bootstrap)
-	if err != nil {
-		return fail("CNPG operator image")
-	}
-	result.Requirements.CNPGOperatorResolved, result.Requirements.CNPGOperatorResources, err = observeClusterSSHCNPGOperatorRuntime(read, readList, source, result.Requirements.CNPGOperatorImage, result.Requirements.PostgresImage.Bootstrap)
-	if err != nil {
-		return fail("CNPG operator runtime")
-	}
-	result.Requirements.SnapshotControllerImage, err = observeClusterSSHSnapshotControllerImage(read)
-	if err != nil {
-		return fail("snapshot controller image")
-	}
-	result.Requirements.SnapshotControllerResolved, result.Requirements.SnapshotResources, err = observeClusterSSHSnapshotControllerRuntime(read, readList, source, result.Requirements.SnapshotControllerImage)
-	if err != nil {
-		return fail("snapshot controller runtime")
+	if !executing {
+		result.Requirements.LonghornManagerImages, result.Requirements.LonghornManagerResources, err = observeClusterSSHLonghornManagerImages(read, readList, source, result.Requirements.LonghornDriverImages)
+		if err != nil {
+			return fail("Longhorn manager")
+		}
+		result.Requirements.LonghornInstanceManagerResources, err = observeClusterSSHInstanceManagers(read, readList, source, result.Requirements.LonghornManagerImages, pinnedPostgresNodes)
+		if err != nil {
+			return fail("Longhorn instance managers")
+		}
+		result.Requirements.LonghornUIImage, result.Requirements.LonghornUIResolved, result.Requirements.LonghornUIResources, err = observeClusterSSHLonghornUIImage(read, readList, source)
+		if err != nil {
+			return fail("Longhorn UI")
+		}
+		result.Requirements.SystemUpgradeImages, result.Requirements.SystemUpgradeResources, err = observeClusterSSHSystemUpgradeImages(read, readList, source)
+		if err != nil {
+			return fail("system upgrade controller")
+		}
+		result.Requirements.CNPGOperatorImage, err = observeClusterSSHCNPGOperatorImage(read, result.Requirements.PostgresImage.Bootstrap)
+		if err != nil {
+			return fail("CNPG operator image")
+		}
+		result.Requirements.CNPGOperatorResolved, result.Requirements.CNPGOperatorResources, err = observeClusterSSHCNPGOperatorRuntime(read, readList, source, result.Requirements.CNPGOperatorImage, result.Requirements.PostgresImage.Bootstrap)
+		if err != nil {
+			return fail("CNPG operator runtime")
+		}
+		result.Requirements.SnapshotControllerImage, err = observeClusterSSHSnapshotControllerImage(read)
+		if err != nil {
+			return fail("snapshot controller image")
+		}
+		result.Requirements.SnapshotControllerResolved, result.Requirements.SnapshotResources, err = observeClusterSSHSnapshotControllerRuntime(read, readList, source, result.Requirements.SnapshotControllerImage)
+		if err != nil {
+			return fail("snapshot controller runtime")
+		}
 	}
 	result.Requirements.KubeVIP, err = observeClusterSSHKubeVIP(read, readList, source)
 	if err != nil {

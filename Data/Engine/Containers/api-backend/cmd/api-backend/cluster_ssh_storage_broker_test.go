@@ -355,3 +355,32 @@ func TestClusterSSHStorageBrokerControllerComposition(t *testing.T) {
 		})
 	}
 }
+
+func TestPairExecutionObservationBudget(t *testing.T) {
+	f := newSSHStorageFixture(t, false)
+	observe := func(execution bool) (clusterSSHStorageSnapshot, int) {
+		fixture := newSSHStorageFixtureForAuthority(t, f.a)
+		requests := 0
+		value, reason := collectClusterSSHStorageFor(t.Context(), f.a.Source, func(ctx context.Context, path string, out any) error {
+			requests++
+			return fixture.get(ctx, path, out)
+		}, nil, execution)
+		if reason != "" {
+			t.Fatal(reason)
+		}
+		r := value.Requirements
+		digest := r.observation
+		r.observation = ""
+		return clusterSSHStorageSnapshot{r, digest}, requests
+	}
+	full, before := observe(false)
+	current, after := observe(true)
+	t.Logf("Kubernetes GETs per storage observation: qualification=%d execution=%d", before, after)
+	if !validClusterSSHStorageSnapshot(full, f.a.Source) || !validClusterSSHServingStorage(current, f.a.Source) || validClusterSSHStorageSnapshot(current, f.a.Source) || after >= before || len(current.Requirements.Applications) != 0 || len(current.Requirements.SiteWorkers) != 0 {
+		t.Fatal("execution must retain serving safety without taking a new sizing census")
+	}
+	current.Requirements.Volumes[0].VolumeUID = ""
+	if validClusterSSHServingStorage(current, f.a.Source) {
+		t.Fatal("lost serving volume identity accepted")
+	}
+}

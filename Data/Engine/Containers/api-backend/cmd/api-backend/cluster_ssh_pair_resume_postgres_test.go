@@ -24,29 +24,8 @@ func approvedPairFixture(t *testing.T, automatic bool) (sshPreparationAuthorityF
 		t.Fatal(err)
 	}
 	cpu := sshPreparationTargetCPUFixture(clusterSSHPreparationApprovalSnapshot{work: clusterSSHPreparationWork{Proof: proof}})
-	install := &clusterSSHPairInstallation{Inspection: a.InspectionSHA256, Configuration: strings.Repeat("c", 64), PostgresImage: clusterbootstrap.PostgresImageRepository + "@sha256:" + strings.Repeat("a", 64), Targets: cpu, Packages: sshPreparationTargetPackagesFixture(cpu), Manifests: map[string]string{}}
-	if automatic {
-		install.RestartDigest = strings.Repeat("b", 64)
-	}
-	for name := range pairManifestLimits("noble") {
-		install.Manifests[name] = "sha256:" + strings.Repeat("a", 64)
-	}
-	report := newClusterSSHQualificationReport(f.op.Attempt)
-	report.Version = 2
-	report.Ready = true
-	report.Checks = nil
-	report.Installation = install
-	for _, code := range clusterSSHPairCheckCodes {
-		report.Checks = append(report.Checks, clusterSSHQualificationCheck{code, "passed"})
-	}
-	for _, target := range cpu {
-		install.SystemDiskBytes = append(install.SystemDiskBytes, clusterSSHSystemDiskMinimum)
-		install.Demand = append(install.Demand, clusterSSHPreparationCapacityTarget{target.TargetID, clusterSSHPreparationTargetCapacity{CPURequestMilli: 500, MemoryLimitBytes: 1 << 30, HostMemoryReserveBytes: clusterSSHHostMemoryReserveBytes}})
-		report.Storage = append(report.Storage, clusterSSHTargetStorageCapacity{target.TargetID, "/var/lib/longhorn", []clusterSSHStorageBudget{{Filesystem: "aaaaaaaaaaaaaaaa", AvailableBytes: 1 << 30, Fits: true}}, true})
-	}
-	if !report.valid(f.op.Attempt) {
-		t.Fatal("invalid pair fixture")
-	}
+	report := pairPlanFixture(t, a, cpu, automatic)
+	install := report.Installation
 	a.QualificationSHA256, err = clusterSSHPreparationDigest(report)
 	if err != nil {
 		t.Fatal(err)
@@ -122,4 +101,32 @@ func TestStoppedPairFreshAccessPostgres(t *testing.T) {
 			t.Fatal("fresh authority", err)
 		}
 	}
+}
+
+func pairPlanFixture(t *testing.T, a clusterSSHPreparationAuthorization, cpu []clusterSSHPreparationTargetCPU, automatic bool) clusterSSHQualificationReport {
+	t.Helper()
+	install := &clusterSSHPairInstallation{Inspection: a.InspectionSHA256, Configuration: strings.Repeat("c", 64), PostgresImage: clusterbootstrap.PostgresImageRepository + "@sha256:" + strings.Repeat("a", 64), Targets: cpu, Packages: sshPreparationTargetPackagesFixture(cpu), Manifests: map[string]string{}}
+	if automatic {
+		install.RestartDigest = strings.Repeat("b", 64)
+	}
+	for name := range pairManifestLimits("noble") {
+		install.Manifests[name] = "sha256:" + strings.Repeat("a", 64)
+	}
+	report := newClusterSSHQualificationReport(a.Attempt)
+	report.Version = 2
+	report.Ready = true
+	report.Checks = nil
+	report.Installation = install
+	for _, code := range clusterSSHPairCheckCodes {
+		report.Checks = append(report.Checks, clusterSSHQualificationCheck{code, "passed"})
+	}
+	for _, target := range cpu {
+		install.SystemDiskBytes = append(install.SystemDiskBytes, clusterSSHSystemDiskMinimum)
+		install.Demand = append(install.Demand, clusterSSHPreparationCapacityTarget{target.TargetID, clusterSSHPreparationTargetCapacity{CPURequestMilli: 500, MemoryLimitBytes: 1 << 30, HostMemoryReserveBytes: clusterSSHHostMemoryReserveBytes}})
+		report.Storage = append(report.Storage, clusterSSHTargetStorageCapacity{target.TargetID, "/var/lib/longhorn", []clusterSSHStorageBudget{{Filesystem: "aaaaaaaaaaaaaaaa", AvailableBytes: 1 << 30, Fits: true}}, true})
+	}
+	if !report.valid(a.Attempt) {
+		t.Fatal("invalid pair fixture")
+	}
+	return report
 }

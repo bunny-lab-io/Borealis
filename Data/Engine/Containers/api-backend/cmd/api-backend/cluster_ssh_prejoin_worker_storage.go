@@ -2,6 +2,7 @@ package main
 
 import (
 	"borealis/api-backend/internal/clusterbootstrap"
+	"borealis/api-backend/internal/clusterremote"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -56,7 +57,7 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 		defer mu.Unlock()
 		defer func() { failed = failed || result != nil }()
 		fail := clusterbootstrap.ErrPreparationConfig
-		if failed || ctx.Err() != nil || len(payload) == 0 || len(payload) > 256<<10 || !json.Valid([]byte(payload)) || within == nil || checks.Storage == nil || checks.Authority == nil || expected.Validate() != nil || expected.Source != baseline || !validClusterSSHPrejoinWorkerCapacity(capacity) {
+		if failed || ctx.Err() != nil || len(payload) == 0 || len(payload) > 256<<10 || !json.Valid([]byte(payload)) || within == nil || checks.Storage == nil || checks.Authority == nil || expected.Validate() != nil || expected.Source != baseline || (!checks.approvedPair && !validClusterSSHPrejoinWorkerCapacity(capacity)) {
 			return fail
 		}
 		index := slices.IndexFunc(claims, func(c clusterSSHNetworkTargetClaim) bool { return c.Lease.TargetID == expected.Target.TargetID })
@@ -68,6 +69,24 @@ func newClusterSSHPrejoinWorkerStorageCheck(baseline clusterbootstrap.Expected, 
 			return fail
 		}
 		recovering := pairRecoveryOffset(payload) > 0
+		if checks.approvedPair {
+			if !recovering || !checks.joinedTarget || !checks.packagesDone || checks.recoveryDisk == nil {
+				return fail
+			}
+			disk, err := checks.recoveryDisk(ctx)
+			if err != nil || checks.Authority(ctx) != nil {
+				return fail
+			}
+			// No disk has been registered yet. Nothing here grants permission
+			// to initialize a disk or overwrite any existing contents.
+			if disk == nil {
+				return nil
+			}
+			if disk.Path != storage.Requirements.Policy.DefaultPath {
+				return fail
+			}
+			return verifyPairRegisteredFilesystem(ctx, within, baseline, claims, index, payload, expected, disk, checks.Authority)
+		}
 		if checks.packagesDone {
 			if !recovering {
 				return fail
@@ -194,4 +213,51 @@ func clusterSSHConfiguredTargetDemand(initial []clusterSSHFilesystemDemand) ([]c
 	return mergeClusterSSHFilesystemDemands(remaining, []clusterSSHFilesystemDemand{{
 		Path: "/var/lib/rancher/k3s", Bytes: clusterSSHPreparationTransientBytes, Entries: clusterSSHPreparationTransientEntries,
 	}})
+}
+
+// Only a registered disk needs a remote identity proof. Its available space
+// is expected to change and its sibling's filesystem is unrelated.
+func verifyPairRegisteredFilesystem(ctx context.Context, within func(context.Context, func(context.Context, clusterSSHNetworkTargetReaders) error) error, baseline clusterbootstrap.Expected, claims []clusterSSHNetworkTargetClaim, index int, payload string, expected clusterbootstrap.PreparationExpected, disk *clusterSSHRecoveryDisk, owner func(context.Context) error) error {
+	fail := clusterbootstrap.ErrPreparationConfig
+	digest := sha256.Sum256([]byte(payload))
+	proved := false
+	err := within(ctx, func(ctx context.Context, r clusterSSHNetworkTargetReaders) error {
+		if proved || r.within == nil || r.Filesystem == nil || r.Authority == nil || r.Refresh == nil {
+			return fail
+		}
+		return r.within(ctx, func(ctx context.Context) error {
+			a, err := r.Authority(ctx)
+			if err != nil || a.PayloadSHA256 != hex.EncodeToString(digest[:]) || validateClusterSSHNetworkClaims(a, baseline, claims) != nil || index >= len(a.Cohort.Targets) {
+				return fail
+			}
+			current := func() error {
+				if ctx.Err() != nil || owner(ctx) != nil || r.Refresh(ctx) != nil {
+					return fail
+				}
+				return nil
+			}
+			if current() != nil {
+				return fail
+			}
+			selected := clusterSSHTargetFilesystemSelection{TargetID: expected.Target.TargetID, Paths: []string{disk.Path}, RecoveryDiskPath: disk.Path, RequirePersistent: true}
+			e, err := readClusterSSHSelectedFilesystem(ctx, r, a.Cohort.Targets[index], selected, current)
+			if err != nil || !matchesPairRegisteredFilesystem(e, disk) {
+				return fail
+			}
+			proved = true
+			return nil
+		})
+	})
+	if err != nil || !proved || ctx.Err() != nil || owner(ctx) != nil {
+		return fail
+	}
+	return nil
+}
+
+func matchesPairRegisteredFilesystem(e clusterremote.FilesystemEvidence, d *clusterSSHRecoveryDisk) bool {
+	if d == nil || !clusterUUIDRE.MatchString(d.UUID) || e.RecoveryDiskUUID != d.UUID || len(e.Paths) != 1 || len(e.Filesystems) != 1 {
+		return false
+	}
+	p, fs := e.Paths[0], e.Filesystems[0]
+	return p.Path == d.Path && p.Ancestor == d.Path && p.Filesystem == d.Filesystem && fs.ID == d.Filesystem && fs.TotalBytes == d.Maximum && d.Reserved < d.Maximum
 }

@@ -232,13 +232,21 @@ func validClusterSSHStorageSnapshot(value clusterSSHStorageSnapshot, source clus
 	if _, _, ok := clusterSSHNodeWorkloadBudget(r); !ok || !clusterSSHSiteWorkersMatchSource(r.SiteWorkers, source) {
 		return false
 	}
+	if !clusterSSHCNPGOperatorImageValid(r.CNPGOperatorImage, r.PostgresImage.Bootstrap) || !(clusterSSHSourceExternalImage{Configured: r.CNPGOperatorImage, Resolved: r.CNPGOperatorResolved}).valid(clusterSSHCNPGRepository) || !r.SystemUpgradeImages.valid() || !clusterSSHSnapshotControllerImageValid(r.SnapshotControllerImage) || !(clusterSSHSourceExternalImage{Configured: r.SnapshotControllerImage, Resolved: r.SnapshotControllerResolved}).valid(clusterSSHSnapshotControllerRepository) || !r.CertManagerImages.valid() || !r.LonghornManagerImages.valid() || !(clusterSSHSourceExternalImage{Configured: r.LonghornUIImage, Resolved: r.LonghornUIResolved}).valid("docker.io/longhornio/longhorn-ui") || r.LonghornManagerImages.Manager != r.LonghornDriverImages.Manager {
+		return false
+	}
+	return validClusterSSHServingStorage(value, source)
+}
+
+func validClusterSSHServingStorage(value clusterSSHStorageSnapshot, source clusterSSHSourceCohort) bool {
+	r := value.Requirements
 	socket, socketOK := clusterSSHLonghornCSISocketPath(r.LonghornCSISocketPath)
 	if !socketOK || socket != r.LonghornCSISocketPath {
 		return false
 	}
 	validBytes := func(n uint64) bool { return n > 0 && n <= math.MaxInt64 }
 	if !clusterSSHLonghornPluginValid(r.LonghornPlugin, source, r.LonghornDriverImages) || !r.KubeVIP.valid(source) || !clusterSSHSourceObservationRE.MatchString(value.Observation) || r.observation != "" ||
-		!validBytes(r.ArtifactReplicaBytes) || !validBytes(r.PostgresInstanceBytes) || !r.PostgresImage.valid() || !clusterSSHCNPGOperatorImageValid(r.CNPGOperatorImage, r.PostgresImage.Bootstrap) || !(clusterSSHSourceExternalImage{Configured: r.CNPGOperatorImage, Resolved: r.CNPGOperatorResolved}).valid(clusterSSHCNPGRepository) || !r.SystemUpgradeImages.valid() || !clusterSSHSnapshotControllerImageValid(r.SnapshotControllerImage) || !(clusterSSHSourceExternalImage{Configured: r.SnapshotControllerImage, Resolved: r.SnapshotControllerResolved}).valid(clusterSSHSnapshotControllerRepository) || !r.CertManagerImages.valid() || !r.LonghornCSIImages.valid(r.LonghornDriverImages) || !r.LonghornDriverImages.valid() || !r.LonghornAttacherImage.valid(clusterSSHLonghornAttacherRepository) || r.LonghornAttacherImage.Configured != r.LonghornDriverImages.Attacher || !r.LonghornManagerImages.valid() || !(clusterSSHSourceExternalImage{Configured: r.LonghornUIImage, Resolved: r.LonghornUIResolved}).valid("docker.io/longhornio/longhorn-ui") || r.LonghornManagerImages.Manager != r.LonghornDriverImages.Manager || len(source.Members) < 1 || len(source.Members) > 2 ||
+		!validBytes(r.ArtifactReplicaBytes) || !validBytes(r.PostgresInstanceBytes) || !r.PostgresImage.valid() || !r.LonghornCSIImages.valid(r.LonghornDriverImages) || !r.LonghornDriverImages.valid() || !r.LonghornAttacherImage.valid(clusterSSHLonghornAttacherRepository) || r.LonghornAttacherImage.Configured != r.LonghornDriverImages.Attacher || len(source.Members) < 1 || len(source.Members) > 2 ||
 		len(r.Volumes) < len(source.Members)+1 || len(r.Volumes) > 16 {
 		return false
 	}

@@ -246,7 +246,7 @@ func withClusterSSHPrejoinWorkerInputs(parent context.Context, claim clusterSSHN
 	var called atomic.Bool
 	err := acquire(ctx, func(ctx context.Context, inputs *clusterbootstrap.PreparationInputs, artifacts *clusterbootstrap.PreparationArtifacts,
 		postgres string, capacity clusterSSHPreparedImageCapacity, expected clusterbootstrap.PreparationExpected, checks clusterSSHPreparationChecks) error {
-		if !called.CompareAndSwap(false, true) || inputs == nil || artifacts == nil || checks.Inputs == nil || checks.Authority == nil || checks.K3sJoin == nil || checks.Storage == nil || !validClusterSSHPrejoinWorkerCapacity(capacity) ||
+		if !called.CompareAndSwap(false, true) || inputs == nil || artifacts == nil || checks.Inputs == nil || checks.Authority == nil || checks.K3sJoin == nil || checks.Storage == nil || (!checks.approvedPair && !validClusterSSHPrejoinWorkerCapacity(capacity)) ||
 			expected.Validate() != nil || !clusterbootstrap.ValidPostgresImageReference(postgres) || check(ctx) != nil {
 			reportClusterSSHPrejoinCheck(ctx, "bound input contract")
 			cancel()
@@ -306,6 +306,9 @@ func withClusterSSHPrejoinWorkerInputs(parent context.Context, claim clusterSSHN
 			return fail
 		}
 		checkCapacity := func(caller context.Context, packagesDone, joined bool) error {
+			if checks.approvedPair && !joined {
+				return check(caller)
+			}
 			selected := checks
 			selected.packagesDone = packagesDone
 			selected.joinedTarget = joined
@@ -316,6 +319,10 @@ func withClusterSSHPrejoinWorkerInputs(parent context.Context, claim clusterSSHN
 				}
 				if joined {
 					scope = "joined storage and remaining installation paths"
+					if checks.approvedPair {
+						reportClusterSSHPrejoinCheck(caller, "registered Longhorn disk ownership")
+						return fail
+					}
 				}
 				reportClusterSSHPrejoinCheck(caller, "target filesystem capacity for "+scope)
 				return fail

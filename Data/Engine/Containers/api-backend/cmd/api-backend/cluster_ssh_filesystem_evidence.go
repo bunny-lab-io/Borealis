@@ -89,21 +89,9 @@ func readClusterSSHTargetFilesystemEvidence(parent context.Context, readers clus
 				if current() != nil {
 					return nil, clusterbootstrap.ErrPreparationConfig
 				}
-				request := clusterremote.FilesystemRequest{RecoveryDiskPath: selection[i].RecoveryDiskPath, OSVersion: item.Report.OSVersion, MachineID: item.Report.MachineID, BootID: item.Report.BootID, Paths: slices.Clone(selection[i].Paths), RequirePersistent: selection[i].RequirePersistent, RequirePackageCopies: selection[i].RequirePackageCopies}
-				input := item
-				input.Key.PublicKey = bytes.Clone(item.Key.PublicKey)
-				input.Report.Nodes = slices.Clone(item.Report.Nodes)
-				started := time.Now()
-				observation, err := readers.Filesystem(ctx, input, request)
-				if err != nil || current() != nil {
-					return nil, clusterbootstrap.ErrPreparationConfig
-				}
-				// Independent request copy prevents a reader from rewriting the
-				// selected path set before its returned proof is checked.
-				request.Paths = slices.Clone(selection[i].Paths)
-				storage, err := observation.Evidence(started, clusterremote.Target{Address: item.Binding.Address, Port: item.Binding.Port}, item.Key, request)
+				storage, err := readClusterSSHSelectedFilesystem(ctx, readers, item, selection[i], current)
 				if err != nil {
-					return nil, clusterbootstrap.ErrPreparationConfig
+					return nil, err
 				}
 				values = append(values, clusterSSHTargetFilesystemEvidence{TargetID: item.Binding.TargetID, Storage: storage})
 			}
@@ -168,4 +156,27 @@ func mergeClusterSSHFilesystemAvailability(first, next []clusterSSHTargetFilesys
 		first[i].Storage = left
 	}
 	return true
+}
+
+func readClusterSSHSelectedFilesystem(ctx context.Context, readers clusterSSHNetworkTargetReaders, item clusterSSHInspectedTarget, selected clusterSSHTargetFilesystemSelection, current func() error) (clusterremote.FilesystemEvidence, error) {
+	request := clusterremote.FilesystemRequest{RecoveryDiskPath: selected.RecoveryDiskPath, OSVersion: item.Report.OSVersion, MachineID: item.Report.MachineID, BootID: item.Report.BootID, Paths: slices.Clone(selected.Paths), RequirePersistent: selected.RequirePersistent, RequirePackageCopies: selected.RequirePackageCopies}
+	if selected.TargetID != item.Binding.TargetID || request.Validate() != nil {
+		return clusterremote.FilesystemEvidence{}, clusterbootstrap.ErrPreparationConfig
+	}
+	input := item
+	input.Key.PublicKey = bytes.Clone(item.Key.PublicKey)
+	input.Report.Nodes = slices.Clone(item.Report.Nodes)
+	started := time.Now()
+	observation, err := readers.Filesystem(ctx, input, request)
+	if err != nil || current() != nil {
+		return clusterremote.FilesystemEvidence{}, clusterbootstrap.ErrPreparationConfig
+	}
+	// Independent request copy prevents a reader from rewriting the
+	// selected path set before its returned proof is checked.
+	request.Paths = slices.Clone(selected.Paths)
+	storage, err := observation.Evidence(started, clusterremote.Target{Address: item.Binding.Address, Port: item.Binding.Port}, item.Key, request)
+	if err != nil {
+		return clusterremote.FilesystemEvidence{}, clusterbootstrap.ErrPreparationConfig
+	}
+	return storage, nil
 }
