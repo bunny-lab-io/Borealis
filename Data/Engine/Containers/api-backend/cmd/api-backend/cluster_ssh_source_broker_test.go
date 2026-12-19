@@ -521,7 +521,7 @@ func TestClusterSSHSourceBrokerEncryptedReadAndRetainedObservation(t *testing.T)
 				if i == 1 && (mode == "storage receipt changed" || mode == "storage requirements changed") {
 					want := "source snapshot retained_storage_observation"
 					if mode == "storage requirements changed" {
-						want = "source snapshot retained_storage_requirements"
+						want = fmt.Sprintf("source snapshot retained_storage_requirements.Volumes[%d].Bytes", len(snapshot.Storage.Requirements.Volumes)-1)
 					}
 					if d := clusterSSHPrejoinRejectionFor(ctx); d == nil || d.Check != want {
 						t.Fatalf("wrong retained storage diagnostic: %+v", d)

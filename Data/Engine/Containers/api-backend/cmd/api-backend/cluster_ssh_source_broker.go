@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"strings"
 	"sync"
@@ -169,6 +170,7 @@ func newClusterSSHSourceBroker(store *postgresOperatorStore, runner *kubernetesC
 	b := &clusterSSHSourceBroker{holder: holder, seen: make(map[string]int64)}
 	b.requestCipher, _ = clusterSSHSourceBrokerCipher(secret, "request")
 	b.responseCipher, _ = clusterSSHSourceBrokerCipher(secret, "response")
+	var traces storageTraceWindow
 	b.read = func(ctx context.Context, request clusterSSHSourceBrokerRequest) (clusterSSHPreparationSnapshot, error) {
 		if !clusterControllerEligible() || runner == nil || runner.kube == nil || runner.controllerHolder != holder || request.Lease.ControllerHolder != holder {
 			return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
@@ -179,6 +181,11 @@ func newClusterSSHSourceBroker(store *postgresOperatorStore, runner *kubernetesC
 			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
 			return store.loadClusterSSHPreparationAuthority(ctx, request.Lease, request.Baseline, request.sealed())
+		}
+		var trace storageTrace
+		if request.Joining {
+			trace = make(storageTrace)
+			ctx = context.WithValue(ctx, storageTraceKey{}, trace)
 		}
 		value, err := runner.readSSHStoragePreparationSnapshotFor(ctx, authority, request.Joining, request.snapshotTimeout(), func(ctx context.Context, window int64) ([]int64, error) {
 			return readClusterSSHWorkerCensus(ctx, store.db, window)
@@ -203,6 +210,12 @@ func newClusterSSHSourceBroker(store *postgresOperatorStore, runner *kubernetesC
 						return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
 					}
 				}
+			}
+		}
+		if err == nil && len(trace) > 0 {
+			if changes := traces.compare(request.Lease, trace); changes != "" {
+				l := request.Lease
+				log.Printf("paired storage observation operation=%s target=%s attempt=%d generation=%d receipt=%s changed=%s", l.OperationID, l.TargetID, l.OperationAttempt, l.Generation, value.Storage.Observation, changes)
 			}
 		}
 		return value, err

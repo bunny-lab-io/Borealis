@@ -54,6 +54,10 @@ func observeClusterSSHStorage(ctx context.Context, source clusterSSHSourceCohort
 // Secrets, report bodies, and object names that must never enter an event.
 func collectClusterSSHStorage(ctx context.Context, source clusterSSHSourceCohort,
 	getJSON func(context.Context, string, any) error) (clusterSSHStorageObservation, string) {
+	return collectClusterSSHStorageTrace(ctx, source, getJSON, nil)
+}
+func collectClusterSSHStorageTrace(ctx context.Context, source clusterSSHSourceCohort,
+	getJSON func(context.Context, string, any) error, trace storageTrace) (clusterSSHStorageObservation, string) {
 	var reason string
 	fail := func(check string) (clusterSSHStorageObservation, string) {
 		return clusterSSHStorageObservation{}, check + reason
@@ -68,6 +72,7 @@ func collectClusterSSHStorage(ctx context.Context, source clusterSSHSourceCohort
 		err := getJSON(ctx, path, &raw)
 		if err == errClusterSSHCNPGConfigAbsent && clusterSSHCNPGOptionalConfigPath(path) && ctx.Err() == nil {
 			result.receipts[path] = sha256.Sum256([]byte("CNPG configuration absent: " + path))
+			trace.add(path, result.receipts[path], "ConfigMap", nil)
 			return nil, nil
 		}
 		if err != nil || ctx.Err() != nil {
@@ -99,6 +104,7 @@ func collectClusterSSHStorage(ctx context.Context, source clusterSSHSourceCohort
 				return nil, clusterbootstrap.ErrPreparationConfig
 			}
 			result.receipts[path] = digest
+			trace.add(path, digest, clusterSSHStorageText(object, "kind"), []map[string]any{object})
 		}
 		return object, nil
 	}
@@ -110,6 +116,7 @@ func collectClusterSSHStorage(ctx context.Context, source clusterSSHSourceCohort
 		items, digest, err := clusterSSHStorageListReceipt(object, kind, namespace, limit)
 		if err == nil {
 			result.receipts[path] = digest
+			trace.add(path, digest, kind, items)
 		} else {
 			reason = " invalid list"
 		}

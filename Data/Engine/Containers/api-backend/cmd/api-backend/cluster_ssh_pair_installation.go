@@ -458,7 +458,8 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 	if err != nil {
 		return fail("inherited configuration")
 	}
-	storage, rejected := collectClusterSSHStorage(ctx, a.Source, get)
+	trace, _ := ctx.Value(storageTraceKey{}).(storageTrace)
+	storage, rejected := collectClusterSSHStorageTrace(ctx, a.Source, get, trace)
 	if rejected != "" {
 		return fail("storage inventory: " + rejected)
 	}
