@@ -35,11 +35,11 @@ The deployment and clustering examples use the same lab network throughout. For 
 
 | Role | Hostname or endpoint | IPv4 address |
 | --- | --- | --- |
-| First Engine | `borealis-node-01` | `192.168.3.18` |
-| Joining Engine | `borealis-node-02` | `192.168.3.19` |
-| Joining Engine | `borealis-node-03` | `192.168.3.20` |
-| Cluster VIP | Shared Engine address after conversion | `192.168.3.10` |
-| Optional outer proxy | Receives traffic for `borealis.bunny-lab.io` | `192.168.3.17` |
+| First Engine | `borealis-node-01` | `10.60.8.18` |
+| Joining Engine | `borealis-node-02` | `10.60.8.19` |
+| Joining Engine | `borealis-node-03` | `10.60.8.20` |
+| Cluster VIP | Shared Engine address after conversion | `10.60.8.10` |
+| Optional outer proxy | Receives traffic for `borealis.example.com` | `10.60.8.17` |
 
 #### Before installing a development baseline
 
@@ -96,7 +96,7 @@ If the [initial setup](deploying-the-engine.md#review-the-installation-settings)
 
     Redeploy from the installed checkout to apply the peer allowlist and publish the probe result to the API. Use the first Engine’s management IPv4 address and the two joining hosts’ management addresses, each with `/32`, separated by commas. The VIP and outer proxy are separate endpoints. Use the same network mode as the original install. Invoking `bash Engine.sh` from your home directory can run the downloaded bootstrap launcher and trigger a release-sync error.
 
-    For the [example lab](#example-lab-addresses), enter `192.168.3.18/32,192.168.3.19/32,192.168.3.20/32` at the peer prompt and `public` at the network mode prompt.
+    For the [example lab](#example-lab-addresses), enter `10.60.8.18/32,10.60.8.19/32,10.60.8.20/32` at the peer prompt and `public` at the network mode prompt.
 
     ```bash
     read -r -p 'Three Engine management IPv4 CIDRs (comma-separated): ' BOREALIS_K3S_PEER_CIDRS && read -r -p 'Installed network mode (public or local): ' NETWORK_MODE && test -n "$BOREALIS_K3S_PEER_CIDRS" && test -n "$NETWORK_MODE" && export BOREALIS_K3S_PEER_CIDRS && sudo --preserve-env=BOREALIS_K3S_PEER_CIDRS bash /opt/Borealis/Engine.sh --network-mode "$NETWORK_MODE" deploy prod
@@ -104,7 +104,7 @@ If the [initial setup](deploying-the-engine.md#review-the-installation-settings)
 
 #### Convert the First Engine
 
-After first-host preparation succeeds, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`192.168.3.10` in the example lab) and confirm. Open **Cluster Events** to follow the conversion. Wait for the operation to succeed and **Overview** to show **Healthy 1/1** before switching any proxy routes.
+After first-host preparation succeeds, open **Admin Settings → Cluster Management → Maintenance → Enable Cluster**, enter your reserved **Cluster Virtual IP** (`10.60.8.10` in the example lab) and confirm. Open **Cluster Events** to follow the conversion. Wait for the operation to succeed and **Overview** to show **Healthy 1/1** before switching any proxy routes.
 
 ??? note "Release and development baseline behavior"
     A GitHub release is not required for initial cluster formation.  An exact dotted-numeric tag at the deployed commit becomes the stable baseline. A published immutable RC installed with the qualification installer retains its exact RC tag, commit and qualification channel. Its published node assets support paired onboarding without a local development catalog.  A clean untagged checkout becomes an immutable `dev-<FIRST_12_COMMIT_CHARACTERS>` baseline tied to the full source SHA.  A dirty checkout has no valid baseline, and cluster enablement fails closed.
@@ -150,8 +150,8 @@ The K3s API uses the same Cluster Virtual IP on TCP `6443`.  Application and Wir
     From the outer proxy host, test the Engine FQDN against the cluster VIP. This command uses the [example lab addresses](#example-lab-addresses); substitute your own FQDN and VIP when testing another installation.
 
     ```sh
-    curl --resolve borealis.bunny-lab.io:443:192.168.3.10 \
-      https://borealis.bunny-lab.io/health
+    curl --resolve borealis.example.com:443:10.60.8.10 \
+      https://borealis.example.com/health
     ```
 
     Expect HTTP `200`.
@@ -277,10 +277,10 @@ During paired admission, a temporary timeout reading database cluster status can
 
     #### Convert the first Engine from the terminal
 
-    Run this command on the first Engine only for a new conversion. Supply its API URL, a recently issued Admin token and the reserved VIP. For the example lab, enter `https://borealis.bunny-lab.io` and `192.168.3.10`. If the Engine already reports **Healthy 1/1**, continue to ingress verification.
+    Run this command on the first Engine only for a new conversion. Supply its API URL, a recently issued Admin token and the reserved VIP. For the example lab, enter `https://borealis.example.com` and `10.60.8.10`. If the Engine already reports **Healthy 1/1**, continue to ingress verification.
 
     ```bash
-    read -r -p 'Engine API URL (lab example: https://borealis.bunny-lab.io): ' BOREALIS_CLUSTER_API_URL
+    read -r -p 'Engine API URL (lab example: https://borealis.example.com): ' BOREALIS_CLUSTER_API_URL
     read -rs -p 'Admin token: ' BOREALIS_CLUSTER_ADMIN_TOKEN && printf '\n'
     read -r -p 'Cluster VIP: ' CLUSTER_VIP
     export BOREALIS_CLUSTER_API_URL BOREALIS_CLUSTER_ADMIN_TOKEN
@@ -299,10 +299,10 @@ During paired admission, a temporary timeout reading database cluster status can
 
     ```sh
     sudo borealis-node-manager join \
-      --endpoint https://borealis.bunny-lab.io \
+      --endpoint https://borealis.example.com \
       --invite-bundle '<TARGET_BOUND_INVITATION>' \
       --node-name borealis-node-02 \
-      --management-ip 192.168.3.19 \
+      --management-ip 10.60.8.19 \
       --k3s-token-file /root/borealis-k3s-server.token
     ```
 
@@ -341,7 +341,7 @@ During paired admission, a temporary timeout reading database cluster status can
 
         # Keep Admin token in a regular mode0600 file, never in arguments or history.
         REPAIR_ARGS=(
-          --endpoint "https://borealis.bunny-lab.io"
+          --endpoint "https://borealis.example.com"
           --admin-token-file "/home/operator/.borealis-admin-token"
           --operation "<original-admission-uuid>"
           --node-name "borealis-node-02"
@@ -1110,6 +1110,8 @@ Before upgrading from a release without this ownership protocol, let active work
 ## Detailed Implementation Reference
 
 ??? example "Detailed Codex Breakdown"
+
+    For development qualification, follow the reusable laboratory procedure in `AGENTS.md`. Verify actual placement and baseline custody first. Use private builds before release qualification. Keep addresses in examples separate from live inventory.
 
     ### Aegis continuity during shared storage recovery
 

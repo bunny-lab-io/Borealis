@@ -48,12 +48,27 @@ Temporary, isolated development builds and immutable snapshot packaging may use 
 
 ### Dedicated development lab
 
-| Hostname or endpoint | IPv4 | Proxmox VM ID | Initial role |
+Use the original three Engines for private development builds, integration and qualification. Keep one Engine on each physical hypervisor and all disks on the existing shared iSCSI storage. Additional Engine VMs require explicit operator approval.
+
+Protect the original VM definitions, hardware identities and each `clean-updated-baseline`. Installed Borealis, development data, K3s membership and temporary test snapshots are disposable. A prior healthy cluster is evidence. It does not require a running copy, a permanent snapshot or a replacement backup. Protect unrelated infrastructure, real endpoints and nonqualification data.
+
+1. Check #530 and live inventory before acting. Match each guest, MAC, UUID, storage owner and snapshot chain. Preserve sanitized evidence off guest. Verify external dependencies, leases and actual effects before retiring work.
+2. Coordinate graceful retirement of the complete test installation. Keep quorum while required. For fresh tests, restore each original guest to its own verified clean baseline. Never roll one participating member back into a live cluster. Reinstall Ubuntu only for a demonstrated baseline or OS requirement.
+3. Verify clean guest identity and networking. Deploy a verified private revision through supported tooling. Record serving digests and timings. Establish an uninterrupted control before separate fault trials. Publication requires separate authorization.
+4. Give each temporary hold or snapshot a purpose and retirement condition. Remove authorized temporary checkpoints after use, newest first where the backend requires it. Verify the clean baseline remains available.
+
+#### Designated inventory as of December 18, 2026 (Denver)
+
+| Hostname or endpoint | IPv4 | Proxmox VM ID | Physical host |
 |---|---|---:|---|
-| `borealis-node-01` | `192.168.3.18` | 117 | Initial standalone Engine |
-| `borealis-node-02` | `192.168.3.19` | 118 | Clean joining host |
-| `borealis-node-03` | `192.168.3.20` | 121 | Clean joining host |
+| `borealis-node-01` | `192.168.3.18` | 117 | `cluster-node-01` |
+| `borealis-node-02` | `192.168.3.19` | 118 | `cluster-node-02` |
+| `borealis-node-03` | `192.168.3.20` | 121 | `cluster-node-03` |
 | Cluster VIP | `192.168.3.10` | — | Reserved for cluster conversion |
+
+Use current verified inventory over historical placement notes. The secondary devq guests are designated for retirement. Check #530 for actual completion.
+
+#### Historical lab notes through December 9, 2026 (superseded)
 
 On November 27, 2026 the operator confirmed readiness. All three independently installed Ubuntu Server 26.04.1 LTS Minimal AMD64 guests ran on `cluster-node-01` (`192.168.3.4`). Each had a powered-off `clean-ubuntu-baseline` snapshot, 16 vCPUs, 33 GiB assigned RAM (31.32 GiB visible) and a 256 GiB SSD-emulated system disk. Each ext4 root initially had about 227 GiB available. Pinned SSH inspection confirmed distinct machine identities, the expected addresses and clean hosts before installation. Verify guest SSH keys through the trusted Proxmox console if identities change.
 
@@ -76,6 +91,8 @@ The lab shares one physical host and clustered iSCSI storage backed by TrueNAS Z
 Use public network mode for `borealis.bunny-lab.io` and set `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS=192.168.3.17`. The external Traefik initially forwards HTTPS and WireGuard to Node01. Preserve TCP 443 TLS/ALPN pass-through and UDP 30000 forwarding. Leave the VIP unassigned until conversion. Use the two existing dedicated upstreams for standalone and VIP cutovers. Preserve every unrelated proxy route.
 
 Start from a clean Node01 installation with a new database and Aegis identity, no managed devices and no onboarding journals. Use the normal WebUI pair workflow. Preserve the retired lab and its stopped operation offline for evidence. Its pins, recovery packages, boot handoff, journals and execution authorizations belong exclusively to that lab. Do not contact or resume it.
+
+#### Current remote access
 
 Access all three through SSH from workstation for separately authorized inspection, deployment, runtime repair, and qualification. Never edit deployed checkout as development source. Before any command that can install, deploy, start, stop, restart, reconfigure, or qualify Engine runtime, verify local hostname is not an Engine node, identify exact remote target, and confirm applicable authorization and documented procedure. Repository implementation authorization does not authorize remote runtime action.
 

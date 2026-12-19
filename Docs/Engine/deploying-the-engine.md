@@ -101,8 +101,8 @@ For an Engine that will consume a retained local development candidate, use its 
 
 On a fresh host, the installer collects the following settings before it installs dependencies, builds images or starts services. A published release verifies its bootstrap files first. If you supplied a setting on the command line, the installer uses that value.
 
-1. Select **public** or **local** if you did not supply the network mode. Enter the Engine FQDN, for example `borealis.bunny-lab.io`.
-2. In Public mode, enter your Let’s Encrypt registration email to request a publicly trusted certificate. If an outer proxy forwards traffic to Borealis, enter its source IP or trusted CIDR, for example `192.168.3.17`. Leave the proxy field blank for a direct connection.
+1. Select **public** or **local** if you did not supply the network mode. Enter the Engine FQDN, for example `borealis.example.com`.
+2. In Public mode, enter your Let’s Encrypt registration email to request a publicly trusted certificate. If an outer proxy forwards traffic to Borealis, enter its source IP or trusted CIDR, for example `10.60.8.17`. Leave the proxy field blank for a direct connection.
 3. On a fresh **Enterprise Clustered** production installation, enter the private management IPv4 addresses for the first Engine and both future Engines. Leave this field blank to keep the Engine standalone. Choose the smallest range you trust. Every IP in a listed network can reach the K3s peer ports.
 
     !!! warning
@@ -110,10 +110,10 @@ On a fresh host, the installer collects the following settings before it install
 
     | Planned peers | Example input |
     | --- | --- |
-    | Three individual Engines (recommended) | `192.168.3.18,192.168.3.19,192.168.3.20` |
-    | The same three hosts with explicit masks | `192.168.3.18/32,192.168.3.19/32,192.168.3.20/32` |
-    | One dedicated, trusted management network | `192.168.3.0/24` |
-    | A small network plus one host | `192.168.3.16/30,192.168.3.20/32` |
+    | Three individual Engines (recommended) | `10.60.8.18,10.60.8.19,10.60.8.20` |
+    | The same three hosts with explicit masks | `10.60.8.18/32,10.60.8.19/32,10.60.8.20/32` |
+    | One dedicated, trusted management network | `10.60.8.0/24` |
+    | A small network plus one host | `10.60.8.16/30,10.60.8.20/32` |
 
 4. Review the settings. Enter **y** to start deployment. If a value is wrong, enter **n** and run the installer again. The first Engine stays standalone until you enable clustering in the WebUI.
 
@@ -134,10 +134,10 @@ For a later version change, use [Updating the Engine](updating-the-engine.md).
 
 ### Using Borealis behind an existing Traefik proxy
 
-This optional setup is for Public deployments where your existing Traefik receives traffic for the Engine hostname. The example uses `borealis.bunny-lab.io`, an outer proxy at `192.168.3.17` and a standalone Engine at `192.168.3.18`. Substitute your own hostname and addresses.
+This optional setup is for Public deployments where your existing Traefik receives traffic for the Engine hostname. The example uses `borealis.example.com`, an outer proxy at `10.60.8.17` and a standalone Engine at `10.60.8.18`. Substitute your own hostname and addresses.
 
 1. **On your existing Traefik**, forward traffic to the Engine. The example uses the static entrypoints `web` (TCP 80), `websecure` (TCP 443) and `borealis-wireguard` (UDP 30000). Match the names to your entrypoints and place the YAML below in a file watched by your Traefik file provider.
-2. **On Borealis**, enter the outer proxy’s source address as seen by the Engine at the installer’s **Outer reverse proxy IP/CIDR** prompt. The equivalent setting in this example is `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS=192.168.3.17`. This lets the built-in Traefik trust client addresses reported by that proxy. Clients still verify the Engine hostname against the certificate served by Borealis.
+2. **On Borealis**, enter the outer proxy’s source address as seen by the Engine at the installer’s **Outer reverse proxy IP/CIDR** prompt. The equivalent setting in this example is `BOREALIS_TRAEFIK_TRUSTED_PROXY_IPS=10.60.8.17`. This lets the built-in Traefik trust client addresses reported by that proxy. Clients still verify the Engine hostname against the certificate served by Borealis.
 
 ??? note "Example dynamic configuration for your existing Traefik"
 
@@ -147,7 +147,7 @@ This optional setup is for Public deployments where your existing Traefik receiv
         borealis-web:
           entryPoints:
             - web
-          rule: "Host(`borealis.bunny-lab.io`)"
+          rule: "Host(`borealis.example.com`)"
           service: borealis-web
           priority: 100
 
@@ -155,7 +155,7 @@ This optional setup is for Public deployments where your existing Traefik receiv
         borealis-web:
           loadBalancer:
             servers:
-              - url: "http://192.168.3.18:80"
+              - url: "http://10.60.8.18:80"
             passHostHeader: true
 
     tcp:
@@ -163,7 +163,7 @@ This optional setup is for Public deployments where your existing Traefik receiv
         borealis-websecure:
           entryPoints:
             - websecure
-          rule: "HostSNI(`borealis.bunny-lab.io`)"
+          rule: "HostSNI(`borealis.example.com`)"
           service: borealis-websecure
           tls:
             passthrough: true
@@ -174,7 +174,7 @@ This optional setup is for Public deployments where your existing Traefik receiv
             proxyProtocol:
               version: 2
             servers:
-              - address: "192.168.3.18:443"
+              - address: "10.60.8.18:443"
 
     udp:
       routers:
@@ -187,12 +187,14 @@ This optional setup is for Public deployments where your existing Traefik receiv
         borealis-wireguard:
           loadBalancer:
             servers:
-              - address: "192.168.3.18:30000"
+              - address: "10.60.8.18:30000"
     ```
 
 HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certificate issuance. PROXY protocol v2 carries the client address. The HTTP route preserves the Host header so Borealis can redirect ordinary HTTP requests to HTTPS.
 
 ??? example "Detailed Codex Breakdown"
+
+    For development qualification, follow the reusable laboratory procedure in `AGENTS.md`. Verify actual placement and baseline custody first. Use private builds before release qualification. Keep addresses in examples separate from live inventory.
 
     ### API endpoints
 

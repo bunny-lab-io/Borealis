@@ -24,7 +24,11 @@
 
 RC8 stage times were 31m23s, 15m44s and 1h25m42s. Pair request to admission took 1h25m57s including 15s waiting for approval. The earlier agent-run pair took 1h21m58s. Complete timings, failed runs, stage definitions and standing decisions are in the [immutable pre-convergence tracker](https://github.com/bunny-lab-io/Borealis/blob/2fc1c6cccffc0a8fd212c062f10288af65f68201/.github/qualification-history/tracker-530.md). Preserve the 31-lane CI evidence separately from runtime evidence.
 
-## Lab and custody
+## Reusable laboratory
+
+The December 18, 2026 operator decision protects the three original VM definitions, their hardware identities and each `clean-updated-baseline`. Running development installations and clustered test checkpoints are disposable. Keep one Engine per physical host. Use the [lab procedure](AGENTS.md#dedicated-development-lab) and verify live custody before rollback. Use [#530](https://github.com/bunny-lab-io/Borealis/issues/530) for transition status. Establish a private development control before fault testing or proposing release qualification.
+
+### Historical lab and custody at December 9, 2026 (superseded)
 
 The three running guests are on `cluster-node-02`. Proxmox and pinned guest checks confirm 16 vCPUs, 49,152 MiB RAM and a 256 GiB write-back system disk per VM. Shared physical host and shared clustered iSCSI storage limit the failure domains this lab can qualify. Use bunny-box for development/control only.
 
