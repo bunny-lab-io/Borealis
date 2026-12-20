@@ -8,7 +8,7 @@ import unittest
 from Tests.helpers.engine_go_shard import LANES, receipt
 from Tests.helpers.changed_paths import MANIFEST as CI_MANIFEST, matches
 from Tests.policy.check_postgres_inventory import (
-    PACKAGE, SHARD_COUNT, audit_python_results, audit_results, required_shards, required_tests,
+    ADMISSION_CASES, PACKAGE, SHARD_COUNT, audit_python_results, audit_results, required_shards, required_tests,
     shard_receipt, source_tests, validate_inventory,
 )
 from Tests.policy.check_required_jobs import SCOPE, audit_jobs
@@ -177,6 +177,25 @@ class RequiredJobsTests(unittest.TestCase):
             (root / "worker-admission-postgres.log").touch()
             with self.assertRaises(ValueError):
                 audit_python_results(root, 2)
+
+    def test_admission_results_require_each_named_case_once(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "postgres-integration.log").write_text("POSTGRES INTEGRATION PASS: initialized")
+
+            def audit(cases):
+                lines = ["PASS PostgreSQL " + case for case in cases]
+                lines.append(json.dumps({"suite": "worker_admission_postgres", "passed": len(cases),
+                                         "failed": 0, "skipped": 0, "cases": cases}))
+                (root / "worker-admission-postgres.log").write_text("\n".join(lines))
+                audit_python_results(root)
+
+            cases = sorted(ADMISSION_CASES)
+            audit(cases)
+            cases.remove("file_call_timeout_orders_with_agent_grant")
+            for replacement in ([], ["unrelated_case"], [cases[0]]):
+                with self.assertRaises(ValueError):
+                    audit(cases + replacement)
 
     def test_missing_python_integration_evidence_fails(self):
         with tempfile.TemporaryDirectory() as temporary:

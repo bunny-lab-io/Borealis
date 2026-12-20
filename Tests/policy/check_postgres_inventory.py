@@ -96,6 +96,32 @@ def audit_results(required: list[str], path: Path) -> None:
         )
 
 
+ADMISSION_CASES = frozenset({
+    "bound_shell_input_orders_with_placement_withdrawal",
+    "concurrent_distinct_worker_cap",
+    "concurrent_single_grant_and_journal_loss_fence",
+    "copied_activity_binding_cannot_grant_complete_or_ack",
+    "deleted_terminal_history_never_grants_or_fabricates_ack",
+    "duplicate_json_cannot_erase_census_charge",
+    "durable Engine drain excludes admissions and preserves terminal settlement",
+    "file_call_timeout_orders_with_agent_grant",
+    "file_content_local_close_receipt_replay_preserves_count",
+    "file_stage_upload_guarded_terminal_preserves_worker_cap",
+    "missing_route_publication_admit_stop_has_no_lock_inversion",
+    "mixed_current_rank_cannot_admit_fifth_worker",
+    "mixed_current_rank_preserves_original_terminal_and_replay",
+    "native_heartbeat_rejects_replaced_and_retired_placement",
+    "native_route_publication_during_registration_preserves_ledger",
+    "ordinary_activity_writer_preserves_fresh_custody",
+    "orphan_positive_claim_blocks_admission",
+    "peer_rank_commit_during_candidate_route_wait_rejects_atomically",
+    "registration_heartbeat_terminal_lock_order_and_replay",
+    "replacement_preserves_original_node_charge",
+    "same_worker_partial_terminal_retains_slot",
+    "uncertain_custody_survives_heartbeat_upsert_prune",
+})
+
+
 def audit_python_results(directory: Path, shard: int = 1) -> None:
     schema = (directory / "postgres-integration.log").read_text(encoding="utf-8").splitlines()
     if shard != 1:
@@ -108,8 +134,8 @@ def audit_python_results(directory: Path, shard: int = 1) -> None:
         raise ValueError("canonical PostgreSQL integration result missing")
     admission = (directory / "worker-admission-postgres.log").read_text(encoding="utf-8").splitlines()
     passed = [line.removeprefix("PASS PostgreSQL ") for line in admission if line.startswith("PASS PostgreSQL ")]
-    if len(set(passed)) != 21 or len(passed) != 21 or json.loads(admission[-1]) != {
-        "suite": "worker_admission_postgres", "passed": 21, "failed": 0, "skipped": 0, "cases": passed,
+    if set(passed) != ADMISSION_CASES or len(passed) != len(ADMISSION_CASES) or json.loads(admission[-1]) != {
+        "suite": "worker_admission_postgres", "passed": len(ADMISSION_CASES), "failed": 0, "skipped": 0, "cases": passed,
     }:
         raise ValueError("incomplete Python PostgreSQL admission evidence")
 
