@@ -364,6 +364,15 @@ class WorkerAdmission:
 
     def cancel_ungranted_shell(self, ticket: AdmissionTicket) -> None:
         """Cancel a failed connection only if the Agent has never received a grant."""
+        self._cancel_ungranted(ticket, "shell", "Shell connection closed before execution was granted.")
+
+    def cancel_ungranted_file_call(self, ticket: AdmissionTicket) -> None:
+        """Fence a delayed Agent preflight if the synchronous file call lost its reply."""
+        self._cancel_ungranted(ticket, "file_management_request",
+                               "File request lost its response before execution was granted.")
+
+    def _cancel_ungranted(self, ticket: AdmissionTicket, kind: str, reason: str) -> None:
+        # Preflight and settlement lock the same route and activity in this order.
         conn = self.db_factory()
         try:
             self._begin(conn, self.node_name)
@@ -374,7 +383,7 @@ class WorkerAdmission:
                 return
             _, activity = self._activity(conn, ticket.job_id, lock=True)
             current = _binding(activity)
-            if (current["job_id"] != ticket.job_id or current["kind"] != "shell" or current["token"] != ticket.token
+            if (current["job_id"] != ticket.job_id or current["kind"] != kind or current["token"] != ticket.token
                     or current["worker_guid"] != self.worker_guid or current["site_id"] != self.site_id
                     or current["pod_uid"] != self.pod_uid or current["node_name"] != self.node_name
                     or any(current[key] != value for key, value in ref.items())):
@@ -383,7 +392,7 @@ class WorkerAdmission:
                 return
             now = int(time.time())
             conn.execute("UPDATE activity_history SET status=?,stderr=?,finished_at=?,updated_at=? WHERE id=?",
-                         (normalize_activity_status("Failed"), "Shell connection closed before execution was granted.",
+                         (normalize_activity_status("Failed"), reason,
                           now, now, ticket.job_id)).close()
             self._release_charge(conn, self.worker_guid, row[3], ledger, ticket.token)
             conn.commit()

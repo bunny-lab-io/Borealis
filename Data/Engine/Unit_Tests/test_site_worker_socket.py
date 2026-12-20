@@ -2919,3 +2919,34 @@ def test_worker_disconnects_when_postgres_route_check_is_unavailable(tmp_path, m
     runtime.reconcile_agent_connections()
     assert replacement.is_connected()
     replacement.disconnect()
+
+@pytest.mark.parametrize("granted", [False, True])
+def test_file_rpc_timeout_orders_cancellation_against_grant(tmp_path, monkeypatch, granted):
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    runtime, token = _runtime(tmp_path)
+    agent = _registered_agent(runtime, token)
+    request = {}
+
+    def timeout(hostname, mode, event, packet, **kwargs):
+        request.update(job_id=packet["job_id"], status="Running", context=packet["context"],
+                       worker_operation_preflight={"version": 1, "nonce": "a" * 32})
+        if granted:
+            assert agent.emit("quick_job_progress", request, callback=True)["status"] == "execute"
+        return None
+
+    try:
+        monkeypatch.setattr(runtime.registry, "call_to_host", timeout)
+        assert runtime.call_host_service_event(AGENT_HOSTNAME, "system", "file_management_request", {"action": "list"}) is None
+        assert _claim_count(runtime) == int(granted)
+        assert agent.emit("quick_job_progress", request, callback=True)["status"] == ("execute" if granted else "deny")
+        if granted:
+            receipt = {"job_id": request["job_id"], "status": "Completed", "stdout": "", "stderr": "", "context": request["context"]}
+            assert agent.emit("quick_job_result", receipt, callback=True)["status"] == "committed"
+        else:
+            with runtime.db_conn_factory() as conn:
+                row = conn.execute("SELECT status,stderr,finished_at FROM activity_history WHERE id=?", (request["job_id"],)).fetchone()
+                assert row[0] == "Failed" and "before execution was granted" in row[1] and row[2]
+        assert _claim_count(runtime) == 0
+    finally:
+        agent.disconnect()

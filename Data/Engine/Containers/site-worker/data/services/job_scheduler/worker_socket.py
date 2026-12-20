@@ -32,7 +32,7 @@ from Data.Engine.auth.guid_utils import normalize_guid
 from Data.Engine.config import WIREGUARD_ENGINE_VIRTUAL_IP, WIREGUARD_PEER_NETWORK
 from Data.Engine.db import dbapi as sqlite3
 from .worker_result import connect_approved_shell, report_agent_result
-from .worker_admission import AdmissionError, WorkerAdmission, wire_operation, _object
+from .worker_admission import AdmissionError, AdmissionTicket, WorkerAdmission, wire_operation, _object
 from Data.Engine.services.remote_files.transfers import (
     FILE_TRANSFER_SESSION_TTL_SECONDS,
     FileTransferStore,
@@ -2275,8 +2275,13 @@ class SiteWorkerSocketRuntime:
         with self._host_operation(hostname, service_mode, event_name, payload) as prepared:
             if prepared is None:
                 return None
-            # The independently committed terminal receipt owns capacity release.
-            return self.registry.call_to_host(hostname, service_mode, event_name, prepared, timeout=timeout)
+            response = self.registry.call_to_host(hostname, service_mode, event_name, prepared, timeout=timeout)
+            if response is None and event_name == "file_management_request":
+                # A missing reply cannot establish non-execution. Only withdraw a
+                # still-ungranted ticket. Granted work keeps its receipt obligation.
+                ticket = AdmissionTicket(prepared["job_id"], prepared["context"]["worker_operation"]["token"])
+                self.admission.cancel_ungranted_file_call(ticket)
+            return response
 
     @staticmethod
     def _validate_host_operation(event: str, payload: Any) -> None:

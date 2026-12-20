@@ -578,6 +578,29 @@ def run_postgres_admission_checks():
         def fixture(index):
             return seed_worker(factory, node=node, site=site_base+5+index, worker=str(uuid.uuid5(uuid.UUID(suffix),"fixture-"+str(index))))
         shell_owner = fixture(8)
+        # A lost synchronous reply and an Agent preflight compete for one
+        # reference. Only the winner of the route lock may decide its outcome.
+        call = shell_owner.admit(kind="file_management_request", hostname="LAB-ONE", agent_guid=AGENT_GUID, route_generation=1)
+        preflight = _preflight(call)
+        ready = threading.Barrier(2)
+
+        def lose_response():
+            ready.wait(timeout=10)
+            shell_owner.cancel_ungranted_file_call(call)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            cancellation = pool.submit(lose_response)
+            ready.wait(timeout=10)
+            decision = shell_owner.preflight(preflight, agent_guid=AGENT_GUID)["status"]
+            cancellation.result(timeout=15)
+        assert decision in {"execute", "deny"}
+        assert shell_owner.preflight(preflight, agent_guid=AGENT_GUID)["status"] == decision
+        with factory() as conn:
+            assert conn.execute("SELECT claimed_count FROM job_scheduler_workers WHERE worker_guid=?",
+                                (shell_owner.worker_guid,)).fetchone()[0] == int(decision == "execute")
+        if decision == "execute":
+            assert shell_owner.complete(_receipt(call), agent_guid=AGENT_GUID)["status"] == "committed"
+        done("file_call_timeout_orders_with_agent_grant")
         shell = shell_owner.admit(kind="shell", hostname="LAB-ONE", agent_guid=AGENT_GUID, route_generation=1)
         assert shell_owner.preflight(_preflight(shell), agent_guid=AGENT_GUID)["status"] == "execute"
         # A concurrent publisher cannot withdraw the route mid-write. Once it
@@ -1024,7 +1047,7 @@ def run_postgres_admission_checks():
             conn.execute(f"DELETE FROM job_scheduler_workers WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).close()
             assert conn.execute(f"SELECT COUNT(*) FROM job_scheduler_worker_routes WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).fetchone()[0] == 0
             assert conn.execute(f"SELECT COUNT(*) FROM job_scheduler_workers WHERE worker_guid IN ({placeholders})",tuple(owned_workers)).fetchone()[0] == 0
-    assert len(passed) == 21 and len(set(passed)) == 21
+    assert len(passed) == 22 and len(set(passed)) == 22
     print(json.dumps({"suite":"worker_admission_postgres","passed":len(passed),"failed":0,"skipped":0,"cases":passed}),flush=True)
 
 
