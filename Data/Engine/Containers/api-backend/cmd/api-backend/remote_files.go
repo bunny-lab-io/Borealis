@@ -498,11 +498,16 @@ func remoteFileReadTextHandler(auth *authService) func(http.ResponseWriter, *htt
 			writeJSON(w, status, workerErr)
 			return
 		}
+		content, ok := response["content"].(string)
+		if !ok {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"error": "invalid_worker_response", "message": "The Site Worker returned no valid file text."})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"ok":          true,
 			"hostname":    snapshot.Hostname,
 			"path":        firstText(cleanText(response["path"]), requestedPath),
-			"content":     firstText(cleanText(response["content"]), ""),
+			"content":     content,
 			"encoding":    firstText(cleanText(response["encoding"]), "utf-8"),
 			"line_ending": firstText(cleanText(response["line_ending"]), "lf"),
 			"size_bytes":  coerceInt64(response["size_bytes"]),

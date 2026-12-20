@@ -51,7 +51,7 @@ Image previews keep `Retry preview` available when retrieval fails. Once an imag
     - `GET /api/device/files/<hostname>/roots` - roots view.
     - `GET /api/device/files/<hostname>/children?path=<absolute-path>` - list directory.
     - `POST /api/device/files/<hostname>/upload/conflicts` - duplicate preflight.
-    - `GET /api/device/files/<hostname>/text?path=<absolute-path>` - read text file.
+    - `GET /api/device/files/<hostname>/text?path=<absolute-path>` - return decoded text including indentation, trailing whitespace and final line endings. Missing or non-string content fails with `invalid_worker_response`. A valid empty string represents an empty file.
     - `POST /api/device/files/<hostname>/text` - save text file.
     - `POST /api/device/files/<hostname>/mkdir` - create directory.
     - `POST /api/device/files/<hostname>/rename` - rename item.

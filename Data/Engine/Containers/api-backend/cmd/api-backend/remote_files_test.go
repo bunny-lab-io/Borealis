@@ -483,3 +483,53 @@ func TestRemoteFileReadTextRequiresPath(t *testing.T) {
 		t.Fatalf("expected 400, got %d body=%s", recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestRemoteFileReadTextPreservesContent(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content any
+	}{
+		{"indented", "  α\r\n\tvalue  \r\n"},
+		{"whitespace", " \t\n"},
+		{"empty", ""},
+		{"missing", nil},
+		{"invalid", 42},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/remote-ops/host-service/status":
+					_ = json.NewEncoder(w).Encode(map[string]bool{"registered": true})
+				case "/remote-ops/host-service/call":
+					result := map[string]any{"ok": true}
+					if tc.content != nil {
+						result["content"] = tc.content
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"called": true, "response": result})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer worker.Close()
+			store := &fakeProcessStore{profile: operatorProfile{Username: "operator", Role: "Admin"},
+				snapshot: deviceProcessContext{Hostname: "LAB", AgentID: "LAB_SYSTEM", Route: routeForTestWorker(t, worker.URL)}}
+			mux := http.NewServeMux()
+			registerRemoteFileRoutes(mux, processTestAuth(store), http.NotFoundHandler())
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/api/device/files/LAB/text?path=/tmp/example.txt", nil)
+			req.Header.Set("Authorization", "Bearer "+testAuthToken)
+			mux.ServeHTTP(rec, req)
+			var body map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if want, ok := tc.content.(string); ok {
+				if rec.Code != http.StatusOK || body["content"] != want {
+					t.Fatalf("status=%d content=%q", rec.Code, body["content"])
+				}
+			} else if rec.Code != http.StatusBadGateway || body["error"] != "invalid_worker_response" {
+				t.Fatalf("accepted malformed content: %d", rec.Code)
+			}
+		})
+	}
+}
