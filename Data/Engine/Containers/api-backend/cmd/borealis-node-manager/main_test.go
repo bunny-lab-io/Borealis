@@ -5,11 +5,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -876,5 +878,32 @@ func TestReplaceExecutableUsesAtomicInodeReplacement(t *testing.T) {
 	}
 	if os.SameFile(oldInfo, newInfo) || newInfo.Mode().Perm() != 0o750 {
 		t.Fatalf("executable was not atomically replaced with mode 0750: %#o", newInfo.Mode().Perm())
+	}
+}
+
+func TestCandidateSocketUnavailable(t *testing.T) {
+	const inspect = "InspectCandidateHealth"
+	for _, tc := range []struct {
+		verb, op, network, path string
+		err                     error
+		retry                   bool
+	}{
+		{inspect, "dial", "unix", defaultSocketPath, syscall.EACCES, true},
+		{inspect, "dial", "unix", defaultSocketPath, syscall.ECONNREFUSED, true},
+		{inspect, "dial", "unix", defaultSocketPath, syscall.ENOENT, true},
+		{inspect, "write", "unix", defaultSocketPath, syscall.EACCES, false},
+		{inspect, "dial", "tcp", defaultSocketPath, syscall.EACCES, false},
+		{inspect, "dial", "unix", "/unexpected", syscall.EACCES, false},
+		{inspect, "dial", "unix", defaultSocketPath, syscall.EIO, false},
+		{"PromoteCandidate", "dial", "unix", defaultSocketPath, syscall.EACCES, false},
+		{"RedeployRevision", "dial", "unix", defaultSocketPath, syscall.ECONNREFUSED, false},
+	} {
+		err := &url.Error{Op: "Post", Err: &net.OpError{Op: tc.op, Net: tc.network, Addr: &net.UnixAddr{Name: tc.path, Net: tc.network}, Err: os.NewSyscallError("connect", tc.err)}}
+		if candidateSocketUnavailable(tc.verb, defaultSocketPath, err) != tc.retry {
+			t.Errorf("incorrect retry for %+v", tc)
+		}
+	}
+	if candidateSocketUnavailable(inspect, defaultSocketPath, context.DeadlineExceeded) {
+		t.Fatal("timeout is not a proven dial failure")
 	}
 }

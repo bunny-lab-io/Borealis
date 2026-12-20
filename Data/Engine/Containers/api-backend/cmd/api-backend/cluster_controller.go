@@ -4237,8 +4237,9 @@ func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operati
 	retryHealthStartup := operation.Kind == "engine_update" && verb == "InspectCandidateHealth"
 	if retryHealthStartup {
 		// During helper replacement runc can exit 128 before the client starts
-		// because its single-file socket mount disappeared. Retry this read-only
-		// observation once. A client health failure exits 1 and fails immediately.
+		// when its socket mount disappears. A proven pre-dispatch socket
+		// dial failure uses the same startup code. Remount once in a fresh Pod.
+		// A rejected health check still exits 1 and fails immediately.
 		spec := manifest["spec"].(map[string]any)
 		spec["backoffLimit"] = 1
 		spec["podFailurePolicy"] = map[string]any{"rules": []any{map[string]any{

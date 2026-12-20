@@ -283,6 +283,16 @@ func leaseHolder(raw []byte) (string, error) {
 	return strings.TrimSpace(lease.Spec.HolderIdentity), nil
 }
 
+// During helper replacement the Job can mount the outgoing socket or
+// a not-yet-ready path. A fresh Pod can bind the replacement. Never signal
+// a startup retry for an HTTP response, an uncertain send or a mutation.
+func candidateSocketUnavailable(verb, path string, err error) bool {
+	var op *net.OpError
+	return verb == "InspectCandidateHealth" && path == defaultSocketPath &&
+		errors.As(err, &op) && op.Op == "dial" && op.Net == "unix" && op.Addr != nil && op.Addr.String() == path &&
+		(errors.Is(op, syscall.EACCES) || errors.Is(op, syscall.ECONNREFUSED) || errors.Is(op, syscall.ENOENT))
+}
+
 func client(args []string) {
 	flags := flag.NewFlagSet("client", flag.ExitOnError)
 	verb := flags.String("verb", "", "Fixed node-manager action")
@@ -422,6 +432,10 @@ func client(args []string) {
 	request.Header.Set(managerTokenHeader, strings.TrimSpace(string(secret)))
 	response, err := httpClient.Do(request)
 	if err != nil {
+		if candidateSocketUnavailable(*verb, socketPath, err) {
+			fmt.Fprintf(os.Stderr, "candidate inspection socket unavailable before dispatch: %v\n", err)
+			os.Exit(128)
+		}
 		fatalf("node-manager request: %v", err)
 	}
 	defer response.Body.Close()
