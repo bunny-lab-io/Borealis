@@ -51,3 +51,32 @@ func TestBootstrapTargetCPUBeforeMutation(t *testing.T) {
 		})
 	}
 }
+
+func TestBootstrapTargetCPUApprovedContinuation(t *testing.T) {
+	expected := bootstrapHostFilesFixture()
+	plan, err := clusterbootstrap.PreparationTargetCPUPlanDigest(expected.K3sVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected.TargetCPU = &clusterbootstrap.PreparationTargetCPU{Version: 1, PlanSHA256: plan, OnlineCPUs: "0-15", AllocatableMilli: 16000, MemoryKiB: 33554432, ObservationSHA256: strings.Repeat("d", 64)}
+	reads := 0
+	read := func(context.Context, string, func(context.Context) error) (clusterbootstrap.PreparationTargetCPU, error) {
+		reads++
+		if reads > 1 {
+			return clusterbootstrap.PreparationTargetCPU{}, clusterbootstrap.ErrPreparationConfig
+		}
+		return *expected.TargetCPU, nil
+	}
+	for _, action := range []string{"stage_source", "reconcile_source", "prepare_prejoin_host", "inspect_preparation_progress", "continue_prejoin_artifacts", "reconcile_prejoin_k3s_configuration", "start_prejoin_k3s", "inspect_preparation_progress"} {
+		if err := verifyBootstrapTargetCPU(context.Background(), expected, action, read); err != nil {
+			t.Fatalf("%s repeated initial qualification or rejected approved plan: %v", action, err)
+		}
+	}
+	if reads != 1 {
+		t.Fatalf("observed CPU %d times", reads)
+	}
+	expected.TargetCPU.PlanSHA256 = strings.Repeat("e", 64)
+	if err := verifyBootstrapTargetCPU(context.Background(), expected, "inspect_preparation_progress", read); err == nil || reads != 1 {
+		t.Fatal("accepted altered plan or rediscovered hardware")
+	}
+}

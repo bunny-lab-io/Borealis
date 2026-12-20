@@ -191,6 +191,18 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 			if check(ctx) != nil || verify(ctx, request) != nil || check(ctx) != nil {
 				return errBootstrapSource
 			}
+			// Bind fresh prerequisites once, immediately before the journal
+			// boundary. Session renewals and reconciliation retain live host,
+			// boot, path and executor checks without replaying discovery.
+			if verifyBootstrapTargetCPU(ctx, expected, request.Action, clusterbootstrap.ObservePreparationTargetCPU) != nil {
+				return report(request, "target_cpu", errBootstrapSource)
+			}
+			if verifyBootstrapTargetPackages(ctx, expected, request.Action, readBootstrapDockerProbe) != nil {
+				return report(request, "target_packages", errBootstrapSource)
+			}
+			if err := check(ctx); err != nil {
+				return err
+			}
 			// The supervised root helper owns only this fixed private journal.
 			// Parent safety is checked independently before creating its leaf.
 			if bootstrapSourceSafeDirectory("/var/lib") != nil || ensureBootstrapMutationRoot("/var/lib") != nil {
@@ -495,12 +507,6 @@ func verifyBootstrapSource(ctx context.Context, request clusterbootstrap.Prepara
 	expected, err := request.Expected()
 	if err != nil || ctx.Err() != nil {
 		return bootstrapSourceStage("request")
-	}
-	if verifyBootstrapTargetCPU(ctx, expected, request.Action, clusterbootstrap.ObservePreparationTargetCPU) != nil {
-		return bootstrapSourceStage("target_cpu")
-	}
-	if verifyBootstrapTargetPackages(ctx, expected, request.Action, readBootstrapDockerProbe) != nil {
-		return bootstrapSourceStage("target_packages")
 	}
 	root, err := os.OpenRoot("/")
 	if err != nil {

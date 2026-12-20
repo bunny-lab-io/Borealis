@@ -5,21 +5,18 @@ import (
 	"context"
 )
 
-// Called by the normal native source verifier before journal-root creation or
-// first target effect, and again by each held authority check. A retained legacy
-// recovery may keep its old binding; a fresh publication cannot invent CPU proof.
+// Fresh publication must bind the approved sizing to the actual target.
+// Later actions validate the bound plan, including its K3s argument digest.
+// A journal inspection must be possible even when discovery is unavailable.
 func verifyBootstrapTargetCPU(ctx context.Context, expected clusterbootstrap.PreparationExpected, action string,
 	read func(context.Context, string, func(context.Context) error) (clusterbootstrap.PreparationTargetCPU, error)) error {
 	if ctx.Err() != nil || expected.Validate() != nil {
 		return errBootstrapSource
 	}
-	if expected.TargetCPU == nil {
-		if action == "stage_source" {
-			return errBootstrapSource
-		}
+	if action != "stage_source" {
 		return nil
 	}
-	if read == nil {
+	if expected.TargetCPU == nil || read == nil {
 		return errBootstrapSource
 	}
 	actual, err := read(ctx, expected.K3sVersion, func(ctx context.Context) error { return ctx.Err() })
