@@ -63,7 +63,11 @@ spec:
       args:
         - |
           instance=initial
-          if test -f /state/container-seen; then
+          if test -f /state/recorded; then
+            # Expose the previous two instances' evidence even to a late reader.
+            instance=observer
+            cat /state/recorded || exit 1
+          elif test -f /state/container-seen; then
             instance=replacement
           else
             touch /state/container-seen
@@ -72,6 +76,9 @@ spec:
           printf '%s %s container-started\n' "$(date -u +%FT%TZ)" "$instance" >> /state/events
           on_term() {
             printf '%s %s received-SIGTERM\n' "$(date -u +%FT%TZ)" "$instance" >> /state/events
+            if test "$instance" = replacement; then
+              cp /state/events /state/recorded || exit 1
+            fi
             exit 0
           }
           trap on_term TERM
@@ -88,7 +95,7 @@ spec:
             - |
               instance="$(cat /state/instance)"
               result=failure
-              test "$instance" = initial && result=success
+              case "$instance" in initial|observer) result=success ;; esac
               printf '%s %s startup-probe:%s\n' "$(date -u +%FT%TZ)" "$instance" "$result" >> /state/events
               test "$result" = success
         periodSeconds: 1
@@ -118,27 +125,36 @@ EOF
   sleep 2
 
   first_id="$("${kubectl[@]}" -n "${namespace}" get pod "${pod}" -o jsonpath='{.status.containerStatuses[0].containerID}')"
+  [[ -n "${first_id}" ]] || fail_trial "missing initial container identity."
   "${kubectl[@]}" -n "${namespace}" exec "${pod}" -- touch /state/fail-liveness >/dev/null
 
-  second_id="${first_id}"
-  attempt=0
-  while [[ "${second_id}" == "${first_id}" && "${attempt}" -lt 600 ]]; do
-    second_id="$("${kubectl[@]}" -n "${namespace}" get pod "${pod}" -o jsonpath='{.status.containerStatuses[0].containerID}')"
-    attempt=$((attempt + 1))
-    [[ -n "${second_id}" && "${second_id}" != "${first_id}" ]] || sleep 0.1
-  done
-  [[ -n "${second_id}" && "${second_id}" != "${first_id}" ]] || fail_trial "liveness failure did not restart container."
-
-  sleep 3
-  restart_count="$("${kubectl[@]}" -n "${namespace}" get pod "${pod}" -o jsonpath='{.status.containerStatuses[0].restartCount}')"
-  events="$("${kubectl[@]}" -n "${namespace}" exec "${pod}" -- cat /state/events 2>/dev/null || true)"
-
-  [[ "${restart_count}" == "1" ]] || fail_trial "expected one restart; saw ${restart_count}."
-  grep -Fq 'initial liveness-probe:failure' <<<"${events}" || fail_trial "initial liveness failure was not observed."
-  grep -Fq 'replacement startup-probe:failure' <<<"${events}" || fail_trial "replacement startup probe did not run."
-  if grep -Fq 'replacement liveness-probe:' <<<"${events}"; then
-    fail_trial "replacement liveness ran before startup completed."
-  fi
+  # Liveness restarts the initial instance. Five failed startup checks then
+  # stop the replacement. Wait for the evidence reader instead of racing
+  # that second stop with exec. Never accept an additional restart.
+  "${kubectl[@]}" -n "${namespace}" wait "pod/${pod}" \
+    --for=jsonpath='{.status.containerStatuses[0].restartCount}'=2 \
+    --timeout=120s >/dev/null || fail_trial "replacement did not complete its startup budget."
+  "${kubectl[@]}" -n "${namespace}" wait "pod/${pod}" \
+    --for=jsonpath='{.status.containerStatuses[0].started}'=true \
+    --timeout=120s >/dev/null || fail_trial "evidence reader did not start."
+  events="$("${kubectl[@]}" -n "${namespace}" logs "${pod}")" || fail_trial "cannot read startup evidence."
+  status="$("${kubectl[@]}" -n "${namespace}" get pod "${pod}" -o jsonpath='{.status.containerStatuses[0].restartCount}{" "}{.status.containerStatuses[0].containerID}')"
+  read -r restart_count observer_id <<<"${status}"
+  [[ "${restart_count}" == 2 && -n "${observer_id}" && "${observer_id}" != "${first_id}" ]] || fail_trial "unexpected restart count or container identity."
+  awk '
+    NF != 3 { exit 1 }
+    { event = $2 " " $3 }
+    n == 0 && event == "initial container-started" { n++; next }
+    n == 1 && event == "initial startup-probe:success" { n++; next }
+    n == 2 && event == "initial liveness-probe:success" { next }
+    n == 2 && event == "initial liveness-probe:failure" { n++; next }
+    n == 3 && event == "initial received-SIGTERM" { n++; next }
+    n == 4 && event == "replacement container-started" { n++; next }
+    n >= 5 && n < 10 && event == "replacement startup-probe:failure" { n++; next }
+    n == 10 && event == "replacement received-SIGTERM" { n++; next }
+    { exit 1 }
+    END { if (n != 11) exit 1 }
+  ' <<<"${events}" || fail_trial "invalid startup sequence or premature replacement liveness-probe: activity."
 
   "${kubectl[@]}" delete namespace "${namespace}" --wait=false >/dev/null
   namespace=""

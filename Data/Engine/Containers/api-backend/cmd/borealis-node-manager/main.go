@@ -11,6 +11,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -757,6 +758,36 @@ func (m *manager) createEtcdSnapshot(ctx context.Context) (map[string]any, error
 	return map[string]any{"node_name": m.nodeName, "snapshot_name": name, "output": truncate(output, 8192)}, nil
 }
 
+// Only report the trial number and a fixed category. Child output can
+// contain Kubernetes diagnostics that must never enter the action response.
+func probeConformanceFailure(output string) (string, string) {
+	for _, line := range strings.Split(output, "\n") {
+		detail, ok := strings.CutPrefix(line, "K3s probe conformance failed on trial ")
+		if !ok {
+			continue
+		}
+		trial, reason, ok := strings.Cut(detail, "/10: ")
+		n, err := strconv.Atoi(trial)
+		if !ok || err != nil || n < 1 || n > 10 || strconv.Itoa(n) != trial {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(reason, "replacement did not complete"):
+			return trial, "startup_budget"
+		case strings.HasPrefix(reason, "evidence reader did not start"):
+			return trial, "reader_start"
+		case strings.HasPrefix(reason, "cannot read startup evidence"):
+			return trial, "reader_logs"
+		case strings.HasPrefix(reason, "invalid startup sequence"):
+			return trial, "probe_sequence"
+		case strings.HasPrefix(reason, "unexpected restart count"), strings.HasPrefix(reason, "missing initial container"):
+			return trial, "container_identity"
+		}
+		return trial, "trial"
+	}
+	return "unknown", "command"
+}
+
 func (m *manager) runK3sProbeConformance(ctx context.Context, expectedVersion string) (map[string]any, error) {
 	if !k3sPattern.MatchString(expectedVersion) {
 		return nil, errors.New("stable k3s_version is required")
@@ -775,6 +806,8 @@ func (m *manager) runK3sProbeConformance(ctx context.Context, expectedVersion st
 	}
 	output, err := run(ctx, m.repoRoot, "/usr/bin/bash", scriptPath)
 	if err != nil {
+		trial, check := probeConformanceFailure(output)
+		log.Printf("K3s probe conformance failed trial=%s check=%s", trial, check)
 		return nil, err
 	}
 	resultPath := envDefault("BOREALIS_K3S_PROBE_CONFORMANCE_FILE", "/etc/rancher/k3s/borealis-probe-conformance.json")

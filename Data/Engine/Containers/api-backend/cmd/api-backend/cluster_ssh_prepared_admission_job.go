@@ -57,7 +57,7 @@ func (r *kubernetesClusterStepRunner) runClusterSSHPreparedAdmissionJob(ctx cont
 		}
 		return errClusterConflict
 	}
-	err = r.waitClusterSSHPreparedAdmissionJob(ctx, r.kube, manifest, uid)
+	err = r.waitClusterSSHPreparedAdmissionJob(ctx, r.kube, manifest, uid, request)
 	if err == nil {
 		return nil
 	}
@@ -70,7 +70,7 @@ func (r *kubernetesClusterStepRunner) runClusterSSHPreparedAdmissionJob(ctx cont
 }
 
 func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx context.Context, kube *kubernetesAPIClient,
-	manifest map[string]any, uid string) error {
+	manifest map[string]any, uid string, request clusterbootstrap.PreparedAdmissionRequest) error {
 	name := cleanText(nestedMap(manifest, "metadata")["name"])
 	path := "/apis/batch/v1/namespaces/" + r.namespace + "/jobs/" + name
 	podsPath := "/api/v1/namespaces/" + r.namespace + "/pods?labelSelector=" + url.QueryEscape("batch.kubernetes.io/controller-uid="+uid)
@@ -81,9 +81,15 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	started := time.Now()
+	exitCode := -1
 	reject := func(check string, err error) error {
 		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
-			emit(fmt.Sprintf("check=%s job_uid=%s elapsed_ms=%d", check, uid, time.Since(started).Milliseconds()))
+			line := fmt.Sprintf("check=%s job_uid=%s elapsed_ms=%d", check, uid, time.Since(started).Milliseconds())
+			// Only the validated request supplies identity. Never forward Pod messages.
+			if request.Validate() == nil {
+				line += fmt.Sprintf(" action=%s target=%s exit_code=%d", request.Action, request.Expected.Target.TargetID, exitCode)
+			}
+			emit(line)
 		}
 		return err
 	}
@@ -113,6 +119,12 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 			complete, err := validClusterSSHPreparedAdmissionPod(pods[0], manifest, uid)
 			if err != nil {
 				if err == errAdmissionPodTermination {
+					// The contract already proved one action container and its owner.
+					container, _ := anySlice(nestedMap(pods[0], "status")["containerStatuses"])[0].(map[string]any)
+					code := nestedMap(nestedMap(container, "state"), "terminated")["exitCode"]
+					if n, ok := clusterSSHStorageInteger(code); ok && n <= 255 {
+						exitCode = int(n)
+					}
 					return reject("admission_action_container_termination", err)
 				}
 				return reject("admission_pod_contract", err)
@@ -221,7 +233,7 @@ func (r *kubernetesClusterStepRunner) containClusterSSHPreparedAdmissionJob(ctx 
 	if !clusterUUIDRE.MatchString(reconcileUID) || !validClusterSSHSourceJob(job, reconcile, reconcileUID) {
 		return errClusterConflict
 	}
-	if err := r.waitClusterSSHPreparedAdmissionJob(ctx, kube, reconcile, reconcileUID); err != nil {
+	if err := r.waitClusterSSHPreparedAdmissionJob(ctx, kube, reconcile, reconcileUID, request); err != nil {
 		return fmt.Errorf("prepared admission producer reconciliation failed: %w", err)
 	}
 	return nil

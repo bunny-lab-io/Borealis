@@ -192,6 +192,9 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 				if line == nil {
 					t.Fatal("missing Job rejection diagnostic")
 				}
+				if mode == "running exit failed" && !strings.Contains(*line, "action=InspectHealth target="+prepared.TargetID+" exit_code=1") {
+					t.Fatal("missing validated action and exit status", *line)
+				}
 				if !strings.HasPrefix(*line, "check="+check+" job_uid="+originalUID+" elapsed_ms=") || strings.Contains(*line, "private") {
 					t.Fatal("wrong Job rejection diagnostic", *line)
 				}

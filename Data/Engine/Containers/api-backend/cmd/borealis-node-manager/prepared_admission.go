@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"sync"
@@ -87,7 +88,14 @@ func (m *manager) preparedAdmission(ctx context.Context, params map[string]any) 
 				case "EnterApplicationDrain":
 					params["reason"] = "prepared admission activation containment"
 				}
+				started := time.Now()
 				_, err := m.execute(ctx, actionRequest{Verb: request.Action, Params: params})
+				status := "completed"
+				if err != nil {
+					status = "failed"
+				}
+				t := request.Expected.Target
+				log.Printf("prepared admission operation=%s target=%s attempt=%d generation=%d action=%s status=%s elapsed_ms=%d", t.OperationID, t.TargetID, t.OperationAttempt, t.Generation, request.Action, status, time.Since(started).Milliseconds())
 				return err
 			})
 		})
