@@ -1126,6 +1126,24 @@ Before upgrading from a release without this ownership protocol, let active work
 
     For development qualification, follow the reusable laboratory procedure in `AGENTS.md`. Verify actual placement and baseline custody first. Use private builds before release qualification. Keep addresses in examples separate from live inventory.
 
+    ### Expansion recovery coverage
+
+    Use the original operation and its approved outcome. Identify the last durable completion, classify the affected step and select the narrowest safe response. Check current authority before mutation. Bound dependency polling separately from the default five consecutive unsuccessful safe attempts. Neither restart nor a change of controller resets the incident. Stop immediately on contradictory evidence. Never replay an uncertain mutation to find out whether it ran.
+
+    These are required behaviors and coverage pointers. A named test covers part of a path. Use #530 for exact revisions, intervention records and live outcomes. An ordinary control cannot prove interruption recovery.
+
+    | Failure and detection | First response and alternative | Limit and operator action | Regression reference | Live evidence and gap |
+    |---|---|---|---|---|
+    | SSH disconnect or lost reply with an intent in the target journal | Reconnect to the pinned host and verify effects. Reuse completion or execute only proven outstanding work | Wait for authoritative evidence within the grant. Escalate changed keys or ambiguous ownership | `TestClusterSSHOnboardingSubmissionAndReceiptRecovery` | Verify remote completion before lost acknowledgement and absence of duplicate effects |
+    | Package interruption or existing installation | Compare the affected package state with its journal. Adopt verified completion or continue a supported partial install | Preserve foreign files. Escalate unsupported package state | `TestPrejoinHostIntentAndIndependentReconciliation` | Earlier completed host preparation exposed a fresh-host assumption. Repeat under interruption |
+    | Transfer stopped before acknowledgement | Verify completed archives. Continue only a proven owned empty reservation or a missing eligible transfer | Reject foreign content and nonzero partials. Safe replacement of partial data remains open | `TestArchiveReservationBoundaries` | Historical empty reservation failure. Verify bytes, ownership and retransmission at takeover |
+    | Controller, leader or K3s restart | Wait for dependencies, fence the old holder, reclaim under valid approval and reconcile both journals | Never extend grants. Ask for missing authority only when required | `TestPairAutomaticPostgres`, `TestPairAutomaticPostgresSafety` | RC10 interruption and RC11 exhaustion are failure evidence. Demonstrate a single successor |
+    | Delayed registration or partial membership | Read Kubernetes and independent etcd membership. Continue from the verified approved voter set or wait for registration | Preserve both transitional voters. No replay on ambiguous membership, learner conflict or lost quorum | `TestClusterSSHJoiningProjectionAcrossPreparation` | Ordinary sequential join observed. Interrupted continuation still needs proof |
+    | API outage, storage delay or controller reconciliation | Retry the affected transient read within its deadline. Compare current bindings and policy, then verify health | No substitution for lost identity, corrupt state or missing durability. Diagnose the exact blocked resource | `TestPairRecoveryReplicaInventoryTemporaryRead` | Verify transient restoration independently from metadata churn |
+    | Startup failure or unavailable workloads | Separate failure before dispatch from an uncertain action. Wait for readiness or reconcile the existing action and verify final service | No duplicate admission. Escalate an unchanged deterministic failure with the failed step and required remedy | `TestClusterSSHPreparedAdmissionWorkflowPostgres` | Record service restarts, interventions and uninterrupted health separately |
+
+    For each trial record the trigger, operational services, attempted remedies, remaining authority and budget, operator input, continuation point and independently verified outcome. Report safe escalation separately from successful recovery.
+
     ### Aegis continuity during shared storage recovery
 
     Clustered API replicas and promoted Job Schedulers share the existing headless Service and cert-manager TLS 1.3 mutual authentication on port 9444. The only internal handler accepts a bounded 32-byte key and verifies it against the database verification token before installation. The scheduler uses its application pool and never mounts the Agent artifact volume. Its peer loop runs independently of scheduler leadership. API candidates can receive the key before promotion. Staged schedulers have no peer mount or listener. The standalone scheduler remains unchanged.
@@ -2763,6 +2781,8 @@ Before upgrading from a release without this ownership protocol, let active work
     - Stable K3s must pass `Data/Engine/K3s/cluster/run-probe-conformance.sh` on every Engine node.
     - The test requires ten consecutive clean trials because affected K3s can alternate between correct and broken scheduling.
     - Each trial pins the workload to the local node, forces a liveness failure, waits for the replacement container, proves replacement startup executes, and proves the startup-budget liveness delay resets so no early replacement liveness runs.
+    - The initial instance fails liveness once. The tested replacement must fail all five startup checks without a liveness check. On termination it saves the sequence in the Pod's temporary volume. The next instance only reports that record. This avoids racing an exec request against the short lifetime of the tested replacement. Reject incomplete, reordered or extra events, unexpected identity, further restarts and timeouts.
+    - If admission stops, correlate the action, target and Job UID in Cluster Events with the same target's node-manager journal. An exit code of `-1` means unavailable. The probe diagnostic reports a bounded check category and trial when available. Reconcile the actual effect before retrying.
     - One failed trial deletes the previous result and blocks cluster mode.
     - A successful exact-version record lives at `/etc/rancher/k3s/borealis-probe-conformance.json`, includes ten-trial evidence, and sits inside the node manager's narrow writable configuration path.
     - The manager never receives write access to the K3s server-state directory.

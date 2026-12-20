@@ -127,6 +127,10 @@ For substantive work, use **Observe → Diagnose → Adapt → Verify → Discus
 
 Design ordinary interruptions to recover under the original, still-valid approval. Reconcile durable intent, actual effects and current exclusive authority before continuing. Independently verify and audit recovery. Default to at most five consecutive unsuccessful safe recovery attempts per incident, with durable accounting, bounded backoff and a separate readiness deadline. Controller replacement never refreshes authority or the budget. Stop unsafe mutation immediately. Escalate when authority, evidence or safe attempts are exhausted. See `Docs/Reference/architecture-overview.md`.
 
+Treat the approved plan as a durable desired outcome. Prioritize safety and data integrity, autonomous completion, reliable recovery, minimal operator effort, actionable diagnostics, simplicity and then speed. Select a deterministic product-native response to the observed failure. Try another supported path only when evidence establishes its safety. An unchanged deterministic defect must not trigger identical expensive retries. Never require a new approval just to resume valid work or depend on an external AI service for recovery.
+
+Maintain the recovery coverage matrix in `Docs/Engine/managing-engine-clusters.md` and operation evidence in #530. Record original approvals separately from recovery actions. Measure unattended completion and operator interventions. Distinguish ordinary completion, autonomous recovery, assisted recovery and safe escalation. Only independently verified recovery without recovery intervention qualifies as autonomous.
+
 ## Deployment qualification and recovery
 
 Observe once. Qualify once. Approve once. Execute the approved plan. Verify meaningful outcomes. Reconcile uncertain work. Self-heal when necessary.

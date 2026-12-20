@@ -45,6 +45,10 @@ The default is up to five consecutive failed recovery attempts for the same inci
 
 Borealis qualifies the environment once and records the approved installation plan. It checks who may execute each action and verifies the outcome. After an interruption it reconciles uncertain work and continues from verified progress while approval remains valid. Continuous health monitoring guides recovery without turning normal changes in resource use into a new installation decision.
 
+The goal is a healthy cluster after the administrator approves the plan and walks away. Protect data and exclusive ownership first. Favor reliable completion and recovery with minimal operator effort over a faster installation.
+
+Borealis should wait for a starting dependency, reuse verified work and investigate uncertain results before retrying. When it needs help, it should explain what failed, what still works, what it tried, why it stopped, what the administrator must correct and how work will continue. With valid authority, it should resume automatically when the obstacle clears.
+
 See [Managing Engine Clusters](../Engine/managing-engine-clusters.md) for paired onboarding.
 
 ??? example "Detailed Codex Breakdown"
