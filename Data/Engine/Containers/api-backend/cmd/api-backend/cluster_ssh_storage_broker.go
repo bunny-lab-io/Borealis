@@ -56,7 +56,15 @@ func (r *kubernetesClusterStepRunner) readSSHStoragePreparationSnapshotFor(ctx c
 	}
 	_, approvedPair := pairReport(initial.payload)
 	if len(initial.Cohort.Targets) == 2 && (initial.Lease.isNetworkQualification() || joining && approvedPair == nil) {
+		// Meter the private transport copy, inside both cleanup guards.
+		calls := &pairSourceRequests{RoundTripper: transport}
+		cleanup.transport = clusterSSHPreparationConfigurationHTTP{calls}
+		started := time.Now()
 		value, err := r.pairSourceSnapshot(ctx, initial, authority, census, joining)
+		elapsed := time.Since(started)
+		calls.mu.Lock()
+		log.Printf("pair source acquisition operation=%s target=%s attempt=%d generation=%d joining=%t gets=%d lists=%d watches=%d pages=%d distinct_reads=%d posts=%d other=%d headers_us=%d elapsed_us=%d", initial.Lease.OperationID, initial.Lease.TargetID, initial.Lease.OperationAttempt, initial.Lease.Generation, joining, calls.gets, calls.lists, calls.watches, calls.pages, len(calls.reads), calls.posts, calls.other, calls.headers.Microseconds(), elapsed.Microseconds())
+		calls.mu.Unlock()
 		if err != nil || !cleanup.clean() {
 			if err != nil && blocked != nil {
 				blocked(err.Error())
