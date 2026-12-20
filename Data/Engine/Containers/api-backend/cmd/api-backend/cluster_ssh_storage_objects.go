@@ -78,8 +78,22 @@ func clusterSSHStorageInteger(value any) (int64, bool) {
 // numbers in one bounded token pass. Reject duplicates, trailing JSON and
 // excessive nesting before policy reads any field, then hash canonical bytes.
 func clusterSSHStorageObject(raw []byte) (map[string]any, [32]byte, error) {
-	fail := func() (map[string]any, [32]byte, error) {
+	object, err := decodeClusterSSHStorageObject(raw)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	canonical, err := json.Marshal(object)
+	if err != nil {
 		return nil, [32]byte{}, clusterbootstrap.ErrPreparationConfig
+	}
+	return object, sha256.Sum256(canonical), nil
+}
+
+// Lists bind the validated, ordered items. Hashing their envelope first would
+// calculate an unused digest that includes the collection resourceVersion.
+func decodeClusterSSHStorageObject(raw []byte) (map[string]any, error) {
+	fail := func() (map[string]any, error) {
+		return nil, clusterbootstrap.ErrPreparationConfig
 	}
 	if len(raw) == 0 || len(raw) > 2<<20 || !utf8.Valid(raw) {
 		return fail()
@@ -94,11 +108,7 @@ func clusterSSHStorageObject(raw []byte) (map[string]any, [32]byte, error) {
 	if _, err := d.Token(); err != io.EOF {
 		return fail()
 	}
-	canonical, err := json.Marshal(object)
-	if err != nil {
-		return fail()
-	}
-	return object, sha256.Sum256(canonical), nil
+	return object, nil
 }
 
 // Shared private JSON value decoder for Kubernetes receipts and stored-authority

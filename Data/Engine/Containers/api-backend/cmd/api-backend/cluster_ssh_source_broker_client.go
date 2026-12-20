@@ -169,13 +169,15 @@ func (c *clusterSSHSourceBrokerClient) snapshotReadFor(authority clusterSSHPrepa
 			return fail("retained_observation_digest")
 		case retained != "" && !slices.Equal(retainedSources, value.Sources):
 			return fail("retained_networks")
-		case retained != "" && !reflect.DeepEqual(retainedStorage, value.Storage):
-			if !reflect.DeepEqual(retainedStorage.Requirements, value.Storage.Requirements) {
-				return fail("retained_storage_requirements" + storageRequirementChange(reflect.ValueOf(retainedStorage.Requirements), reflect.ValueOf(value.Storage.Requirements)))
-			}
-			return fail("retained_storage_observation")
 		case retained != "" && !slices.Equal(retainedSites, value.DesiredWorkerSites):
 			return fail("retained_worker_sites")
+		}
+		// A qualification scope may lend its inputs to more than one reader.
+		// A v5 execution is instead bound to its approved pair below.
+		if !executing && retained != "" {
+			if field := storagePlanDifference(retainedStorage.Requirements, value.Storage.Requirements); field != "" {
+				return fail("retained_storage_requirements." + field)
+			}
 		}
 		if executing {
 			report, err := pairReport(before.payload)

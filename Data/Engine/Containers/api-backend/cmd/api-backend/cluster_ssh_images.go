@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"maps"
 	"reflect"
+	"slices"
 	"time"
 )
 
@@ -198,28 +200,31 @@ func withClusterSSHImageStorageCapacityAcquired(ctx context.Context, readers clu
 		if err != nil {
 			return err
 		}
-		// Freeze all public source/configuration/storage fields, not just release.
-		// A caller-mutated map/slice cannot move the acquisition's source binding.
+		// Own a deep copy before lending the request to the archive provider.
+		// The secret binding remains exact. Storage evidence is sample-specific.
 		frozen, err := json.Marshal(initial)
-		if err != nil {
+		var plan clusterSSHPreparationSnapshot
+		if err != nil || json.Unmarshal(frozen, &plan) != nil {
 			return clusterbootstrap.ErrImageArchive
 		}
 		boundSource := func(ctx context.Context) (clusterSSHPreparationSnapshot, error) {
 			value, err := source(ctx)
-			encoded, encodeErr := json.Marshal(value)
-			if err != nil || encodeErr != nil || string(encoded) != string(frozen) {
+			if err != nil || !reflect.DeepEqual(plan.Expected, value.Expected) ||
+				!maps.Equal(plan.Settings, value.Settings) || plan.Observation != value.Observation ||
+				!slices.Equal(plan.Sources, value.Sources) || !slices.Equal(plan.DesiredWorkerSites, value.DesiredWorkerSites) ||
+				plan.CapacitySHA256 != value.CapacitySHA256 || !slices.Equal(plan.CapacityTargets, value.CapacityTargets) ||
+				!slices.Equal(plan.QualificationCPU, value.QualificationCPU) || !reflect.DeepEqual(plan.RecoveryDisk, value.RecoveryDisk) ||
+				storagePlanDifference(plan.Storage.Requirements, value.Storage.Requirements) != "" {
 				return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrImageArchive
 			}
 			return value, nil
 		}
-		// Bind the immutable image reference immediately before acquisition. Archive
-		// I/O checks the original cohort's authority at every native boundary.
-		// Target sizing rereads the entire source before using the measured bytes,
-		// and the final read brackets the archive's remeasurement and cleanup.
-		if _, err := boundSource(ctx); err != nil {
-			return err
+		// The target capacity scope reads after acquisition and at completion.
+		// Archive I/O retains live authority checks throughout.
+		if readers.Refresh(ctx) != nil {
+			return clusterbootstrap.ErrImageArchive
 		}
-		if err := withClusterSSHQualificationPostgresCapacity(ctx, initial.Storage.Requirements.PostgresImage, demands, readers.Refresh, acquire,
+		if err := withClusterSSHQualificationPostgresCapacity(ctx, plan.Storage.Requirements.PostgresImage, demands, readers.Refresh, acquire,
 			func(ctx context.Context, capacity clusterSSHPreparedImageCapacity) error {
 				return withClusterSSHTargetStorageCapacity(ctx, readers, boundSource, capacity.Target, consume)
 			}); err != nil {
@@ -228,7 +233,6 @@ func withClusterSSHImageStorageCapacityAcquired(ctx context.Context, readers clu
 		if images.refresh(ctx) != nil || k3s.refresh(ctx) != nil || external.refresh(ctx) != nil || readers.Refresh(ctx) != nil {
 			return clusterbootstrap.ErrImageArchive
 		}
-		_, err = boundSource(ctx)
-		return err
+		return ctx.Err()
 	})
 }

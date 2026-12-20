@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -29,7 +30,7 @@ func sshFilesystemFixtureWire(item clusterSSHInspectedTarget) []byte {
 }
 
 func TestClusterSSHFilesystemOriginalNativeCohort(t *testing.T) {
-	for _, mode := range []string{"expansion", "replacement", "mount drift", "ignored failure", "final drift", "lower final free", "lower final inodes", "free varies", "consumer copy", "input copy", "key copy", "cached", "zero", "substituted", "missing target", "wrong target", "unsorted paths", "source lost", "background loss", "consumer error", "late read"} {
+	for _, mode := range []string{"expansion", "replacement", "invalid mount", "ignored failure", "one observation", "consumer copy", "input copy", "key copy", "cached", "zero", "substituted", "missing target", "wrong target", "unsorted paths", "source lost", "background loss", "consumer error", "late read"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSSHNetworkTargetsFixture(t, mode == "replacement", "filesystem")
 			selection := make([]clusterSSHTargetFilesystemSelection, len(f.claims))
@@ -50,17 +51,11 @@ func TestClusterSSHFilesystemOriginalNativeCohort(t *testing.T) {
 				if i != 0 {
 					return wire
 				}
-				if (mode == "mount drift" || mode == "ignored failure") && f.opens[i].Load() > 1 || mode == "final drift" && consumed {
-					return bytes.ReplaceAll(wire, []byte(`"mount_id":29`), []byte(`"mount_id":30`))
+				if mode == "invalid mount" || mode == "ignored failure" {
+					return bytes.ReplaceAll(wire, []byte(`"mount_id":29`), []byte(`"mount_id":0`))
 				}
-				if mode == "lower final inodes" && consumed {
-					return bytes.Replace(wire, []byte(`"available_inodes":800000`), []byte(`"available_inodes":1`), 1)
-				}
-				if mode == "lower final free" && consumed {
-					return bytes.Replace(wire, []byte(`"available_bytes":700000`), []byte(`"available_bytes":1`), 1)
-				}
-				if mode == "free varies" && f.opens[i].Load() == 2 {
-					return bytes.Replace(wire, []byte(`"available_bytes":700000`), []byte(`"available_bytes":600000`), 1)
+				if mode == "one observation" && f.opens[i].Load() > 1 {
+					t.Fatal("filesystem rediscovered")
 				}
 				return wire
 			}
@@ -107,8 +102,11 @@ func TestClusterSSHFilesystemOriginalNativeCohort(t *testing.T) {
 							t.Fatal("wrong binding/shared filesystem")
 						}
 					}
-					if mode == "free varies" && evidence[0].Storage.Filesystems[0].AvailableBytes != 600000 {
-						t.Fatal("not conservative")
+					if mode == "cached" {
+						return withClusterSSHTargetFilesystemEvidence(ctx, readers, selection, func(context.Context, []clusterSSHTargetFilesystemEvidence) error {
+							t.Fatal("stale response reused")
+							return nil
+						})
 					}
 					switch mode {
 					case "source lost":
@@ -134,9 +132,16 @@ func TestClusterSSHFilesystemOriginalNativeCohort(t *testing.T) {
 				}
 				return err
 			})
-			good := mode == "expansion" || mode == "replacement" || mode == "free varies" || mode == "consumer copy" || mode == "input copy" || mode == "key copy" || mode == "late read"
+			good := mode == "expansion" || mode == "replacement" || mode == "one observation" || mode == "consumer copy" || mode == "input copy" || mode == "key copy" || mode == "late read"
 			if (err == nil) != good {
 				t.Fatal("unsafe filesystem scope", err)
+			}
+			if good {
+				for i := range f.claims {
+					if n := f.opens[i].Load(); n != 1 {
+						t.Fatalf("target %d observed %d times", i, n)
+					}
+				}
 			}
 			if good && !consumed {
 				t.Fatal("missing consumer")
@@ -156,5 +161,26 @@ func TestClusterSSHFilesystemOriginalNativeCohort(t *testing.T) {
 			}
 			f.assertClosed(t)
 		})
+	}
+}
+
+// Capture a real response before the observation window. A single read still
+// has to reject replay of that response for the very same host and request.
+func replayFilesystemFixture(t *testing.T, ctx context.Context, readers *clusterSSHNetworkTargetReaders, item clusterSSHInspectedTarget, policy clusterSSHStoragePolicy, demand []clusterSSHFilesystemDemand, copies bool) {
+	t.Helper()
+	paths, ok := clusterSSHStorageDemandPaths(policy, demand)
+	if !ok {
+		t.Fatal("bad fixture paths")
+	}
+	r := clusterremote.FilesystemRequest{OSVersion: item.Report.OSVersion, MachineID: item.Report.MachineID, BootID: item.Report.BootID, Paths: paths, RequirePersistent: true, RequirePackageCopies: copies}
+	prior, err := readers.Filesystem(ctx, item, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readers.Filesystem = func(_ context.Context, target clusterSSHInspectedTarget, request clusterremote.FilesystemRequest) (clusterremote.TargetFilesystem, error) {
+		if target.Binding.TargetID != item.Binding.TargetID || !reflect.DeepEqual(request, r) {
+			t.Fatal("replay changed request")
+		}
+		return prior, nil
 	}
 }

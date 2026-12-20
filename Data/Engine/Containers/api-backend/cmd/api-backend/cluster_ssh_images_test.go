@@ -43,7 +43,7 @@ func imageReleaseFixture(t *testing.T, expected ...clusterbootstrap.Expected) *b
 }
 
 func TestClusterSSHImageCapacityNativeAuthority(t *testing.T) {
-	for _, mode := range []string{"expansion", "replacement", "image drift", "K3s drift", "external drift", "source drift", "Postgres drift", "source settings drift", "sibling lost", "lost during download", "source changed during download", "inode exhausted"} {
+	for _, mode := range []string{"expansion", "replacement", "new storage sample", "image drift", "K3s drift", "external drift", "source drift", "Postgres drift", "source settings drift", "sibling lost", "lost during download", "source changed during download", "inode exhausted"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSSHNetworkTargetsFixture(t, mode == "replacement", "filesystem")
 			release := imageReleaseFixture(t, f.a.Baseline)
@@ -106,6 +106,9 @@ func TestClusterSSHImageCapacityNativeAuthority(t *testing.T) {
 			source := func(ctx context.Context) (clusterSSHPreparationSnapshot, error) {
 				sourceReads++
 				v := snapshot
+				if mode == "new storage sample" && consumed {
+					v.Storage.Observation = strings.Repeat("c", 64)
+				}
 				if (mode == "Postgres drift" && consumed) || (mode == "source changed during download" && atDownload) {
 					v.Storage.Requirements.PostgresImage.Resolved = clusterSSHPostgresRepository + "@sha256:" + strings.Repeat("f", 64)
 				}
@@ -152,7 +155,10 @@ func TestClusterSSHImageCapacityNativeAuthority(t *testing.T) {
 			if image.closes != 1 {
 				t.Fatal("qualification archive leaked")
 			}
-			if (err == nil) != (mode == "expansion" || mode == "replacement") || consumed != (mode != "inode exhausted" && mode != "lost during download" && mode != "source changed during download") {
+			if err == nil && sourceReads != 3 {
+				t.Fatalf("source reads %d", sourceReads)
+			}
+			if (err == nil) != (mode == "expansion" || mode == "replacement" || mode == "new storage sample") || consumed != (mode != "inode exhausted" && mode != "lost during download" && mode != "source changed during download") {
 				t.Fatalf("image-capacity authority: consumed=%v error=%v", consumed, err)
 			}
 			f.assertClosed(t)

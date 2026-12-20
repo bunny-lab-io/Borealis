@@ -182,7 +182,7 @@ func (c *clusterSSHPreparationCleanBrokerClient) preparationTargetsFilesystemRea
 			retainedPackages != nil && !reflect.DeepEqual(retainedPackages, result.Packages) ||
 			!validClusterSSHPreparationFilesystems(snapshot, paths, result.Filesystems) ||
 			!cleanup.clean() || requestCtx.Err() != nil || check(requestCtx) != nil || requestCtx.Err() != nil ||
-			(retained != "" && retained != result.Digest) || retainedFilesystems != nil && !mergeClusterSSHFilesystemAvailability(retainedFilesystems, result.Filesystems, false) {
+			(retained != "" && retained != result.Digest) || retainedFilesystems != nil && !mergeClusterSSHFilesystemAvailability(retainedFilesystems, result.Filesystems) {
 			return fail()
 		}
 		retained = result.Digest

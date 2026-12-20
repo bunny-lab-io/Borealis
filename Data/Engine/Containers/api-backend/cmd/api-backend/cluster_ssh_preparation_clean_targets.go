@@ -255,7 +255,7 @@ func newClusterSSHPreparationTargetsFilesystemRead(snapshot clusterSSHPreparatio
 				first = values
 				firstPackages = cloneClusterSSHPreparationPackages(packages)
 				firstFilesystems = cloneClusterSSHPreparationFilesystems(filesystems)
-			} else if !slices.Equal(first, values) || !reflect.DeepEqual(firstPackages, packages) || !mergeClusterSSHFilesystemAvailability(firstFilesystems, filesystems, false) {
+			} else if !slices.Equal(first, values) || !reflect.DeepEqual(firstPackages, packages) || !mergeClusterSSHFilesystemAvailability(firstFilesystems, filesystems) {
 				return fail()
 			}
 		}
@@ -264,7 +264,7 @@ func newClusterSSHPreparationTargetsFilesystemRead(snapshot clusterSSHPreparatio
 		// read. Retain conservative free-counter minima while requiring the same
 		// persistent identity; a harmless decrease is not an authority change.
 		if err != nil || current(ctx) != nil || (retained != "" && (retained != digest || !reflect.DeepEqual(retainedPackages, firstPackages))) ||
-			retainedFilesystems != nil && !mergeClusterSSHFilesystemAvailability(retainedFilesystems, firstFilesystems, false) {
+			retainedFilesystems != nil && !mergeClusterSSHFilesystemAvailability(retainedFilesystems, firstFilesystems) {
 			return fail()
 		}
 		retained = digest

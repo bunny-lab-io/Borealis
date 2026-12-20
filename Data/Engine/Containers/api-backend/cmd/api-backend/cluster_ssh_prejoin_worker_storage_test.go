@@ -98,7 +98,7 @@ func sshPrejoinWorkerStorageWire(t *testing.T, raw []byte, available uint64, pac
 // Runs the production worker input composition and claimed SSH filesystem
 // reader. Only acquisition/native mutation and external SSH are test doubles.
 func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
-	for _, mode := range []string{"approved pair", "approved pair revoked", "first target", "second target", "missing capacity", "missing storage", "missing check", "shortage", "final fitting decrease", "final shortage", "profile drift", "stale native", "wrong cohort", "wrong selected", "CPU drift", "scope cleanup", "expiry", "source drift", "native writes", "source cleanup"} {
+	for _, mode := range []string{"approved pair", "approved pair revoked", "first target", "second target", "missing capacity", "missing storage", "missing check", "shortage", "smaller capacity", "zero available", "profile drift", "stale native", "wrong cohort", "wrong selected", "CPU drift", "scope cleanup", "expiry", "source drift", "native writes", "source cleanup"} {
 		t.Run(mode, func(t *testing.T) {
 			pair := strings.HasPrefix(mode, "approved pair")
 			f, source, confirmation := sshWorkerPlanFixture(t, pair)
@@ -123,12 +123,12 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 			f.filesystemWire = func(i int, raw []byte) []byte {
 				reads[i]++
 				available := uint64(90 << 30)
-				if i == selected && reads[i] == 3 {
+				if i == selected {
 					switch mode {
-					case "final fitting decrease":
+					case "smaller capacity":
 						available -= 1 << 30
-					case "final shortage":
-						available = 1
+					case "zero available":
+						available = 0
 					}
 				}
 				if mode == "shortage" && i == selected || mode == "native writes" && nativeCalled {
@@ -145,16 +145,8 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 					defer func() { storageClosed = true }()
 					err := runClusterSSHNetworkTargets(ctx, f.a.Baseline, f.claims, f.deps, func(ctx context.Context, readers clusterSSHNetworkTargetReaders) error {
 						if mode == "stale native" {
-							original := readers.Filesystem
-							cached := map[string]clusterremote.TargetFilesystem{}
-							readers.Filesystem = func(ctx context.Context, item clusterSSHInspectedTarget, request clusterremote.FilesystemRequest) (clusterremote.TargetFilesystem, error) {
-								if value, ok := cached[item.Binding.TargetID]; ok {
-									return value, nil
-								}
-								value, err := original(ctx, item, request)
-								cached[item.Binding.TargetID] = value
-								return value, err
-							}
+							replayFilesystemFixture(t, ctx, &readers, f.a.Cohort.Targets[0], snapshot.Requirements.Policy, capacity.Target, expected.TargetPackages != nil && len(expected.TargetPackages.Missing) > 0)
+
 						}
 						return consume(ctx, readers)
 					})
@@ -225,7 +217,7 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 			if pair && (storageClosed || reads != [2]int{}) {
 				t.Fatalf("approved worker requalified storage: %v", reads)
 			}
-			success := mode == "approved pair" || mode == "final fitting decrease" || mode == "first target" || mode == "second target" || mode == "native writes"
+			success := mode == "approved pair" || mode == "smaller capacity" || mode == "first target" || mode == "second target" || mode == "native writes"
 			if (err == nil) != success || nativeCalled != (success || mode == "source cleanup") {
 				t.Fatalf("incorrect native/storage boundary: error=%v native=%v", err, nativeCalled)
 			}

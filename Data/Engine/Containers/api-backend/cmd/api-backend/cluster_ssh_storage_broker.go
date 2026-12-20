@@ -235,7 +235,7 @@ func validClusterSSHStorageSnapshot(value clusterSSHStorageSnapshot, source clus
 	if !clusterSSHCNPGOperatorImageValid(r.CNPGOperatorImage, r.PostgresImage.Bootstrap) || !(clusterSSHSourceExternalImage{Configured: r.CNPGOperatorImage, Resolved: r.CNPGOperatorResolved}).valid(clusterSSHCNPGRepository) || !r.SystemUpgradeImages.valid() || !clusterSSHSnapshotControllerImageValid(r.SnapshotControllerImage) || !(clusterSSHSourceExternalImage{Configured: r.SnapshotControllerImage, Resolved: r.SnapshotControllerResolved}).valid(clusterSSHSnapshotControllerRepository) || !r.CertManagerImages.valid() || !r.LonghornManagerImages.valid() || !(clusterSSHSourceExternalImage{Configured: r.LonghornUIImage, Resolved: r.LonghornUIResolved}).valid("docker.io/longhornio/longhorn-ui") || r.LonghornManagerImages.Manager != r.LonghornDriverImages.Manager {
 		return false
 	}
-	return validClusterSSHServingStorage(value, source)
+	return r.Policy.validSizing() && validClusterSSHServingStorage(value, source)
 }
 
 func validClusterSSHServingStorage(value clusterSSHStorageSnapshot, source clusterSSHSourceCohort) bool {
@@ -309,5 +309,5 @@ func validClusterSSHServingStorage(value clusterSSHStorageSnapshot, source clust
 			return false
 		}
 	}
-	return artifact == 1 && pg == len(nodes) && r.Policy.valid(r.Volumes) && clusterSSHStorageReplicaImagesValid(r.ReplicaImages, r.Volumes)
+	return artifact == 1 && pg == len(nodes) && r.Policy.validPlacement(r.Volumes) && clusterSSHStorageReplicaImagesValid(r.ReplicaImages, r.Volumes)
 }

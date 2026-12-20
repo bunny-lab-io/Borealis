@@ -52,6 +52,7 @@ func TestPairRecoveryReplicaInventoryTemporaryRead(t *testing.T) {
 			c := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: transport}}
 			approved := clusterSSHPreparationAuthority{PayloadSHA256: strings.Repeat("a", 64)}
 			approved.Lease.Generation = 4
+			var retried bool
 			read := c.recoveryReplicaInventoryRead(approved, func(context.Context) (clusterSSHPreparationAuthority, error) {
 				checks++
 				if !transport.clean() {
@@ -65,9 +66,12 @@ func TestPairRecoveryReplicaInventoryTemporaryRead(t *testing.T) {
 					current.PayloadSHA256 = strings.Repeat("b", 64)
 				}
 				return current, nil
-			})
+			}, &retried)
 			var raw json.RawMessage
 			err := read(ctx, path, &raw)
+			if retried != (calls == 2) {
+				t.Fatal("retry accounting mismatch")
+			}
 			if tc.resume {
 				if err != nil || calls != 2 || checks != 1 || string(raw) != `{"items":[]}` {
 					t.Fatalf("fresh read: calls=%d ownership=%d err=%v", calls, checks, err)

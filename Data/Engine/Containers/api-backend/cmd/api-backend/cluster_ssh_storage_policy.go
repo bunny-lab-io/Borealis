@@ -54,12 +54,23 @@ func clusterSSHStoragePath(raw string) (string, bool) {
 	return raw, raw != "/" && path.Clean(raw) == raw && request.Validate() == nil
 }
 
-func observeClusterSSHStoragePolicy(read func(string) (map[string]any, error), volumes []clusterSSHStorageVolume) (clusterSSHStoragePolicy, error) {
+func observeClusterSSHStoragePolicy(read func(string) (map[string]any, error), volumes []clusterSSHStorageVolume, sizing bool) (clusterSSHStoragePolicy, error) {
 	fail := func() (clusterSSHStoragePolicy, error) {
 		return clusterSSHStoragePolicy{}, clusterbootstrap.ErrPreparationConfig
 	}
+	// These percentages affect the initial budget only. Zero overprovisioning
+	// marks an omitted budget and is invalid for any capacity calculation.
+	var p clusterSSHStoragePolicy
+	capacity := map[string]*uint64{
+		"storage-reserved-percentage-for-default-disk": &p.ReservedPercent,
+		"storage-minimal-available-percentage":         &p.MinimalAvailablePercent,
+		"storage-over-provisioning-percentage":         &p.OverProvisioningPercent,
+	}
 	settings := map[string]string{}
 	for _, name := range clusterSSHStoragePolicySettings {
+		if !sizing && capacity[name] != nil {
+			continue
+		}
 		object, err := read(clusterSSHStorageSettingPrefix + name)
 		id, ok := clusterSSHStorageMetadata(object, "longhorn.io/v1beta2", "Setting", "longhorn-system")
 		value := clusterSSHStorageText(object, "value")
@@ -81,21 +92,19 @@ func observeClusterSSHStoragePolicy(read func(string) (map[string]any, error), v
 			return fail()
 		}
 	}
-	p := clusterSSHStoragePolicy{Version: settings["current-longhorn-version"]}
+	p.Version = settings["current-longhorn-version"]
 	var ok bool
 	if p.DefaultPath, ok = clusterSSHStoragePath(settings["default-data-path"]); !ok {
 		return fail()
 	}
-	for name, destination := range map[string]*uint64{
-		"storage-reserved-percentage-for-default-disk": &p.ReservedPercent,
-		"storage-minimal-available-percentage":         &p.MinimalAvailablePercent,
-		"storage-over-provisioning-percentage":         &p.OverProvisioningPercent,
-	} {
-		n, err := strconv.ParseUint(settings[name], 10, 64)
-		if err != nil || strconv.FormatUint(n, 10) != settings[name] || n > 1000 {
-			return fail()
+	if sizing {
+		for name, destination := range capacity {
+			n, err := strconv.ParseUint(settings[name], 10, 64)
+			if err != nil || strconv.FormatUint(n, 10) != settings[name] || n > 1000 {
+				return fail()
+			}
+			*destination = n
 		}
-		*destination = n
 	}
 	// v1.12 uses an engine-keyed setting, not a plain integer. Strictly check
 	// the complete shape so duplicate/case-aliased keys cannot change semantics.
@@ -131,7 +140,7 @@ func observeClusterSSHStoragePolicy(read func(string) (map[string]any, error), v
 		}
 		p.Classes = append(p.Classes, class)
 	}
-	if !p.valid(volumes) {
+	if !p.validPlacement(volumes) || sizing && !p.validSizing() {
 		return fail()
 	}
 	return p, nil
@@ -217,8 +226,14 @@ func parseClusterSSHStorageClass(object map[string]any, policy clusterSSHStorage
 }
 
 func (p clusterSSHStoragePolicy) valid(volumes []clusterSSHStorageVolume) bool {
+	return p.validSizing() && p.validPlacement(volumes)
+}
+func (p clusterSSHStoragePolicy) validSizing() bool {
+	return p.ReservedPercent < 100 && p.MinimalAvailablePercent < 100 && p.OverProvisioningPercent >= 1 && p.OverProvisioningPercent <= 1000
+}
+func (p clusterSSHStoragePolicy) validPlacement(volumes []clusterSSHStorageVolume) bool {
 	canonical, ok := clusterSSHStoragePath(p.DefaultPath)
-	if !ok || canonical != p.DefaultPath || p.Version != "v1.12.0" || p.ReservedPercent >= 100 || p.MinimalAvailablePercent >= 100 || p.OverProvisioningPercent < 1 || p.OverProvisioningPercent > 1000 || p.DefaultReplicas < 1 || p.DefaultReplicas > 3 || len(p.Classes) == 0 || len(p.Classes) > 16 {
+	if !ok || canonical != p.DefaultPath || p.Version != "v1.12.0" || p.DefaultReplicas < 1 || p.DefaultReplicas > 3 || len(p.Classes) == 0 || len(p.Classes) > 16 {
 		return false
 	}
 	classes, seenUID := map[string]clusterSSHStorageClass{}, map[string]bool{}

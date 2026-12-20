@@ -4,33 +4,80 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"reflect"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
 )
 
-// Requirements are typed broker values. Only compiled field names and indices
-// can enter a checkpoint, never a map key or a value supplied by Kubernetes.
-func storageRequirementChange(a, b reflect.Value) string {
-	switch a.Kind() {
-	case reflect.Struct:
-		for i := 0; i < a.NumField(); i++ {
-			if a.Field(i).CanInterface() && !reflect.DeepEqual(a.Field(i).Interface(), b.Field(i).Interface()) {
-				return "." + a.Type().Field(i).Name + storageRequirementChange(a.Field(i), b.Field(i))
-			}
-		}
-	case reflect.Slice:
-		if a.Len() != b.Len() {
-			return ".length"
-		}
-		for i := 0; i < a.Len(); i++ {
-			if !reflect.DeepEqual(a.Index(i).Interface(), b.Index(i).Interface()) {
-				return fmt.Sprintf("[%d]", i) + storageRequirementChange(a.Index(i), b.Index(i))
-			}
+// Both observations have already passed current serving and sizing checks.
+// Bind the inputs of the calculation, never its receipt, runtime metadata,
+// attachment health or the identities of replaceable replica processes.
+func storagePlanDifference(a, b clusterSSHStorageRequirements) string {
+	if len(a.Volumes) != len(b.Volumes) {
+		return "Volumes.length"
+	}
+	for i, x := range a.Volumes {
+		y := b.Volumes[i] // ordered by unique claim, enforced by validClusterSSHServingStorage
+		switch {
+		case x.Claim != y.Claim || x.ClaimUID != y.ClaimUID || x.PV != y.PV || x.PVUID != y.PVUID || x.VolumeUID != y.VolumeUID:
+			return fmt.Sprintf("Volumes[%d].Binding", i)
+		case x.Bytes != y.Bytes:
+			return fmt.Sprintf("Volumes[%d].Bytes", i)
+		case x.StorageClass != y.StorageClass || x.Role != y.Role || x.Node != y.Node || x.DataLocality != y.DataLocality || x.Replicas != y.Replicas:
+			return fmt.Sprintf("Volumes[%d].Placement", i)
+		case x.EngineImage != y.EngineImage:
+			return fmt.Sprintf("Volumes[%d].EngineImage", i)
 		}
 	}
+	if !sameReplicaInputs(a.ReplicaImages, b.ReplicaImages) {
+		return "ReplicaImages"
+	}
+	x, y := a.Policy, b.Policy
+	if x.DefaultPath != y.DefaultPath || x.Version != y.Version || x.ReservedPercent != y.ReservedPercent || x.MinimalAvailablePercent != y.MinimalAvailablePercent || x.OverProvisioningPercent != y.OverProvisioningPercent || x.DefaultReplicas != y.DefaultReplicas || !slices.Equal(x.Classes, y.Classes) {
+		return "Policy"
+	}
+	if !slices.Equal(a.Applications, b.Applications) || !slices.Equal(a.SiteWorkers, b.SiteWorkers) || a.WorkerPolicy != b.WorkerPolicy {
+		return "ApplicationDemand"
+	}
+	if !slices.Equal(a.LonghornPlugin, b.LonghornPlugin) {
+		return "LonghornPlugin"
+	}
+	switch {
+	case a.PostgresImage != b.PostgresImage || a.CNPGOperatorResolved != b.CNPGOperatorResolved || a.CNPGOperatorImage != b.CNPGOperatorImage:
+		return "DatabaseImages"
+	case a.LonghornCSISocketPath != b.LonghornCSISocketPath || a.LonghornDriverImages != b.LonghornDriverImages || a.LonghornAttacherImage != b.LonghornAttacherImage || a.LonghornCSIImages != b.LonghornCSIImages:
+		return "CSIDriver"
+	case a.LonghornManagerImages != b.LonghornManagerImages || a.LonghornUIResolved != b.LonghornUIResolved || a.LonghornUIImage != b.LonghornUIImage:
+		return "LonghornImages"
+	case a.SnapshotControllerResolved != b.SnapshotControllerResolved || a.SnapshotControllerImage != b.SnapshotControllerImage || a.SystemUpgradeImages != b.SystemUpgradeImages || a.CertManagerImages != b.CertManagerImages:
+		return "AddonImages"
+	case a.KubeVIP != b.KubeVIP:
+		return "KubeVIP"
+	case a.LonghornInstanceManagerResources != b.LonghornInstanceManagerResources || a.LonghornManagerResources != b.LonghornManagerResources || a.LonghornPluginResources != b.LonghornPluginResources:
+		return "LonghornNodeDemand"
+	case a.LonghornSnapshotterResources != b.LonghornSnapshotterResources || a.LonghornResizerResources != b.LonghornResizerResources ||
+		a.LonghornProvisionerResources != b.LonghornProvisionerResources || a.LonghornAttacherResources != b.LonghornAttacherResources || a.LonghornDriverResources != b.LonghornDriverResources || a.LonghornUIResources != b.LonghornUIResources:
+		return "LonghornControllerDemand"
+	case a.CertManagerWebhookResources != b.CertManagerWebhookResources || a.CertManagerCainjectorResources != b.CertManagerCainjectorResources || a.CertManagerResources != b.CertManagerResources:
+		return "CertificateDemand"
+	case a.PostgresResources != b.PostgresResources || a.CNPGOperatorResources != b.CNPGOperatorResources || a.SnapshotResources != b.SnapshotResources || a.SystemUpgradeResources != b.SystemUpgradeResources:
+		return "InfrastructureDemand"
+	}
 	return ""
+}
+
+// The installer consumes image references per bound volume. A replacement
+// replica running the same approved image does not change that input.
+func sameReplicaInputs(a, b []clusterSSHStorageReplicaImage) bool {
+	inputs := func(values []clusterSSHStorageReplicaImage) map[[2]string]bool {
+		out := make(map[[2]string]bool, len(values))
+		for _, v := range values {
+			out[[2]string{v.VolumeUID, v.Image}] = true
+		}
+		return out
+	}
+	return maps.Equal(inputs(a), inputs(b))
 }
 
 type storageTraceKey struct{}

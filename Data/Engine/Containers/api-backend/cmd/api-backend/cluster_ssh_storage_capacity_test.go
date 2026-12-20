@@ -118,7 +118,7 @@ func TestClusterSSHStorageCapacityAllocationAndInodes(t *testing.T) {
 }
 
 func TestClusterSSHStorageCapacityNativeCohort(t *testing.T) {
-	for _, mode := range []string{"expansion", "replacement", "low space", "final small decrease", "final insufficient space", "policy drift", "replica alias drift", "source lost", "consumer error", "consumer copy", "demand copy", "historical filesystem", "existing directory", "current-only wire", "downgraded reader", "persistent final drift"} {
+	for _, mode := range []string{"expansion", "replacement", "low space", "smaller available", "insufficient inodes", "policy drift", "replica alias drift", "source lost", "consumer error", "consumer copy", "demand copy", "historical filesystem", "existing directory", "current-only wire", "downgraded reader", "malformed receipt"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSSHNetworkTargetsFixture(t, mode == "replacement", "filesystem")
 			f.filesystemWire = func(i int, raw []byte) []byte {
@@ -133,15 +133,18 @@ func TestClusterSSHStorageCapacityNativeCohort(t *testing.T) {
 				if mode == "current-only wire" || mode == "downgraded reader" {
 					wire.Version = 3
 				}
-				if mode == "persistent final drift" && f.opens[i].Load() > 2 {
-					wire.Evidence.Receipt = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+				if mode == "malformed receipt" {
+					wire.Evidence.Receipt = "invalid"
 				}
 				wire.Evidence.Filesystems[0].TotalBytes = 120 << 30
 				wire.Evidence.Filesystems[0].AvailableBytes = 90 << 30
-				if mode == "final small decrease" && i == 0 && f.opens[i].Load() > 2 {
+				if mode == "smaller available" && i == 0 {
 					wire.Evidence.Filesystems[0].AvailableBytes -= 44 << 10
 				}
-				if i == 0 && (mode == "low space" || (mode == "final insufficient space" && f.opens[i].Load() > 2)) {
+				if i == 0 && mode == "insufficient inodes" {
+					wire.Evidence.Filesystems[0].AvailableInodes = 1
+				}
+				if i == 0 && mode == "low space" {
 					wire.Evidence.Filesystems[0].AvailableBytes = 80 << 30
 				}
 				if mode == "existing directory" {
@@ -156,6 +159,9 @@ func TestClusterSSHStorageCapacityNativeCohort(t *testing.T) {
 			}
 			snapshot := clusterSSHPreparationSnapshot{Expected: expected, Storage: sshStorageSnapshotFixture(t, f.a)}
 			demands := []clusterSSHFilesystemDemand{{Path: "/opt/Borealis", Bytes: 8 << 30}}
+			if mode == "insufficient inodes" {
+				demands[0].Entries = 1
+			}
 			reads, consumed := 0, false
 			source := func(ctx context.Context) (clusterSSHPreparationSnapshot, error) {
 				reads++
@@ -175,7 +181,7 @@ func TestClusterSSHStorageCapacityNativeCohort(t *testing.T) {
 			}
 			err = runClusterSSHNetworkTargets(context.Background(), f.a.Baseline, f.claims, f.deps, func(ctx context.Context, readers clusterSSHNetworkTargetReaders) error {
 				original := readers.Filesystem
-				cached := map[string]clusterremote.TargetFilesystem{}
+
 				readers.Filesystem = func(ctx context.Context, item clusterSSHInspectedTarget, r clusterremote.FilesystemRequest) (clusterremote.TargetFilesystem, error) {
 					if !r.RequirePersistent {
 						t.Fatal("capacity accepted current-only request")
@@ -183,17 +189,15 @@ func TestClusterSSHStorageCapacityNativeCohort(t *testing.T) {
 					if mode == "downgraded reader" {
 						r.RequirePersistent = false
 					}
-					if mode == "historical filesystem" {
-						if value, ok := cached[item.Binding.TargetID]; ok {
-							return value, nil
-						}
-					}
 					v, err := original(ctx, item, r)
-					cached[item.Binding.TargetID] = v
+
 					if mode == "demand copy" {
 						demands[0].Bytes = 1
 					}
 					return v, err
+				}
+				if mode == "historical filesystem" {
+					replayFilesystemFixture(t, ctx, &readers, f.a.Cohort.Targets[0], snapshot.Storage.Requirements.Policy, demands, false)
 				}
 				return withClusterSSHTargetStorageCapacity(ctx, readers, source, demands, func(ctx context.Context, out []clusterSSHTargetStorageCapacity) error {
 					consumed = true
@@ -201,11 +205,11 @@ func TestClusterSSHStorageCapacityNativeCohort(t *testing.T) {
 						t.Fatal("partial cohort")
 					}
 					for i, v := range out {
-						want := i != 0 || (mode != "low space" && mode != "final insufficient space")
+						want := i != 0 || (mode != "low space" && mode != "insufficient inodes")
 						if v.TargetID != f.claims[i].Lease.TargetID || v.Fits != want || len(v.Budgets) != 1 || v.Budgets[0].OtherBytes != 8<<30 {
 							t.Fatal("wrong native capacity plan")
 						}
-						if i == 0 && mode == "final small decrease" && v.Budgets[0].AvailableBytes != (90<<30)-(44<<10) {
+						if i == 0 && mode == "smaller available" && v.Budgets[0].AvailableBytes != (90<<30)-(44<<10) {
 							t.Fatal("final availability missing from reported budget")
 						}
 					}
@@ -220,11 +224,11 @@ func TestClusterSSHStorageCapacityNativeCohort(t *testing.T) {
 					return nil
 				})
 			})
-			good := mode == "expansion" || mode == "replacement" || mode == "low space" || mode == "final small decrease" || mode == "final insufficient space" || mode == "consumer copy" || mode == "demand copy"
+			good := mode == "expansion" || mode == "replacement" || mode == "low space" || mode == "smaller available" || mode == "consumer copy" || mode == "demand copy"
 			if (err == nil) != good {
 				t.Fatal("unsafe capacity scope", err)
 			}
-			if good && (!consumed || reads < 3) {
+			if good && (!consumed || reads != 2) {
 				t.Fatal("missing source/consumer checks")
 			}
 			f.assertClosed(t)

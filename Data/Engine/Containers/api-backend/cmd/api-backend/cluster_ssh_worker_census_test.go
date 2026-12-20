@@ -405,7 +405,7 @@ func TestClusterSSHDesiredWorkerWorkloadBudget(t *testing.T) {
 	}
 }
 
-func TestClusterSSHWorkerPolicyTemplateDrift(t *testing.T) {
+func TestClusterSSHWorkerPolicySharesApplicationObservation(t *testing.T) {
 	f := newSSHStorageFixture(t, false)
 	reads := 0
 	get := func(ctx context.Context, path string, out any) error {
@@ -417,7 +417,13 @@ func TestClusterSSHWorkerPolicyTemplateDrift(t *testing.T) {
 		}
 		return f.get(ctx, path, out)
 	}
-	if _, err := observeClusterSSHStorage(context.Background(), f.a.Source, get); err == nil || reads != 2 {
-		t.Fatal("scheduler policy overwrote application observation", err, reads)
+	first, err := observeClusterSSHStorage(context.Background(), f.a.Source, get)
+	if err != nil || reads != 1 {
+		t.Fatal("policy must use the measured scheduler", err, reads)
 	}
+	second, err := observeClusterSSHStorage(context.Background(), f.a.Source, get)
+	if err != nil || reads != 2 || first.Requirements.observation == second.Requirements.observation {
+		t.Fatal("observation leaked into subsequent collection", err, reads)
+	}
+
 }

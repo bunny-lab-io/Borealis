@@ -343,8 +343,8 @@ func TestClusterSSHStorageBrokerControllerComposition(t *testing.T) {
 				}
 				next, err := read(ctx)
 				if mode == "changed receipt on reread" {
-					if err == nil || next.Settings != nil {
-						t.Fatal("changed storage receipt returned")
+					if err != nil || next.Storage.Observation == value.Storage.Observation || !reflect.DeepEqual(next.Storage.Requirements, value.Storage.Requirements) {
+						t.Fatal("metadata-only revision did not return a fresh equivalent observation", err)
 					}
 				} else if err != nil || !reflect.DeepEqual(value.Storage, next.Storage) || jobs != 4*len(f.a.Source.Members) {
 					t.Fatal("fresh equivalent broker read failed")
@@ -360,8 +360,16 @@ func TestPairExecutionObservationBudget(t *testing.T) {
 	f := newSSHStorageFixture(t, false)
 	observe := func(execution bool) (clusterSSHStorageSnapshot, int) {
 		fixture := newSSHStorageFixtureForAuthority(t, f.a)
+		seen := map[string]bool{}
 		requests := 0
 		value, reason := collectClusterSSHStorageFor(t.Context(), f.a.Source, func(ctx context.Context, path string, out any) error {
+			if execution && strings.HasSuffix(path, "-percentage") || execution && strings.HasSuffix(path, "-percentage-for-default-disk") {
+				t.Fatal("capacity settings rediscovered", path)
+			}
+			if seen[path] {
+				t.Fatalf("repeated resource observation %s", path)
+			}
+			seen[path] = true
 			requests++
 			return fixture.get(ctx, path, out)
 		}, nil, execution)
@@ -375,12 +383,37 @@ func TestPairExecutionObservationBudget(t *testing.T) {
 	}
 	full, before := observe(false)
 	current, after := observe(true)
-	t.Logf("Kubernetes GETs per storage observation: qualification=%d execution=%d", before, after)
+	t.Logf("Kubernetes requests per storage observation: qualification=%d execution=%d", before, after)
 	if !validClusterSSHStorageSnapshot(full, f.a.Source) || !validClusterSSHServingStorage(current, f.a.Source) || validClusterSSHStorageSnapshot(current, f.a.Source) || after >= before || len(current.Requirements.Applications) != 0 || len(current.Requirements.SiteWorkers) != 0 {
 		t.Fatal("execution must retain serving safety without taking a new sizing census")
+	}
+	if current.Requirements.Policy.valid(current.Requirements.Volumes) || !full.Requirements.Policy.valid(full.Requirements.Volumes) {
+		t.Fatal("execution must not certify capacity")
 	}
 	current.Requirements.Volumes[0].VolumeUID = ""
 	if validClusterSSHServingStorage(current, f.a.Source) {
 		t.Fatal("lost serving volume identity accepted")
+	}
+}
+
+func TestStoragePlanProgressAndCustody(t *testing.T) {
+	f := newSSHStorageFixture(t, false)
+	original := sshStorageSnapshotFixture(t, f.a).Requirements
+	next := original
+	next.Volumes = slices.Clone(original.Volumes)
+	next.ReplicaImages = slices.Clone(original.ReplicaImages)
+	next.ReplicaImages[0].UID = newClusterUUID()
+	next.ReplicaImages[0].State = "starting"
+	if !clusterSSHStorageReplicaImagesValid(next.ReplicaImages, next.Volumes) || storagePlanDifference(original, next) != "" {
+		t.Fatal("valid replica turnover invalidated qualification")
+	}
+	next.Volumes[0].VolumeUID = newClusterUUID()
+	if storagePlanDifference(original, next) != "Volumes[0].Binding" {
+		t.Fatal("lost volume binding")
+	}
+	next.Volumes[0] = original.Volumes[0]
+	next.Policy.DefaultPath += "/different"
+	if storagePlanDifference(original, next) != "Policy" {
+		t.Fatal("lost approved destination")
 	}
 }

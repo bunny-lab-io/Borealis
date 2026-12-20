@@ -31,15 +31,6 @@ type clusterSSHTargetFilesystemEvidence struct {
 func withClusterSSHTargetFilesystemEvidence(parent context.Context, readers clusterSSHNetworkTargetReaders,
 	selection []clusterSSHTargetFilesystemSelection,
 	consume func(context.Context, []clusterSSHTargetFilesystemEvidence) error) error {
-	return readClusterSSHTargetFilesystemEvidence(parent, readers, selection, true, consume)
-}
-
-// Consumers borrowing free-space counters for other work require a final
-// post-consumption check. A pre-write fit decision instead consumes the lowest
-// counters across all three reads immediately before returning to the worker.
-func readClusterSSHTargetFilesystemEvidence(parent context.Context, readers clusterSSHNetworkTargetReaders,
-	selection []clusterSSHTargetFilesystemSelection, recheckAfterConsume bool,
-	consume func(context.Context, []clusterSSHTargetFilesystemEvidence) error) error {
 	if readers.within == nil || readers.Authority == nil || readers.Refresh == nil || readers.Filesystem == nil || consume == nil || parent.Err() != nil {
 		return clusterbootstrap.ErrPreparationConfig
 	}
@@ -83,56 +74,27 @@ func readClusterSSHTargetFilesystemEvidence(parent context.Context, readers clus
 			}
 			return nil
 		}
-		read := func() ([]clusterSSHTargetFilesystemEvidence, error) {
-			values := make([]clusterSSHTargetFilesystemEvidence, 0, len(selection))
-			for i, item := range frozen.Cohort.Targets {
-				if current() != nil {
-					return nil, clusterbootstrap.ErrPreparationConfig
-				}
-				storage, err := readClusterSSHSelectedFilesystem(ctx, readers, item, selection[i], current)
-				if err != nil {
-					return nil, err
-				}
-				values = append(values, clusterSSHTargetFilesystemEvidence{TargetID: item.Binding.TargetID, Storage: storage})
-			}
-			return values, current()
-		}
-		first, err := read()
-		if err != nil {
-			return clusterbootstrap.ErrPreparationConfig
-		}
-		if pair {
-			return consume(ctx, first)
-		}
-		second, err := read()
-		if err != nil || !mergeClusterSSHFilesystemAvailability(first, second, false) {
-			return clusterbootstrap.ErrPreparationConfig
-		}
-		checkFinal := func() error {
-			final, err := read()
-			if err != nil || !mergeClusterSSHFilesystemAvailability(first, final, recheckAfterConsume) {
+		// This scope qualifies capacity once. Extra reads cannot reserve
+		// space. Native operations own allocation, confinement and errors.
+		values := make([]clusterSSHTargetFilesystemEvidence, 0, len(selection))
+		for i, item := range frozen.Cohort.Targets {
+			if current() != nil {
 				return clusterbootstrap.ErrPreparationConfig
 			}
-			return nil
+			storage, err := readClusterSSHSelectedFilesystem(ctx, readers, item, selection[i], current)
+			if err != nil {
+				return clusterbootstrap.ErrPreparationConfig
+			}
+			values = append(values, clusterSSHTargetFilesystemEvidence{TargetID: item.Binding.TargetID, Storage: storage})
 		}
-		if !recheckAfterConsume && checkFinal() != nil {
-			return clusterbootstrap.ErrPreparationConfig
-		}
-		out := slices.Clone(first)
-		for i := range out {
-			out[i].Storage = out[i].Storage.Clone()
-		}
-		if current() != nil || consume(ctx, out) != nil || current() != nil {
-			return clusterbootstrap.ErrPreparationConfig
-		}
-		if recheckAfterConsume && checkFinal() != nil {
+		if consume(ctx, values) != nil {
 			return clusterbootstrap.ErrPreparationConfig
 		}
 		return current()
 	})
 }
 
-func mergeClusterSSHFilesystemAvailability(first, next []clusterSSHTargetFilesystemEvidence, final bool) bool {
+func mergeClusterSSHFilesystemAvailability(first, next []clusterSSHTargetFilesystemEvidence) bool {
 	if len(first) != len(next) {
 		return false
 	}
@@ -142,9 +104,6 @@ func mergeClusterSSHFilesystemAvailability(first, next []clusterSSHTargetFilesys
 			return false
 		}
 		for j := range left.Filesystems {
-			if final && (right.Filesystems[j].AvailableBytes < left.Filesystems[j].AvailableBytes || right.Filesystems[j].AvailableInodes < left.Filesystems[j].AvailableInodes) {
-				return false
-			}
 			left.Filesystems[j].AvailableBytes = min(left.Filesystems[j].AvailableBytes, right.Filesystems[j].AvailableBytes)
 			right.Filesystems[j].AvailableBytes = left.Filesystems[j].AvailableBytes
 			left.Filesystems[j].AvailableInodes = min(left.Filesystems[j].AvailableInodes, right.Filesystems[j].AvailableInodes)

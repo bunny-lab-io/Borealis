@@ -212,10 +212,10 @@ func withClusterSSHTargetStorageCapacity(parent context.Context, readers cluster
 		if err != nil || !reflect.DeepEqual(expected, value.Expected) {
 			return clusterbootstrap.ErrPreparationConfig
 		}
-		// Freeze owned copies before lending values to any observer/consumer.
+		// The archive scope owns the immutable source binding.
 		storage := value.Storage
-		storage.Requirements.Volumes = slices.Clone(storage.Requirements.Volumes)
 		storage.Requirements.ReplicaImages = slices.Clone(storage.Requirements.ReplicaImages)
+		storage.Requirements.Volumes = slices.Clone(storage.Requirements.Volumes)
 		storage.Requirements.Policy.Classes = slices.Clone(storage.Requirements.Policy.Classes)
 		paths, ok := clusterSSHStorageDemandPaths(storage.Requirements.Policy, demands)
 		if !ok {
@@ -225,23 +225,12 @@ func withClusterSSHTargetStorageCapacity(parent context.Context, readers cluster
 		for i, t := range a.Cohort.Targets {
 			selection[i] = clusterSSHTargetFilesystemSelection{TargetID: t.Binding.TargetID, Paths: slices.Clone(paths), RequirePersistent: true}
 		}
-		current := func() error {
-			if readers.Refresh(ctx) != nil {
-				return clusterbootstrap.ErrPreparationConfig
-			}
-			next, err := source(ctx)
-			if err != nil || !reflect.DeepEqual(expected, next.Expected) || !reflect.DeepEqual(storage, next.Storage) || ctx.Err() != nil || readers.Refresh(ctx) != nil {
-				return clusterbootstrap.ErrPreparationConfig
-			}
-			return nil
-		}
-		if current() != nil {
+		if readers.Refresh(ctx) != nil {
 			return clusterbootstrap.ErrPreparationConfig
 		}
-		// Use the lowest observed availability across the three native reads
-		// when comparing demand and reserve on each verified filesystem.
-		if readClusterSSHTargetFilesystemEvidence(ctx, readers, selection, false, func(ctx context.Context, fs []clusterSSHTargetFilesystemEvidence) error {
-			if current() != nil {
+		// Charge demand and reserve against the authenticated observation.
+		if withClusterSSHTargetFilesystemEvidence(ctx, readers, selection, func(ctx context.Context, fs []clusterSSHTargetFilesystemEvidence) error {
+			if readers.Refresh(ctx) != nil {
 				return clusterbootstrap.ErrPreparationConfig
 			}
 			out := make([]clusterSSHTargetStorageCapacity, len(fs))
@@ -259,10 +248,15 @@ func withClusterSSHTargetStorageCapacity(parent context.Context, readers cluster
 			if consume(ctx, out) != nil {
 				return clusterbootstrap.ErrPreparationConfig
 			}
-			return current()
+			return readers.Refresh(ctx)
 		}) != nil {
 			return clusterbootstrap.ErrPreparationConfig
 		}
-		return current()
+		next, err := source(ctx)
+		if err != nil || !reflect.DeepEqual(expected, next.Expected) || !validClusterSSHStorageSnapshot(next.Storage, a.Source) ||
+			storagePlanDifference(storage.Requirements, next.Storage.Requirements) != "" || ctx.Err() != nil || readers.Refresh(ctx) != nil {
+			return clusterbootstrap.ErrPreparationConfig
+		}
+		return nil
 	})
 }

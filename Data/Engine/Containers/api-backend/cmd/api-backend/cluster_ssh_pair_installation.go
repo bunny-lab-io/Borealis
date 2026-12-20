@@ -7,9 +7,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
+	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
 	"borealis/api-backend/internal/clusterremote"
@@ -288,7 +291,7 @@ func qualifyPairStorage(ctx context.Context, work clusterSSHQualificationWork, r
 			targetDemands[i] = demand
 			selections[i] = clusterSSHTargetFilesystemSelection{TargetID: pkg.TargetID, Paths: paths, RequirePersistent: true, RequirePackageCopies: len(pkg.Selection.Missing) > 0}
 		}
-		return readClusterSSHTargetFilesystemEvidence(ctx, readers, selections, false, func(ctx context.Context, evidence []clusterSSHTargetFilesystemEvidence) error {
+		return withClusterSSHTargetFilesystemEvidence(ctx, readers, selections, func(ctx context.Context, evidence []clusterSSHTargetFilesystemEvidence) error {
 			for i, t := range evidence {
 				budgets, err := calculateClusterSSHPreparationStorageCapacity(v.Storage.Requirements, t.Storage, targetDemands[i], &p.Packages[i].Selection)
 				if err != nil {
@@ -386,10 +389,9 @@ func checkedPairReadiness(raw json.RawMessage, a clusterSSHPreparationAuthorizat
 // During the controller's single recovery survey, a temporary HTTP rejection
 // of a fixed replica list may be reobserved once across all volumes. The
 // scoped owner also verifies clean response closure before the second GET.
-func (c *kubernetesAPIClient) recoveryReplicaInventoryRead(approved clusterSSHPreparationAuthority, owner clusterSSHPreparationAuthorityRead) func(context.Context, string, any) error {
-	retried := false
+func (c *kubernetesAPIClient) recoveryReplicaInventoryRead(approved clusterSSHPreparationAuthority, owner clusterSSHPreparationAuthorityRead, retried *bool) func(context.Context, string, any) error {
 	return func(ctx context.Context, path string, out any) error {
-		if retried || !clusterSSHStorageReplicasPathValid(path) {
+		if *retried || !clusterSSHStorageReplicasPathValid(path) {
 			return c.getClusterSSHStorageJSON(ctx, path, out)
 		}
 		var status int
@@ -402,11 +404,11 @@ func (c *kubernetesAPIClient) recoveryReplicaInventoryRead(approved clusterSSHPr
 		default:
 			return err
 		}
-		retried = true
 		current, err := owner(ctx)
 		if err != nil || current.Lease != approved.Lease || current.PayloadSHA256 != approved.PayloadSHA256 || ctx.Err() != nil {
 			return clusterbootstrap.ErrSessionAuthority
 		}
+		*retried = true
 		return c.getClusterSSHStorageJSON(ctx, path, out)
 	}
 }
@@ -418,9 +420,10 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 		return clusterSSHPreparationSnapshot{}, fmt.Errorf("pair source %s: %w", stage, clusterbootstrap.ErrPreparationConfig)
 	}
 	recovery := joining && pairRecoveryOffset(a.payload) > 0 && !manualPair(a.payload)
+	var retried bool
 	readStorage := r.kube.getClusterSSHStorageJSON
 	if recovery {
-		readStorage = r.kube.recoveryReplicaInventoryRead(a, owner)
+		readStorage = r.kube.recoveryReplicaInventoryRead(a, owner, &retried)
 	}
 	get := func(ctx context.Context, path string, out any) error {
 		if path == clusterSSHRuntimeSecretPath || path == "/api/v1/nodes" || path == "/api/v1/namespaces/kube-system" {
@@ -461,7 +464,28 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 		return fail("inherited configuration")
 	}
 	trace, _ := ctx.Value(storageTraceKey{}).(storageTrace)
-	storage, rejected := collectClusterSSHStorageFor(ctx, a.Source, get, trace, joining)
+	// One summary per acquisition. The synchronous reader measures client
+	// time including response decoding and any guarded retry, not API-server CPU.
+	started := time.Now()
+	var clientTime time.Duration
+	gets, lists := 0, 0
+	storage, rejected := collectClusterSSHStorageFor(ctx, a.Source, func(ctx context.Context, path string, out any) error {
+		// Only bounded list selectors and the PVC collection use collection URLs.
+		if path == clusterSSHStorageClaimsPath || strings.Contains(path, "?") {
+			lists++
+		} else {
+			gets++
+		}
+		t := time.Now()
+		err := get(ctx, path, out)
+		clientTime += time.Since(t)
+		return err
+	}, trace, joining)
+	elapsed := time.Since(started)
+	if retried {
+		lists++
+	}
+	log.Printf("pair storage acquisition operation=%s target=%s attempt=%d generation=%d joining=%t recovery=%t gets=%d lists=%d retried=%t client_us=%d processing_us=%d elapsed_us=%d verified=%t", a.Lease.OperationID, a.Lease.TargetID, a.Lease.OperationAttempt, a.Lease.Generation, joining, recovery, gets, lists, retried, clientTime.Microseconds(), (elapsed - clientTime).Microseconds(), elapsed.Microseconds(), rejected == "")
 	if rejected != "" {
 		return fail("storage inventory: " + rejected)
 	}

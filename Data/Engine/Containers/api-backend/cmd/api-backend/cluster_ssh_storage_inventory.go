@@ -74,8 +74,14 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 	}
 	result := clusterSSHStorageObservation{receipts: map[string][32]byte{}, usage: map[string]clusterSSHStorageUsage{}}
 	writers, _ := ctx.Value(joiningHeartbeatWritersKey{}).(joiningHeartbeatWriters)
+	// Resource sizing and image policy consume the same Deployment in this
+	// synchronous observation. Never share it with another call or authority.
+	deployments := make(map[string]map[string]any)
 	read := func(path string) (map[string]any, error) {
 		reason = ""
+		if object, ok := deployments[path]; ok {
+			return object, ctx.Err()
+		}
 		var raw json.RawMessage
 		err := getJSON(ctx, path, &raw)
 		if err == errClusterSSHCNPGConfigAbsent && clusterSSHCNPGOptionalConfigPath(path) && ctx.Err() == nil {
@@ -104,21 +110,23 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 			}
 			result.usage[path] = *usage
 		}
-		if path != clusterSSHStorageClaimsPath && path != clusterSSHStoragePodsPath && !clusterSSHSiteWorkerPodsPathValid(path) && !clusterSSHCertManagerPodsPathValid(path) && !clusterSSHSnapshotPodsPathValid(path) && !clusterSSHCNPGPodsPathValid(path) && !clusterSSHSystemUpgradePodsPathValid(path) && !clusterSSHKubeVIPPodsPathValid(path) && !clusterSSHLonghornManagerPodsPathValid(path) && !clusterSSHLonghornPluginPodsPathValid(path) && !clusterSSHInstancePodsPathValid(path) && !clusterSSHLonghornUIPodsPathValid(path) && !clusterSSHLonghornCSIPodsPathValid(path) && !clusterSSHLonghornAttacherPodsPathValid(path) && !clusterSSHLonghornDriverPodsPathValid(path) && !clusterSSHStorageReplicasPathValid(path) {
-			// Application resources and worker policy both inspect the scheduler.
-			// A later read cannot overwrite evidence for an earlier projection.
-			if previous, seen := result.receipts[path]; seen && previous != digest {
-				reason = " object changed"
-				return nil, clusterbootstrap.ErrPreparationConfig
-			}
-			result.receipts[path] = digest
-			trace.add(path, digest, clusterSSHStorageText(object, "kind"), []map[string]any{object})
+		if !executing && strings.Contains(path, "/deployments/") {
+			deployments[path] = object
 		}
+		result.receipts[path] = digest
+		trace.add(path, digest, clusterSSHStorageText(object, "kind"), []map[string]any{object})
 		return object, nil
 	}
 	readList := func(path, kind, namespace string, limit int) ([]map[string]any, error) {
-		object, err := read(path)
+		reason = ""
+		var raw json.RawMessage
+		if err := getJSON(ctx, path, &raw); err != nil || ctx.Err() != nil {
+			reason = " read failed"
+			return nil, clusterbootstrap.ErrPreparationConfig
+		}
+		object, err := decodeClusterSSHStorageObject(raw)
 		if err != nil {
+			reason = " invalid object"
 			return nil, err
 		}
 		items, digest, err := clusterSSHStorageListReceipt(object, kind, namespace, limit)
@@ -326,7 +334,7 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 	}
 	result.Requirements.PostgresInstanceBytes = pgBytes
 	result.Requirements.ConfiguredPostgresInstances = instances
-	result.Requirements.Policy, err = observeClusterSSHStoragePolicy(read, result.Requirements.Volumes)
+	result.Requirements.Policy, err = observeClusterSSHStoragePolicy(read, result.Requirements.Volumes, !executing)
 	if err != nil {
 		return fail("Longhorn storage policy")
 	}
