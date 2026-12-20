@@ -841,7 +841,56 @@ func (r *kubernetesClusterStepRunner) runtimeDatabaseState(ctx context.Context, 
 	if err := r.kube.getJSON(ctx, path, &cluster); err != nil {
 		return nil, err
 	}
-	return clusterDatabaseRuntimeState(cluster, activeSize), nil
+	state := clusterDatabaseRuntimeState(cluster, activeSize)
+	if state["configured_instances"] == int64(3) {
+		// One bounded primary observation per role refresh. A Ready Pod can be
+		// stuck on an old timeline even while CNPG reports a healthy cluster.
+		rows, err := readClusterAutomaticRecoveryDatabaseSQL(ctx, r.db)
+		if err != nil {
+			rows = nil
+		}
+		observeRuntimeReplication(state, nestedMap(cluster, "status"), rows)
+	}
+	return state, nil
+}
+
+// Runtime display tracks streaming membership and synchronous coverage. Unlike
+// the admission barrier it does not require every flush to match a moving WAL tip.
+func observeRuntimeReplication(state, status map[string]any, rows []clusterAutomaticRecoveryDatabaseRow) {
+	primary := cleanText(status["currentPrimary"])
+	members := nestedMap(status, "instancesReportedState")
+	writer := cleanText(nestedMap(members, primary)["ip"])
+	peers := make(map[string]string)
+	for name, value := range members {
+		if name != primary && clusterSSHStorageInstanceRE.MatchString(name) {
+			peers[name] = cleanText(mapStringAny(value)["ip"])
+		}
+	}
+	streaming, synchronous := 0, false
+	if len(members) == 3 && len(peers) == 2 && clusterSSHStorageInstanceRE.MatchString(primary) && recoveryApplicationIP(writer) {
+		names := make([]string, 0, 2)
+		for name := range peers {
+			names = append(names, name)
+		}
+		seen := map[string]bool{writer: true}
+		for _, row := range rows {
+			if row.Recovery || !row.Server.Valid || row.Server.String != writer || !row.Commit.Valid || row.Commit.String != "on" ||
+				!row.Standbys.Valid || !recoveryDatabaseStandbyPolicy(row.Standbys.String, primary, names[0], names[1]) ||
+				!row.Application.Valid || !row.Client.Valid || !recoveryApplicationIP(row.Client.String) ||
+				peers[row.Application.String] != row.Client.String || seen[row.Client.String] ||
+				!row.State.Valid || row.State.String != "streaming" || !row.Sync.Valid || !textInSet(row.Sync.String, "quorum", "async") || !row.Flush.Valid {
+				continue
+			}
+			seen[row.Client.String] = true
+			streaming++
+			synchronous = synchronous || row.Sync.String == "quorum"
+		}
+	}
+	state["durability_quorum"] = state["durability_quorum"] == true && synchronous
+	state["fully_ready"] = state["fully_ready"] == true && synchronous && streaming == 2 && len(rows) == 2
+	if state["fully_ready"] == false && state["phase"] == "Cluster in healthy state" {
+		state["phase"] = "Waiting for two verified streaming standbys and synchronous replication"
+	}
 }
 
 func clusterDatabaseRuntimeState(cluster map[string]any, activeSize int64) map[string]any {

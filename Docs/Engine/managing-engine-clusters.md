@@ -640,7 +640,7 @@ Active replicas display `Replica Healthy` only when all configured CloudNativePG
 
 The Database view reports configured and Ready CloudNativePG instances separately.
 
-`Degraded Database` blocks normal cluster-changing operations until all configured instances return Ready.  Emergency PostgreSQL failover, externally fenced emergency removal, maintenance exit, and HMR exit remain available for recovery.  Required synchronous durability can remain available while redundancy is reduced.
+`Degraded Database` blocks normal cluster-changing operations until all configured instances return Ready and the controller verifies replication. In a three-Engine cluster, both standbys must be streaming and at least one must provide synchronous acknowledgement.  Emergency PostgreSQL failover, externally fenced emergency removal, maintenance exit, and HMR exit remain available for recovery.  Required synchronous durability can remain available while redundancy is reduced.
 
 ### Use Cluster Events
 
@@ -1046,7 +1046,7 @@ If an Engine loses power, the remaining Engines can move its Site Worker after t
 * `Degraded Quorum` records emergency two-of-three membership after an externally fenced removal.  Healthy nodes remain enabled, and single-replacement admission remains available.
 * A failed operation can also show `Degraded Quorum` while all voters are available. Check membership and application drain state in Cluster Management. If an Engine update stopped at preflight, review the failed check in Cluster Events. Correct the cause and retry the same operation once quorum and node health are confirmed.
 * When a failed operation target is permanently unavailable and the cluster still records three active members, externally fence the target before using emergency removal.  The same two exact confirmations and three-member store checks still apply.
-* `Degraded Database` records fewer Ready CloudNativePG instances than configured.  The controller returns status to `Healthy` after all configured instances recover but does not overwrite HMR, mixed-version, pending-membership, or operation-failure state.
+* `Degraded Database` means a database instance is unavailable or the controller cannot verify replication. A standby can be Ready while it waits for a WAL timeline it cannot follow. Keep all remaining members online and check Cluster Events before attempting another operation.  The controller returns status to `Healthy` after all configured instances recover but does not overwrite HMR, mixed-version, pending-membership, or operation-failure state.
 * Planned PostgreSQL switchover creates a pre-change backup before role movement.
 * Emergency PostgreSQL failover skips the new backup because a failed primary may be unable to produce one.  Use retained scheduled and previous pre-change backups when recovery requires older data.
 * PostgreSQL synchronous quorum requires one replica acknowledgement on supported three-node clusters.  Writes stop when durability quorum is unavailable.
@@ -2551,6 +2551,7 @@ Before upgrading from a release without this ownership protocol, let active work
     - PostgreSQL tables `cluster_state`, `cluster_nodes`, `cluster_admissions`, `cluster_operations`, `cluster_operation_events`, `cluster_audit_events`, `cluster_invitations`, `realtime_outbox`, `cluster_application_leases`, and `cluster_schema_phases` hold audit data, events, invitations, outbox state, singleton leases, and immutable schema-phase completion.
     - The controller observes CloudNativePG configured and Ready counts, current primary Pod, phase, full-readiness, and synchronous durability quorum.
     - Database observation persists under `cluster_state.config_json.database_runtime`, appears as top-level `database` in the cluster snapshot, and drives recoverable `Degraded Database` status.
+    - On each three-instance role refresh, compare the existing CNPG instance addresses and primary against one bounded primary-side sender query. Pod readiness alone can conceal a standby stuck in startup after a timeline change. Require two distinct streaming peers with flush evidence, synchronous commit and a verified quorum sender. Report reduced redundancy separately from loss of verified synchronous coverage. Keep the independent WAL barrier for admission and automatic recovery. Never repair a fork by forcing promotion or discarding a divergent data directory.
     - Transactional mutation gates also read observed database runtime directly, so `Mixed Version` or another higher-priority lifecycle status cannot mask reduced database readiness.
     - Historical failed operations remain immutable.  The snapshot annotates globally superseded cluster-enable and membership failures, and the retry path rejects them transactionally after a later same-kind success.
     - Retry records the failed durable step under `payload_json.retry_resume_step`, increments the attempt, and re-enters normal preflight.
