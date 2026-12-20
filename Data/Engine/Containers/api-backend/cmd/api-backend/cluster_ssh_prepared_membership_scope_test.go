@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,61 @@ import (
 	"testing"
 	"time"
 )
+
+// A rejected membership proof cancels the other observers. A truncated
+// transport before a complete POST cannot create a fixture Job. Malformed
+// complete requests are still errors, including after cancellation.
+func membershipFixtureJob(r *http.Request) (map[string]any, error) {
+	raw, err := io.ReadAll(r.Body)
+	if errors.Is(err, io.ErrUnexpectedEOF) && r.Context().Err() == context.Canceled && r.ContentLength > int64(len(raw)) {
+		return nil, context.Canceled
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading job: %v", err)
+	}
+	var job map[string]any
+	if err = json.Unmarshal(raw, &job); err != nil {
+		return nil, err
+	}
+	if job == nil {
+		return nil, errors.New("missing job")
+	}
+	return job, nil
+}
+
+func TestMembershipFixtureCanceledUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name, body                       string
+		cancel, short, accepted, aborted bool
+	}{
+		{"canceled partial", "{", true, true, false, true},
+		{"truncated", "{", false, true, false, false},
+		{"malformed canceled", "{", true, false, false, false},
+		{"complete before cancellation", "{}", true, false, true, false},
+		{"ordinary", "{}", false, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancel {
+				cancel()
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader(tc.body))
+			if tc.short {
+				req.ContentLength++
+				req.Body = io.NopCloser(io.MultiReader(req.Body, membershipInterruptedBody{}))
+			}
+			job, err := membershipFixtureJob(req)
+			if (err == nil) != tc.accepted || (job != nil) != tc.accepted || (err == context.Canceled) != tc.aborted {
+				t.Fatalf("unexpected job status: %v", err)
+			}
+		})
+	}
+}
+
+type membershipInterruptedBody struct{}
+
+func (membershipInterruptedBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 // Shared fixed HTTPS producer for pure and real-SQL scope tests. Each collection
 // still executes the production six-Job collector and its native receipt parser.
@@ -69,9 +125,12 @@ func newPreparedMembershipNativeForProof(t *testing.T, a clusterSSHPreparationAu
 			return
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/apis/batch/v1/namespaces/borealis/jobs" {
-			var job map[string]any
-			if json.NewDecoder(r.Body).Decode(&job) != nil {
-				t.Error("invalid Job")
+			job, err := membershipFixtureJob(r)
+			if err == context.Canceled {
+				return
+			}
+			if err != nil {
+				t.Errorf("invalid Job: %v", err)
 				w.WriteHeader(500)
 				return
 			}
