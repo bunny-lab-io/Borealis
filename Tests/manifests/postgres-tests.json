@@ -124,6 +124,7 @@
       "TestClusterSSHQueuePostgresAtomicSourceAndCredentialFences",
       "TestClusterSSHSourceBrokerPostgresAuthorityAndPrivateTransfer",
       "TestClusterSSHWorkerPostgresRuntimeClaimsOnlyExplicitInspection",
+      "TestClusterUpdatePreflightFailureEvent",
       "TestSchedulerPatchPolicyEnforcementPostgresRollback",
       "TestSchedulerPostgresMaintenanceAcknowledgementAtomic",
       "TestSchedulerPostgresOwnershipFences",

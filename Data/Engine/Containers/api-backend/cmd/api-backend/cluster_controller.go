@@ -1753,7 +1753,11 @@ func (c *clusterController) failOperation(ctx context.Context, operation cluster
  active_operation_id=NULL,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, operation.ID, isHMR, changesClusterMembership(operation.Kind)); err != nil {
 		return errors.Join(cause, err)
 	}
-	if err := insertClusterEvent(ctx, tx, operation.ID, "", "", "operation_failed", "failed", "Operation halted; affected node remains drained. Retry or recover explicitly.", map[string]any{"step": operation.CurrentStep, "error": message}, now); err != nil {
+	notice := "Operation halted. Check node drain state and review the failed step before retrying or recovering."
+	if operation.Kind == "engine_update" && operation.CurrentStep == "preflight" {
+		notice = "Engine update stopped at preflight. Review the failed check, correct the cause and retry this operation."
+	}
+	if err := insertClusterEvent(ctx, tx, operation.ID, "", "", "operation_failed", "failed", notice, map[string]any{"step": operation.CurrentStep, "error": message}, now); err != nil {
 		return errors.Join(cause, err)
 	}
 	if err := tx.Commit(); err != nil {

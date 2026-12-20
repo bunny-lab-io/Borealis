@@ -1044,7 +1044,7 @@ sudo k3s kubectl -n borealis create configmap borealis-aegis-trust \
 If an Engine loses power, the remaining Engines can move its Site Worker after they revoke its access to devices. An interrupted endpoint job keeps its existing run history. Check that history before retrying. If the failed worker might still be running an Ansible action or a file transfer, Borealis keeps that work reserved until it can confirm the outcome.
 
 * `Degraded Quorum` records emergency two-of-three membership after an externally fenced removal.  Healthy nodes remain enabled, and single-replacement admission remains available.
-* A failed cluster operation can also fail closed under `Degraded Quorum`.  Retry remains the normal recovery path.
+* A failed operation can also show `Degraded Quorum` while all voters are available. Check membership and application drain state in Cluster Management. If an Engine update stopped at preflight, review the failed check in Cluster Events. Correct the cause and retry the same operation once quorum and node health are confirmed.
 * When a failed operation target is permanently unavailable and the cluster still records three active members, externally fence the target before using emergency removal.  The same two exact confirmations and three-member store checks still apply.
 * `Degraded Database` records fewer Ready CloudNativePG instances than configured.  The controller returns status to `Healthy` after all configured instances recover but does not overwrite HMR, mixed-version, pending-membership, or operation-failure state.
 * Planned PostgreSQL switchover creates a pre-change backup before role movement.
