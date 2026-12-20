@@ -558,7 +558,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		return err
 	}
 	run := func(work action) (actionErr, boundaryErr error) {
-		if check(checkCtx) != nil {
+		if clusterSSHPeerStopped(parent) || check(checkCtx) != nil {
 			return fail, fail
 		}
 		client, err := connect(checkCtx)
@@ -568,7 +568,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			}
 			return fail, nil
 		}
-		if check(checkCtx) != nil {
+		if clusterSSHPeerStopped(parent) || check(checkCtx) != nil {
 			_ = closeClient(client)
 			return fail, fail
 		}
@@ -624,10 +624,16 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		needsCapacity = false
 		return nil
 	}
-	proveStep := func(index int) error {
+	proveStep := func(index int, retainedIntent bool) error {
 		err, boundaryErr := run(steps[index][1])
 		if err == nil && boundaryErr == nil {
 			return nil
+		}
+		// After a new write, proof can settle a lost acknowledgement, but
+		// account and host continuations require a strictly newer generation
+		// than the intent. Only a retained cursor can satisfy that contract.
+		if !retainedIntent && (index == 1 || index == 4) {
+			return fail
 		}
 		if boundaryErr == nil && index == 1 {
 			// Only the native fresh-claim/group-only contract can transfer
@@ -797,7 +803,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail
 		}
 	}
-	if retained >= 0 && proveStep(retained) != nil {
+	if retained >= 0 && proveStep(retained, true) != nil {
 		return fail
 	}
 	if checkCapacity(true, retained >= 8) != nil {
@@ -816,7 +822,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		if pair && actionErr == nil && index != 10 {
 			continue
 		}
-		if proveStep(index) != nil {
+		if proveStep(index, false) != nil {
 			return fail
 		}
 	}

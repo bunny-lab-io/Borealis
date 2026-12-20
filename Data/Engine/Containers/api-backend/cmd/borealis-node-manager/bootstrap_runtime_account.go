@@ -105,10 +105,41 @@ func createBootstrapRuntimeAccount(parent context.Context, lock *os.File, user b
 	command.ExtraFiles = []*os.File{lock}
 	command.Stdin, command.Stdout, command.Stderr = nil, io.Discard, io.Discard
 	command.WaitDelay = 250 * time.Millisecond
-	if command.Run() != nil || ctx.Err() != nil {
-		return errBootstrapRuntimeAccount
+	return runRuntimeAccountCommand(ctx, user, command)
+}
+
+// Emit only a fixed step, elapsed time and a bounded result. A timeout
+// cannot tell us whether the account was created. Leave the intent for proof.
+func runRuntimeAccountCommand(ctx context.Context, user bool, command *exec.Cmd) error {
+	stage := bootstrapSourceStage("runtime_groupadd")
+	if user {
+		stage = "runtime_useradd"
 	}
-	return nil
+	observe, _ := ctx.Value(bootstrapHostStepObserverKey{}).(bootstrapHostStepObserver)
+	if observe != nil {
+		observe(stage, "entered", 0)
+	}
+	start := time.Now()
+	err := command.Run()
+	if err == nil && ctx.Err() == nil {
+		if observe != nil {
+			observe(stage, "completed", time.Since(start))
+		}
+		return nil
+	}
+	if observe != nil {
+		reason := "start_failed"
+		switch {
+		case errors.Is(ctx.Err(), context.DeadlineExceeded):
+			reason = "deadline"
+		case ctx.Err() != nil:
+			reason = "canceled"
+		case command.ProcessState != nil:
+			reason = "exit_" + strconv.Itoa(command.ProcessState.ExitCode())
+		}
+		observe(stage+"_"+bootstrapSourceStage(reason), "failed", time.Since(start))
+	}
+	return errBootstrapRuntimeAccount
 }
 
 // Account observation never reads shadow/gshadow or exports host account rows.

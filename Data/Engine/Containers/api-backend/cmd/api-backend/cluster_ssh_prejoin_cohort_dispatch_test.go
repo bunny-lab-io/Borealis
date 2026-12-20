@@ -23,7 +23,7 @@ func TestClusterSSHPrejoinCohortBarrier(t *testing.T) {
 			}
 			arrived := make(chan struct{}, len(claims))
 			bothPreparing := make(chan struct{})
-			if mode == "pair" {
+			if mode == "pair" || mode == "second prepare fails" {
 				go func() {
 					for range claims {
 						select {
@@ -63,7 +63,7 @@ func TestClusterSSHPrejoinCohortBarrier(t *testing.T) {
 					phaseMu.Lock()
 					phases = append(phases, phase)
 					phaseMu.Unlock()
-					if mode == "pair" && phase == prepareBeforeJoin {
+					if (mode == "pair" || mode == "second prepare fails") && phase == prepareBeforeJoin {
 						arrived <- struct{}{}
 						select {
 						case <-bothPreparing:
@@ -71,6 +71,16 @@ func TestClusterSSHPrejoinCohortBarrier(t *testing.T) {
 							return errors.New("preparation did not overlap")
 						case <-ctx.Done():
 							return ctx.Err()
+						}
+					}
+					if i == 0 && mode == "second prepare fails" && phase == prepareBeforeJoin {
+						select {
+						case <-ctx.Value(clusterSSHPeerStopKey{}).(<-chan struct{}):
+							if ctx.Err() != nil || !clusterSSHPeerStopped(ctx) {
+								t.Error("in-flight exchange canceled or next exchange permitted")
+							}
+						case <-time.After(3 * time.Second):
+							t.Error("missing peer failure")
 						}
 					}
 					if i == 1 && (mode == "second prepare fails" && phase == prepareBeforeJoin || mode == "second join fails" && phase == joinDrainedServer) {

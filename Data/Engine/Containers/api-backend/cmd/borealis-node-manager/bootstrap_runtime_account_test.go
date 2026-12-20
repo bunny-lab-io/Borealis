@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBootstrapRuntimeAccountCreationIsFixedAndFenced(t *testing.T) {
@@ -201,5 +203,31 @@ func TestBootstrapRuntimeAccountProcesses(t *testing.T) {
 				t.Fatal("live or unknown UID accepted", err)
 			}
 		})
+	}
+}
+
+func TestBootstrapRuntimeAccountCommandEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		user                  bool
+		script, phase, status string
+	}{
+		{false, "exit 0", "runtime_groupadd", "completed"},
+		{true, "echo private >&2; exit 9", "runtime_useradd_exit_9", "failed"},
+		{false, "", "runtime_groupadd_deadline", "failed"},
+	} {
+		var events []string
+		observe := bootstrapHostStepObserver(func(stage bootstrapSourceStage, status string, elapsed time.Duration) {
+			events = append(events, string(stage)+" "+status)
+		})
+		ctx := context.WithValue(context.Background(), bootstrapHostStepObserverKey{}, observe)
+		if tc.script == "" {
+			expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+			defer cancel()
+			ctx = expired
+		}
+		err := runRuntimeAccountCommand(ctx, tc.user, exec.CommandContext(ctx, "/bin/sh", "-c", tc.script))
+		if (err == nil) != (tc.status == "completed") || err != nil && err != errBootstrapRuntimeAccount || len(events) != 2 || events[1] != tc.phase+" "+tc.status {
+			t.Fatalf("unexpected account evidence %v %v", events, err)
+		}
 	}
 }

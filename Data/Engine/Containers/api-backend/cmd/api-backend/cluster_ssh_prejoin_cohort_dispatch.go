@@ -12,6 +12,21 @@ import (
 
 type clusterSSHPrejoinTargetScope func(context.Context, int, func(context.Context, clusterbootstrap.PreparationExpected, clusterSSHPrejoinNativeTarget) error) error
 
+// A sibling error stops new exchanges. It must not tear down another
+// target's in-flight journal transaction. Parent cancellation, authority
+// checks and native deadlines still apply throughout that transaction.
+type clusterSSHPeerStopKey struct{}
+
+func clusterSSHPeerStopped(ctx context.Context) bool {
+	stop, _ := ctx.Value(clusterSSHPeerStopKey{}).(<-chan struct{})
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
+	}
+}
+
 type clusterSSHInstallPhase int
 
 const (
@@ -42,12 +57,17 @@ func dispatchClusterSSHPrejoinCohort(ctx context.Context, claims []clusterSSHNet
 	var open func(context.Context, int) error
 	open = func(ctx context.Context, i int) error {
 		if i == len(targets) {
+			peerStop, signalFailure := context.WithCancel(ctx)
+			defer signalFailure()
 			run := func(parent context.Context, i int, phase clusterSSHInstallPhase) error {
 				if parent.Err() != nil || current(parent) != nil {
 					return fail
 				}
 				phaseCtx, cancel := context.WithCancel(targetContexts[i])
 				defer cancel()
+				if phase == prepareBeforeJoin {
+					phaseCtx = context.WithValue(phaseCtx, clusterSSHPeerStopKey{}, peerStop.Done())
+				}
 				stop := context.AfterFunc(parent, cancel)
 				defer stop()
 				target := targets[i]
@@ -72,19 +92,17 @@ func dispatchClusterSSHPrejoinCohort(ctx context.Context, claims []clusterSSHNet
 			// Only independent, application-drained host preparation overlaps.
 			// The two owned scopes have separate journals and scratch; immutable
 			// archive streaming retains its existing exclusive producer lock.
-			prep, cancel := context.WithCancel(ctx)
 			var workers sync.WaitGroup
 			errs := make([]error, len(targets))
 			for i := range targets {
 				workers.Go(func() {
-					errs[i] = run(prep, i, prepareBeforeJoin)
+					errs[i] = run(ctx, i, prepareBeforeJoin)
 					if errs[i] != nil {
-						cancel()
+						signalFailure()
 					}
 				})
 			}
 			workers.Wait()
-			cancel()
 			if err := errors.Join(errs...); err != nil {
 				return err
 			}

@@ -261,12 +261,8 @@ func TestClusterSSHPrejoinDispatchOrderingAndUncertainty(t *testing.T) {
 					if stage == 0 {
 						wantOpened++
 					}
-					if stage == 1 {
-						wantOpened += 2
-					}
-					if stage == 4 {
-						wantOpened += 8
-					}
+					// Even after a failed proof, no same-generation SSH session
+					// may request account or package continuation.
 				} else if !success {
 					wantOpened = stage*2 + 2
 				}
