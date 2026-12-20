@@ -112,12 +112,26 @@ func (w *pressureWindow) observe(p movePlan, at time.Time) bool {
 		*w = pressureWindow{}
 		return false
 	}
-	if !p.same(w.plan) || at.Before(w.last) || at.Sub(w.last) > 45*time.Second {
+	reason := "sample"
+	gap := at.Sub(w.last)
+	switch {
+	case w.samples == 0:
+		reason, gap = "start", 0
+	case !p.same(w.plan):
+		reason = "placement_changed"
+	case at.Before(w.last):
+		reason = "time_regressed"
+	case gap > 45*time.Second:
+		reason = "observation_gap"
+	}
+	if reason != "sample" {
 		*w = pressureWindow{plan: p, first: at}
 	}
 	if at.After(w.last) {
 		w.last = at
 		w.samples++
+		log.Printf("Site Worker pressure observation reason=%s source=%s destination=%s resource=%d utilization=%.3f relief=%.3f samples=%d span=%s gap=%s",
+			reason, p.From, p.To, p.Resource, p.Before, p.Relief, w.samples, at.Sub(w.first), gap)
 	}
 	return w.samples >= 4 && at.Sub(w.first) >= 90*time.Second
 }
@@ -311,8 +325,12 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	retain := false
+	stage := "engine_metrics"
 	defer func() {
 		if !retain {
+			if m.pressure.samples > 0 {
+				log.Printf("Site Worker pressure window closed stage=%s samples=%d span=%s", stage, m.pressure.samples, m.pressure.last.Sub(m.pressure.first))
+			}
 			m.pressure = pressureWindow{}
 		}
 	}()
@@ -327,12 +345,14 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 			return
 		}
 	}
+	stage = "route_authority"
 	plan, pod, at := pressureCandidate(loads, pods, now)
 	tx, err := m.beginWorkerRouteMutation(ctx)
 	if err != nil {
 		return
 	}
 	defer rollbackQuietly(tx)
+	stage = "pending_move"
 	var pending movePlan
 	var guid, raw string
 	var site int64
@@ -371,6 +391,7 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return
 	}
+	stage = "idle_workers"
 	if pod != nil {
 		eligible, err := idlePressurePods(ctx, tx, pods)
 		if err != nil {
@@ -378,6 +399,7 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 		}
 		plan, pod, at = pressureCandidate(loads, eligible, now)
 	}
+	stage = "no_eligible_move"
 	if pod == nil {
 		for _, n := range loads {
 			if n.Used[0] >= .85*n.Capacity[0] || n.Used[1] >= .85*n.Capacity[1] {
@@ -386,6 +408,7 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 		}
 		return
 	}
+	stage = "cluster_health"
 	if !pressureCohort(ctx, tx, loads) {
 		log.Printf("capacity constrained source=%s no verified healthy idle cohort", plan.From)
 		return
@@ -394,20 +417,28 @@ func (m *goSchedulerManager) reviewPressure(ctx context.Context, c *borealisOper
 		retain = true
 		return
 	}
+	stage = "cluster_reservation"
 	// Serialize the final reservation with other controller transitions. Never
 	// hold this lock across an Operator request.
 	var id int
-	if tx.QueryRowContext(ctx, `SELECT id FROM engine.cluster_state WHERE id=1 AND status='Healthy' AND coalesce(active_operation_id,'')='' FOR UPDATE NOWAIT`).Scan(&id) != nil || time.Since(at) > 45*time.Second {
+	if tx.QueryRowContext(ctx, `SELECT id FROM engine.cluster_state WHERE id=1 AND status='Healthy' AND coalesce(active_operation_id,'')='' FOR UPDATE NOWAIT`).Scan(&id) != nil {
 		return
 	}
+	stage = "observation_expired"
+	if time.Since(at) > 45*time.Second {
+		return
+	}
+	stage = "worker_reservation"
 	plan.Started = now.Unix()
 	if err := withdrawPressureWorker(ctx, tx, pod, plan); err != nil {
 		log.Printf("pressure move withheld source=%s destination=%s: %v", plan.From, plan.To, err)
 		return
 	}
+	stage = "commit"
 	if err := tx.Commit(); err != nil {
 		return
 	}
+	stage = "retired"
 	log.Printf("idle worker fenced for pressure relief source=%s destination=%s uid=%s resource=%d expected=%.3f", plan.From, plan.To, plan.UID, plan.Resource, plan.Relief)
 	if err = m.resumePressureRetirement(ctx, c, pods); err != nil && !errors.Is(err, errSchedulerWorkerTerminating) {
 		log.Printf("pressure retirement awaiting observation: %v", err)

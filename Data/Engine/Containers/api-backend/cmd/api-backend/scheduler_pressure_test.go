@@ -1,7 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"log"
+	"strings"
 	"testing"
 	"time"
 )
@@ -224,5 +227,33 @@ func TestPressureAfterRollingWorkerHandoff(t *testing.T) {
 	t.Setenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", "")
 	if plan, _, _ := pressureCandidate(loads, []map[string]any{current, retained}, now); plan.UID != "" {
 		t.Fatal("accepted unverified peer image")
+	}
+}
+
+func TestPressureWindowDecisionEvidence(t *testing.T) {
+	var buf bytes.Buffer
+	old := log.Writer()
+	defer log.SetOutput(old)
+	log.SetOutput(&buf)
+	var w pressureWindow
+	p := movePlan{UID: "private-worker-identity", From: "engine-one", To: "engine-two", Agents: []string{"private-agent-identity"}, Before: .89, Relief: .03}
+	at := time.Unix(1797799510, 0)
+	for i, offset := range []int{0, 0, 34, 73, 101, 160, 152} {
+		if w.observe(p, at.Add(time.Duration(offset)*time.Second)) != (i == 4) {
+			t.Fatal(i)
+		}
+	}
+	p.To = "engine-three"
+	if w.observe(p, at.Add(180*time.Second)) || w.samples != 1 {
+		t.Fatal("changed destination inherited prior samples")
+	}
+	out := buf.String()
+	for _, want := range []string{"reason=start", "samples=4 span=1m41s", "reason=observation_gap", "gap=59s", "reason=time_regressed", "reason=placement_changed"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+	if strings.Contains(out, "private-") || strings.Count(out, "pressure observation") != 7 {
+		t.Fatal("private identity or duplicate observation logged")
 	}
 }
