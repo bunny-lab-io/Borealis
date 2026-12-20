@@ -662,7 +662,9 @@ func runSSHBrokerPostgresCases(t *testing.T, modes []string) {
 				}
 				changed.Store(true)
 				_, next, err := read(f.ctx)
-				if strings.Contains(mode, "Secret") || mode == "storage revision changed" {
+				// A new resourceVersion on the same bound volume is a new
+				// sample. Secret custody still binds the exact observation.
+				if strings.Contains(mode, "Secret") {
 					if err != clusterbootstrap.ErrPreparationConfig || next != nil {
 						t.Fatal("source observation drift accepted")
 					}
