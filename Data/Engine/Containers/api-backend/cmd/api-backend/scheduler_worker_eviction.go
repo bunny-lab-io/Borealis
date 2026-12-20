@@ -101,27 +101,32 @@ func fenceableEvictedPod(snapshot map[string]any) bool {
 // receipt. An unfinished worker-local action (e.g. Ansible) could still control
 // a device independently. Its original reservation must remain in force.
 func evictedWorkerChargesSafe(metadata string, claimed int64) bool {
+	_, safe := evictedWorkerCharges(metadata, claimed)
+	return safe
+}
+
+func evictedWorkerCharges(metadata string, claimed int64) (map[string]map[string]json.RawMessage, bool) {
 	fields, err := schedulerAdmissionMetadata(metadata)
 	if err != nil {
-		return false
+		return nil, false
 	}
 	raw, exists := fields[schedulerWorkerAdmissionKey]
 	if !exists {
-		return claimed == 0
+		return nil, claimed == 0
 	}
 	if !validWorkerChargeLedger(raw) {
-		return false
+		return nil, false
 	}
 	var ledger struct {
 		Operations map[string]map[string]json.RawMessage
 	}
 	if json.Unmarshal(raw, &ledger) != nil || int64(len(ledger.Operations)) != claimed {
-		return false
+		return nil, false
 	}
 	for _, fields := range ledger.Operations {
 		charge, valid := parseWorkerCharge(fields)
 		if !valid || charge.Agent == "" {
-			return false
+			return nil, false
 		}
 		// File staging/transfer and worker-side Ansible have additional
 		// local custody. Unknown operation kinds also require settlement.
@@ -130,10 +135,62 @@ func evictedWorkerChargesSafe(metadata string, claimed int64) bool {
 			"patch_inventory_refresh_request", "process_management_request", "registry_management_request",
 			"file_management_request", "remote_shell_restart", "patch_policy_enforcement_request", "rdp_start":
 		default:
-			return false
+			return nil, false
 		}
 	}
-	return true
+	return ledger.Operations, true
+}
+
+// A lost socket may never deliver preflight or cancellation. With the route
+// and worker locked, use the same route -> activity order as Agent preflight.
+// Never infer absence of a grant from disconnection or elapsed time.
+func cancelFencedCalls(ctx context.Context, tx *sql.Tx, guid, uid, node string, site int64, refs map[string]map[string]json.RawMessage) (int, error) {
+	var canceled int
+	for token, ref := range refs {
+		charge, valid := parseWorkerCharge(ref)
+		if !valid || (charge.Kind != "shell" && charge.Kind != "file_management_request") ||
+			charge.Pod != uid || charge.Node != node || charge.Site != site {
+			continue
+		}
+		var raw string
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(metadata_json,'') FROM engine.activity_history
+			WHERE id=$1 AND status='Running' FOR UPDATE`, charge.Job).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		activity, err := schedulerAdmissionMetadata(raw)
+		if err != nil {
+			continue
+		}
+		op, err := schedulerAdmissionMetadata(string(activity[schedulerWorkerOperationKey]))
+		if err != nil || string(op["version"]) != "1" || string(op["worker_guid"]) != mustJSON(guid) || string(op["token"]) != mustJSON(token) {
+			continue
+		}
+		// Exactly seven binding fields plus version, worker and token.
+		// Any grant, receipt, unknown field or different binding keeps custody.
+		if current, ok := parseWorkerCharge(op); !ok || len(op) != 10 || current != charge {
+			continue
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE engine.activity_history SET status='Failed',
+			stderr='Site Worker was fenced before execution was granted.',
+			finished_at=EXTRACT(EPOCH FROM now())::bigint,updated_at=EXTRACT(EPOCH FROM now())::bigint WHERE id=$1`, charge.Job); err != nil {
+			return 0, err
+		}
+		delete(refs, token)
+		canceled++
+	}
+	if canceled > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE engine.job_scheduler_workers SET claimed_count=$2 WHERE worker_guid=$1`, guid, len(refs)); err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_admission,operations}',$2::jsonb)::text WHERE worker_guid=$1`, guid, mustJSON(refs)); err != nil {
+			return 0, err
+		}
+	}
+	return canceled, nil
 }
 
 func (m *goSchedulerManager) retireEvictedWorker(ctx context.Context, client *borealisOperatorClient, snapshot map[string]any) error {
@@ -160,7 +217,8 @@ func (m *goSchedulerManager) retireEvictedWorker(ctx context.Context, client *bo
 	if err != nil {
 		return err
 	}
-	if !evictedWorkerChargesSafe(raw, count) {
+	refs, safe := evictedWorkerCharges(raw, count)
+	if !safe {
 		return fmt.Errorf("site %d Pod %s: outstanding worker custody unconfirmed", site, uid)
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET metadata_json=(metadata_json::jsonb || jsonb_build_object('fenced_worker_pod_uid',$2::text,'worker_replacement_pending',true))::text
@@ -172,11 +230,18 @@ func (m *goSchedulerManager) retireEvictedWorker(ctx context.Context, client *bo
 	if err != nil {
 		return err
 	}
+	var canceled int
+	if changed == 1 {
+		canceled, err = cancelFencedCalls(ctx, tx, guid, uid, cleanText(snapshot["node_name"]), site, refs)
+		if err != nil {
+			return fmt.Errorf("site %d Pod %s: reconcile ungranted calls: %w", site, uid, err)
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
 	if changed == 1 {
-		log.Printf("site-worker device control revoked site=%d pod_uid=%s elapsed=%s", site, uid, time.Since(start))
+		log.Printf("site-worker device control revoked site=%d pod_uid=%s canceled_ungranted=%d elapsed=%s", site, uid, canceled, time.Since(start))
 	}
 	_, err = client.retireSiteWorker(ctx, guid, fencedWorkerRetirement, uid)
 	if err != nil {

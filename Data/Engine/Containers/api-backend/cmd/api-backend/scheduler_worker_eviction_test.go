@@ -132,6 +132,49 @@ func testEvictedWorkerFence(t *testing.T) {
 	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_workers SET claimed_count=1 WHERE worker_guid=$1`, guid); err != nil {
 		t.Fatal(err)
 	}
+	// Lose the Worker before its synchronous RPC can cancel. Only the first
+	// activity has an exact pre-grant binding to this evicted Pod.
+	var expected, outstanding map[string]any
+	json.Unmarshal([]byte(ledger), &expected)
+	json.Unmarshal([]byte(ledger), &outstanding)
+	var ids []int64
+	for i, kind := range []string{"file_management_request", "shell", "file_management_request", "shell"} {
+		var id int64
+		if err := m.store.db.QueryRowContext(ctx, `INSERT INTO engine.activity_history(hostname,script_name,script_path,status,ran_at)
+		 VALUES('eviction','fixture','fixture','Running',1) RETURNING id`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		defer m.store.db.ExecContext(ctx, "DELETE FROM engine.activity_history WHERE id=$1", id)
+		ids = append(ids, id)
+		ref := copyMap(charge)
+		ref["job_id"], ref["kind"] = id, kind
+		if i == 3 {
+			ref["pod_uid"] = newClusterUUID()
+		}
+		token := strings.Repeat([]string{"a", "c", "d", "e"}[i], 32)
+		op := copyMap(ref)
+		op["worker_guid"], op["version"], op["token"] = guid, 1, token
+		if i == 1 {
+			op["grant_nonce"] = strings.Repeat("f", 32)
+		}
+		if i == 2 {
+			op["route_generation"] = 42
+		}
+		if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.activity_history SET metadata_json=$2 WHERE id=$1`, id, mustJSON(map[string]any{"worker_operation": op})); err != nil {
+			t.Fatal(err)
+		}
+		outstanding["operations"].(map[string]any)[token] = ref
+		if i != 0 {
+			expected["operations"].(map[string]any)[token] = ref
+		}
+	}
+	ledger = mustJSON(expected)
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_admission}',$2::jsonb)::text WHERE worker_guid=$1`, guid, mustJSON(outstanding)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_workers SET claimed_count=5 WHERE worker_guid=$1`, guid); err != nil {
+		t.Fatal(err)
+	}
 	current["ready"] = false
 	if err := m.reconcileK3sSiteWorkers(owner); err != nil || deletes != 0 {
 		t.Fatal("readiness alone triggered retirement", err, deletes)
@@ -170,8 +213,14 @@ func testEvictedWorkerFence(t *testing.T) {
 	if err := m.store.db.QueryRowContext(ctx, `SELECT metadata_json::jsonb#>>'{worker_placement,pod_uid}' FROM engine.job_scheduler_worker_routes WHERE worker_guid=$1 AND NOT(metadata_json::jsonb ? 'worker_replacement_pending')`, guid).Scan(&restored); err != nil || restored != current["uid"] {
 		t.Fatal("wrong successor identity", restored, err)
 	}
+	for i, id := range ids {
+		var status string
+		if err := m.store.db.QueryRowContext(ctx, `SELECT status FROM engine.activity_history WHERE id=$1`, id).Scan(&status); err != nil || status != []string{"Failed", "Running", "Running", "Running"}[i] {
+			t.Fatalf("eviction case %d status %q err %v", i, status, err)
+		}
+	}
 	var retained bool
-	if err := m.store.db.QueryRowContext(ctx, `SELECT r.metadata_json::jsonb->'worker_admission'=$2::jsonb AND w.claimed_count=1
+	if err := m.store.db.QueryRowContext(ctx, `SELECT r.metadata_json::jsonb->'worker_admission'=$2::jsonb AND w.claimed_count=4
     FROM engine.job_scheduler_worker_routes r JOIN engine.job_scheduler_workers w USING(worker_guid) WHERE r.worker_guid=$1`, guid, ledger).Scan(&retained); err != nil || !retained {
 		t.Fatal("unknown endpoint job lost at replacement", err)
 	}

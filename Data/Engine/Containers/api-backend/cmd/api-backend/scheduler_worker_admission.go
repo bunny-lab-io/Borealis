@@ -100,8 +100,8 @@ func grantedWorkerReceipt(activityID int64, operation map[string]json.RawMessage
 // The ledger and activity both retain the same seven identity fields. Their
 // enclosing objects have different key sets.
 type workerCharge struct {
-	Job         int64
-	Kind, Agent string
+	Job, Site, Generation  int64
+	Kind, Agent, Pod, Node string
 }
 
 func parseWorkerCharge(fields map[string]json.RawMessage) (workerCharge, bool) {
@@ -112,7 +112,12 @@ func parseWorkerCharge(fields map[string]json.RawMessage) (workerCharge, bool) {
 		if err != nil || n < 1 || n > (1<<53)-1 || strconv.FormatInt(n, 10) != raw {
 			return ref, false
 		}
-		if key == "job_id" {
+		switch key {
+		case "site_id":
+			ref.Site = n
+		case "route_generation":
+			ref.Generation = n
+		case "job_id":
 			ref.Job = n
 		}
 	}
@@ -124,7 +129,7 @@ func parseWorkerCharge(fields map[string]json.RawMessage) (workerCharge, bool) {
 		json.Unmarshal(fields["agent_guid"], &agent) != nil || agent == nil || (*agent != "" && normalizeCanonicalGUID(*agent) != *agent) {
 		return ref, false
 	}
-	ref.Agent = *agent
+	ref.Agent, ref.Pod, ref.Node = *agent, pod, node
 	return ref, true
 }
 
