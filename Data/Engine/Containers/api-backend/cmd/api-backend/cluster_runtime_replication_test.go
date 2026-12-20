@@ -1,6 +1,13 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestClusterRuntimeReplication(t *testing.T) {
 	b, objects, rows := automaticRecoveryDatabaseFixture()
@@ -39,4 +46,30 @@ func TestClusterRuntimeReplication(t *testing.T) {
 		rows[i].Sync.String = "async"
 	}
 	check(t, rows, false, false)
+}
+
+func TestClusterRuntimeReplicationStartsAfterAdmission(t *testing.T) {
+	_, objects, _ := automaticRecoveryDatabaseFixture()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != clusterSSHStoragePostgresPath {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(objects[clusterSSHStoragePostgresPath])
+	}))
+	defer server.Close()
+	// The same three-instance CNPG object appears on both sides of admission.
+	// No sender rows are available to the runtime observer in this fixture.
+	c := &recoveryDatabaseConnector{mode: "healthy"}
+	db := sql.OpenDB(c)
+	defer db.Close()
+	runner := &kubernetesClusterStepRunner{db: db, namespace: "borealis", kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}}
+	before, err := runner.runtimeDatabaseState(context.Background(), 1)
+	if err != nil || before["fully_ready"] != true || db.Stats().OpenConnections != 0 {
+		t.Fatal("premature runtime probe", before, err)
+	}
+	after, err := runner.runtimeDatabaseState(context.Background(), 3)
+	if err != nil || !c.rowsClosed.Load() || clusterRuntimeDatabaseStatus("Healthy", after) != "Degraded Database" {
+		t.Fatal("missing sender evidence after admission", after, err)
+	}
 }

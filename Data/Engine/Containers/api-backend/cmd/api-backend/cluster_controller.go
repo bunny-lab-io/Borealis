@@ -842,7 +842,10 @@ func (r *kubernetesClusterStepRunner) runtimeDatabaseState(ctx context.Context, 
 		return nil, err
 	}
 	state := clusterDatabaseRuntimeState(cluster, activeSize)
-	if state["configured_instances"] == int64(3) {
+	// CNPG expands before the two joining Engines are admitted. During
+	// that interval the admission workflow owns the stronger WAL barrier.
+	// Do not feed a second sender observation into preparation authority.
+	if activeSize == 3 && state["configured_instances"] == int64(3) {
 		// One bounded primary observation per role refresh. A Ready Pod can be
 		// stuck on an old timeline even while CNPG reports a healthy cluster.
 		rows, err := readClusterAutomaticRecoveryDatabaseSQL(ctx, r.db)
