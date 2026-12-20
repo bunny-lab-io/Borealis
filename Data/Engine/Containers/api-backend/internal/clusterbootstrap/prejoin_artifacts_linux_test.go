@@ -10,7 +10,7 @@ import (
 )
 
 func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
-	for _, mode := range []string{"complete", "lost acknowledgement", "published intent", "partial effect", "two archives", "reserved archive", "foreign bytes", "altered archive", "source tamper", "host proof loss", "wrong postgres", "missing host"} {
+	for _, mode := range []string{"complete", "lost acknowledgement", "published intent", "partial effect", "two archives", "reserved archive", "complete scratch", "foreign bytes", "altered archive", "source tamper", "host proof loss", "wrong postgres", "missing host"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			p, j, ledger, parent, install, material := prejoinHostFixture(t)
@@ -39,7 +39,7 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 				if mode == "lost acknowledgement" && state.State == "applied" {
 					lost = true
 				}
-				prefix := mode == "two archives" || mode == "reserved archive" || mode == "foreign bytes" || mode == "altered archive"
+				prefix := mode == "two archives" || mode == "reserved archive" || mode == "complete scratch" || mode == "foreign bytes" || mode == "altered archive"
 				if !injected && (prefix || mode == "partial effect" || mode == "source tamper") {
 					entries, _ := os.ReadDir(filepath.Join(system, "var/lib/rancher/k3s/agent/images"))
 					if prefix {
@@ -163,7 +163,7 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 			if !complete && readMutationFixture(t, ledger).Steps["stage_images"].State != "intent" {
 				t.Fatal("partial state settled")
 			}
-			if mode == "two archives" || mode == "reserved archive" || mode == "foreign bytes" || mode == "altered archive" {
+			if mode == "two archives" || mode == "reserved archive" || mode == "complete scratch" || mode == "foreign bytes" || mode == "altered archive" {
 				files, _ := filepath.Glob(filepath.Join(system, "var/lib/rancher/k3s/agent/images/*.tar"))
 				if len(files) != 2 {
 					t.Fatalf("retained %d", len(files))
@@ -176,7 +176,7 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 				before, _ := os.Stat(first)
 				var reserved os.FileInfo
 				var destination, pending string
-				if mode == "reserved archive" || mode == "foreign bytes" {
+				if mode == "reserved archive" || mode == "complete scratch" || mode == "foreign bytes" {
 					next := plan.files[2]
 					destination = filepath.Join(system, next.path)
 					pending = filepath.Join(filepath.Dir(destination), prejoinArtifactPending(record.InputSHA256, next.path))
@@ -186,6 +186,11 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 					}
 					if err := reserveImageFile(f, next.size); err != nil {
 						t.Fatal(err)
+					}
+					if mode == "complete scratch" {
+						if err := next.write(ctx, f, check); err != nil {
+							t.Fatal(err)
+						}
 					}
 					if mode == "foreign bytes" {
 						if _, err := f.WriteAt([]byte("foreign"), next.size-7); err != nil {
@@ -221,10 +226,10 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 					}
 				}
 				after, _ := os.Stat(first)
-				if !os.SameFile(before, after) || (err == nil) != (mode == "two archives" || mode == "reserved archive") {
+				if !os.SameFile(before, after) || (err == nil) != (mode == "two archives" || mode == "reserved archive" || mode == "complete scratch") {
 					t.Fatalf("prefix continuation: %v", err)
 				}
-				if mode == "reserved archive" {
+				if mode == "reserved archive" || mode == "complete scratch" {
 					final, err := os.Stat(destination)
 					if err != nil || !os.SameFile(reserved, final) {
 						t.Fatal("replaced reservation")

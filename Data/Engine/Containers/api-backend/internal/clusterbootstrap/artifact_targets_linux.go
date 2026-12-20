@@ -140,7 +140,7 @@ func (t prejoinArtifactTargets) publishWithSource(ctx context.Context, plan prej
 	return t.publishSuffix(ctx, plan, input, current, check, sourceProof, archiveContinuation{})
 }
 
-// Only the next inert archive may have an empty fallocate reservation.
+// Only the next inert archive may have zero-filled or digest-complete scratch.
 // Never accept it as a publication or replace a file containing unknown bytes.
 type archiveContinuation struct {
 	skip     int
@@ -162,7 +162,7 @@ func (t prejoinArtifactTargets) archivePrefix(ctx context.Context, plan prejoinA
 			if !next || !artifactPathAbsent(root, path) {
 				return prefix, ErrImageArchive
 			}
-			info, err := emptyArchiveReservation(ctx, root, scratch, f, check)
+			info, _, err := inspectArchiveScratch(ctx, root, scratch, f, check)
 			if err != nil {
 				var reason artifactPublicationCheck
 				if errors.As(err, &reason) {

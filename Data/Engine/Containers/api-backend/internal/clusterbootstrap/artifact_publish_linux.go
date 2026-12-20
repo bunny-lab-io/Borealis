@@ -172,15 +172,17 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 		return ErrImageArchive
 	}
 	stage = "scratch_open"
+	complete := false
 	flags := os.O_CREATE | os.O_EXCL | os.O_RDWR | syscall.O_NOFOLLOW
 	if reserved != nil {
 		if destination != file.path || !artifactPathAbsent(root, destination) {
 			return ErrImageArchive
 		}
-		info, err := emptyArchiveReservation(ctx, parent, pending, file, boundary)
+		info, verified, err := inspectArchiveScratch(ctx, parent, pending, file, boundary)
 		if err != nil || !sameReservation(info, reserved) || boundary(ctx) != nil {
 			return ErrImageArchive
 		}
+		complete = verified
 		flags = os.O_RDWR | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
 	}
 	f, err := parent.OpenFile(pending, flags, 0600)
@@ -204,14 +206,19 @@ func publishPrejoinArtifactFileGuarded(ctx context.Context, root *os.Root, file 
 			return ErrImageArchive
 		}
 	}
-	if reserveImageFile(f, file.size) != nil {
-		return ErrImageArchive
-	}
-	h := sha256.New()
-	bounded := &artifactBoundedWriter{output: io.MultiWriter(f, h), remaining: file.size}
-	stage = "copy"
-	if write(ctx, bounded, boundary) != nil || bounded.remaining != 0 || hex.EncodeToString(h.Sum(nil)) != file.digest {
-		return ErrImageArchive
+	// A fenced producer may have finished copying before losing authority.
+	// Never rewrite a complete inode. Sync and prove it under the new fence
+	// before the same no-replace publication used by a fresh writer.
+	if !complete {
+		if reserveImageFile(f, file.size) != nil {
+			return ErrImageArchive
+		}
+		h := sha256.New()
+		bounded := &artifactBoundedWriter{output: io.MultiWriter(f, h), remaining: file.size}
+		stage = "copy"
+		if write(ctx, bounded, boundary) != nil || bounded.remaining != 0 || hex.EncodeToString(h.Sum(nil)) != file.digest {
+			return ErrImageArchive
+		}
 	}
 	stage = "sync"
 	if filepath.Dir(destination) == "var/lib/rancher/k3s/agent/images" && stampImportArchive(f) != nil {
@@ -256,39 +263,44 @@ func (w *artifactBoundedWriter) Write(raw []byte) (int, error) {
 
 // The old producer must already be fenced. Size alone proves nothing because
 // fallocate reserves the full archive before the first stream write.
-func emptyArchiveReservation(ctx context.Context, root *os.Root, path string, file prejoinArtifactFile, check func(context.Context) error) (os.FileInfo, error) {
+func inspectArchiveScratch(ctx context.Context, root *os.Root, path string, file prejoinArtifactFile, check func(context.Context) error) (os.FileInfo, bool, error) {
 	if filepath.Dir(file.path) != "var/lib/rancher/k3s/agent/images" || file.mode != 0600 || file.size < 1 || file.size > MaxImageArchiveBytes || imageBoundary(ctx, check) != nil {
-		return nil, ErrImageArchive
+		return nil, false, ErrImageArchive
 	}
 	info, err := root.Lstat(path)
 	if err != nil || checkPrejoinArtifactFile(ctx, root, path, file, false) != nil {
-		return nil, ErrImageArchive
+		return nil, false, ErrImageArchive
 	}
 	f, err := root.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, ErrImageArchive
+		return nil, false, ErrImageArchive
 	}
 	defer f.Close()
 	held, err := f.Stat()
 	if err != nil || !sameReservation(info, held) {
-		return nil, ErrImageArchive
+		return nil, false, ErrImageArchive
 	}
+	h := sha256.New()
+	empty := true
 	var buf, zeros [32768]byte
 	for left := file.size; left > 0; {
 		b := buf[:min(left, int64(len(buf)))]
 		if _, err := io.ReadFull(contextReader{ctx, f}, b); err != nil {
-			return nil, ErrImageArchive
+			return nil, false, ErrImageArchive
 		}
-		if !bytes.Equal(b, zeros[:len(b)]) {
-			return nil, errors.Join(ErrImageArchive, artifactPublicationCheck("reservation_nonzero"))
-		}
+		empty = empty && bytes.Equal(b, zeros[:len(b)])
+		h.Write(b)
 		left -= int64(len(b))
+	}
+	complete := hex.EncodeToString(h.Sum(nil)) == file.digest
+	if !empty && !complete {
+		return nil, false, errors.Join(ErrImageArchive, artifactPublicationCheck("reservation_nonzero"))
 	}
 	after, err := root.Lstat(path)
 	if err != nil || !sameReservation(info, after) || imageBoundary(ctx, check) != nil {
-		return nil, ErrImageArchive
+		return nil, false, ErrImageArchive
 	}
-	return info, nil
+	return info, complete, nil
 }
 func sameReservation(a, b os.FileInfo) bool {
 	if a == nil || b == nil {
