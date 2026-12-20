@@ -768,13 +768,24 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail
 		}
 	}
-	// Keep the full package preflight until the native host or a later
-	// phase has been proved. A cursor alone never proves completion.
+	// Only the current paired source scope can lend the transfer set.
+	// Cursor selection decides which bytes to acquire, never which effects
+	// to trust. A completed cursor still requires the independent proof below.
+	if recovery && phase == prepareBeforeJoin && (retained < 5 || progress.Step == "stage_images_intent") {
+		if shared, _ := parent.Value(clusterSSHSharedArtifactsKey{}).(*clusterSSHSharedArtifacts); shared != nil {
+			if artifacts == nil || shared.artifacts != artifacts || shared.source != expected.Source || shared.postgres != postgresReference || artifacts.StageForTransfer(checkCtx, check) != nil {
+				reportClusterSSHPrejoinCheck(checkCtx, "recovery artifact acquisition")
+				return fail
+			}
+		}
+	}
+	// Legacy plans still need their package preflight. Approved pairs
+	// enforce current authority without another capacity observation.
 	if retained < 4 && checkCapacity(false, false) != nil {
 		return fail
 	}
 	// A retained intent is not a failed SSH session. Request the guarded
-	// native continuation under renewed capacity and authority, then require
+	// native continuation under current authority, then require
 	// independent complete proof even if its acknowledgement was lost.
 	if progress.Step == "stage_images_intent" {
 		if !recovery || checkCapacity(true, false) != nil {

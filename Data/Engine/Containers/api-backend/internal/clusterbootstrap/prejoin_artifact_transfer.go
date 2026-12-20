@@ -24,7 +24,14 @@ func (p *PreparationInputs) WritePrejoinArtifactPreparation(ctx context.Context,
 	return imageBoundary(ctx, check)
 }
 
-// Install and join actions reference the existing journaled image publication.
+// UsesPrejoinPublishedInventory selects the same wire format on both sides.
+// An archive proof reads the target files under the journal lock. Publication
+// and continuation still require the complete verified transfer.
+func UsesPrejoinPublishedInventory(action string) bool {
+	return action == "reconcile_prejoin_artifacts" || action == "install_prejoin_k3s" || action == "reconcile_prejoin_k3s"
+}
+
+// Reconciliation, install and join actions reference the journaled publication.
 func (p *PreparationInputs) WritePrejoinPublishedPreparation(ctx context.Context, expected PreparationExpected, source engineidentity.Binding,
 	identity *engineidentity.Material, artifacts *PreparationArtifacts, postgresReference string, out io.Writer, check func(context.Context) error) error {
 	if artifacts == nil || artifacts.expected != expected.Source || artifacts.k3sVersion != expected.K3sVersion || artifacts.postgresReference != postgresReference {

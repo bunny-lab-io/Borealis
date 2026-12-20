@@ -48,6 +48,7 @@ type clusterSSHSourceNetworkRead func(context.Context, clusterSSHSourceMember) (
 // its controller transport supplies fresh InspectSourceNetwork receipts.
 // Current claims and bootstrap receiver still cannot enter a mutating phase.
 type clusterSSHPreparationSnapshot struct {
+	recoveringPair     bool
 	approvedPair       bool                                     // local only, validated by the authenticated broker client
 	RecoveryDisk       *clusterSSHRecoveryDisk                  `json:"recovery_disk,omitempty"`
 	QualificationCPU   []clusterSSHPreparationTargetInstanceCPU `json:"qualification_cpu,omitempty"`
@@ -376,26 +377,12 @@ func withClusterSSHPreparationSourceFor(parent context.Context, scratchParent st
 				reportClusterSSHPrejoinCheck(ctx, "application inventory")
 				return err
 			}
-			mark("application_archives")
-			images, err := inventory.stage(ctx, scratchParent, checkBytes)
-			if err != nil {
-				reportClusterSSHPrejoinCheck(ctx, "application image staging")
-				return err
-			}
-			defer cleanup("images", images.Close, clusterbootstrap.ErrImageArchive)
 			mark("external_inventory")
 			externalInventory, err = resolveClusterSSHExternalInventory(ctx, expected.Source)
 			if err != nil {
 				reportClusterSSHPrejoinCheck(ctx, "external inventory")
 				return err
 			}
-			mark("external_archives")
-			externalImages, err := externalInventory.stage(ctx, scratchParent, checkBytes)
-			if err != nil {
-				reportClusterSSHPrejoinCheck(ctx, "external image staging")
-				return err
-			}
-			defer cleanup("externalImages", externalImages.Close, clusterbootstrap.ErrImageArchive)
 			mark("postgres_acquisition")
 			postgresImage, err = clusterbootstrap.AcquirePostgresImage(ctx, scratchParent, initial.Storage.Requirements.PostgresImage.Resolved, checkBytes)
 			if err != nil {
@@ -417,20 +404,49 @@ func withClusterSSHPreparationSourceFor(parent context.Context, scratchParent st
 				reportClusterSSHPrejoinCheck(ctx, "K3s inventory")
 				return err
 			}
-			mark("k3s_archives")
-			k3sInputs, err := k3s.stage(ctx, scratchParent, checkBytes)
-			if err != nil {
-				reportClusterSSHPrejoinCheck(ctx, "K3s staging")
-				return err
+			// Share verified input sets across both targets. A successor with two
+			// completed publications only needs the bound inventories.
+			deferred := initial.recoveringPair && shared != nil
+			stage := func(caller context.Context) (*clusterbootstrap.ImageSet, *clusterbootstrap.K3sSet, *clusterbootstrap.ExternalImageSet, error) {
+				mark("application_archives")
+				images, err := inventory.stage(caller, scratchParent, checkBytes)
+				if err != nil {
+					reportClusterSSHPrejoinCheck(caller, "application image staging")
+					return nil, nil, nil, err
+				}
+				mark("external_archives")
+				externalImages, err := externalInventory.stage(caller, scratchParent, checkBytes)
+				if err != nil {
+					cleanup("images", images.Close, clusterbootstrap.ErrImageArchive)
+					reportClusterSSHPrejoinCheck(caller, "external image staging")
+					return nil, nil, nil, err
+				}
+				mark("k3s_archives")
+				k3sInputs, err := k3s.stage(caller, scratchParent, checkBytes)
+				if err != nil {
+					cleanup("images", images.Close, clusterbootstrap.ErrImageArchive)
+					cleanup("externalImages", externalImages.Close, clusterbootstrap.ErrImageArchive)
+					reportClusterSSHPrejoinCheck(caller, "K3s staging")
+					return nil, nil, nil, err
+				}
+				if deferred {
+					mark("target_handoff")
+				} else {
+					mark("artifact_binding")
+				}
+				return images, k3sInputs, externalImages, nil
 			}
-			defer cleanup("k3sInputs", k3sInputs.Close, clusterbootstrap.ErrImageArchive)
-			mark("artifact_binding")
-			artifacts, err = clusterbootstrap.NewPreparationArtifacts(ctx, expected.Source, expected.K3sVersion, initial.Storage.Requirements.PostgresImage.Resolved, images, k3sInputs, externalImages, postgresImage, checkBytes)
+			artifacts, err = clusterbootstrap.NewPreparationArtifactPlan(ctx, expected.Source, expected.K3sVersion, initial.Storage.Requirements.PostgresImage.Resolved, inventory.inventory, k3s.inventory, externalInventory.inventory, postgresImage, stage, checkBytes)
 			if err != nil {
 				reportClusterSSHPrejoinCheck(ctx, "artifact set binding")
 				return err
 			}
 			defer cleanup("artifacts", artifacts.Close, clusterbootstrap.ErrImageArchive)
+			if !deferred {
+				if err := artifacts.StageForTransfer(ctx, checkBytes); err != nil {
+					return err
+				}
+			}
 			if shared != nil {
 				*shared = clusterSSHSharedArtifacts{expected.Source, initial.Storage.Requirements.PostgresImage.Resolved, artifacts, postgresImage, inventory, externalInventory, k3s}
 				defer func() { *shared = clusterSSHSharedArtifacts{} }()

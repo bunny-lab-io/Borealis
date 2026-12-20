@@ -183,6 +183,7 @@ func (c *clusterSSHSourceBrokerClient) snapshotReadFor(authority clusterSSHPrepa
 				return fail("approved installation configuration")
 			}
 			value.approvedPair = true
+			value.recoveringPair = pairRecoveryOffset(before.payload) > 0
 		} else if _, _, ok := clusterSSHDesiredWorkerWorkloadBudget(value); !ok {
 			return fail("workload_budget")
 		} else if approved != nil && approved.Version == 5 || lease.isNetworkQualification() && len(before.Cohort.Targets) == 2 {

@@ -391,7 +391,7 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				return clusterbootstrap.ConsumePrejoinK3sJoinPreparation(ctx, scratch, expected, catalogManager, *request.IdentitySource, request.PostgresReference, input, check, consume)
 			}
 			read := clusterbootstrap.ConsumePrejoinArtifactPreparation
-			if request.Action == "install_prejoin_k3s" || request.Action == "reconcile_prejoin_k3s" {
+			if clusterbootstrap.UsesPrejoinPublishedInventory(request.Action) {
 				read = clusterbootstrap.ConsumePrejoinPublishedPreparation
 			}
 			return read(ctx, scratch, expected, catalogManager, *request.IdentitySource, request.PostgresReference, input, check,

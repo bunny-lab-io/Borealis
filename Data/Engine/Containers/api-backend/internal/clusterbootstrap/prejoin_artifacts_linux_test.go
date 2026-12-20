@@ -1,6 +1,7 @@
 package clusterbootstrap
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
@@ -17,7 +18,7 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 			if _, err := p.preparePrejoinHost(ctx, j, install, material, actions, parent, false); err != nil {
 				t.Fatal(err)
 			}
-			artifacts, _, _ := preparationArtifactsForSourceFixture(t, p.configuration.wire.Expected.Source)
+			artifacts, kp, ep := preparationArtifactsForSourceFixture(t, p.configuration.wire.Expected.Source)
 			system := t.TempDir()
 			for _, path := range []string{"var/lib", "usr/local/bin"} {
 				if os.MkdirAll(filepath.Join(system, path), 0700) != nil {
@@ -130,7 +131,29 @@ func TestPrejoinArtifactIntentAndIndependentReconciliation(t *testing.T) {
 			if !complete && cursor.Step != "stage_images_intent" || complete && cursor.Step != "stage_images" {
 				t.Fatal("wrong inspection cursor", cursor)
 			}
-			got, err := p.prejoinArtifactsTransaction(ctx, j, install, material, artifacts, pg, hostProof, parent, system, true)
+			var wire bytes.Buffer
+			if err := artifacts.writePublishedInventories(ctx, &wire, check); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "complete" {
+				var full bytes.Buffer
+				if err := artifacts.WriteArtifacts(ctx, &full, check); err != nil {
+					t.Fatal(err)
+				}
+				t.Logf("artifact frame bytes: publish=%d reconcile=%d", full.Len(), wire.Len())
+				if full.Len() <= wire.Len() {
+					t.Fatal("proof resent payloads")
+				}
+			}
+			inventory, err := readPublishedInventories(ctx, artifacts.expected, artifacts.k3sVersion, pg, &wire, check, kp, ep)
+			if err != nil || wire.Len() != 0 {
+				t.Fatal("inventory wire", err)
+			}
+			defer inventory.Close()
+			if _, err = p.prejoinArtifactsTransaction(ctx, j, install, material, inventory, pg, hostProof, parent, system, false); err == nil {
+				t.Fatal("inventory granted publication")
+			}
+			got, err := p.prejoinArtifactsTransaction(ctx, j, install, material, inventory, pg, hostProof, parent, system, true)
 			if (err == nil) != complete {
 				t.Fatal("wrong independent proof", err)
 			}

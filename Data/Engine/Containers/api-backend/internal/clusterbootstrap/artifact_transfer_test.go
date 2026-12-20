@@ -375,3 +375,65 @@ func TestPrivateArchiveReproofJoinsReaders(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparationArtifactPlan(t *testing.T) {
+	for _, mode := range []string{"shared", "expired", "wrong manifest", "failed", "proof only"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			original, _, _ := preparationArtifactsFixture(t)
+			check := func(c context.Context) error { return c.Err() }
+			calls := 0
+			stage := func(context.Context) (*ImageSet, *K3sSet, *ExternalImageSet, error) {
+				calls++
+				if mode == "failed" {
+					return nil, nil, nil, ErrImageArchive
+				}
+				if mode == "wrong manifest" {
+					other, _, _ := preparationArtifactsFixture(t)
+					return original.application, original.k3s, other.external, nil
+				}
+				return original.application, original.k3s, original.external, nil
+			}
+			a, err := NewPreparationArtifactPlan(ctx, original.expected, original.k3sVersion, original.postgresReference, original.application.inventory, original.k3s.inventory, original.external.inventory, original.postgres, stage, check)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer a.Close()
+			var proof, full bytes.Buffer
+			if a.writePublishedInventories(ctx, &proof, check) != nil || proof.Len() == 0 || calls != 0 {
+				t.Fatal("journal proof staged payloads")
+			}
+			if a.WriteArtifacts(ctx, &full, check) == nil || full.Len() != 0 {
+				t.Fatal("unstaged payload escaped")
+			}
+			if mode == "proof only" {
+				return
+			}
+			if mode == "expired" {
+				cancelled, cancel := context.WithCancel(ctx)
+				cancel()
+				if a.StageForTransfer(cancelled, check) == nil || calls != 0 {
+					t.Fatal("expired staging")
+				}
+				return
+			}
+			if mode != "shared" {
+				if a.StageForTransfer(ctx, check) == nil || a.StageForTransfer(ctx, check) == nil || calls != 1 || a.WriteArtifacts(ctx, &full, check) == nil {
+					t.Fatal("failed staging retried or delivered")
+				}
+				return
+			}
+			results := make(chan error, 2)
+			for range 2 {
+				go func() { results <- a.StageForTransfer(ctx, check) }()
+			}
+			first, second := <-results, <-results
+			if first != nil || second != nil || calls != 1 {
+				t.Fatalf("paired staging: %v %v calls %d", first, second, calls)
+			}
+			if err := a.WriteArtifacts(ctx, &full, check); err != nil || full.Len() <= proof.Len() {
+				t.Fatal("verified publication unavailable", err)
+			}
+		})
+	}
+}

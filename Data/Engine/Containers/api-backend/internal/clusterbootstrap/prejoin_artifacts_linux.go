@@ -96,7 +96,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithStart(ctx context
 }
 
 func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, artifacts *PreparationArtifacts, postgresReference string, proveHost func(context.Context) error, parent, systemPath string, reconcile bool, runtime *PrejoinK3sActions, join *prejoinK3sJoinPhase, start *prejoinK3sStartPhase, images *prejoinImageVerificationPhase, manager *PreparedNodeManagerActions, receipt *PrejoinPreparationReceipt) (string, error) {
-	if p == nil || j == nil || artifacts == nil || artifacts.published && runtime == nil && join == nil && start == nil && images == nil || proveHost == nil || !ValidPostgresImageReference(postgresReference) {
+	if p == nil || j == nil || artifacts == nil || artifacts.published && !reconcile && runtime == nil && join == nil && start == nil && images == nil || proveHost == nil || !ValidPostgresImageReference(postgresReference) {
 		return "", ErrMutationJournal
 	}
 	step, maximum := "stage_images", 6

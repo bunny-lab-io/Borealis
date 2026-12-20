@@ -297,6 +297,23 @@ func TestPreparationPinnedSSH(t *testing.T) {
 	}
 }
 
+func TestArtifactPreparationInventoryBoundary(t *testing.T) {
+	for action, inventoryOnly := range map[string]bool{
+		"publish_prejoin_artifacts":   false,
+		"continue_prejoin_artifacts":  false,
+		"reconcile_prejoin_artifacts": true,
+		"install_prejoin_k3s":         true,
+		"reconcile_prejoin_k3s":       true,
+	} {
+		if !artifactPreparationAction(action) || clusterbootstrap.UsesPrejoinPublishedInventory(action) != inventoryOnly {
+			t.Errorf("%s: expected inventory-only=%t under artifact transport", action, inventoryOnly)
+		}
+	}
+	if clusterbootstrap.UsesPrejoinPublishedInventory("unknown") {
+		t.Fatal("unknown action accepted")
+	}
+}
+
 func TestArtifactPreparationCommandBoundaries(t *testing.T) {
 	digest, nonce := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	command := artifactPreparationCommand(123, digest, nonce)

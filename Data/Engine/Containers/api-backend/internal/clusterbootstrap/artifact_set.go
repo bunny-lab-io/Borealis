@@ -18,6 +18,7 @@ type PreparationArtifacts struct {
 	external                      *ExternalImageSet
 	postgres                      *PostgresImage
 	published                     bool
+	stage                         func(context.Context) (*ImageSet, *K3sSet, *ExternalImageSet, error)
 	approval                      *preparationStreamProof
 }
 
@@ -52,7 +53,7 @@ func (a *PreparationArtifacts) verifyBindings(ctx context.Context, check func(co
 	defer a.external.mu.Unlock()
 	a.postgres.set.mu.Lock()
 	defer a.postgres.set.mu.Unlock()
-	if (!a.published && (a.application.root == nil || a.k3s.root == nil || a.external.root == nil || a.postgres.set.root == nil)) || a.application.inventory == nil || a.k3s.inventory == nil || a.external.inventory == nil || a.postgres.set.inventory == nil {
+	if (!a.published && (a.postgres.set.root == nil || a.stage == nil && (a.application.root == nil || a.k3s.root == nil || a.external.root == nil))) || a.application.inventory == nil || a.k3s.inventory == nil || a.external.inventory == nil || a.postgres.set.inventory == nil {
 		return ErrImageArchive
 	}
 	app, k3s, external := a.application.inventory, a.k3s.inventory, a.external.inventory
@@ -73,12 +74,57 @@ func (a *PreparationArtifacts) verifyBindings(ctx context.Context, check func(co
 	return imageBoundary(ctx, check)
 }
 
+// NewPreparationArtifactPlan binds the pinned manifests before the target journal
+// selects an action. The runtime-selected PostgreSQL proof is still acquired.
+// No archive write is permitted until the matching sets have been staged.
+func NewPreparationArtifactPlan(ctx context.Context, expected Expected, version, reference string,
+	app *ImageInventory, k3s *K3sInventory, external *ExternalImageInventory, postgres *PostgresImage,
+	stage func(context.Context) (*ImageSet, *K3sSet, *ExternalImageSet, error), check func(context.Context) error) (*PreparationArtifacts, error) {
+	if stage == nil {
+		return nil, ErrImageArchive
+	}
+	a := &PreparationArtifacts{expected: expected, k3sVersion: version, postgresReference: reference,
+		application: &ImageSet{inventory: app}, k3s: &K3sSet{inventory: k3s}, external: &ExternalImageSet{inventory: external}, postgres: postgres, stage: stage}
+	if err := a.verifyBindings(ctx, check); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+// StageForTransfer runs before opening the remote publication session. A pair
+// shares one owned set. Failed acquisition cannot be retried under this claim.
+func (a *PreparationArtifacts) StageForTransfer(ctx context.Context, check func(context.Context) error) error {
+	if a == nil {
+		return ErrImageArchive
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.published || a.verifyBindings(ctx, check) != nil {
+		return ErrImageArchive
+	}
+	if a.stage == nil {
+		return nil
+	}
+	load := a.stage
+	a.stage = nil
+	app, k3s, external, err := load(ctx)
+	if err != nil {
+		return err
+	}
+	if app == nil || k3s == nil || external == nil || app.inventory != a.application.inventory || k3s.inventory != a.k3s.inventory || external.inventory != a.external.inventory {
+		return errors.Join(ErrImageArchive, app.Close(), k3s.Close(), external.Close())
+	}
+	a.application, a.k3s, a.external = app, k3s, external
+	return a.verifyBindings(ctx, check)
+}
+
 func (a *PreparationArtifacts) Close() error {
 	if a == nil {
 		return nil
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.stage = nil
 	var errs []error
 	if a.application != nil {
 		errs = append(errs, a.application.Close())
