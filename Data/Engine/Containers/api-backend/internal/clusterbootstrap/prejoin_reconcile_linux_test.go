@@ -131,3 +131,83 @@ func TestPreparedPrejoinInstallRejectsPostCommitSourceDrift(t *testing.T) {
 		t.Fatal("committed effect erased")
 	}
 }
+
+// Interrupt the real transaction after two publications. Losing both fences
+// prevents rollback, just as a canceled receiver must leave the keys stopped.
+func TestPreparedIdentityPrefixContinuation(t *testing.T) {
+	for _, mode := range []string{"resume", "self", "running", "changed", "extra", "marker", "hole", "authority"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			p, j, path, parent, install, material := prejoinDirectoryFixture(t)
+			if _, err := p.preparePrejoinIdentityRoot(ctx, j, install, material, parent); err != nil {
+				t.Fatal(err)
+			}
+			first := filepath.Join(install.Root, engineidentity.EngineSecretPath)
+			second := filepath.Join(install.Root, engineidentity.AgentJWTPath)
+			next := filepath.Join(install.Root, engineidentity.ScriptKeyPath)
+			interrupted := install
+			interrupted.Check = func() error {
+				if _, err := os.Stat(second); err == nil {
+					return ErrSessionAuthority
+				}
+				return nil
+			}
+			interrupted.Quiesced = interrupted.Check
+			if _, err := p.installPreparedPrejoinIdentity(ctx, j, interrupted, material, parent); err == nil || identityJournalState(install.Journal) != "prepared" || j.state.Steps["install_identity"].State != "intent" {
+				t.Fatal("interruption fixture", err)
+			}
+			old, err := os.Stat(second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mode != "self" {
+				j = reopenSourcePublication(t, p, j, path)
+			}
+			switch mode {
+			case "running":
+				j.quiescent = func(context.Context, ExecutorIdentity) error { return ErrMutationUnknown }
+			case "changed":
+				err = os.WriteFile(second, []byte("unrelated"), 0600)
+			case "extra":
+				err = os.WriteFile(filepath.Join(install.Root, "extra"), []byte("other"), 0600)
+			case "marker":
+				err = os.Remove(filepath.Join(install.Root, engineidentity.RecoveryMarkerName))
+			case "hole":
+				err = os.Remove(first)
+			case "authority":
+				j.check = func(context.Context) error { return ErrSessionAuthority }
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.reconcilePreparedPrejoinIdentity(ctx, j, install, material, parent); err == nil {
+				t.Fatal("proof accepted prefix")
+			}
+			_, err = p.settlePrejoinIdentity(ctx, j, install, material, parent, true)
+			if mode != "resume" {
+				if err == nil {
+					t.Fatal("unsafe continuation")
+				}
+				if _, e := os.Stat(next); !os.IsNotExist(e) {
+					t.Fatal("unexpected write")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(second)
+			if err != nil || !os.SameFile(old, after) || len(j.state.History) != 1 || j.state.History[0].Step != "install_identity" || j.state.Steps["install_identity"].State != "applied" {
+				t.Fatal("lost prefix or history")
+			}
+			identityConsumerBlocked(t, install.Root)
+			j = reopenSourcePublication(t, p, j, path)
+			if _, err = p.reconcilePreparedPrejoinIdentity(ctx, j, install, material, parent); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = p.settlePrejoinIdentity(ctx, j, install, material, parent, true); err == nil {
+				t.Fatal("replayed completion")
+			}
+		})
+	}
+}

@@ -75,6 +75,10 @@ func (c *sshPrejoinDispatchTestClient) ReconcilePrejoinIdentityRoot(ctx context.
 func (c *sshPrejoinDispatchTestClient) InstallPrejoinIdentity(ctx context.Context, p *clusterbootstrap.PreparationInputs, e clusterbootstrap.PreparationExpected, source engineidentity.Binding, keys *engineidentity.Material, sudo []byte, check func(context.Context) error) error {
 	return c.run(ctx, "keys", p, e, source, keys, sudo, check)
 }
+func (c *sshPrejoinDispatchTestClient) CompletePrejoinIdentity(ctx context.Context, p *clusterbootstrap.PreparationInputs, e clusterbootstrap.PreparationExpected, source engineidentity.Binding, keys *engineidentity.Material, sudo []byte, check func(context.Context) error) error {
+	return c.run(ctx, "keys completion", p, e, source, keys, sudo, check)
+}
+
 func (c *sshPrejoinDispatchTestClient) ReconcilePrejoinIdentity(ctx context.Context, p *clusterbootstrap.PreparationInputs, e clusterbootstrap.PreparationExpected, source engineidentity.Binding, keys *engineidentity.Material, sudo []byte, check func(context.Context) error) error {
 	return c.run(ctx, "keys proof", p, e, source, keys, sudo, check)
 }
@@ -524,6 +528,9 @@ func TestClusterSSHPrejoinDispatchResume(t *testing.T) {
 				}
 				if mode == "proof error" && index == 2 {
 					want = append(want, "account completion", "account proof")
+				}
+				if mode == "proof error" && index == 4 {
+					want = append(want, "keys completion", "keys proof")
 				}
 				if mode == "proof error" && index == 5 {
 					want = append(want, "host completion", "host proof", "firewall completion", "host proof", "fresh continuation", "host proof", "repository continuation", "host proof")

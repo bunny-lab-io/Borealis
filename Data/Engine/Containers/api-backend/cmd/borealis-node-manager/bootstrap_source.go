@@ -306,6 +306,8 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 					_, err = inputs.ReconcilePrejoinIdentityRoot(ctx, journal, install, material)
 				case "install_prejoin_identity":
 					_, err = inputs.InstallPreparedPrejoinIdentity(ctx, journal, install, material)
+				case "complete_prejoin_identity":
+					_, err = inputs.CompletePreparedPrejoinIdentity(ctx, journal, install, material)
 				case "reconcile_prejoin_identity":
 					_, err = inputs.ReconcilePreparedPrejoinIdentity(ctx, journal, install, material)
 				case "prepare_prejoin_host":
@@ -648,7 +650,7 @@ func bootstrapSourceSafeDirectory(path string) error {
 func verifyBootstrapSourcePaths(root *os.Root, action string, destination bool) error {
 	switch action {
 	case "stage_source", "reconcile_source", "reconcile_source_absent", "prepare_runtime_identity", "complete_runtime_identity", "reconcile_runtime_identity",
-		"prepare_prejoin_identity_root", "reconcile_prejoin_identity_root", "install_prejoin_identity", "reconcile_prejoin_identity":
+		"prepare_prejoin_identity_root", "reconcile_prejoin_identity_root", "install_prejoin_identity", "complete_prejoin_identity", "reconcile_prejoin_identity":
 	default:
 		return errBootstrapSource
 	}

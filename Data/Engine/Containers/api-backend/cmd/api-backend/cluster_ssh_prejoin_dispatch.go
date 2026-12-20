@@ -28,6 +28,7 @@ type clusterSSHPrejoinClient interface {
 	ReconcilePrejoinIdentityRoot(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
 	InstallPrejoinIdentity(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
 	ReconcilePrejoinIdentity(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
+	CompletePrejoinIdentity(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
 	PreparePrejoinHost(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
 	CompletePrejoinHost(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
 	CompletePrejoinFirewall(context.Context, *clusterbootstrap.PreparationInputs, clusterbootstrap.PreparationExpected, engineidentity.Binding, *engineidentity.Material, []byte, func(context.Context) error) error
@@ -630,16 +631,19 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return nil
 		}
 		// After a new write, proof can settle a lost acknowledgement, but
-		// account and host continuations require a strictly newer generation
+		// account, key and host continuations require a strictly newer generation
 		// than the intent. Only a retained cursor can satisfy that contract.
-		if !retainedIntent && (index == 1 || index == 4) {
+		if !retainedIntent && (index == 1 || index == 3 || index == 4) {
 			return fail
 		}
-		if boundaryErr == nil && index == 1 {
-			// Only the native fresh-claim/group-only contract can transfer
-			// intent before completing the missing user. Ambiguous completion
+		if boundaryErr == nil && (index == 1 || index == 3) {
+			// Only a proven group or ordered private file prefix can transfer
+			// intent before completing the missing suffix. Ambiguous completion
 			// still requires an independent complete-account proof.
 			if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+				if index == 3 {
+					return c.CompletePrejoinIdentity(checkCtx, inputs, e, source, material, sudo, check)
+				}
 				return c.CompleteRuntimeIdentity(checkCtx, inputs, e, sudo, check)
 			}); boundaryErr != nil {
 				return fail
@@ -774,16 +778,26 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail
 		}
 	}
-	// Only the current paired source scope can lend the transfer set.
-	// Cursor selection decides which bytes to acquire, never which effects
-	// to trust. A completed cursor still requires the independent proof below.
-	if recovery && phase == prepareBeforeJoin && (retained < 5 || progress.Step == "stage_images_intent") {
-		if shared, _ := parent.Value(clusterSSHSharedArtifactsKey{}).(*clusterSSHSharedArtifacts); shared != nil {
-			if artifacts == nil || shared.artifacts != artifacts || shared.source != expected.Source || shared.postgres != postgresReference || artifacts.StageForTransfer(checkCtx, check) != nil {
+	// Preserve the plan binding up front, but do not acquire bulk bytes
+	// until the target can actually consume them. A partial account or
+	// identity must be reconcilable even when the archive provider is down.
+	shared, _ := parent.Value(clusterSSHSharedArtifactsKey{}).(*clusterSSHSharedArtifacts)
+	needsTransfer := recovery && phase == prepareBeforeJoin && shared != nil && (retained < 5 || progress.Step == "stage_images_intent")
+	if needsTransfer && (artifacts == nil || shared.artifacts != artifacts || shared.source != expected.Source || shared.postgres != postgresReference) {
+		reportClusterSSHPrejoinCheck(checkCtx, "recovery artifact binding")
+		return fail
+	}
+	stageTransfer := func() error {
+		if needsTransfer {
+			if clusterSSHPeerStopped(parent) || check(checkCtx) != nil {
+				return fail
+			}
+			if artifacts.StageForTransfer(checkCtx, check) != nil {
 				reportClusterSSHPrejoinCheck(checkCtx, "recovery artifact acquisition")
 				return fail
 			}
 		}
+		return nil
 	}
 	// Legacy plans still need their package preflight. Approved pairs
 	// enforce current authority without another capacity observation.
@@ -794,7 +808,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 	// native continuation under current authority, then require
 	// independent complete proof even if its acknowledgement was lost.
 	if progress.Step == "stage_images_intent" {
-		if !recovery || checkCapacity(true, false) != nil {
+		if !recovery || checkCapacity(true, false) != nil || stageTransfer() != nil {
 			return fail
 		}
 		if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
@@ -810,6 +824,9 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		return fail
 	}
 	for index := retained + 1; index < end; index++ {
+		if index == 5 && stageTransfer() != nil {
+			return fail
+		}
 		step := steps[index]
 		actionErr, boundaryErr := run(step[0])
 		if boundaryErr != nil {

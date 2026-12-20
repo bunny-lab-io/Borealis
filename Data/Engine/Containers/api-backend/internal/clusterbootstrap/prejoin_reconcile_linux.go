@@ -3,6 +3,8 @@ package clusterbootstrap
 import (
 	"borealis/api-backend/internal/engineidentity"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 )
@@ -19,6 +21,24 @@ func (p *PreparationInputs) ReconcilePreparedPrejoinIdentity(ctx context.Context
 }
 
 func (p *PreparationInputs) reconcilePreparedPrejoinIdentity(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, parent string) (string, error) {
+	return p.settlePrejoinIdentity(ctx, j, install, material, parent, false)
+}
+
+func identityPrefixDigest(input string) string {
+	d := sha256.Sum256([]byte("prepared-identity-prefix-v1\x00" + input))
+	return hex.EncodeToString(d[:])
+}
+
+// CompletePreparedPrejoinIdentity is a separate, mutating continuation.
+// The read-only reconciliation action never selects this branch.
+func (p *PreparationInputs) CompletePreparedPrejoinIdentity(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material) (string, error) {
+	if os.Geteuid() != 0 || install.UID != PreparationRuntimeID || install.GID != PreparationRuntimeID {
+		return "", ErrMutationJournal
+	}
+	return p.settlePrejoinIdentity(ctx, j, install, material, "/opt", true)
+}
+
+func (p *PreparationInputs) settlePrejoinIdentity(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, parent string, complete bool) (string, error) {
 	if j == nil {
 		return "", ErrMutationJournal
 	}
@@ -36,6 +56,42 @@ func (p *PreparationInputs) reconcilePreparedPrejoinIdentity(ctx context.Context
 	if err != nil {
 		return "", err
 	}
+	if p.Verify(ctx, p.configuration.wire.Expected, j.authority) != nil || prejoinDirectoryBoundary(ctx, j, install) != nil {
+		return "", ErrSessionAuthority
+	}
+	archive, err := os.Open(p.bundle.ArchivePath())
+	if err != nil {
+		return "", ErrPreparationConfig
+	}
+	defer archive.Close()
+	environment, err := p.configuration.Environment()
+	if err != nil {
+		return "", err
+	}
+	defer clear(environment)
+	prove := func(files map[string][]byte) error {
+		proof.files = files
+		if verifySourceArchive(ctx, archive, p.bundle.asset) != nil ||
+			verifyPublishedSourceWithIdentityRoot(ctx, archive, filepath.Join(parent, "Borealis"), environment, &proof) != nil ||
+			verifySourceArchive(ctx, archive, p.bundle.asset) != nil || prejoinDirectoryBoundary(ctx, j, install) != nil {
+			return ErrPreparationConfig
+		}
+		return nil
+	}
+	if complete {
+		var result string
+		err := install.WithPreparedPrejoinPrefix(material, prove, func(check, finish func() error) error {
+			var err error
+			result, err = j.continuePrejoinFilesLocked(ctx, "install_identity", input, identityPrefixDigest(input), func(context.Context) error { return check() }, func(context.Context, *os.File) (string, error) {
+				if finish() != nil {
+					return "", ErrMutationUnknown
+				}
+				return material.Digest(), nil
+			})
+			return err
+		})
+		return result, err
+	}
 	proof.files = material.Files()
 	if len(proof.files) != 4 {
 		return "", ErrMutationJournal
@@ -45,29 +101,8 @@ func (p *PreparationInputs) reconcilePreparedPrejoinIdentity(ctx context.Context
 			clear(raw)
 		}
 	}()
-	if p.Verify(ctx, p.configuration.wire.Expected, j.authority) != nil || prejoinDirectoryBoundary(ctx, j, install) != nil {
-		return "", ErrSessionAuthority
-	}
 	return j.reconcileLocked(ctx, "install_identity", input, func(ctx context.Context) (string, error) {
-		archive, err := os.Open(p.bundle.ArchivePath())
-		if err != nil {
-			return "", ErrPreparationConfig
-		}
-		defer archive.Close()
-		environment, err := p.configuration.Environment()
-		if err != nil {
-			return "", err
-		}
-		defer clear(environment)
-		prove := func() error {
-			if verifySourceArchive(ctx, archive, p.bundle.asset) != nil ||
-				verifyPublishedSourceWithIdentityRoot(ctx, archive, filepath.Join(parent, "Borealis"), environment, &proof) != nil ||
-				verifySourceArchive(ctx, archive, p.bundle.asset) != nil || prejoinDirectoryBoundary(ctx, j, install) != nil {
-				return ErrPreparationConfig
-			}
-			return nil
-		}
-		if prove() != nil || install.ProvePrejoinFencedCommitted(material) != nil || prove() != nil {
+		if prove(proof.files) != nil || install.ProvePrejoinFencedCommitted(material) != nil || prove(proof.files) != nil {
 			return "", ErrMutationJournal
 		}
 		return material.Digest(), nil

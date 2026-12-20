@@ -70,7 +70,11 @@ func (j *MutationJournal) continuePrejoinFilesLocked(ctx context.Context, step, 
 	if previous.Executor == j.executor {
 		return "", ErrMutationUnknown
 	}
-	if step == "stage_images" {
+	if step == "install_identity" {
+		if partial != identityPrefixDigest(input) || len(j.state.Steps) != 4 {
+			return "", ErrMutationJournal
+		}
+	} else if step == "stage_images" {
 		if partial != artifactPrefixDigest(input) || len(j.state.Steps) != 6 || j.state.Steps["prepare_host"].State != "applied" {
 			return "", ErrMutationJournal
 		}
@@ -78,7 +82,7 @@ func (j *MutationJournal) continuePrejoinFilesLocked(ctx context.Context, step, 
 		return "", ErrMutationJournal
 	}
 	for _, prior := range []string{"stage_source", "prepare_runtime_identity", "prepare_identity_root", "install_identity"} {
-		if j.state.Steps[prior].State != "applied" {
+		if prior != step && j.state.Steps[prior].State != "applied" {
 			return "", ErrMutationJournal
 		}
 	}

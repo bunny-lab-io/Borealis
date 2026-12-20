@@ -144,6 +144,9 @@ func syncDirectory(root *os.Root, name string) error {
 }
 
 func atomicPrivateFile(root *os.Root, name string, raw []byte, record fileRecord) error {
+	return publishPrivateFile(root, name, raw, record, false)
+}
+func publishPrivateFile(root *os.Root, name string, raw []byte, record fileRecord, exclusive bool) error {
 	if err := checkIdentityPath(root, name); err != nil {
 		return err
 	}
@@ -174,7 +177,16 @@ func atomicPrivateFile(root *os.Root, name string, raw []byte, record fileRecord
 	if err := file.Close(); err != nil {
 		return err
 	}
-	if err := root.Rename(temporary, name); err != nil {
+	if exclusive {
+		// Link publishes only into a vacant name. Interrupted cleanup leaves
+		// an extra link, which private-file proof deliberately rejects.
+		if err := root.Link(temporary, name); err != nil {
+			return err
+		}
+		if err := root.Remove(temporary); err != nil {
+			return err
+		}
+	} else if err := root.Rename(temporary, name); err != nil {
 		return err
 	}
 	return syncDirectory(root, filepath.Dir(name))

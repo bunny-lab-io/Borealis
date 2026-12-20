@@ -112,6 +112,11 @@ func (client *Client) InstallPrejoinIdentity(ctx context.Context, inputs *cluste
 	return client.preparationWithIdentity(ctx, inputs, expected, "install_prejoin_identity", &source, material, sudoPassword, check)
 }
 
+func (client *Client) CompletePrejoinIdentity(ctx context.Context, inputs *clusterbootstrap.PreparationInputs, expected clusterbootstrap.PreparationExpected,
+	source engineidentity.Binding, material *engineidentity.Material, sudoPassword []byte, check func(context.Context) error) error {
+	return client.preparationWithIdentity(ctx, inputs, expected, "complete_prejoin_identity", &source, material, sudoPassword, check)
+}
+
 func (client *Client) ReconcilePrejoinIdentity(ctx context.Context, inputs *clusterbootstrap.PreparationInputs, expected clusterbootstrap.PreparationExpected,
 	source engineidentity.Binding, material *engineidentity.Material, sudoPassword []byte, check func(context.Context) error) error {
 	return client.preparationWithIdentity(ctx, inputs, expected, "reconcile_prejoin_identity", &source, material, sudoPassword, check)

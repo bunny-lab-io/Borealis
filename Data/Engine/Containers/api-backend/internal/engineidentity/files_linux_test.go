@@ -363,3 +363,31 @@ func TestInterruptedRecoveryRejectsDamagedBackupBeforeAnyRestore(t *testing.T) {
 	}
 	requireInventory(t, install.Root, inventory)
 }
+
+func TestIdentityContinuationNeverReplacesDestination(t *testing.T) {
+	d := t.TempDir()
+	root, err := os.OpenRoot(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	path := filepath.Join(d, EngineSecretPath)
+	if err = os.WriteFile(path, []byte("foreign"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = publishPrivateFile(root, EngineSecretPath, []byte("replacement"), fileRecord{UID: os.Geteuid(), GID: os.Getegid(), Mode: 0600}, true); !errors.Is(err, os.ErrExist) {
+		t.Fatal("no-replace guard", err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) {
+		t.Fatal("destination replaced")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != "foreign" {
+		t.Fatal("destination changed")
+	}
+}

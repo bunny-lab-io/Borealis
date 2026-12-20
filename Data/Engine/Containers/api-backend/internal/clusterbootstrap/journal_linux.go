@@ -113,6 +113,11 @@ func (s mutationState) valid() bool {
 			switch prior.Step {
 			case "prepare_runtime_identity":
 				partial = runtimeIdentityGroupOnlyDigest(r.InputSHA256)
+			case "install_identity":
+				if s.Version != 4 {
+					return false
+				}
+				partial, hostContinued = identityPrefixDigest(r.InputSHA256), true
 			case "stage_images":
 				if s.Version != 4 {
 					return false

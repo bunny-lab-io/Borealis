@@ -20,6 +20,7 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 		phase           clusterSSHInstallPhase
 		success, starts bool
 	}{
+		{"unavailable archives", "install_identity", prepareBeforeJoin, false, false},
 		{"pending packages", "install_identity", prepareBeforeJoin, true, false},
 		{"unresolved host no space", "prepare_host", prepareBeforeJoin, false, false},
 		{"prepared host", "prepare_host", prepareBeforeJoin, true, false},
@@ -118,13 +119,18 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 					return nil
 				})
 			}
-			err := dispatchClusterSSHPrejoinPhase(ctx, connect, &clusterbootstrap.PreparationInputs{}, &clusterbootstrap.PreparationArtifacts{},
-				clusterbootstrap.PostgresImageRepository+"@sha256:"+strings.Repeat("a", 64), expected, source, keys, nil, check, acquire, true, &receipt, tc.phase)
+			artifacts := &clusterbootstrap.PreparationArtifacts{}
+			postgres := clusterbootstrap.PostgresImageRepository + "@sha256:" + strings.Repeat("a", 64)
+			if tc.name == "unavailable archives" {
+				ctx = context.WithValue(ctx, clusterSSHSharedArtifactsKey{}, &clusterSSHSharedArtifacts{source: expected.Source, postgres: postgres, artifacts: artifacts})
+			}
+			err := dispatchClusterSSHPrejoinPhase(ctx, connect, &clusterbootstrap.PreparationInputs{}, artifacts, postgres, expected, source, keys, nil, check, acquire, true, &receipt, tc.phase)
 			if (err == nil) != tc.success || opened != closed || cursors != 1 || slices.Contains(actions, "start") != tc.starts {
 				t.Fatal("incorrect phase or repeated join", err, actions)
 			}
 			if tc.phase == prepareBeforeJoin {
 				want := map[string]string{
+					"unavailable archives":     "capacity,keys proof,host",
 					"pending packages":         "capacity,keys proof,host,artifacts,k3s,configuration",
 					"unresolved host no space": "host proof,capacity",
 					"prepared host":            "host proof,capacity,artifacts,k3s,configuration",
