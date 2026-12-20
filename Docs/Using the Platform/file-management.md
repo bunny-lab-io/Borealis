@@ -17,6 +17,9 @@ File Management lets operators browse and change a device filesystem without ope
 
 The current working directory is URL-synced so refreshes and shared links can reopen the same folder.
 
+!!! warning "Agent online but tracked operations unavailable"
+    Check the Agent version and log. If the log reports a worker operation journal error, preserve the journal and follow the [Agent recovery guidance](../Reference/Core%20Runtimes/agent-runtime.md). Check the outcome of any earlier request before trying again.
+
 ## Transfer Files
 
 - `Upload` sends selected browser files to the current folder.

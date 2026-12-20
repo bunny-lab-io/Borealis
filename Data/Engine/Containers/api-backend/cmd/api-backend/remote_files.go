@@ -1160,6 +1160,9 @@ func remoteFileErrorPayload(status int, payload map[string]any) map[string]any {
 		switch status {
 		case http.StatusServiceUnavailable:
 			message = "The agent SYSTEM socket is not available."
+			if errorCode == "worker_operation_capability_required" {
+				message = "The Agent did not advertise tracked operations. Check its version and worker operation journal before retrying."
+			}
 		case http.StatusGatewayTimeout:
 			message = "The device did not answer the file request in time."
 		}

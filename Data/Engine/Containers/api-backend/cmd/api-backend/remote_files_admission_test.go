@@ -89,3 +89,27 @@ func TestRemoteFileUploadPrivateContextPreservesUTF8Identity(t *testing.T) {
 		t.Fatalf("upload context failed: %d %v", status, failure)
 	}
 }
+
+func TestRemoteFileCapabilityRefusalKeepsAdmissionBoundary(t *testing.T) {
+	const hint = "The Agent did not advertise tracked operations. Check its version and worker operation journal before retrying."
+	for _, tc := range []struct{ code, detail, want string }{
+		{"worker_operation_capability_required", "", hint},
+		{"worker_operation_capability_required", "Specific refusal", "Specific refusal"},
+		{"agent_unavailable", "", "The agent SYSTEM socket is not available."},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			var calls atomic.Int32
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprintf(w, `{"error":%q,"message":%q}`, tc.code, tc.detail)
+			}))
+			defer worker.Close()
+			snapshot := deviceProcessContext{Hostname: "LAB", Route: routeForTestWorker(t, worker.URL)}
+			response, status, failure := callRemoteFileRPC(context.Background(), processTestAuth(&fakeProcessStore{}), snapshot, map[string]any{"action": "read_text"}, 2)
+			if calls.Load() != 1 || response != nil || status != http.StatusServiceUnavailable || failure["error"] != tc.code || failure["message"] != tc.want {
+				t.Fatalf("calls=%d status=%d failure=%v", calls.Load(), status, failure)
+			}
+		})
+	}
+}
