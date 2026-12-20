@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,7 +22,10 @@ import (
 // complete requests are still errors, including after cancellation.
 func membershipFixtureJob(r *http.Request) (map[string]any, error) {
 	raw, err := io.ReadAll(r.Body)
-	if errors.Is(err, io.ErrUnexpectedEOF) && r.Context().Err() == context.Canceled && r.ContentLength > int64(len(raw)) {
+	// A canceled TLS upload can report either a premature EOF or a
+	// wrapped closed connection. Require independent proof of truncation.
+	if r.Context().Err() == context.Canceled && r.ContentLength > int64(len(raw)) &&
+		(errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed)) {
 		return nil, context.Canceled
 	}
 	if err != nil {
@@ -38,15 +42,23 @@ func membershipFixtureJob(r *http.Request) (map[string]any, error) {
 }
 
 func TestMembershipFixtureCanceledUpload(t *testing.T) {
+	closed := &net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed}
 	for _, tc := range []struct {
-		name, body                       string
-		cancel, short, accepted, aborted bool
+		name, body                string
+		cause                     error
+		length                    int64
+		cancel, accepted, aborted bool
 	}{
-		{"canceled partial", "{", true, true, false, true},
-		{"truncated", "{", false, true, false, false},
-		{"malformed canceled", "{", true, false, false, false},
-		{"complete before cancellation", "{}", true, false, true, false},
-		{"ordinary", "{}", false, false, true, false},
+		{"canceled partial", "{", io.ErrUnexpectedEOF, 2, true, false, true},
+		{"truncated", "{", io.ErrUnexpectedEOF, 2, false, false, false},
+		{"canceled short read", "{", closed, 2, true, false, true},
+		{"still active", "{", closed, 2, false, false, false},
+		{"full length", "{", closed, 1, true, false, false},
+		{"unknown length", "{", closed, -1, true, false, false},
+		{"unrelated failure", "{", io.ErrNoProgress, 2, true, false, false},
+		{"malformed canceled", "{", nil, 1, true, false, false},
+		{"complete before cancellation", "{}", nil, 2, true, true, false},
+		{"ordinary", "{}", nil, 2, false, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -55,9 +67,9 @@ func TestMembershipFixtureCanceledUpload(t *testing.T) {
 				cancel()
 			}
 			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/", strings.NewReader(tc.body))
-			if tc.short {
-				req.ContentLength++
-				req.Body = io.NopCloser(io.MultiReader(req.Body, membershipInterruptedBody{}))
+			req.ContentLength = tc.length
+			if tc.cause != nil {
+				req.Body = io.NopCloser(io.MultiReader(req.Body, membershipInterruptedBody{tc.cause}))
 			}
 			job, err := membershipFixtureJob(req)
 			if (err == nil) != tc.accepted || (job != nil) != tc.accepted || (err == context.Canceled) != tc.aborted {
@@ -67,9 +79,9 @@ func TestMembershipFixtureCanceledUpload(t *testing.T) {
 	}
 }
 
-type membershipInterruptedBody struct{}
+type membershipInterruptedBody struct{ cause error }
 
-func (membershipInterruptedBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+func (b membershipInterruptedBody) Read([]byte) (int, error) { return 0, b.cause }
 
 // Shared fixed HTTPS producer for pure and real-SQL scope tests. Each collection
 // still executes the production six-Job collector and its native receipt parser.
