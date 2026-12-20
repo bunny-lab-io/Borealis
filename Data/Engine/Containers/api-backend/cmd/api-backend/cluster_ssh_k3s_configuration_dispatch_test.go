@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 type sshConfigurationTestClient struct {
@@ -109,10 +110,32 @@ func TestClusterSSHK3sConfigurationDispatch(t *testing.T) {
 			if mode == "old prefix" {
 				acquire = nil
 			}
-			err := dispatchClusterSSHPrejoinConfiguration(context.Background(), connect, &clusterbootstrap.PreparationInputs{}, &clusterbootstrap.PreparationArtifacts{}, clusterbootstrap.PostgresImageRepository+"@sha256:"+strings.Repeat("a", 64), expected, source, keys, []byte("fixture"), check, acquire)
+			lease := clusterSSHTargetLease{OperationID: expected.Target.OperationID, TargetID: expected.Target.TargetID, Generation: expected.Target.Generation, OperationAttempt: expected.Target.OperationAttempt}
+			ctx := context.WithValue(context.Background(), clusterSSHPrejoinLeaseKey{}, lease)
+			ctx = context.WithValue(ctx, clusterSSHPrejoinDiagnosticKey{}, &clusterSSHPrejoinDiagnostic{operation: lease.OperationID, started: time.Now()})
+			var logLine string
+			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(line string) { logLine += line })
+			err := dispatchClusterSSHPrejoinConfiguration(ctx, connect, &clusterbootstrap.PreparationInputs{}, &clusterbootstrap.PreparationArtifacts{}, clusterbootstrap.PostgresImageRepository+"@sha256:"+strings.Repeat("a", 64), expected, source, keys, []byte("fixture"), check, acquire)
 			success := mode == "complete" || mode == "resume installed" || mode == "resume configuration" || mode == "lost acknowledgement"
 			if (err == nil) != success || opened != closed {
 				t.Fatal("wrong result/cleanup", err, opened, closed)
+			}
+			if success && (clusterSSHPrejoinRejectionFor(ctx) != nil || logLine != "") {
+				t.Fatal("successful reconciliation recorded as a rejection")
+			}
+			if want := map[string]string{
+				"acquisition failure": "configure_k3s proof join material",
+				"partial":             "configure_k3s proof remote operation",
+				"cleanup loss":        "configure_k3s action connection cleanup",
+				"missing capability":  "configure_k3s proof client capability",
+			}[mode]; want != "" {
+				outer, cancel := context.WithCancel(context.WithValue(ctx, clusterSSHPrejoinLeaseKey{}, clusterSSHTargetLease{}))
+				cancel()
+				reportClusterSSHPrejoinCheck(outer, "native target handoff")
+				got := clusterSSHPrejoinRejectionFor(ctx)
+				if got == nil || got.Check != want || got.Observation != "check_rejected" || got.Target != lease.TargetID || got.Generation != lease.Generation || got.Attempt != lease.OperationAttempt || strings.Count(logLine, "status=failed") != 1 || strings.Contains(logLine, "fixture") {
+					t.Fatalf("lost original target failure: %+v", got)
+				}
 			}
 			prefix := []string{"source", "source proof", "account", "account proof", "directory", "directory proof", "keys", "keys proof", "host", "host proof", "artifacts", "artifacts proof", "k3s", "k3s proof"}
 			switch mode {

@@ -413,8 +413,21 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		return nil
 	}
 	type action func(clusterSSHPrejoinClient, clusterbootstrap.PreparationExpected, []byte) error
-	steps := [][2]action{
-		{
+	// Only the terminal exchange rejection belongs in the operation history.
+	// A lost acknowledgement can still be settled by a successful proof.
+	// Report before reader cleanup cancels the target context.
+	var rejected, boundary string
+	defer func() {
+		if result != nil && rejected != "" {
+			reportClusterSSHPrejoinCheck(ctx, rejected)
+		}
+	}()
+	type nativeStep struct {
+		name         string
+		apply, prove action
+	}
+	steps := []nativeStep{
+		{"stage_source",
 			func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.DeliverPreparation(checkCtx, inputs, e, sudo, check)
 			},
@@ -422,7 +435,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 				return c.ReconcilePreparation(checkCtx, inputs, e, sudo, check)
 			},
 		},
-		{
+		{"prepare_runtime_identity",
 			func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.PrepareRuntimeIdentity(checkCtx, inputs, e, sudo, check)
 			},
@@ -430,7 +443,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 				return c.ReconcileRuntimeIdentity(checkCtx, inputs, e, sudo, check)
 			},
 		},
-		{
+		{"prepare_identity_root",
 			func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.PreparePrejoinIdentityRoot(checkCtx, inputs, e, source, material, sudo, check)
 			},
@@ -438,7 +451,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 				return c.ReconcilePrejoinIdentityRoot(checkCtx, inputs, e, source, material, sudo, check)
 			},
 		},
-		{
+		{"install_identity",
 			func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.InstallPrejoinIdentity(checkCtx, inputs, e, source, material, sudo, check)
 			},
@@ -446,7 +459,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 				return c.ReconcilePrejoinIdentity(checkCtx, inputs, e, source, material, sudo, check)
 			},
 		},
-		{
+		{"prepare_host",
 			func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.PreparePrejoinHost(checkCtx, inputs, e, source, material, sudo, check)
 			},
@@ -456,7 +469,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		},
 	}
 	if artifacts != nil {
-		steps = append(steps, [2]action{
+		steps = append(steps, nativeStep{"stage_images",
 			func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.PublishPrejoinArtifacts(checkCtx, inputs, e, source, material, artifacts, postgresReference, sudo, check)
 			},
@@ -464,7 +477,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 				return c.ReconcilePrejoinArtifacts(checkCtx, inputs, e, source, material, artifacts, postgresReference, sudo, check)
 			},
 		})
-		steps = append(steps, [2]action{
+		steps = append(steps, nativeStep{"install_k3s",
 			func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.InstallPrejoinK3s(checkCtx, inputs, e, source, material, artifacts, postgresReference, sudo, check)
 			},
@@ -476,10 +489,12 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 	if joinRead != nil {
 		configuration := func(reconcile, starting, verifying, activating bool) action {
 			return func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+				boundary = "client capability"
 				target, ok := c.(clusterSSHK3sConfigurationClient)
 				if !ok {
 					return fail
 				}
+				boundary = "join material"
 				return joinRead(checkCtx, source, func(ctx context.Context, join *clusterbootstrap.K3sJoinMaterial, refresh func(context.Context) error) error {
 					bound := func(ctx context.Context) error {
 						if check(ctx) != nil || refresh == nil || refresh(ctx) != nil {
@@ -487,9 +502,11 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 						}
 						return nil
 					}
+					boundary = "join material verification"
 					if join.Verify(ctx, e, source, bound) != nil {
 						return fail
 					}
+					boundary = "client capability"
 					operation := target.ConfigurePrejoinK3s
 					if reconcile {
 						operation = target.ReconcilePrejoinK3sConfiguration
@@ -525,6 +542,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 							if !ok {
 								return fail
 							}
+							boundary = "admission receipt"
 							value, err := receiver.ReconcilePrejoinPreparation(ctx, inputs, e, source, material, artifacts, postgresReference, join, sudo, bound)
 							if err != nil || value.Validate(e, source) != nil || bound(ctx) != nil {
 								return fail
@@ -533,18 +551,23 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 							return nil
 						}
 					}
-					if operation(ctx, inputs, e, source, material, artifacts, postgresReference, join, sudo, bound) != nil || bound(ctx) != nil {
+					boundary = "remote operation"
+					if operation(ctx, inputs, e, source, material, artifacts, postgresReference, join, sudo, bound) != nil {
+						return fail
+					}
+					boundary = "join authority after operation"
+					if bound(ctx) != nil {
 						return fail
 					}
 					return nil
 				})
 			}
 		}
-		steps = append(steps, [2]action{configuration(false, false, false, false), configuration(true, false, false, false)})
+		steps = append(steps, nativeStep{"configure_k3s", configuration(false, false, false, false), configuration(true, false, false, false)})
 		if startup {
-			steps = append(steps, [2]action{configuration(false, true, false, false), configuration(true, true, false, false)})
-			steps = append(steps, [2]action{configuration(false, false, true, false), configuration(true, false, true, false)})
-			steps = append(steps, [2]action{configuration(false, false, false, true), configuration(true, false, false, true)})
+			steps = append(steps, nativeStep{"start_k3s", configuration(false, true, false, false), configuration(true, true, false, false)})
+			steps = append(steps, nativeStep{"verify_images", configuration(false, false, true, false), configuration(true, false, true, false)})
+			steps = append(steps, nativeStep{"activate_identity", configuration(false, false, false, true), configuration(true, false, false, true)})
 		}
 	}
 	// Return action uncertainty separately from failed authority/cleanup. Only
@@ -558,10 +581,19 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		}
 		return err
 	}
-	run := func(work action) (actionErr, boundaryErr error) {
+	run := func(label string, work action) (actionErr, boundaryErr error) {
+		boundary = "before connection"
+		defer func() {
+			if actionErr != nil || boundaryErr != nil {
+				rejected = label + " " + boundary
+			} else {
+				rejected = ""
+			}
+		}()
 		if clusterSSHPeerStopped(parent) || check(checkCtx) != nil {
 			return fail, fail
 		}
+		boundary = "connection"
 		client, err := connect(checkCtx)
 		if err != nil || client == nil {
 			if client != nil && closeClient(client) != nil {
@@ -569,6 +601,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			}
 			return fail, nil
 		}
+		boundary = "before exchange"
 		if clusterSSHPeerStopped(parent) || check(checkCtx) != nil {
 			_ = closeClient(client)
 			return fail, fail
@@ -576,9 +609,15 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		owned := expected
 		owned.PeerAddresses = slices.Clone(expected.PeerAddresses)
 		private := bytes.Clone(sudoPassword)
+		boundary = "remote operation"
 		err = work(client, owned, private)
 		clear(private)
-		if closeClient(client) != nil || check(checkCtx) != nil || checkCtx.Err() != nil {
+		if closeClient(client) != nil {
+			boundary = "connection cleanup"
+			return fail, fail
+		}
+		if check(checkCtx) != nil || checkCtx.Err() != nil {
+			boundary = "after exchange"
 			return fail, fail
 		}
 		return err, nil
@@ -587,7 +626,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 	// an empty journal. Reconcile exactly its retained stage in a new executor
 	// before any later write; actual source/account/key/host proof remains there.
 	var progress clusterbootstrap.PreparationProgress
-	if err, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+	if err, boundaryErr := run("inspect progress", func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 		var err error
 		progress, err = c.InspectPreparationProgress(checkCtx, inputs, e, sudo, check)
 		return err
@@ -604,7 +643,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 	if progress.Step == "source_absent" {
 		// The receiver admits this cursor only for a strictly newer claim.
 		// Repeat actual absence proof before clean no-replace publication.
-		if err, boundaryErr := run(absent); err != nil || boundaryErr != nil {
+		if err, boundaryErr := run("source absence", absent); err != nil || boundaryErr != nil {
 			return fail
 		}
 	}
@@ -626,7 +665,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		return nil
 	}
 	proveStep := func(index int, retainedIntent bool) error {
-		err, boundaryErr := run(steps[index][1])
+		err, boundaryErr := run(steps[index].name+" proof", steps[index].prove)
 		if err == nil && boundaryErr == nil {
 			return nil
 		}
@@ -640,7 +679,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			// Only a proven group or ordered private file prefix can transfer
 			// intent before completing the missing suffix. Ambiguous completion
 			// still requires an independent complete-account proof.
-			if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+			if _, boundaryErr := run(steps[index].name+" continuation", func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				if index == 3 {
 					return c.CompletePrejoinIdentity(checkCtx, inputs, e, source, material, sudo, check)
 				}
@@ -648,7 +687,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			}); boundaryErr != nil {
 				return fail
 			}
-			if err, boundaryErr := run(steps[index][1]); err == nil && boundaryErr == nil {
+			if err, boundaryErr := run(steps[index].name+" proof", steps[index].prove); err == nil && boundaryErr == nil {
 				return nil
 			}
 		}
@@ -659,12 +698,12 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			}
 			// Fixed native continuation requires a fresh claim and independent
 			// configured-host proof. Delivery ambiguity still needs complete proof.
-			if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+			if _, boundaryErr := run("prepare_host completion", func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.CompletePrejoinHost(checkCtx, inputs, e, source, material, sudo, check)
 			}); boundaryErr != nil {
 				return fail
 			}
-			err, boundaryErr := run(steps[index][1])
+			err, boundaryErr := run(steps[index].name+" proof", steps[index].prove)
 			if boundaryErr != nil {
 				return fail
 			}
@@ -674,12 +713,12 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			// This class requires complete non-firewall state and a stopped,
 			// canonical unit with exactly owned interrupted rules. The journal
 			// still requires a newer claim before any continuation effect.
-			if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+			if _, boundaryErr := run("prepare_host firewall", func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.CompletePrejoinFirewall(checkCtx, inputs, e, source, material, sudo, check)
 			}); boundaryErr != nil {
 				return fail
 			}
-			err, boundaryErr = run(steps[index][1])
+			err, boundaryErr = run(steps[index].name+" proof", steps[index].prove)
 			if boundaryErr != nil {
 				return fail
 			}
@@ -688,12 +727,12 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			}
 			// No uncertain package repair: native fresh proof must show no
 			// Docker/repository/host-file effects and a configured dpkg inventory.
-			if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+			if _, boundaryErr := run("prepare_host fresh", func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.ResumeFreshPrejoinHost(checkCtx, inputs, e, source, material, sudo, check)
 			}); boundaryErr != nil {
 				return fail
 			}
-			err, boundaryErr = run(steps[index][1])
+			err, boundaryErr = run(steps[index].name+" proof", steps[index].prove)
 			if boundaryErr != nil {
 				return fail
 			}
@@ -702,12 +741,12 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			}
 			// Exact retained repository prefix, configured base inventory and
 			// absent Docker only. Native proof rejects unknown package state.
-			if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+			if _, boundaryErr := run("prepare_host repository", func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 				return c.ResumeRepositoryPrejoinHost(checkCtx, inputs, e, source, material, sudo, check)
 			}); boundaryErr != nil {
 				return fail
 			}
-			if err, boundaryErr := run(steps[index][1]); err == nil && boundaryErr == nil {
+			if err, boundaryErr := run(steps[index].name+" proof", steps[index].prove); err == nil && boundaryErr == nil {
 				return nil
 			}
 		}
@@ -715,7 +754,9 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			// Failed completion is not absence. A separate fixed proof may
 			// record absence for a future fresh claim; this dispatch still
 			// stops and never retries its uncertain source write.
-			_, _ = run(absent)
+			proofFailure := rejected
+			_, _ = run("source absence", absent)
+			rejected = proofFailure
 		}
 		return fail
 	}
@@ -811,7 +852,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		if !recovery || checkCapacity(true, false) != nil || stageTransfer() != nil {
 			return fail
 		}
-		if _, boundaryErr := run(func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+		if _, boundaryErr := run("stage_images continuation", func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
 			return c.ContinuePrejoinArtifacts(checkCtx, inputs, e, source, material, artifacts, postgresReference, sudo, check)
 		}); boundaryErr != nil {
 			return fail
@@ -828,7 +869,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail
 		}
 		step := steps[index]
-		actionErr, boundaryErr := run(step[0])
+		actionErr, boundaryErr := run(step.name+" action", step.apply)
 		if boundaryErr != nil {
 			return fail
 		}
