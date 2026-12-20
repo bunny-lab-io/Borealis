@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	agentconfig "github.com/bunny-lab-io/borealis/go-agent/internal/config"
+	"github.com/bunny-lab-io/borealis/go-agent/internal/scripts"
 	"github.com/bunny-lab-io/borealis/go-agent/internal/transport"
 )
 
@@ -296,7 +297,7 @@ func (c *workerOperationConnection) synchronous(event string, handler transport.
 	}
 }
 
-func (c *workerOperationConnection) scripts(handler transport.Handler, hostname string) transport.Handler {
+func (c *workerOperationConnection) scripts(service context.Context, handler transport.Handler, hostname string) transport.Handler {
 	return func(ctx context.Context, payload any) (any, error) {
 		owned, key, tracked, execute, err := c.begin(ctx, "quick_job_run", payload)
 		if err != nil || tracked && !execute {
@@ -316,6 +317,9 @@ func (c *workerOperationConnection) scripts(handler transport.Handler, hostname 
 		if !validMode || strings.TrimSpace(target) != "" && !strings.EqualFold(strings.TrimSpace(target), strings.TrimSpace(hostname)) {
 			c.complete(key, owned, "Failed", "", "Script target or run mode rejected before execution.", nil)
 			return workerOperationAck(errWorkerOperation)
+		}
+		if !strings.EqualFold(strings.TrimSpace(mode), "currentuser") {
+			ctx = scripts.WithExecutionGrant(ctx, service)
 		}
 		// Role emits actual terminal evidence; missing evidence stays unresolved.
 		return handler(ctx, owned)

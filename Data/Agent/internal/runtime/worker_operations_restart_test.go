@@ -24,7 +24,7 @@ func TestWorkerOperationProcessLoss(t *testing.T) {
 			os.Exit(41)
 		}
 		server.dropTerminal = true
-		handler := worker.scripts(func(_ context.Context, payload any) (any, error) {
+		handler := worker.scripts(context.Background(), func(_ context.Context, payload any) (any, error) {
 			if workerOperationTestRecord(t, path)["state"] != "granted" {
 				t.Fatal("effect before grant")
 			}
@@ -78,7 +78,7 @@ func TestWorkerOperationProcessLoss(t *testing.T) {
 			for range 3 {
 				next := workerOperationTestConnection(t, path, server, c.outbox)
 				next.replay(ctx)
-				_, err := next.scripts(func(context.Context, any) (any, error) { t.Fatal("duplicate execution"); return nil, nil }, "fixture")(ctx, workerOperationTestPayload())
+				_, err := next.scripts(context.Background(), func(context.Context, any) (any, error) { t.Fatal("duplicate execution"); return nil, nil }, "fixture")(ctx, workerOperationTestPayload())
 				// After pruning a committed receipt the server can safely deny a fresh preflight.
 				if err != nil || len(server.grants) != 0 || (stage == "granted" && server.preflights != 0) {
 					t.Fatal("unexpected grant, uncertain replay or error", err)

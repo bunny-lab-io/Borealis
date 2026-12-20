@@ -46,7 +46,7 @@ func TestWorkerOperationCurrentUserOriginalGrantAndReplay(t *testing.T) {
 	dispatcher := &workerCurrentUserDispatcher{}
 	role := systemcontext.New(c, nil, dispatcher)
 	role.Hostname = "host"
-	handler := c.scripts(role.HandleQuickJob, "host")
+	handler := c.scripts(context.Background(), role.HandleQuickJob, "host")
 	if _, err := handler(context.Background(), payload); err != nil {
 		t.Fatal(err)
 	}

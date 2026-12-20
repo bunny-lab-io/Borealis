@@ -399,7 +399,7 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 	if route.RequireWorkerRouteAck {
 		onWorkerEvent("recovery_reachability", a.recoveryReachability)
 	}
-	onWorkerEvent("quick_job_run", operations.scripts(role.HandleQuickJob, a.hostname))
+	onWorkerEvent("quick_job_run", operations.scripts(ctx, role.HandleQuickJob, a.hostname))
 	if a.files != nil {
 		onWorkerEvent("file_management_request", operations.async("file_management_request", a.files.HandleRequestWithCompletion))
 	}

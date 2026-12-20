@@ -402,7 +402,7 @@ func TestWorkerOperationScriptOutputAndUnsupportedAliases(t *testing.T) {
 			p := workerOperationTestPayload()
 			p["run_mode"] = mode
 			calls := 0
-			handler := c.scripts(func(_ context.Context, payload any) (any, error) {
+			handler := c.scripts(context.Background(), func(_ context.Context, payload any) (any, error) {
 				calls++
 				body := payload.(map[string]any)
 				return nil, c.Emit("quick_job_result", map[string]any{"job_id": body["job_id"], "status": "Success", "stdout": strings.Repeat("\x00<&世", 100000), "stderr": strings.Repeat("\xff", 300000), "context": body["context"]})
