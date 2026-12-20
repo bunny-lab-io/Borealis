@@ -221,8 +221,9 @@ func pressureCandidate(loads map[string]engineLoad, pods []map[string]any, now t
 		metrics := nestedMap(pod, "kubernetes_metrics")
 		at, fresh := metricTime(metrics, now)
 		created := coerceInt64(pod["created_at"])
+		image, _ := pod["operator_launch_image"].(string)
 		if !ok || !fresh || metrics["source"] != "metrics.k8s.io" || created <= 0 || at.Unix() <= created+45 || schedulerWorkerPlacement(pod) == nil || pod["ready"] != true ||
-			pod["worker_signing_keys_hidden"] != true || pod["operator_launch_image"] != schedulerDesiredSiteWorkerImage() || pod["configured_image"] != pod["operator_launch_image"] || pod["kubernetes_phase"] != "Running" || cleanText(pod["deletion_timestamp"]) != "" {
+			pod["worker_signing_keys_hidden"] != true || image == "" || pod["configured_image"] != image || pod["kubernetes_phase"] != "Running" || cleanText(pod["deletion_timestamp"]) != "" {
 			return movePlan{}, nil, now
 		}
 		if at.Before(oldest) {
@@ -232,6 +233,14 @@ func pressureCandidate(loads map[string]engineLoad, pods []map[string]any, now t
 		limit := usage{parseKubernetesCPUQuantityCores(metrics["cpu_limit_cores"]), float64(coerceInt64(metrics["memory_limit_bytes"]))}
 		if !used.valid() || !limit.valid() {
 			return movePlan{}, nil, now
+		}
+		// Rolling promotion can retain an equivalent incumbent. Its placement
+		// and measurements still count, but only current-image Pods may move.
+		if image != schedulerDesiredSiteWorkerImage() {
+			if !equivalentWorkerForRetirement(image) {
+				return movePlan{}, nil, now
+			}
+			continue
 		}
 		for _, dst := range loads {
 			p := proposeMove(src, dst, used, limit, cleanText(pod["uid"]))

@@ -176,3 +176,53 @@ func TestPressureMeasurementIdentityAndCooldown(t *testing.T) {
 		t.Fatal("incomplete measurement")
 	}
 }
+
+func TestPressureAfterRollingWorkerHandoff(t *testing.T) {
+	// After a Worker host loss the new Pod runs the promoted image. A healthy
+	// peer may still run the renderer-verified equivalent incumbent.
+	const latest = "docker.io/borealis-engine/site-worker@sha256:e4f1d83b9239352a885aab726b45fae6b7ef9fcbc8490a6767414916b5f122d0"
+	const prior = "docker.io/borealis-engine/site-worker@sha256:680d9964c233191d505a93a8f6e42d83a2832bc0630f70f16418d0a89cd066f1"
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "1")
+	t.Setenv("BOREALIS_SITE_WORKER_IMAGE", latest)
+	t.Setenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", prior)
+	now := time.Now()
+	loads := map[string]engineLoad{}
+	for _, n := range []string{"engine-one", "engine-two", "engine-three"} {
+		loads[n] = engineLoad{n, newClusterUUID(), usage{1, 4 << 30}, usage{16, 46 << 30}, now}
+	}
+	src := loads["engine-one"]
+	src.Used[0] = 14
+	loads[src.Name] = src
+	worker := func(site int64, host, image string) map[string]any {
+		p := schedulerAdmissionSnapshot(site)
+		p["name"], p["node_name"], p["uid"] = siteWorkerPodNameForSite(site), host, newClusterUUID()
+		p["operator_launch_image"], p["configured_image"] = image, image
+		p["ready"], p["kubernetes_phase"], p["worker_signing_keys_hidden"] = true, "Running", true
+		p["created_at"] = now.Unix() - 150
+		p["kubernetes_metrics"] = map[string]any{"timestamp": now.Format(time.RFC3339Nano), "window": "15s", "source": "metrics.k8s.io", "cpu_usage_cores": 0.5, "cpu_limit_cores": 1.5, "memory_usage_bytes": 70 << 20, "memory_limit_bytes": 512 << 20}
+		return p
+	}
+	current, retained := worker(1, "engine-one", latest), worker(2, "engine-three", prior)
+	for _, pods := range [][]map[string]any{{current, retained}, {retained, current}} {
+		plan, _, _ := pressureCandidate(loads, pods, now)
+		if plan.UID != current["uid"] || plan.To != "engine-three" {
+			t.Fatalf("retained peer blocked eligible worker: %+v", plan)
+		}
+	}
+	retained["node_name"] = "engine-one"
+	if plan, _, _ := pressureCandidate(loads, []map[string]any{retained}, now); plan.UID != "" {
+		t.Fatal("incumbent selected for retirement")
+	}
+	for _, key := range []string{"operator_launch_image", "configured_image", "worker_signing_keys_hidden", "kubernetes_metrics", "uid"} {
+		v := retained[key]
+		delete(retained, key)
+		if plan, _, _ := pressureCandidate(loads, []map[string]any{current, retained}, now); plan.UID != "" {
+			t.Fatalf("accepted missing %s", key)
+		}
+		retained[key] = v
+	}
+	t.Setenv("BOREALIS_EQUIVALENT_SITE_WORKER_IMAGE", "")
+	if plan, _, _ := pressureCandidate(loads, []map[string]any{current, retained}, now); plan.UID != "" {
+		t.Fatal("accepted unverified peer image")
+	}
+}
