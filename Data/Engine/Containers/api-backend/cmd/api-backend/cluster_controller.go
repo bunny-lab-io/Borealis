@@ -4,6 +4,7 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -2936,6 +2937,43 @@ func managedFailoverQuorum(cluster map[string]any) bool {
 	return !legacy && sourceJSONEqual(nestedMap(nestedMap(cluster, "spec"), "postgresql")["synchronous"], requiredCNPGSynchronousPolicy())
 }
 
+// Application redeploy alone does not update the database instance managers.
+// Check the completed bootstrap images once at the policy adoption boundary.
+// CNPG 1.30.0 can lose a pending reload and publish unsafe failover evidence.
+func (r *kubernetesClusterStepRunner) verifyQuorumBootstrap(ctx context.Context, uid string, status map[string]any) error {
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=cnpg.io%%2Fcluster%%3Dborealis-postgres", r.namespace)
+	var raw json.RawMessage
+	if err := r.kube.getJSON(ctx, path, &raw); err != nil {
+		return err
+	}
+	list, err := decodeClusterSSHStorageObject(raw)
+	if err != nil || cleanText(nestedMap(list, "metadata")["continue"]) != "" {
+		return errors.New("incomplete CloudNativePG instance evidence for failover quorum")
+	}
+	owner := clusterSSHStorageIdentity{Name: "borealis-postgres", UID: uid}
+	remaining := nestedMap(status, "instancesReportedState")
+	if len(remaining) != 3 {
+		return errClusterConflict
+	}
+	seen := make(map[string]bool)
+	for _, item := range anySlice(list["items"]) {
+		pod, _ := item.(map[string]any)
+		meta := nestedMap(pod, "metadata")
+		name := cleanText(meta["name"])
+		if remaining[name] == nil || seen[name] || meta["deletionTimestamp"] != nil || !clusterSSHStorageOwner(pod, owner) {
+			return errors.New("unexpected or changing CloudNativePG instance during failover quorum verification")
+		}
+		if _, ok := observeClusterSSHPostgresBootstrap(clusterSSHStorageMap(pod, "spec"), clusterSSHStorageMap(pod, "status")); !ok {
+			return errors.New("failover quorum requires the pinned CloudNativePG instance manager on every database pod; verify the operator rollout before continuing")
+		}
+		seen[name] = true
+	}
+	if len(seen) != 3 {
+		return errors.New("missing CloudNativePG instances during failover quorum verification")
+	}
+	return nil
+}
+
 // Only a completed whole-cohort revision transition can adopt the old
 // Borealis ANY 1 policy. Conditional merge preserves every other setting.
 // Re-entry after a lost reply sees the desired state and does not patch again.
@@ -2953,6 +2991,9 @@ func (r *kubernetesClusterStepRunner) upgradeFailoverQuorum(ctx context.Context)
 		nestedMap(meta, "labels")["app.kubernetes.io/part-of"] != "borealis" ||
 		!sourceJSONEqual(spec["instances"], 3) || nestedMap(postgres, "parameters")["synchronous_commit"] != "on" {
 		return errClusterConflict
+	}
+	if err := r.verifyQuorumBootstrap(ctx, uid, status); err != nil {
+		return err
 	}
 	if managedFailoverQuorum(cluster) {
 		return nil

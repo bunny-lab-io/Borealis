@@ -10,7 +10,7 @@ import (
 )
 
 func TestManagedFailoverQuorumUpgrade(t *testing.T) {
-	for _, mode := range []string{"legacy", "current", "explicit false", "legacy override", "other owner", "missing peer", "changed version", "field pruned"} {
+	for _, mode := range []string{"legacy", "current", "explicit false", "legacy override", "other owner", "missing peer", "changed version", "field pruned", "old instance", "missing instance", "foreign instance"} {
 		t.Run(mode, func(t *testing.T) {
 			uid := newClusterUUID()
 			policy := map[string]any{"method": "any", "number": 1, "dataDurability": "required"}
@@ -31,6 +31,29 @@ func TestManagedFailoverQuorumUpgrade(t *testing.T) {
 			}
 			var patches atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet && r.URL.Path == "/api/v1/namespaces/borealis/pods" && r.URL.Query().Get("labelSelector") == "cnpg.io/cluster=borealis-postgres" {
+					var pods []any
+					for _, name := range []string{"borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"} {
+						bootstrap := sshPostgresBootstrapFixture()
+						owner := uid
+						if len(pods) == 2 {
+							switch mode {
+							case "missing instance":
+								continue
+							case "foreign instance":
+								owner = newClusterUUID()
+							case "old instance":
+								bootstrap.Configured = "ghcr.io/cloudnative-pg/cloudnative-pg:1.30.0"
+							}
+						}
+						init := map[string]any{"name": "bootstrap-controller", "image": bootstrap.Configured}
+						done := map[string]any{"name": "bootstrap-controller", "image": bootstrap.Configured, "imageID": bootstrap.Resolved, "state": map[string]any{"terminated": map[string]any{"reason": "Completed", "exitCode": 0}}}
+						ref := map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "name": "borealis-postgres", "controller": true, "uid": owner}
+						pods = append(pods, map[string]any{"metadata": map[string]any{"name": name, "ownerReferences": []any{ref}}, "spec": map[string]any{"initContainers": []any{init}}, "status": map[string]any{"initContainerStatuses": []any{done}}})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": pods})
+					return
+				}
 				if r.URL.Path != clusterSSHStoragePostgresPath {
 					http.NotFound(w, r)
 					return
@@ -84,5 +107,24 @@ func TestManagedFailoverQuorumUpgrade(t *testing.T) {
 				t.Fatalf("patches %d want %d", patches.Load(), want)
 			}
 		})
+	}
+}
+
+// Replay the observed 1.30.0 reload failure. Kubernetes reported three Ready
+// instances and the desired policy, but neither sender could acknowledge WAL.
+func TestFailoverQuorumAdmissionWaitsForEffectiveReload(t *testing.T) {
+	cluster := admissionCNPGFixture(newClusterUUID(), requiredCNPGSynchronousPolicy())
+	rows := admissionReplicationFixture(true)
+	for i := range rows {
+		rows[i].Sync.String = "async"
+		rows[i].Standbys.String = ""
+	}
+	r := &kubernetesClusterStepRunner{admissionReplicationRead: func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) { return rows, nil }}
+	if err := r.verifyThreeMemberReplication(context.Background(), cluster); err == nil {
+		t.Fatal("desired quorum configuration substituted for actual synchronous replication")
+	}
+	rows = admissionReplicationFixture(true)
+	if err := r.verifyThreeMemberReplication(context.Background(), cluster); err != nil {
+		t.Fatalf("fresh WAL evidence did not unblock verification: %v", err)
 	}
 }
