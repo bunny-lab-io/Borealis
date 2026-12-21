@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -272,7 +273,7 @@ func TestClusterSSHPreparationCapacityClaimedNativeBroker(t *testing.T) {
 
 func TestClusterSSHPreparationCapacityClientBindingAndCleanup(t *testing.T) {
 	for _, mode := range []string{"fresh", "missing digest", "missing target policy", "changed policy", "Node replacement", "response Close", "follower Close", "late Close"} {
-		t.Run(mode, func(t *testing.T) {
+		check := func(t *testing.T) {
 			f, a, value, receipt := sshClaimedCapacityFixture(t, false, "override")
 			var err error
 			value.CapacitySHA256, value.CapacityTargets, err = recheckClusterSSHPreparationCapacity(context.Background(), a, value, false, f.get)
@@ -288,6 +289,7 @@ func TestClusterSSHPreparationCapacityClientBindingAndCleanup(t *testing.T) {
 				defer stop()
 			}
 			requests, authorities := 0, 0
+			var expiredDuringClose atomic.Bool
 			client.httpClient.Transport = bootstrapRoundTripper(func(request *http.Request) (*http.Response, error) {
 				requests++
 				wire, err := io.ReadAll(request.Body)
@@ -323,7 +325,10 @@ func TestClusterSSHPreparationCapacityClientBindingAndCleanup(t *testing.T) {
 						return errClusterConflict
 					}
 					if mode == "late Close" {
-						<-ctx.Done()
+						if ctx.Err() == nil {
+							<-ctx.Done()
+							expiredDuringClose.Store(ctx.Err() == context.DeadlineExceeded)
+						}
 					}
 					return nil
 				}}
@@ -332,6 +337,9 @@ func TestClusterSSHPreparationCapacityClientBindingAndCleanup(t *testing.T) {
 			sealed := sealedClusterSSHCredentials{binding: a.Cohort.Targets[0].Binding, generation: "private-test-generation", ciphertext: aegisEnvelopePrefix + "private-test-credential"}
 			read := client.snapshotRead(func(ctx context.Context) (clusterSSHPreparationAuthority, error) { authorities++; return a, ctx.Err() }, a.Lease, a.Baseline, sealed)
 			got, err := read(ctx)
+			if mode == "late Close" && !expiredDuringClose.Load() {
+				t.Fatal("response cleanup did not span the deadline")
+			}
 			if (err == nil) != (mode == "fresh") {
 				t.Fatalf("capacity client: %v", err)
 			}
@@ -348,6 +356,9 @@ func TestClusterSSHPreparationCapacityClientBindingAndCleanup(t *testing.T) {
 			if _, err := read(ctx); err != nil {
 				t.Fatal("caller mutated retained target policy", err)
 			}
-		})
+		}
+		// Expire the deadline while Close blocks, never during request
+		// setup on a busy race runner.
+		t.Run(mode, func(t *testing.T) { synctest.Test(t, check) })
 	}
 }
