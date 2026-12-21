@@ -55,19 +55,19 @@
       "component": "cloudnative-pg",
       "images": [
         {
-          "config_bytes": 4814,
-          "config_digest": "sha256:534de67cf62da3fb91c3a686520e233b031b8ef31c12ff18c60737d7e371e234",
+          "config_bytes": 4988,
+          "config_digest": "sha256:917650c26790c2f43c4bd33976baa2f4b5dd4aabc05775d757f247f3ce20d8cd",
           "index_bytes": 2704,
-          "index_digest": "sha256:a2701eb97cdd2a34b1fdb2cb51987f544b706e40bec72ae7146cd8580efefebb",
-          "layer_blob_bytes": 37148277,
-          "layer_count": 16,
-          "manifest_bytes": 4408,
-          "manifest_digest": "sha256:091d306935cfdf646debfe78010d59ebfb572150eb6eb922b0203873c0c68841",
-          "reference": "ghcr.io/cloudnative-pg/cloudnative-pg:1.30.0"
+          "index_digest": "sha256:9f17767e19b273220953f92a5554da7ed6b4aef8c99eae64340c3f8215136357",
+          "layer_blob_bytes": 40279496,
+          "layer_count": 17,
+          "manifest_bytes": 4600,
+          "manifest_digest": "sha256:addfddd1362843ff1e59adedc5ef271f5f3599ec399de8f658836a3c4bfb1812",
+          "reference": "ghcr.io/cloudnative-pg/cloudnative-pg:1.30.3"
         }
       ],
-      "manifest_sha256": "f8bede43fe4ee0d478c2355b204a36876b2ae4faac60f2a9452280b293da3b88",
-      "version": "v1.30.0"
+      "manifest_sha256": "31b9ff24a7e69de6d2742ffc7f3bfb0363da0a98f5f1495bc625a2ee48177251",
+      "version": "v1.30.3"
     },
     {
       "component": "kube-vip",

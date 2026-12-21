@@ -52,7 +52,7 @@ class RegistryDownloadTests(unittest.TestCase):
     def test_public_token_scope_and_redirect_strip_authorization(self):
         body = b"authenticated public bytes"
         digest = "sha256:" + hashlib.sha256(body).hexdigest()
-        reader = registry.RegistryReader("ghcr.io/cloudnative-pg/cloudnative-pg:1.30.0")
+        reader = registry.RegistryReader("ghcr.io/cloudnative-pg/cloudnative-pg:1.30.3")
         requests = []
 
         def open_request(request, **kwargs):

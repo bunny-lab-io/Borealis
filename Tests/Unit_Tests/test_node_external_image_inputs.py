@@ -33,8 +33,8 @@ def fixture_manifests():
     return {
         "longhorn": [longhorn],
         "cert-manager": [cert],
-        "cloudnative-pg": [workload("ghcr.io/cloudnative-pg/cloudnative-pg:1.30.0", env=[
-            dict(name="OPERATOR_IMAGE_NAME", value="ghcr.io/cloudnative-pg/cloudnative-pg:1.30.0")])],
+        "cloudnative-pg": [workload("ghcr.io/cloudnative-pg/cloudnative-pg:1.30.3", env=[
+            dict(name="OPERATOR_IMAGE_NAME", value="ghcr.io/cloudnative-pg/cloudnative-pg:1.30.3")])],
         "system-upgrade-controller": [workload("rancher/system-upgrade-controller:v0.20.1"),
             {"kind": "ConfigMap", "data": {"SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE": "rancher/kubectl:v1.30.3",
                                          "SYSTEM_UPGRADE_JOB_KUBECTL_IMAGE_WINDOWS": ""}}],
