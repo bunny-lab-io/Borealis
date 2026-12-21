@@ -3551,8 +3551,17 @@ func TestRoleTransferRequiresRenewalAcrossWireGuardReadiness(t *testing.T) {
 }
 
 func TestPairedRemovalCannotHandVIPToOtherDepartingMember(t *testing.T) {
-	for _, legacy := range []bool{false, true} {
-		t.Run(fmt.Sprintf("legacy_%t", legacy), func(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		legacy, releases, second bool
+	}{
+		{name: "stuck sibling"},
+		{name: "legacy stuck sibling", legacy: true},
+		{name: "sibling owns VIP", releases: true},
+		{name: "legacy sibling owns VIP", legacy: true, releases: true},
+		{name: "second transfer after first removal", second: true, releases: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			nodes := []clusterControllerNode{
 				{ID: "a", Name: "engine-a", ApplicationState: "active"},
@@ -3560,10 +3569,15 @@ func TestPairedRemovalCannotHandVIPToOtherDepartingMember(t *testing.T) {
 				{ID: "c", Name: "engine-c", ApplicationState: "active"},
 			}
 			op := clusterControllerOperation{Kind: "node_remove", TargetNodeID: "a", Payload: map[string]any{"removal_node_ids": []any{"a", "b"}}}
-			if legacy {
+			if tc.legacy {
 				op.Payload = map[string]any{"paired_node_id": "b"}
 			}
 			var leaseReads atomic.Int64
+			var withdrawn atomic.Bool
+			target := nodes[0]
+			if tc.second {
+				target = nodes[1]
+			}
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case strings.HasSuffix(r.URL.Path, "/clusters/borealis-postgres"):
@@ -3573,12 +3587,31 @@ func TestPairedRemovalCannotHandVIPToOtherDepartingMember(t *testing.T) {
 						t.Error("selected a departing member for PostgreSQL")
 					}
 					fmt.Fprint(w, `{"items":[{"metadata":{"name":"postgres-1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`)
+				case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-a" && tc.second:
+					t.Error("revisited removed first target")
+					http.NotFound(w, r)
+				case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-b":
+					var patch struct {
+						Metadata struct{ Labels map[string]string }
+					}
+					if err := json.NewDecoder(r.Body).Decode(&patch); err != nil || patch.Metadata.Labels["borealis.io/edge-eligible"] != "false" {
+						t.Errorf("missing VIP withdrawal: %v", err)
+					}
+					if !tc.second && len(patch.Metadata.Labels) != 1 {
+						t.Error("premature sibling role changes")
+					}
+					withdrawn.Store(true)
+					fmt.Fprint(w, "{}")
 				case r.Method == http.MethodPatch:
 					fmt.Fprint(w, "{}")
 				case strings.HasSuffix(r.URL.Path, "/deployments"):
 					fmt.Fprint(w, `{"items":[{"metadata":{"name":"wireguard-tunnel","generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"availableReplicas":1,"readyReplicas":1,"updatedReplicas":1}}]}`)
 				case strings.HasSuffix(r.URL.Path, "/leases/borealis-cluster-vip"):
-					writeRoleTransferLease(w, "engine-b", leaseReads.Add(1), time.Now().UTC())
+					holder := "engine-b"
+					if tc.releases && withdrawn.Load() {
+						holder = "engine-c"
+					}
+					writeRoleTransferLease(w, holder, leaseReads.Add(1), time.Now().UTC())
 				default:
 					http.NotFound(w, r)
 				}
@@ -3587,7 +3620,13 @@ func TestPairedRemovalCannotHandVIPToOtherDepartingMember(t *testing.T) {
 			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
 			ctx, cancel := context.WithTimeout(context.Background(), 1600*time.Millisecond)
 			defer cancel()
-			err := runner.transferRemovalRolesAway(ctx, op, nodes[0], nodes)
+			err := runner.transferRemovalRolesAway(ctx, op, target, nodes)
+			if tc.releases {
+				if err != nil || leaseReads.Load() < 2 || !withdrawn.Load() {
+					t.Fatalf("incumbent was not transferred: reads=%d err=%v", leaseReads.Load(), err)
+				}
+				return
+			}
 			if !errors.Is(err, context.DeadlineExceeded) || leaseReads.Load() < 2 || !strings.Contains(err.Error(), "outside eligible members") {
 				t.Fatalf("other departing member held the VIP: reads=%d err=%v", leaseReads.Load(), err)
 			}

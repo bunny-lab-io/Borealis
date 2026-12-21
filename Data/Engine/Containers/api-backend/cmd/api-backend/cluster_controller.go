@@ -3413,6 +3413,16 @@ func (r *kubernetesClusterStepRunner) transferRemovalRolesAway(ctx context.Conte
 	if err := r.setNodeRoleEligibility(ctx, owners[0], true); err != nil {
 		return err
 	}
+	// The VIP must move to a survivor before the first drain. The other
+	// departing member can already hold the lease or win the election.
+	// Withdraw only its VIP eligibility now. Never revisit a removed node
+	// during the second transfer.
+	if len(targets) == 2 && target.ID == targets[0].ID {
+		peer := targets[1]
+		if err := r.patchNodeLabels(ctx, peer.Name, map[string]string{"borealis.io/edge-eligible": "false"}); err != nil {
+			return fmt.Errorf("withdraw VIP eligibility from paired removal target %s: %w", peer.Name, err)
+		}
+	}
 	if err := r.setNodeRoleEligibility(ctx, target.Name, false); err != nil {
 		return err
 	}

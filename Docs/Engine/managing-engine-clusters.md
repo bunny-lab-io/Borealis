@@ -525,6 +525,8 @@ The controller first snapshots state, moves the synchronized PostgreSQL primary 
 
 The controller also refuses fencing unless PostgreSQL has vacated both targets. Borealis waits for all target PostgreSQL Pods to disappear, including terminating or completed Pods. If observation fails or the wait expires, fencing stops; PostgreSQL may already be running only on the survivor. Resolve the reported blocker and retry the recorded operation without clearing its fences.
 
+Before the first drain, Borealis moves the floating IP and WireGuard to the surviving Engine. Neither departing Engine can take the floating IP during this step.
+
 Each target is then processed in sequence:
 
 * Drain the target
