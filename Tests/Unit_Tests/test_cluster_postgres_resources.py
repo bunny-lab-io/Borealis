@@ -90,7 +90,7 @@ render_k3s_postgres_statefulset_manifest postgres:fixture fixture 999 999 \
                     if size == 1:
                         self.assertNotIn("synchronous", pg)
                     else:
-                        self.assertEqual(pg["synchronous"], {"method": "any", "number": 1, "dataDurability": "required"})
+                        self.assertEqual(pg["synchronous"], {"method": "any", "number": 1, "dataDurability": "required", "failoverQuorum": True})
                     # All other template fields/objects survive rendering unchanged.
                     cluster["spec"].pop("resources")
                     cluster["spec"]["instances"] = 3

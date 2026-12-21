@@ -234,7 +234,7 @@ func recoveryDatabaseExactFields(value any) bool {
 	case clusterNativeObservationObject:
 		return recoveryDatabaseExactFields(map[string]any(object))
 	case map[string]any:
-		if !clusterNativeObservationFieldNames(object, "items", "continue", "remainingItemCount", "instances", "readyInstances", "currentPrimary", "targetPrimary", "imageName", "postgresql", "parameters", "synchronous", "method", "number", "dataDurability", "synchronous_commit", "initContainerStatuses", "restartPolicy", "terminated", "exitCode", "reason", "podIPs", "ip") {
+		if !clusterNativeObservationFieldNames(object, "items", "continue", "remainingItemCount", "instances", "readyInstances", "currentPrimary", "targetPrimary", "imageName", "postgresql", "parameters", "synchronous", "method", "number", "dataDurability", "failoverQuorum", "synchronous_commit", "initContainerStatuses", "restartPolicy", "terminated", "exitCode", "reason", "podIPs", "ip") {
 			return false
 		}
 		for _, child := range object {
@@ -257,15 +257,14 @@ func recoveryDatabaseCluster(object map[string]any, b clusterAutomaticRecoveryDa
 	instances, ok := clusterSSHStorageInteger(spec["instances"])
 	ready, readyOK := clusterSSHStorageInteger(status["readyInstances"])
 	postgres := clusterSSHStorageMap(spec, "postgresql")
-	policy := clusterSSHStorageMap(postgres, "synchronous")
-	number, numberOK := clusterSSHStorageInteger(policy["number"])
+
 	for _, member := range b.Members {
 		if spec["imageName"] != member.Image {
 			return false
 		}
 	}
 	// Exact required three-member policy from render-postgres.py/scaleCNPG.
-	return ok && readyOK && instances == 3 && ready == 3 && status["currentPrimary"] == b.PrimaryPod && status["targetPrimary"] == b.PrimaryPod && status["phase"] == "Cluster in healthy state" && len(policy) == 3 && policy["method"] == "any" && numberOK && number == 1 && policy["dataDurability"] == "required" && clusterSSHStorageMap(postgres, "parameters")["synchronous_commit"] == "on"
+	return ok && readyOK && instances == 3 && ready == 3 && status["currentPrimary"] == b.PrimaryPod && status["targetPrimary"] == b.PrimaryPod && status["phase"] == "Cluster in healthy state" && managedFailoverQuorum(object) && clusterSSHStorageMap(postgres, "parameters")["synchronous_commit"] == "on"
 }
 
 func recoveryDatabasePod(pod map[string]any, m clusterAutomaticRecoveryDatabaseMember, owner clusterSSHStorageIdentity) bool {

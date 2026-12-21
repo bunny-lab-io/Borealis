@@ -2254,6 +2254,11 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 		phaseOperation.Payload["schema_phase"] = phase
 		return r.nodeActionJob(ctx, phaseOperation, step, node, "RunSchemaPhase")
 	}
+	if step.Name == "verify_cluster" && operation.Kind == "engine_update" && len(nodes) == 3 && clusterAllNodesAtRevision(nodes, operation.TargetSHA) {
+		if err := r.upgradeFailoverQuorum(ctx); err != nil {
+			return fmt.Errorf("verify managed PostgreSQL failover quorum: %w", err)
+		}
+	}
 	if step.Name == "verify_cluster" || step.Name == "verify_quorum" || step.Name == "verify_postgres" {
 		if step.Name == "verify_quorum" && plannedClusterRemoval(operation) {
 			if err := r.requireRemovalCohortAbsent(ctx, operation, nodes); err != nil {
@@ -2921,7 +2926,60 @@ func validateCNPGMembershipSize(size int) error {
 }
 
 func requiredCNPGSynchronousPolicy() map[string]any {
-	return map[string]any{"method": "any", "number": int64(1), "dataDurability": "required"}
+	return map[string]any{"method": "any", "number": int64(1), "dataDurability": "required", "failoverQuorum": true}
+}
+
+// A legacy annotation takes precedence over the native field. Never silently
+// override an explicit operator policy or accept a filtered API response.
+func managedFailoverQuorum(cluster map[string]any) bool {
+	_, legacy := nestedMap(nestedMap(cluster, "metadata"), "annotations")["alpha.cnpg.io/failoverQuorum"]
+	return !legacy && sourceJSONEqual(nestedMap(nestedMap(cluster, "spec"), "postgresql")["synchronous"], requiredCNPGSynchronousPolicy())
+}
+
+// Only a completed whole-cohort revision transition can adopt the old
+// Borealis ANY 1 policy. Conditional merge preserves every other setting.
+// Re-entry after a lost reply sees the desired state and does not patch again.
+func (r *kubernetesClusterStepRunner) upgradeFailoverQuorum(ctx context.Context) error {
+	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
+	var cluster map[string]any
+	if err := r.kube.getJSON(ctx, path, &cluster); err != nil {
+		return err
+	}
+	meta, spec, status := nestedMap(cluster, "metadata"), nestedMap(cluster, "spec"), nestedMap(cluster, "status")
+	uid, rv := cleanText(meta["uid"]), cleanText(meta["resourceVersion"])
+	postgres := nestedMap(spec, "postgresql")
+	_, override := nestedMap(meta, "annotations")["alpha.cnpg.io/failoverQuorum"]
+	if override || !clusterUUIDRE.MatchString(uid) || rv == "" || meta["deletionTimestamp"] != nil ||
+		nestedMap(meta, "labels")["app.kubernetes.io/part-of"] != "borealis" ||
+		!sourceJSONEqual(spec["instances"], 3) || nestedMap(postgres, "parameters")["synchronous_commit"] != "on" {
+		return errClusterConflict
+	}
+	if managedFailoverQuorum(cluster) {
+		return nil
+	}
+	previous := requiredCNPGSynchronousPolicy()
+	delete(previous, "failoverQuorum")
+	if !sourceJSONEqual(postgres["synchronous"], previous) || status["phase"] != "Cluster in healthy state" ||
+		status["currentPrimary"] != status["targetPrimary"] || !sourceJSONEqual(status["readyInstances"], 3) {
+		return errClusterConflict
+	}
+	rows, err := r.readAdmissionReplication(ctx)
+	if err != nil {
+		return err
+	}
+	if !admissionStandbysReady(status, rows, true) {
+		return errClusterConflict
+	}
+	patch := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": rv},
+		"spec": map[string]any{"postgresql": map[string]any{"synchronous": map[string]any{"failoverQuorum": true}}}}
+	var result map[string]any
+	if err := r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", &result, 30*time.Second); err != nil {
+		return err
+	}
+	if nestedMap(result, "metadata")["uid"] != uid || !managedFailoverQuorum(result) {
+		return errors.New("CloudNativePG did not retain the requested failover quorum policy")
+	}
+	return nil
 }
 
 type admissionCNPGStatusReadKey struct{}
@@ -3000,7 +3058,7 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 		}
 		metadata, spec, status := nestedMap(cluster, "metadata"), nestedMap(cluster, "spec"), nestedMap(cluster, "status")
 		present := nestedMap(spec, "postgresql")["synchronous"]
-		required := sourceJSONEqual(present, policy)
+		required := managedFailoverQuorum(cluster)
 		switch {
 		case metadata["uid"] != uid:
 			reason = "cluster_uid_changed"
@@ -3070,7 +3128,7 @@ func (r *kubernetesClusterStepRunner) verifyAdmissionDatabase(ctx context.Contex
 func (r *kubernetesClusterStepRunner) verifyThreeMemberReplication(ctx context.Context, pg map[string]any) error {
 	spec, status := nestedMap(pg, "spec"), nestedMap(pg, "status")
 	if !sourceJSONEqual(spec["instances"], 3) || !sourceJSONEqual(status["instances"], 3) || !sourceJSONEqual(status["readyInstances"], 3) ||
-		!sourceJSONEqual(nestedMap(spec, "postgresql")["synchronous"], requiredCNPGSynchronousPolicy()) {
+		!managedFailoverQuorum(pg) {
 		return errClusterConflict
 	}
 	rows, err := r.readAdmissionReplication(ctx)
@@ -3129,6 +3187,9 @@ func (r *kubernetesClusterStepRunner) scaleCNPG(ctx context.Context, size int) e
 			return err
 		}
 		status := nestedMap(cluster, "status")
+		if size > 1 && !managedFailoverQuorum(cluster) {
+			return errors.New("CloudNativePG synchronous failover quorum policy unavailable")
+		}
 		if coerceInt64(status["instances"]) == int64(size) && coerceInt64(status["readyInstances"]) == int64(size) {
 			return nil
 		}

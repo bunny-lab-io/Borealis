@@ -58,7 +58,7 @@ def render(template, source, instances):
         "  instances: 3\n": f"  instances: {instances}\n",
         "  # BOREALIS_POSTGRES_RESOURCES": "  resources: " + json.dumps(resources, sort_keys=True, separators=(",", ":")),
         "    # BOREALIS_SYNCHRONOUS_CONFIGURATION": "" if instances == 1 else "\n".join((
-            "    synchronous:", "      method: any", "      number: 1", "      dataDurability: required",
+            "    synchronous:", "      method: any", "      number: 1", "      dataDurability: required", "      failoverQuorum: true",
         )),
     }
     for marker, replacement in replacements.items():

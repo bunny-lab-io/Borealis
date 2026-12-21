@@ -27,7 +27,7 @@ func automaticRecoveryDatabaseFixture() (clusterAutomaticRecoveryDatabaseBinding
 	objects := map[string]map[string]any{"/api/v1/namespaces/kube-system": ns, "/api/v1/namespaces/borealis": object("v1", "Namespace", "borealis", b.NamespaceUID, "")}
 	cluster := object("postgresql.cnpg.io/v1", "Cluster", "borealis-postgres", b.ClusterUID, "borealis")
 	const configured = clusterSSHPostgresRepository + ":18.4-system-trixie"
-	cluster["spec"] = map[string]any{"imageName": configured, "instances": 3, "postgresql": map[string]any{"parameters": map[string]any{"synchronous_commit": "on"}, "synchronous": map[string]any{"method": "any", "number": 1, "dataDurability": "required"}}}
+	cluster["spec"] = map[string]any{"imageName": configured, "instances": 3, "postgresql": map[string]any{"parameters": map[string]any{"synchronous_commit": "on"}, "synchronous": map[string]any{"method": "any", "number": 1, "dataDurability": "required", "failoverQuorum": true}}}
 	cluster["status"] = map[string]any{"readyInstances": 3, "currentPrimary": b.PrimaryPod, "targetPrimary": b.PrimaryPod, "phase": "Cluster in healthy state"}
 	objects[clusterSSHStoragePostgresPath] = cluster
 	pods := []any{}
@@ -213,7 +213,7 @@ func TestClusterAutomaticRecoveryDatabaseReplication(t *testing.T) {
 }
 
 func TestClusterAutomaticRecoveryDatabaseNative(t *testing.T) {
-	for _, mode := range []string{"healthy database", "missing namespace", "namespace UID", "CNPG UID", "Node UID", "Node unknown", "primary drift", "target primary drift", "CNPG phase", "CNPG ready count", "CNPG instances", "durability preferred", "sync count", "commit off", "missing Pod", "extra Pod", "duplicate Pod", "continued list", "remaining list", "Pod UID", "Pod owner", "Pod node", "Pod IP", "Pod unready", "container restarted", "image drift", "cluster image changed", "init active", "init sidecar", "aliased init policy", "deleting Pod", "aliased deletion", "ephemeral", "host network", "SQL error", "SQL unknown", "SQL cancellation", "native cancellation", "native timeout", "native forbidden", "redirect", "duplicate JSON", "alias JSON", "trailing JSON", "oversize", "Pod drift after SQL", "CNPG drift after SQL", "Node drift after SQL"} {
+	for _, mode := range []string{"healthy database", "missing failover quorum", "missing namespace", "namespace UID", "CNPG UID", "Node UID", "Node unknown", "primary drift", "target primary drift", "CNPG phase", "CNPG ready count", "CNPG instances", "durability preferred", "sync count", "commit off", "missing Pod", "extra Pod", "duplicate Pod", "continued list", "remaining list", "Pod UID", "Pod owner", "Pod node", "Pod IP", "Pod unready", "container restarted", "image drift", "cluster image changed", "init active", "init sidecar", "aliased init policy", "deleting Pod", "aliased deletion", "ephemeral", "host network", "SQL error", "SQL unknown", "SQL cancellation", "native cancellation", "native timeout", "native forbidden", "redirect", "duplicate JSON", "alias JSON", "trailing JSON", "oversize", "Pod drift after SQL", "CNPG drift after SQL", "Node drift after SQL"} {
 		t.Run(mode, func(t *testing.T) {
 			b, objects, rows := automaticRecoveryDatabaseFixture()
 			cluster := objects[clusterSSHStoragePostgresPath]
@@ -227,6 +227,8 @@ func TestClusterAutomaticRecoveryDatabaseNative(t *testing.T) {
 			pstatus := clusterSSHStorageMap(pod, "status")
 			runtime := pstatus["containerStatuses"].([]any)[0].(map[string]any)
 			switch mode {
+			case "missing failover quorum":
+				delete(policy, "failoverQuorum")
 			case "missing namespace":
 				delete(objects, "/api/v1/namespaces/borealis")
 			case "namespace UID":
@@ -522,6 +524,8 @@ func TestClusterAutomaticRecoveryDatabaseRenderedPolicy(t *testing.T) {
 					continue
 				}
 				switch key {
+				case "failoverQuorum":
+					policy[key] = value == "true"
 				case "method", "dataDurability":
 					policy[key] = value
 				case "number":
