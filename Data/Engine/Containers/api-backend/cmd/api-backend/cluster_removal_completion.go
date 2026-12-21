@@ -92,3 +92,35 @@ func (c *clusterController) requireRemovalCompletion(ctx context.Context, tx *sq
 	// locks. Recheck current time only after every wait, before the first write.
 	return c.requireLeaseOwnership(ctx, tx)
 }
+
+// A joined SSH target reserves its address until removal commits. Release only
+// the admission that matches this persistent fence. Legacy and unrelated
+// reservations stay untouched, even if a hostname or IP has been reused.
+func completeFencedSSHTarget(ctx context.Context, tx *sql.Tx, op clusterControllerOperation, node clusterControllerNode, now int64) error {
+	fence, found, err := removalFenceRecord(op, node)
+	if err != nil {
+		return err
+	}
+	if !found {
+		return removalFenceRequired(node.Name)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets t
+ SET state='completed', updated_at=$1
+ FROM engine.cluster_nodes n, engine.cluster_operations a, engine.cluster_operation_events e
+ WHERE n.id=$2 AND n.node_name=$3 AND n.membership_state='Removed'
+ AND t.management_ip=n.management_ip AND t.cluster_id=(SELECT cluster_id FROM engine.cluster_state WHERE id=1)
+ AND t.state='joined' AND t.current_step='complete' AND t.credential_state='required'
+ AND t.lease_holder='' AND t.lease_expires_at=0
+ AND NOT EXISTS (SELECT 1 FROM engine.cluster_onboarding_credentials WHERE target_id=t.id)
+ AND a.id=t.operation_id AND a.kind='ssh_onboarding' AND a.state='succeeded' AND a.current_step='complete'
+ AND e.operation_id=a.id AND e.cluster_id=t.cluster_id AND e.event_type='membership_admitted'
+ AND (e.details_json::jsonb->'admitted_members') @> jsonb_build_object(
+    'version',1,'operation_id',a.id,'cluster_id',t.cluster_id,'attempt',a.attempt,
+    'members',jsonb_build_array(jsonb_build_object('node_id',n.id,'node_name',n.node_name,
+      'target_id',t.id,'node_uid',$4::text,'etcd_member_name',$5::text)))`,
+		now, node.ID, node.Name, fence.NodeUID, fence.EtcdMemberName)
+	if err != nil {
+		return fmt.Errorf("settle fenced SSH reservation for %s: %w", node.Name, err)
+	}
+	return nil
+}

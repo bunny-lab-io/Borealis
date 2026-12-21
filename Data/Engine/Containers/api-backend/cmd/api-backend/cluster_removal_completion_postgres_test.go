@@ -418,3 +418,72 @@ func TestClusterRemovalCompletionPostgresLockWaitFence(t *testing.T) {
 		})
 	}
 }
+
+func TestClusterRemovalCompletionPostgresReleasesOnlyFencedAdmission(t *testing.T) {
+	for _, mode := range []string{"both", "different UID", "different voter", "live lease", "uncertain work", "failed admission"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRemovalCompletionFixture(t)
+			op := newClusterUUID()
+			t.Cleanup(func() {
+				f.exec(t, "DELETE FROM engine.cluster_operation_events WHERE operation_id=$1", op)
+				f.exec(t, "DELETE FROM engine.cluster_operations WHERE id=$1", op)
+			})
+			f.exec(t, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,requested_by,payload_json,attempt,created_at,updated_at)
+ VALUES($1,'ssh_onboarding','succeeded','complete','fixture','{}',1,$2,$2)`, op, f.now-10)
+			var members []clusterSSHAdmittedMember
+			var clusterID string
+			if err := f.c.store.db.QueryRowContext(f.ctx, "SELECT cluster_id FROM engine.cluster_state WHERE id=1").Scan(&clusterID); err != nil {
+				t.Fatal(err)
+			}
+			for i, n := range f.nodes[1:] {
+				fence, ok, err := removalFenceRecord(f.operation, n)
+				if err != nil || !ok {
+					t.Fatal("missing fence", err)
+				}
+				m := clusterSSHAdmittedMember{NodeID: n.ID, NodeName: n.Name, NodeUID: fence.NodeUID, TargetID: newClusterUUID(), MemberName: fence.EtcdMemberName}
+				if i == 1 {
+					switch mode {
+					case "different UID":
+						m.NodeUID = newClusterUUID()
+					case "different voter":
+						m.MemberName = n.Name + "-12345678"
+					}
+				}
+				members = append(members, m)
+				f.exec(t, `INSERT INTO engine.cluster_onboarding_targets(id,operation_id,cluster_id,ordinal,management_ip,ssh_port,host_key_algorithm,host_key_fingerprint,host_key_base64,state,current_step,credential_state,created_at,updated_at)
+ SELECT $1,$2,$3,$4,management_ip,22,'ssh-ed25519',$5,'fixture','joined','complete','required',$6,$6 FROM engine.cluster_nodes WHERE id=$7`, m.TargetID, op, clusterID, i+1, newClusterUUID(), f.now-10, n.ID)
+			}
+			f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at)
+ VALUES($1,$2,'membership_admitted','running','fixture',$3,$4)`, op, clusterID, marshalClusterJSON(map[string]any{"admitted_members": clusterSSHAdmittedMembers{Version: 1, OperationID: op, ClusterID: clusterID, Attempt: 1, Members: members}}), f.now-10)
+			switch mode {
+			case "live lease":
+				f.exec(t, "UPDATE engine.cluster_onboarding_targets SET lease_holder='holder',lease_expires_at=$1 WHERE id=$2", f.now+60, members[1].TargetID)
+			case "uncertain work":
+				f.exec(t, "UPDATE engine.cluster_onboarding_targets SET state='recovery_required' WHERE id=$1", members[1].TargetID)
+			case "failed admission":
+				f.exec(t, "UPDATE engine.cluster_operations SET state='failed' WHERE id=$1", op)
+			}
+			if err := f.c.completeOperation(f.ctx, f.operation, f.nodes); err != nil {
+				t.Fatal(err)
+			}
+			for i, m := range members {
+				want := "completed"
+				if mode == "failed admission" || (i == 1 && mode != "both") {
+					want = "joined"
+				}
+				if mode == "uncertain work" && i == 1 {
+					want = "recovery_required"
+				}
+				var got string
+				var conflicts int
+				err := f.c.store.db.QueryRowContext(f.ctx, `SELECT t.state,
+ (SELECT count(*) FROM engine.cluster_onboarding_targets x WHERE x.state NOT IN ('completed','failed','cancelled')
+ AND (x.management_ip=t.management_ip OR x.host_key_fingerprint=t.host_key_fingerprint))
+ FROM engine.cluster_onboarding_targets t WHERE t.id=$1`, m.TargetID).Scan(&got, &conflicts)
+				if err != nil || got != want || (conflicts == 0) != (want == "completed") {
+					t.Errorf("target %d got %q want %q conflicts=%d: %v", i, got, want, conflicts, err)
+				}
+			}
+		})
+	}
+}

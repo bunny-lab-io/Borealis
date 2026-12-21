@@ -545,6 +545,8 @@ Shared Agent artifact storage must retain a healthy replica on the surviving Eng
 
 Removal keeps the original target order through role changes, controller restart and retry. Before reducing shared storage or completing the operation, Borealis checks both saved fence acknowledgements and confirms both original Nodes are absent. An older interrupted operation that skipped a sibling now stops at this check; recover the recorded removal steps instead of clearing its fences or treating the final checkpoint as success.
 
+Successful planned removal releases the SSH address reservation when the original admission matches the saved fence. The removed host stays fenced. Only a clean host can pass a new inspection.
+
 !!! warning "Unreachable Does Not Prove Fenced"
     `NotReady` or a missing Node resource can mean a network partition. Planned removal stops unless Borealis has saved a matching successful fence acknowledgement. Restore the same target and retry, or power it off through external management and use **Emergency Remove a Failed Node** below.
 

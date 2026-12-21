@@ -1952,6 +1952,9 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 				return err
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET membership_state='Removed',application_state='drained',drain_reason=$1,roles_json='{}',updated_at=$2 WHERE id=$3`, firstText(cleanText(operation.Payload["reason"]), "removed"), now, node.ID)
+			if err == nil && plannedClusterRemoval(operation) {
+				err = completeFencedSSHTarget(ctx, tx, operation, node, now)
+			}
 			if err != nil {
 				break
 			}
