@@ -1797,52 +1797,78 @@ func (m *manager) inspectCandidateHealth(ctx context.Context) (map[string]any, e
 	return map[string]any{"node_name": m.nodeName, "candidate_isolated": true, "candidate_address": address, "agent_path": "passed", "workloads": workloads}, nil
 }
 
+// Only a fixed check name is safe for admission diagnostics. Command output,
+// endpoint addresses and HTTP error strings must never enter that journal.
+type healthInspectionError struct {
+	check string
+	cause error
+}
+
+func (e *healthInspectionError) Error() string { return e.cause.Error() }
+func (e *healthInspectionError) Unwrap() error { return e.cause }
+
 func (m *manager) inspectHealth(ctx context.Context) (map[string]any, error) {
-	node, nodeErr := run(ctx, "", "k3s", "kubectl", "get", "node", m.nodeName, "-o", "json")
-	deployments, deploymentErr := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "deployments", "-l", "borealis.io/engine-node="+m.nodeName+",borealis.io/node-workload=true", "-o", "json")
-	endpoints, endpointErr := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "endpointslices", "-l", "kubernetes.io/service-name=api-backend", "-o", "json")
-	postgres, postgresErr := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "pods", "-l", "cnpg.io/cluster=borealis-postgres", "-o", "json")
-	service, serviceErr := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "service", "api-backend", "-o", "json")
-	cluster, clusterErr := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "borealiscluster.engine.borealis.io/borealis", "-o", "json")
-	if nodeErr != nil || deploymentErr != nil || endpointErr != nil || postgresErr != nil || serviceErr != nil || clusterErr != nil {
-		return nil, errors.New("K3s node, workload, endpoint, PostgreSQL, or Service health inspection failed")
+	fail := func(check string, err error) (map[string]any, error) { return nil, &healthInspectionError{check, err} }
+	node, err := run(ctx, "", "k3s", "kubectl", "get", "node", m.nodeName, "-o", "json")
+	if err != nil {
+		return fail("read_node", errors.New("K3s node health inspection failed"))
 	}
 	if !nodeReady([]byte(node)) {
-		return nil, errors.New("K3s node Ready condition is not true")
+		return fail("node_ready", errors.New("K3s node Ready condition is not true"))
+	}
+	deployments, err := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "deployments", "-l", "borealis.io/engine-node="+m.nodeName+",borealis.io/node-workload=true", "-o", "json")
+	if err != nil {
+		return fail("read_deployments", errors.New("K3s deployments health inspection failed"))
 	}
 	workloads, err := readyNodeWorkloads([]byte(deployments))
 	if err != nil {
-		return nil, err
+		return fail("deployment_status", err)
+	}
+	endpoints, err := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "endpointslices", "-l", "kubernetes.io/service-name=api-backend", "-o", "json")
+	if err != nil {
+		return fail("read_endpoints", errors.New("K3s endpoints health inspection failed"))
 	}
 	directAddress, directPort, err := readyAPIEndpoint([]byte(endpoints), m.nodeName)
 	if err != nil {
-		return nil, err
+		return fail("ready_api_endpoint", err)
+	}
+	service, err := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "service", "api-backend", "-o", "json")
+	if err != nil {
+		return fail("read_service", errors.New("K3s service health inspection failed"))
 	}
 	serviceAddress, servicePort, err := apiServiceAddress([]byte(service))
 	if err != nil {
-		return nil, err
+		return fail("api_service", err)
+	}
+	postgres, err := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "pods", "-l", "cnpg.io/cluster=borealis-postgres", "-o", "json")
+	if err != nil {
+		return fail("read_postgres", errors.New("K3s postgres health inspection failed"))
 	}
 	if !podListHasReadyPod([]byte(postgres)) {
-		return nil, errors.New("CloudNativePG has no ready instance")
+		return fail("postgres_ready", errors.New("CloudNativePG has no ready instance"))
 	}
 	for _, path := range []string{"/startup", "/live"} {
 		if err := probeHTTP(ctx, directAddress, directPort, path); err != nil {
-			return nil, fmt.Errorf("direct API probe %s failed: %w", path, err)
+			return fail("direct"+path, fmt.Errorf("direct API probe %s failed: %w", path, err))
 		}
 	}
 	if err := probeHTTP(ctx, serviceAddress, servicePort, "/ready"); err != nil {
-		return nil, fmt.Errorf("API Service readiness probe failed: %w", err)
+		return fail("service_ready", fmt.Errorf("API Service readiness probe failed: %w", err))
 	}
 	if err := probeHTTPExpectedStatus(ctx, serviceAddress, servicePort, http.MethodPost, "/api/agent/heartbeat", http.StatusUnauthorized); err != nil {
-		return nil, fmt.Errorf("Agent API Service path probe failed: %w", err)
+		return fail("agent_unauthorized", fmt.Errorf("Agent API Service path probe failed: %w", err))
 	}
 	if nodeLabelTrue([]byte(node), "borealis.io/edge-eligible") {
+		cluster, err := run(ctx, "", "k3s", "kubectl", "-n", "borealis", "get", "borealiscluster.engine.borealis.io/borealis", "-o", "json")
+		if err != nil {
+			return fail("read_cluster", errors.New("K3s cluster health inspection failed"))
+		}
 		clusterVIP, err := clusterVirtualIP([]byte(cluster))
 		if err != nil {
-			return nil, err
+			return fail("cluster_vip", err)
 		}
 		if err := probeTCP(ctx, clusterVIP, 443); err != nil {
-			return nil, fmt.Errorf("Cluster Virtual IP probe failed: %w", err)
+			return fail("vip_tcp", fmt.Errorf("Cluster Virtual IP probe failed: %w", err))
 		}
 	}
 	requiredWorkloads := []string{"api-backend", "job-scheduler"}
@@ -1851,7 +1877,7 @@ func (m *manager) inspectHealth(ctx context.Context) (map[string]any, error) {
 	}
 	for _, required := range requiredWorkloads {
 		if !workloads[required] {
-			return nil, fmt.Errorf("required node workload %s is not available", required)
+			return fail("workload_"+required, fmt.Errorf("required node workload %s is not available", required))
 		}
 	}
 	probes := map[string]string{

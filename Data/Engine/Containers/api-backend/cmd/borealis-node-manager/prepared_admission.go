@@ -90,12 +90,16 @@ func (m *manager) preparedAdmission(ctx context.Context, params map[string]any) 
 				}
 				started := time.Now()
 				_, err := m.execute(ctx, actionRequest{Verb: request.Action, Params: params})
-				status := "completed"
+				status, check := "completed", "action"
+				var health *healthInspectionError
+				if errors.As(err, &health) {
+					check = health.check
+				}
 				if err != nil {
 					status = "failed"
 				}
 				t := request.Expected.Target
-				log.Printf("prepared admission operation=%s target=%s attempt=%d generation=%d action=%s status=%s elapsed_ms=%d", t.OperationID, t.TargetID, t.OperationAttempt, t.Generation, request.Action, status, time.Since(started).Milliseconds())
+				log.Printf("prepared admission operation=%s target=%s attempt=%d generation=%d action=%s status=%s check=%s elapsed_ms=%d", t.OperationID, t.TargetID, t.OperationAttempt, t.Generation, request.Action, status, check, time.Since(started).Milliseconds())
 				return err
 			})
 		})
@@ -217,24 +221,78 @@ func withPreparedAdmissionNative(ctx context.Context, root *os.Root, identityPat
 		closed, failed := false, false
 		var mu sync.Mutex
 		defer func() { mu.Lock(); closed = true; mu.Unlock() }()
+		// Allow at most four extra authenticated Node reads across the whole
+		// health action. Never retry a command, a mutation, or a failed proof.
+		retries := 0
+		purpose := sourceHTTPStrict
+		if request.Action == "InspectHealth" {
+			purpose = sourceHTTPAdmissionHealth
+		}
 		prove := func(current context.Context) error {
 			mu.Lock()
 			defer mu.Unlock()
-			if closed || failed || current.Err() != nil || refresh(current) != nil {
-				failed = true
+			if closed || failed {
 				return errPreparedAdmission
 			}
-			raw, err := sourceNetworkHTTPGet(current, client, "https://127.0.0.1:6443", "/api/v1/nodes/"+request.Expected.Target.Hostname)
-			defer clear(raw)
-			if err != nil {
+			started := time.Now()
+			report := func(check, status string) {
+				t := request.Expected.Target
+				log.Printf("prepared admission operation=%s target=%s attempt=%d generation=%d action=%s check=%s status=%s extra_reads=%d elapsed_ms=%d", t.OperationID, t.TargetID, t.OperationAttempt, t.Generation, request.Action, check, status, retries, time.Since(started).Milliseconds())
+			}
+			reject := func(check string) error {
 				failed = true
+				report(check, "failed")
 				return errPreparedAdmission
 			}
-			if _, err := clusterbootstrap.ParsePreparedAdmissionNode(raw, request); err != nil || refresh(current) != nil {
-				failed = true
-				return errPreparedAdmission
+			for {
+				if current.Err() != nil || ctx.Err() != nil {
+					return reject("context_closed")
+				}
+				if purpose == sourceHTTPAdmissionHealth && !preparedAdmissionStartValid(time.Now(), request) {
+					return reject("node_read_window_closed")
+				}
+				if refresh(current) != nil {
+					return reject("native_custody_before_node")
+				}
+				raw, err := sourceNetworkReadGET(current, client, "https://127.0.0.1:6443", "/api/v1/nodes/"+request.Expected.Target.Hostname, purpose)
+				if err == nil {
+					_, parseErr := clusterbootstrap.ParsePreparedAdmissionNode(raw, request)
+					clear(raw)
+					if parseErr != nil {
+						return reject("node_identity_or_state")
+					}
+					if purpose == sourceHTTPAdmissionHealth && !preparedAdmissionStartValid(time.Now(), request) {
+						return reject("node_read_window_closed")
+					}
+					if refresh(current) != nil {
+						return reject("native_custody_after_node")
+					}
+					return nil
+				}
+				clear(raw)
+				check := "node_api_unavailable"
+				if err == errBootstrapStartupReadTimeout {
+					check = "node_authenticated_timeout"
+				} else if err != errBootstrapStartupAPIUnavailable {
+					return reject("node_read_rejected")
+				}
+				if purpose != sourceHTTPAdmissionHealth || retries >= 4 {
+					return reject(check)
+				}
+				delay := (time.Second / 2) << retries
+				if !time.Now().Add(delay).Before(time.Unix(request.StartBefore, 0)) {
+					return reject("node_read_window_closed")
+				}
+				retries++
+				report(check, "reobserving")
+				select {
+				case <-current.Done():
+					return reject("context_closed")
+				case <-ctx.Done():
+					return reject("context_closed")
+				case <-time.After(delay):
+				}
 			}
-			return nil
 		}
 		if prove(ctx) != nil {
 			return errPreparedAdmission

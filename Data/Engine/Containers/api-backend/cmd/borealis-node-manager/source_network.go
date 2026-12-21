@@ -111,6 +111,7 @@ const (
 	sourceHTTPStrict sourceHTTPReadPurpose = iota
 	sourceHTTPStartup
 	sourceHTTPNetworkObservation
+	sourceHTTPAdmissionHealth
 )
 
 func sourceNetworkHTTPGet(ctx context.Context, client *http.Client, base, path string) (raw []byte, resultErr error) {
@@ -154,8 +155,9 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 		transport = http.DefaultTransport
 	}
 	copyClient.Transport = sourceNetworkResponseTransport{transport}
+	healthGET := purpose == sourceHTTPAdmissionHealth && request.Method == http.MethodGet && request.URL.Host == "127.0.0.1:6443" && strings.HasPrefix(request.URL.Path, "/api/v1/nodes/")
 	var authenticated atomic.Bool
-	if startup {
+	if startup || healthGET {
 		trace := &httptrace.ClientTrace{TLSHandshakeDone: func(state tls.ConnectionState, err error) {
 			authenticated.Store(err == nil && len(state.VerifiedChains) > 0)
 		}}
@@ -163,7 +165,7 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 	}
 	response, err := copyClient.Do(request)
 	if err != nil {
-		if startup && authenticated.Load() && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+		if (startup || healthGET) && authenticated.Load() && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 			return nil, errBootstrapStartupReadTimeout
 		}
 		return nil, clusterbootstrap.ErrPreparationConfig
@@ -174,7 +176,7 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 			raw, resultErr = nil, clusterbootstrap.ErrPreparationConfig
 		}
 	}()
-	networkGET := purpose == sourceHTTPNetworkObservation && request.Method == http.MethodGet && request.URL.Hostname() == "127.0.0.1"
+	networkGET := healthGET || (purpose == sourceHTTPNetworkObservation && request.Method == http.MethodGet && request.URL.Hostname() == "127.0.0.1")
 	if (startup || networkGET) && response.TLS != nil && len(response.TLS.VerifiedChains) > 0 {
 		switch response.StatusCode {
 		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:

@@ -141,9 +141,14 @@ func TestPreparedAdmissionReconciliationStops(t *testing.T) {
 }
 
 func TestPreparedAdmissionNative(t *testing.T) {
-	for _, mode := range []string{"valid", "active", "absent HMR", "HMR true", "HMR invalid", "native listener", "wrong host", "wrong identity", "identity marker", "wrong UID", "wrong boot", "wrong machine", "deleted", "mixed roles", "wrong member", "wrong certificate", "listener failure", "listener close", "HTTP close", "HTTP expiry", "cancel before", "cancel action", "late UID", "late identity", "late certificate", "command boundary", "swallowed command failure", "action failure", "caller alias"} {
+	for _, mode := range []string{"health fifth", "health missing", "health truncated", "health timeout", "health busy", "health UID", "health denied", "health exhausted", "promote busy", "valid", "active", "absent HMR", "HMR true", "HMR invalid", "native listener", "wrong host", "wrong identity", "identity marker", "wrong UID", "wrong boot", "wrong machine", "deleted", "mixed roles", "wrong member", "wrong certificate", "listener failure", "listener close", "HTTP close", "HTTP expiry", "cancel before", "cancel action", "late UID", "late identity", "late certificate", "command boundary", "swallowed command failure", "action failure", "caller alias"} {
 		t.Run(mode, func(t *testing.T) {
 			r := nativePreparedAdmissionFixture(t)
+			health := strings.HasPrefix(mode, "health ")
+			if health {
+				r.Action = "InspectHealth"
+			}
+			var reads atomic.Int32
 			clientName := r.Expected.Target.Hostname
 			if mode == "wrong certificate" {
 				clientName = "foreign"
@@ -212,7 +217,37 @@ func TestPreparedAdmissionNative(t *testing.T) {
 					w.WriteHeader(404)
 					return
 				}
+				n := reads.Add(1)
+				if mode == "health timeout" && n == 2 {
+					<-req.Context().Done()
+					return
+				}
+				if mode == "health missing" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if mode == "health truncated" {
+					w.Header().Set("Content-Length", "32")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					_, _ = w.Write([]byte("short"))
+					return
+				}
+				if mode == "health fifth" && n <= 4 {
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				if mode == "health denied" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				if mode == "health exhausted" || ((mode == "health UID" || mode == "promote busy" || mode == "health busy") && n == 1) {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
 				raw, _ := json.Marshal(node)
+				if mode == "health UID" {
+					raw = bytes.Replace(raw, []byte(r.Receipt.Node.NodeUID), []byte("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"), 1)
+				}
 				if drift.Load() && (mode == "late UID" || mode == "command boundary" || mode == "swallowed command failure") {
 					raw = bytes.Replace(raw, []byte(r.Receipt.Node.NodeUID), []byte("eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"), 1)
 				}
@@ -242,6 +277,9 @@ func TestPreparedAdmissionNative(t *testing.T) {
 					})
 				}
 				client := &http.Client{Transport: rt, Timeout: time.Second}
+				if mode == "health timeout" {
+					transport.ResponseHeaderTimeout = 250 * time.Millisecond
+				}
 				if mode == "HTTP expiry" {
 					client.Timeout = 30 * time.Millisecond
 				}
@@ -311,13 +349,19 @@ func TestPreparedAdmissionNative(t *testing.T) {
 					}
 					return err
 				}
-				if mode == "valid" || mode == "active" || mode == "absent HMR" || mode == "native listener" || mode == "caller alias" {
+				if mode == "health fifth" || mode == "health timeout" || mode == "health busy" || mode == "valid" || mode == "active" || mode == "absent HMR" || mode == "native listener" || mode == "caller alias" {
 					_, err := run(actionCtx, "", "/usr/bin/touch", effect)
 					return err
 				}
 				return nil
 			})
-			want := mode == "valid" || mode == "active" || mode == "absent HMR" || mode == "native listener" || mode == "caller alias"
+			want := mode == "health fifth" || mode == "health timeout" || mode == "health busy" || mode == "valid" || mode == "active" || mode == "absent HMR" || mode == "native listener" || mode == "caller alias"
+			if count, ok := map[string]int32{"health fifth": 8, "health missing": 1, "health truncated": 1, "health timeout": 5, "health busy": 5, "health UID": 2, "promote busy": 1, "health denied": 1, "health exhausted": 5}[mode]; ok && reads.Load() != count {
+				t.Fatalf("got %d Node reads, want %d", reads.Load(), count)
+			}
+			if calls > 1 {
+				t.Fatal("repeated action")
+			}
 			if (err == nil) != want {
 				t.Fatal("native guard", err)
 			}
@@ -457,5 +501,18 @@ func TestPreparedAdmissionMembershipPhase(t *testing.T) {
 	raw, _ = json.Marshal(node)
 	if _, err := observeBootstrapMembershipLocalNode(raw, r, parsed, want.MemberName); err == nil {
 		t.Fatal("mixed role phase accepted")
+	}
+}
+
+func TestPreparedAdmissionHealthStopsAtFailedGuard(t *testing.T) {
+	calls := 0
+	ctx := context.WithValue(context.Background(), preparedAdmissionCheckKey{}, func(context.Context) error {
+		calls++
+		return errors.New("sensitive subprocess output")
+	})
+	_, err := (&manager{}).inspectHealth(ctx)
+	var failure *healthInspectionError
+	if calls != 1 || !errors.As(err, &failure) || failure.check != "read_node" || strings.Contains(err.Error(), "sensitive") {
+		t.Fatalf("expected one sanitized failed node check, calls=%d", calls)
 	}
 }
