@@ -4488,8 +4488,15 @@ func (r *kubernetesClusterStepRunner) applyK3sUpgrade(ctx context.Context, opera
 	if !clusterK3sRE.MatchString(version) || !borealisOperatorImmutableImageRefPattern.MatchString(imageRef) {
 		return errors.New("K3s Plan requires stable version and immutable upgrade image")
 	}
+	attemptKey := clusterOperationAttemptKey(operation)
+	planName := clusterK3sPlanName(attemptKey, node.Name)
 	var currentNode map[string]any
 	if err := r.kube.getJSON(ctx, "/api/v1/nodes/"+node.Name, &currentNode); err == nil && k3sNodeReadyAtVersion(currentNode, version) {
+		// A restarted controller can observe the new kubelet before the
+		// upgrade Job has committed its Node update. Let the Plan finish.
+		if cleanText(nestedMap(nestedMap(currentNode, "metadata"), "labels")["borealis.io/k3s-upgrade-operation"]) == attemptKey {
+			return r.waitK3sUpgradePlan(ctx, planName, node.Name, version)
+		}
 		if err := r.setNodeUnschedulable(ctx, node.Name, false); err != nil {
 			return err
 		}
@@ -4497,8 +4504,6 @@ func (r *kubernetesClusterStepRunner) applyK3sUpgrade(ctx context.Context, opera
 	} else if err != nil && !transientKubernetesAPIError(err) {
 		return err
 	}
-	attemptKey := clusterOperationAttemptKey(operation)
-	planName := clusterK3sPlanName(attemptKey, node.Name)
 	planPath := fmt.Sprintf("/apis/upgrade.cattle.io/v1/namespaces/%s/plans/%s", clusterUpgradeNamespace, planName)
 	manifest := map[string]any{
 		"apiVersion": "upgrade.cattle.io/v1",
@@ -4521,8 +4526,7 @@ func (r *kubernetesClusterStepRunner) applyK3sUpgrade(ctx context.Context, opera
 			"nodeSelector": map[string]any{"matchExpressions": []any{map[string]any{
 				"key": "borealis.io/k3s-upgrade-operation", "operator": "In", "values": []string{attemptKey},
 			}}},
-			"postCompleteLabels": map[string]string{"borealis.io/k3s-version": version},
-			"upgrade":            map[string]any{"image": imageRef},
+			"upgrade": map[string]any{"image": imageRef},
 		},
 	}
 	var existing map[string]any
@@ -4570,6 +4574,7 @@ func (r *kubernetesClusterStepRunner) waitK3sUpgradePlan(ctx context.Context, pl
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	var lastTransientErr error
+	var pending string
 	for {
 		var plan map[string]any
 		if err := r.kube.getJSON(ctx, planPath, &plan); err != nil {
@@ -4589,14 +4594,26 @@ func (r *kubernetesClusterStepRunner) waitK3sUpgradePlan(ctx context.Context, pl
 						return fmt.Errorf("K3s upgrade Plan validation failed: %s", firstText(cleanText(condition["message"]), cleanText(condition["reason"])))
 					}
 					if conditionType == "Complete" && conditionStatus == "True" {
-						if err := r.setNodeUnschedulable(ctx, nodeName, false); err != nil {
+						// A Plan can be Complete before its selector matches a Node.
+						// The upgrade controller writes this hash and clears its
+						// cordon in one Node update after the Job succeeds.
+						var node map[string]any
+						if err := r.kube.getJSON(ctx, "/api/v1/nodes/"+nodeName, &node); err != nil {
 							if !transientKubernetesAPIError(err) {
 								return err
 							}
 							lastTransientErr = err
 							break
 						}
-						return r.verifyK3sNodeVersion(ctx, nodeName, version)
+						hash := cleanText(status["latestHash"])
+						labels := nestedMap(nestedMap(node, "metadata"), "labels")
+						applied := hash != "" && cleanText(labels["plan.upgrade.cattle.io/"+planName]) == hash
+						cordoned := nestedMap(node, "spec")["unschedulable"] == true
+						ready := k3sNodeReadyAtVersion(node, version)
+						if applied && ready && !cordoned {
+							return nil
+						}
+						pending = fmt.Sprintf("node %s requires completed Plan hash, Ready voter at %s and released cordon (hash matched=%t, ready voter at target=%t, cordoned=%t)", nodeName, version, applied, ready, cordoned)
 					}
 				}
 			}
@@ -4607,7 +4624,6 @@ func (r *kubernetesClusterStepRunner) waitK3sUpgradePlan(ctx context.Context, pl
 				}
 				lastTransientErr = err
 			} else {
-				lastTransientErr = nil
 				for _, raw := range anySlice(jobs["items"]) {
 					job, _ := raw.(map[string]any)
 					if resourceConditionTrue(job, "Failed") {
@@ -4619,6 +4635,9 @@ func (r *kubernetesClusterStepRunner) waitK3sUpgradePlan(ctx context.Context, pl
 		select {
 		case <-ctx.Done():
 			message := fmt.Errorf("K3s upgrade Plan %s did not complete: %w", planName, ctx.Err())
+			if pending != "" {
+				message = fmt.Errorf("%w: %s", message, pending)
+			}
 			if lastTransientErr != nil {
 				return errors.Join(message, lastTransientErr)
 			}

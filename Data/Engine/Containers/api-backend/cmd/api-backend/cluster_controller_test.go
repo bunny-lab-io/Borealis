@@ -2562,27 +2562,20 @@ func TestK3sPlanNameIsStableDNSLabel(t *testing.T) {
 }
 
 func TestK3sPlanVersionAcceptsSystemUpgradeNormalization(t *testing.T) {
-	uncordons := 0
+	reads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/plans/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{
+				"latestHash":    "plan-hash",
 				"latestVersion": "v1.36.4-k3s1",
 				"conditions":    []any{map[string]any{"type": "Complete", "status": "True"}},
 			}})
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-1":
-			var patch map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
-				t.Fatal(err)
-			}
-			if nestedMap(patch, "spec")["unschedulable"] != false {
-				t.Fatalf("K3s Plan completion did not uncordon node: %#v", patch)
-			}
-			uncordons++
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "engine-1"}})
-		case r.URL.Path == "/api/v1/nodes/engine-1":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/engine-1":
+			reads++
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"spec": map[string]any{},
+				"metadata": map[string]any{"labels": map[string]any{"plan.upgrade.cattle.io/plan-1": "plan-hash"}},
+				"spec":     map[string]any{},
 				"status": map[string]any{
 					"nodeInfo": map[string]any{"kubeletVersion": "v1.36.4+k3s1"},
 					"conditions": []any{
@@ -2603,14 +2596,14 @@ func TestK3sPlanVersionAcceptsSystemUpgradeNormalization(t *testing.T) {
 	if err := runner.waitK3sUpgradePlan(context.Background(), "plan-1", "engine-1", "v1.36.4+k3s1"); err != nil {
 		t.Fatal(err)
 	}
-	if uncordons != 1 {
-		t.Fatalf("K3s Plan uncordons=%d want 1", uncordons)
+	if reads != 1 {
+		t.Fatalf("K3s Plan reads=%d want 1", reads)
 	}
 }
 
 func TestK3sPlanWaitToleratesTemporaryKubernetesAPIOutage(t *testing.T) {
 	planRequests := 0
-	uncordons := 0
+	reads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/plans/"):
@@ -2620,15 +2613,15 @@ func TestK3sPlanWaitToleratesTemporaryKubernetesAPIOutage(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{
+				"latestHash":    "plan-hash",
 				"latestVersion": "v1.36.4+k3s1",
 				"conditions":    []any{map[string]any{"type": "Complete", "status": "True"}},
 			}})
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-1":
-			uncordons++
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "engine-1"}})
-		case r.URL.Path == "/api/v1/nodes/engine-1":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/engine-1":
+			reads++
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"spec": map[string]any{},
+				"metadata": map[string]any{"labels": map[string]any{"plan.upgrade.cattle.io/plan-1": "plan-hash"}},
+				"spec":     map[string]any{},
 				"status": map[string]any{
 					"nodeInfo": map[string]any{"kubeletVersion": "v1.36.4+k3s1"},
 					"conditions": []any{
@@ -2654,15 +2647,15 @@ func TestK3sPlanWaitToleratesTemporaryKubernetesAPIOutage(t *testing.T) {
 	if planRequests != 2 {
 		t.Fatalf("K3s Plan polls=%d want 2", planRequests)
 	}
-	if uncordons != 1 {
-		t.Fatalf("K3s Plan uncordons=%d want 1", uncordons)
+	if reads != 1 {
+		t.Fatalf("K3s Plan reads=%d want 1", reads)
 	}
 }
 
 func TestK3sPlanWaitAllowsRetryableFailedPodCount(t *testing.T) {
 	planRequests := 0
 	jobRequests := 0
-	uncordons := 0
+	reads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/plans/"):
@@ -2672,6 +2665,7 @@ func TestK3sPlanWaitAllowsRetryableFailedPodCount(t *testing.T) {
 				conditions = append(conditions, map[string]any{"type": "Complete", "status": "True"})
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{
+				"latestHash":    "plan-hash",
 				"latestVersion": "v1.36.4+k3s1",
 				"conditions":    conditions,
 			}})
@@ -2680,12 +2674,11 @@ func TestK3sPlanWaitAllowsRetryableFailedPodCount(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
 				"status": map[string]any{"failed": 1},
 			}}})
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-1":
-			uncordons++
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "engine-1"}})
-		case r.URL.Path == "/api/v1/nodes/engine-1":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/engine-1":
+			reads++
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"spec": map[string]any{},
+				"metadata": map[string]any{"labels": map[string]any{"plan.upgrade.cattle.io/plan-1": "plan-hash"}},
+				"spec":     map[string]any{},
 				"status": map[string]any{
 					"nodeInfo": map[string]any{"kubeletVersion": "v1.36.4+k3s1"},
 					"conditions": []any{
@@ -2708,8 +2701,8 @@ func TestK3sPlanWaitAllowsRetryableFailedPodCount(t *testing.T) {
 	if err := runner.waitK3sUpgradePlan(ctx, "plan-1", "engine-1", "v1.36.4+k3s1"); err != nil {
 		t.Fatal(err)
 	}
-	if planRequests != 2 || jobRequests != 1 || uncordons != 1 {
-		t.Fatalf("K3s retryable Job polling plans=%d jobs=%d uncordons=%d", planRequests, jobRequests, uncordons)
+	if planRequests != 2 || jobRequests != 1 || reads != 1 {
+		t.Fatalf("K3s retryable Job polling plans=%d jobs=%d reads=%d", planRequests, jobRequests, reads)
 	}
 }
 
@@ -3699,5 +3692,93 @@ func TestEtcdLeaderOwnerRequiresExactlyOneReportedNode(t *testing.T) {
 	items[1] = map[string]any{"metadata": map[string]any{"name": "engine-3"}, "status": map[string]any{"conditions": ready}}
 	if _, err := runner.etcdLeaderOwner(context.Background()); err == nil {
 		t.Fatal("multiple ready etcd leader reports accepted")
+	}
+}
+
+func TestK3sUpgradePlanDoesNotPublishVersionAsNodeLabel(t *testing.T) {
+	const version = "v1.36.8+k3s1"
+	image := "docker.io/rancher/k3s-upgrade@sha256:" + strings.Repeat("a", 64)
+	op := clusterControllerOperation{ID: "11111111-1111-4111-8111-111111111111", Attempt: 1, TargetRelease: version, Payload: map[string]any{"upgrade_image": image}}
+	var submitted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/engine-2":
+			fmt.Fprint(w, `{"status":{"nodeInfo":{"kubeletVersion":"v1.36.3+k3s1"}}}`)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/plans/"):
+			http.NotFound(w, r)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/plans"):
+			var plan map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&plan); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			spec := nestedMap(plan, "spec")
+			if spec["version"] != version || nestedMap(spec, "upgrade")["image"] != image || spec["cordon"] != true || spec["exclusive"] != true || spec["concurrency"] != float64(1) {
+				t.Error("upgrade lost pinned version, image or serial drain")
+			}
+			// The upstream controller writes these labels in the same Node
+			// update as its completion hash and uncordon.
+			if _, ok := nestedMap(spec, "postCompleteLabels")["borealis.io/k3s-version"]; ok {
+				t.Error("unused version label blocks the Node update on +k3s builds")
+			}
+			submitted.Store(true)
+			// Stop before selecting an actual target.
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}}
+	err := runner.applyK3sUpgrade(context.Background(), op, clusterControllerNode{Name: "engine-2"})
+	if !submitted.Load() || err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected rejected Plan submission, got %v", err)
+	}
+}
+
+func TestK3sUpgradeRestartWaitsForAppliedNodeReceipt(t *testing.T) {
+	const version = "v1.36.8+k3s1"
+	op := clusterControllerOperation{ID: "11111111-1111-4111-8111-111111111111", Attempt: 1, TargetRelease: version, Payload: map[string]any{"upgrade_image": "docker.io/rancher/k3s-upgrade@sha256:" + strings.Repeat("a", 64)}}
+	attempt := clusterOperationAttemptKey(op)
+	plan := clusterK3sPlanName(attempt, "engine-2")
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected mutation: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(403)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/plans/"+plan):
+			fmt.Fprint(w, `{"status":{"latestVersion":"v1.36.8-k3s1","latestHash":"new","conditions":[{"type":"Complete","status":"True"}]}}`)
+		case strings.HasSuffix(r.URL.Path, "/jobs"):
+			fmt.Fprint(w, `{"items":[{"status":{"failed":1,"succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}}]}`)
+		case r.URL.Path == "/api/v1/nodes/engine-2":
+			n := reads.Add(1)
+			labels := map[string]string{"borealis.io/k3s-upgrade-operation": attempt}
+			if n == 3 {
+				labels["plan.upgrade.cattle.io/"+plan] = "old"
+			}
+			if n >= 4 {
+				labels["plan.upgrade.cattle.io/"+plan] = "new"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"spec":     map[string]any{"unschedulable": n == 1 || n == 4},
+				"status":   map[string]any{"nodeInfo": map[string]string{"kubeletVersion": version}, "conditions": []map[string]string{{"type": "Ready", "status": "True"}, {"type": "EtcdIsVoter", "status": "True"}}},
+			})
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, jobPollInterval: time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runner.applyK3sUpgrade(ctx, op, clusterControllerNode{Name: "engine-2"}); err != nil || reads.Load() != 5 {
+		t.Fatalf("node reads=%d err=%v", reads.Load(), err)
 	}
 }
