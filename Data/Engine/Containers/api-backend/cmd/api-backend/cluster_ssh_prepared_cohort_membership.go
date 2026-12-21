@@ -242,13 +242,19 @@ func (c *clusterSSHMembershipHTTP) RoundTrip(request *http.Request) (*http.Respo
 	c.active.Add(1)
 	response, err := c.transport.RoundTrip(request)
 	if err != nil || response == nil || response.Body == nil {
-		// An explicitly retryable CNPG status GET that timed out before headers
-		// has neither a mutation nor a response body outstanding. All other
-		// failures (including uncertain cleanup) still invalidate this scope.
-		if response == nil && errors.Is(err, context.DeadlineExceeded) && request.Method == http.MethodGet &&
-			request.Context().Value(admissionCNPGStatusReadKey{}) == request.URL.Path {
-			c.active.Add(-1)
-			return nil, context.DeadlineExceeded
+		// Only explicitly scoped status reads can lose the connection
+		// before headers without leaving a mutation or response outstanding.
+		if response == nil && request.Method == http.MethodGet {
+			uri := request.URL.RequestURI()
+			jobRead := request.Context().Value(admissionJobReadKey{}) == uri
+			if errors.Is(err, context.DeadlineExceeded) && (jobRead || request.Context().Value(admissionCNPGStatusReadKey{}) == uri) {
+				c.active.Add(-1)
+				return nil, context.DeadlineExceeded
+			}
+			if jobRead && interruptedAdmissionConnection(err) {
+				c.active.Add(-1)
+				return nil, errAdmissionConnection
+			}
 		}
 		c.failed.Store(true)
 		if response != nil && response.Body != nil {

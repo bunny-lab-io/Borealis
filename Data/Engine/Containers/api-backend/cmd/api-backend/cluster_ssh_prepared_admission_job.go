@@ -6,11 +6,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
+
+type admissionJobReadKey struct{}
+
+var errAdmissionConnection = errors.New("admission status connection interrupted before headers")
+
+func interruptedAdmissionConnection(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED)
+}
 
 // Prepared admission never adopts an earlier name-only Job. Exact Job/Pod
 // custody and bounded host reconciliation keep cancellation from becoming an
@@ -82,6 +93,8 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 	defer ticker.Stop()
 	started := time.Now()
 	exitCode := -1
+	retries := 0
+	readReason := ""
 	reject := func(check string, err error) error {
 		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
 			line := fmt.Sprintf("check=%s job_uid=%s elapsed_ms=%d", check, uid, time.Since(started).Milliseconds())
@@ -89,14 +102,73 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 			if request.Validate() == nil {
 				line += fmt.Sprintf(" action=%s target=%s exit_code=%d", request.Action, request.Expected.Target.TargetID, exitCode)
 			}
+			if readReason != "" {
+				line += fmt.Sprintf(" read_reason=%s reobservations=%d", readReason, retries)
+			}
 			emit(line)
 		}
 		return err
 	}
+	// A failed read is not proof that the native action failed. Only the
+	// original execution can reobserve. Cleanup has its own deadline and must
+	// never borrow this authority. Keep the first Pod UID across all reads.
+	bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
+	jobCtx, podsCtx := ctx, ctx
+	canReobserve := bound != nil && bound.check != nil && kube == r.kube && kube != bound.cleanupKube
+	if canReobserve {
+		jobCtx = context.WithValue(ctx, admissionJobReadKey{}, path)
+		podsCtx = context.WithValue(ctx, admissionJobReadKey{}, podsPath)
+	}
+	reobserve := func(check string, err error) bool {
+		var status *kubernetesAPIError
+		switch {
+		case ctx.Err() != nil:
+			readReason = "admission_context_ended"
+			return false
+		case errors.As(err, &status):
+			readReason = fmt.Sprintf("http_%d", status.StatusCode)
+			switch status.StatusCode {
+			case 429, 500, 502, 503, 504:
+			default:
+				return false
+			}
+		case errors.Is(err, context.DeadlineExceeded):
+			readReason = "read_timeout"
+		case errors.Is(err, errAdmissionConnection):
+			readReason = "connection_interrupted"
+		default:
+			readReason = "response_unverified"
+			return false
+		}
+		if !canReobserve || retries >= pairRecoveryAttempts {
+			return false
+		}
+		// Source K3s readiness took over three minutes in the observed
+		// outage. At normal one-second polling, wait 8/16/32/64/128s.
+		// The joined SQL authority guard keeps running throughout.
+		delay := (8 * interval) << retries
+		log.Printf("SSH admission operation=%s attempt=%d check=%s job_uid=%s reason=%s reobservation=%d delay_ms=%d elapsed_ms=%d", bound.operation.ID, bound.operation.Attempt, check, uid, readReason, retries+1, delay.Milliseconds(), time.Since(started).Milliseconds())
+		select {
+		case <-ctx.Done():
+			readReason = "admission_context_ended"
+			return false
+		case <-time.After(delay):
+		}
+		if ctx.Err() != nil || bound.check(ctx) != nil || ctx.Err() != nil {
+			readReason = "authority_or_response_custody_unavailable"
+			return false
+		}
+		retries++
+		return true
+	}
 	observedPodUID := ""
 	for {
+		readReason = ""
 		var job map[string]any
-		if err := kube.getJSON(ctx, path, &job); err != nil {
+		if err := kube.getJSON(jobCtx, path, &job); err != nil {
+			if reobserve("admission_job_read", err) {
+				continue
+			}
 			return reject("admission_job_read", errClusterConflict)
 		}
 		if !validClusterSSHSourceJob(job, manifest, uid) {
@@ -107,7 +179,10 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 			return reject("admission_job_conditions", errClusterConflict)
 		}
 		var pods clusterSSHJobPods
-		if kube.getJSON(ctx, podsPath, &pods) != nil {
+		if err := kube.getJSON(podsCtx, podsPath, &pods); err != nil {
+			if reobserve("admission_pods_read", err) {
+				continue
+			}
 			return reject("admission_pods_read", errClusterConflict)
 		}
 		if len(pods) == 1 {

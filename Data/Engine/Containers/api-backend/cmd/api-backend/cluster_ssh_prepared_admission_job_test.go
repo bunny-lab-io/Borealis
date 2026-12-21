@@ -4,18 +4,22 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
-	for _, mode := range []string{"pod succeeds first", "job completes first", "pod replaced", "job replaced", "running exit failed", "pending terminated", "terminated reason changed", "cancel contains"} {
+	for _, mode := range []string{"pod succeeds first", "job completes first", "pod replaced", "job replaced", "running exit failed", "pending terminated", "terminated reason changed", "cancel contains", "job transient", "pod transient", "job timeout", "pod timeout", "job disconnected", "job exhausted", "lost authority", "pod replaced after outage", "job forbidden"} {
 		t.Run(mode, func(t *testing.T) {
 			_, authority, _ := sshMembershipAuthorityFixture(t, false)
+			transportFailure := mode == "job timeout" || mode == "pod timeout" || mode == "job disconnected"
+			recovery := mode == "job transient" || mode == "pod transient" || transportFailure
 			prepared := authority.receipt.Targets[0]
 			request := clusterbootstrap.PreparedAdmissionRequest{
 				Version: 1, Action: "InspectHealth", StartBefore: time.Now().Add(time.Minute).Unix(),
@@ -30,7 +34,7 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			var posts, deletes, reconciles, podReads atomic.Int64
+			var posts, deletes, reconciles, podReads, outages, checks atomic.Int64
 			var diagnostic atomic.Pointer[string]
 			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(line string) { diagnostic.CompareAndSwap(nil, &line) })
 			originalUID, originalPodUID := newClusterUUID(), newClusterUUID()
@@ -58,7 +62,7 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 						if !validClusterSSHSourceJob(job, manifest, originalUID) {
 							t.Error("fixture Job differs from submitted manifest", validateClusterActionJobIdentity(job, manifest), nestedMap(job, "spec"), nestedMap(manifest, "spec"))
 						}
-						if mode == "job completes first" {
+						if mode == "job completes first" || recovery {
 							job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
 						} else {
 							job["status"] = map[string]any{"active": 1}
@@ -92,6 +96,20 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 								_ = json.NewEncoder(w).Encode(map[string]any{"kind": "Status", "code": 404})
 								return
 							}
+							if podReads.Load() == 1 {
+								switch mode {
+								case "job transient", "lost authority", "pod replaced after outage", "job exhausted", "job forbidden":
+									if outages.Load() == 0 || mode == "job exhausted" || mode == "job forbidden" {
+										outages.Add(1)
+										if mode == "job forbidden" {
+											w.WriteHeader(http.StatusForbidden)
+										} else {
+											w.WriteHeader(http.StatusServiceUnavailable)
+										}
+										return
+									}
+								}
+							}
 							if mode == "pod succeeds first" && podReads.Load() >= 2 {
 								original["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
 							}
@@ -117,6 +135,11 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 								_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": []any{}})
 								return
 							}
+							if mode == "pod transient" && podReads.Load() == 1 && outages.Load() == 0 {
+								outages.Add(1)
+								w.WriteHeader(http.StatusGatewayTimeout)
+								return
+							}
 							if mode == "cancel contains" && podReads.Load() > 0 {
 								cancel()
 								w.WriteHeader(http.StatusServiceUnavailable)
@@ -138,7 +161,7 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 								case "terminated reason changed":
 									terminated["reason"] = "private-process-message"
 								}
-							} else if mode == "pod replaced" {
+							} else if mode == "pod replaced" || mode == "pod replaced after outage" {
 								clusterSSHStorageMap(pod, "metadata")["uid"] = newClusterUUID()
 							}
 							_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": []any{pod}})
@@ -155,12 +178,49 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 			defer server.Close()
 
 			client := server.Client()
+			if transportFailure {
+				transport := client.Transport
+				tracker := &clusterSSHMembershipHTTP{transport: clusterSSHPreparationConfigurationHTTP{bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+					if req.Method == http.MethodGet && podReads.Load() == 1 && ((mode != "pod timeout" && strings.Contains(req.URL.Path, "/jobs/")) || (mode == "pod timeout" && req.URL.Query().Get("labelSelector") != "")) && outages.CompareAndSwap(0, 1) {
+						if mode == "job disconnected" {
+							return nil, syscall.ECONNREFUSED
+						}
+						return nil, context.DeadlineExceeded
+					}
+					return transport.RoundTrip(req)
+				})}}
+				client.Transport = tracker
+				defer func() {
+					if !tracker.clean() {
+						t.Error("status timeout poisoned original authority or leaked a response")
+					}
+				}()
+			}
 			kube := &kubernetesAPIClient{baseURL: server.URL, token: "fixture", httpClient: client}
 			runner := &kubernetesClusterStepRunner{namespace: "borealis", kube: kube, actionImage: "registry.example/node-manager@sha256:" + strings.Repeat("a", 64), jobPollInterval: time.Millisecond}
-			bound := &clusterSSHPreparedAdmissionRuntime{authority: authority, cleanupKube: kube}
+			cleanup := *kube
+			bound := &clusterSSHPreparedAdmissionRuntime{authority: authority, cleanupKube: &cleanup, check: func(context.Context) error {
+				checks.Add(1)
+				if mode == "lost authority" {
+					return errClusterConflict
+				}
+				return nil
+			}}
 			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
 			err := runner.runClusterSSHPreparedAdmissionJob(ctx, operation, step, node, manifest, request)
-			if mode == "pod succeeds first" || mode == "job completes first" {
+			wantChecks, wantOutages := int64(0), int64(0)
+			switch mode {
+			case "job transient", "pod transient", "job timeout", "pod timeout", "job disconnected", "lost authority", "pod replaced after outage":
+				wantChecks, wantOutages = 1, 1
+			case "job exhausted":
+				wantChecks, wantOutages = 5, 6
+			case "job forbidden":
+				wantOutages = 1
+			}
+			if checks.Load() != wantChecks || outages.Load() != wantOutages {
+				t.Fatalf("authority checks=%d outages=%d, want %d/%d", checks.Load(), outages.Load(), wantChecks, wantOutages)
+			}
+			if mode == "pod succeeds first" || mode == "job completes first" || recovery {
 				if err != nil || posts.Load() != 1 || deletes.Load() != 0 || reconciles.Load() != 0 {
 					t.Fatal("successful Job custody failed", err, posts.Load(), deletes.Load(), reconciles.Load())
 				}
@@ -181,7 +241,9 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 				}
 				check := "admission_action_container_termination"
 				switch mode {
-				case "pod replaced":
+				case "job exhausted", "job forbidden", "lost authority":
+					check = "admission_job_read"
+				case "pod replaced", "pod replaced after outage":
 					check = "admission_pod_uid_continuity"
 				case "job replaced":
 					check = "admission_job_identity"
@@ -191,6 +253,9 @@ func TestClusterSSHPreparedAdmissionJobCustody(t *testing.T) {
 				line := diagnostic.Load()
 				if line == nil {
 					t.Fatal("missing Job rejection diagnostic")
+				}
+				if mode == "job exhausted" && !strings.Contains(*line, "read_reason=http_503 reobservations=5") {
+					t.Fatal("missing exhaustion evidence", *line)
 				}
 				if mode == "running exit failed" && !strings.Contains(*line, "action=InspectHealth target="+prepared.TargetID+" exit_code=1") {
 					t.Fatal("missing validated action and exit status", *line)
@@ -341,4 +406,27 @@ func nodeOrdinal(authority clusterSSHPreparedAuthority, name string) int {
 		}
 	}
 	return -1
+}
+
+func TestAdmissionJobReadScope(t *testing.T) {
+	const path = "/api/v1/namespaces/borealis/pods?labelSelector=original"
+	for _, tc := range []struct {
+		method, uri string
+		cause       error
+		safe        bool
+	}{
+		{"GET", path, syscall.ECONNRESET, true},
+		{"GET", path, context.DeadlineExceeded, true},
+		{"GET", path + "-other", context.DeadlineExceeded, false},
+		{"POST", path, context.DeadlineExceeded, false},
+		{"DELETE", path, syscall.ECONNREFUSED, false},
+		{"GET", path, errors.New("connection refused"), false},
+	} {
+		req := httptest.NewRequest(tc.method, tc.uri, nil)
+		req = req.WithContext(context.WithValue(req.Context(), admissionJobReadKey{}, path))
+		tracker := &clusterSSHMembershipHTTP{transport: bootstrapRoundTripper(func(*http.Request) (*http.Response, error) { return nil, tc.cause })}
+		if _, err := tracker.RoundTrip(req); err == nil || tracker.clean() != tc.safe {
+			t.Fatalf("%s %s: unexpected custody after %v", tc.method, tc.uri, tc.cause)
+		}
+	}
 }
