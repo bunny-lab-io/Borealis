@@ -19,7 +19,7 @@ var (
 	errClusterSSHCohort         = errors.New("SSH inspection cohort is incomplete, stale or no longer owned by this operation")
 	errClusterSSHCohortIdentity = errors.New("SSH target identity conflicts with another target or existing member")
 	errClusterSSHCohortNetwork  = errors.New("SSH targets, members and VIPs lack a consistent usable management subnet")
-	errClusterSSHCohortExisting = errors.New("SSH target contains existing or uncertain installation state; reconcile membership or approve a separate takeover plan")
+	errClusterSSHCohortExisting = errors.New("SSH target contains existing or uncertain installation state. Check the host address and membership, then inspect a clean Ubuntu host.")
 	errClusterSSHCohortPlatform = errors.New("SSH target platform is unsupported")
 )
 

@@ -85,6 +85,24 @@ function mockDiscovery(path, init) {
 describe("SSH cohort inspection dialog", () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); window.sessionStorage.clear(); });
 
+  it("identifies the unclean host after paired inspection fails without offering replacement preparation", async () => {
+    const value = progress("failed");
+    value.current_step = "inspect_ssh_targets";
+    value.targets.forEach((target, index) => {
+      target.state = "failed";
+      target.report.no_existing_installation = index === 0;
+    });
+    const fetcher = vi.fn(() => Promise.resolve(response(value)));
+    vi.stubGlobal("fetch", fetcher);
+    render(<ClusterSSHOnboarding initialOperationID={requestID} onClose={vi.fn()} />);
+    const warning = await screen.findByText(/cannot confirm a clean installation/i);
+    expect(warning).toHaveTextContent("engine-3");
+    expect(warning).toHaveTextContent("clean Ubuntu host");
+    expect(screen.queryByText(/review the replacement host/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Review preparation" })).toBeNull();
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
   it("shows recorded readiness blockers and permits cancellation after read-only qualification", async () => {
     const value = progress(); value.qualification = qualification();
     value.targets.forEach((target) => { target.state = "queued"; target.current_step = "qualification_complete"; });

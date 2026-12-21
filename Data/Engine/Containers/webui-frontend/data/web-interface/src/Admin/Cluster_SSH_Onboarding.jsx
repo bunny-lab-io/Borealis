@@ -231,6 +231,7 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
     submitLabel={index + 1 < targetCount ? "Next host" : "Inspect hosts"} onApprovedTarget={selectTarget} onClose={onClose}
     onBack={index ? () => { clearCredentials(drafts.current); drafts.current = []; setIndex(0); } : undefined} />;
 
+  const inspectionFailed = progress?.state === "failed" && progress.current_step === "inspect_ssh_targets";
   const installingPair = progress?.state === "running" && progress.current_step === "prepare_ssh_targets" && progress.qualification?.version === 2 && !progress.stop_requested;
   const preparingHosts = progress?.state === "running" && progress.current_step === "inspect_ssh_targets" && progress.targets.some((target) => target.current_step.startsWith("prerequisite"));
   const canCancel = !submittingID && !cancelling && !mutationPending && !progress?.stop_requested && receivedAt > 0 && Date.now() - receivedAt <= 15000 && ["queued", "running", "waiting"].includes(progress?.state) && (installingPair || preparingHosts || (phases.has(progress?.current_step)
@@ -249,6 +250,9 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
         <Typography>{({ prerequisites: "Waiting for verified prerequisite dispatch", prerequisite_started: "Preparing joining-host prerequisites", prerequisite_done: "Prerequisites completed", prerequisite_failed: "Prerequisites blocked before dispatch. Review Cluster Events.", prerequisite_exit_failed: "Prerequisite command failed. Some packages may have been installed. Review Cluster Events.", prerequisite_stopped: "Original host reboot verified. The previous prerequisite command stopped. Packages may remain.", prerequisite_unknown: "Prerequisite outcome unknown. Host reserved for reconciliation. Review Cluster Events.", inspection_complete: "Host inspection recorded", qualify: "Checking host readiness", qualification_complete: "Readiness results recorded" })[target.current_step] || target.state.replaceAll("_", " ")}</Typography>
         <Typography variant="body2">{target.credentials_available ? "Temporary credentials available" : "Temporary credentials unavailable"}</Typography>
         {progress.sizing?.[target.id] && <Typography variant="body2">System disk {(progress.sizing[target.id].system_disk_bytes / 1e9).toFixed(1)} GB · installation requires {(progress.sizing[target.id].required_cpu_milli / 1000).toFixed(2)} CPU cores and {(progress.sizing[target.id].required_memory_bytes / 1073741824).toFixed(1)} GiB RAM including the host reserve</Typography>}
+        {inspectionFailed && target.inspected_attempt === progress.attempt && target.report?.no_existing_installation === false && (
+          <Alert severity="error">Borealis cannot confirm a clean installation on {target.report.hostname}. Check the host address and existing cluster membership. Use a clean Ubuntu host and inspect again.</Alert>
+        )}
         {target.report ? <Typography variant="body2">{target.report.hostname} · {target.report.cpu_count} CPUs · {(target.report.memory_kib / 1048576).toFixed(1)} GiB RAM<br />Recorded {new Date(target.inspected_at * 1000).toLocaleString()} · attempt {target.inspected_attempt}, generation {target.inspected_generation}</Typography> : null}
       </Stack>)}
       {progress?.qualification ? <Stack spacing={1} aria-label="Host readiness results">
@@ -264,7 +268,7 @@ export default function ClusterSSHOnboarding({ targetCount = 2, initialOperation
           </Typography>)}
         </Stack>)}
       </Stack> : null}
-      {validSSHInspectionID(operationID) ? <ClusterSSHPreparation key={`${operationID}:${progress?.attempt || 0}`} operationID={operationID} progress={progress}
+      {!inspectionFailed && validSSHInspectionID(operationID) ? <ClusterSSHPreparation key={`${operationID}:${progress?.attempt || 0}`} operationID={operationID} progress={progress}
         receivedAt={receivedAt} cancelling={cancelling} acquireMutation={acquireMutation}
         onConfirmed={() => { setReceivedAt(0); setRefresh((value) => value + 1); callbacks.current.onChanged?.(); }} /> : null}
       <Typography variant="caption" sx={{ overflowWrap: "anywhere" }}>Request: {operationID || submittingID}</Typography>
