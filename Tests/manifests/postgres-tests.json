@@ -138,6 +138,7 @@
       "TestClusterAutomaticRecoveryPostgresReservationAndGenericFences",
       "TestClusterMaintenanceStorePostgresRecoveryGates",
       "TestClusterRemovalCompletionPostgresRejectsDrift",
+      "TestClusterRemovalCompletionPostgresReleasesOnlyFencedAdmission",
       "TestClusterRemovalCompletionPostgresRetainsValidatedCohort",
       "TestClusterSSHIdentityRecoverySettlementPostgresRejectsChangedAuthority",
       "TestClusterSSHParentPostgresInspectionLifecycle",
