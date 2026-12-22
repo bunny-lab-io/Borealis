@@ -419,6 +419,10 @@ def worker_roles(kind: str) -> list[dict]:
     return json.loads(kubectl("-n", NAMESPACE, "get", kind, "-l", selector, "-o", "json"))["items"]
 
 
+def worker_engine_nodes() -> list[dict]:
+    return json.loads(kubectl("get", "nodes", "-l", "borealis.io/engine-node=true", "-o", "json"))["items"]
+
+
 def inactive_worker_deployment(obj: dict) -> bool:
     # Shrink retains node templates. A desired zero alone does not prove
     # withdrawal. Both callers still inspect Pods, including terminating ones.
@@ -441,12 +445,18 @@ def current_worker_images(revision: str, images: dict, initialize: bool) -> tupl
     policies = set()
     standalone = set()
     operators = []
+    members = None
     for kind in ("deployments", "pods"):
         for role in worker_roles(kind):
             meta = role["metadata"]
             base = meta["labels"]["app.kubernetes.io/name"]
             if kind == "deployments" and inactive_worker_deployment(role):
-                continue
+                # A drained member still owns its launch policy. Only shrink
+                # leaves a withdrawn template outside the Engine cohort.
+                if members is None:
+                    members = {n["metadata"]["name"] for n in worker_engine_nodes()}
+                if meta["labels"]["borealis.io/engine-node"] not in members:
+                    continue
             per_node = meta["labels"].get("borealis.io/node-workload") == "true"
             if not per_node:
                 if kind == "deployments" and role["spec"].get("replicas", 1) == 0:
@@ -468,7 +478,9 @@ def current_worker_images(revision: str, images: dict, initialize: bool) -> tupl
             previous = next(iter(standalone), target)
             return target, staged_site_worker_image({"site-worker": previous})
     previous = policies - {target}
-    if not policies or len(previous) > 1:
+    if not policies:
+        raise RuntimeError("no incumbent Site Worker policy found on a member scheduler")
+    if len(previous) > 1:
         raise RuntimeError("serving scheduler images disagree on the incumbent Site Worker")
     # During a retry the new schedulers can already select the target, while the
     # operators deliberately retain permission to launch both release images.
@@ -499,7 +511,7 @@ class WorkerRolloutPending(RuntimeError):
 def advance_worker_image(revision: str, images: dict[str, str], incumbent: str) -> None:
     target = staged_site_worker_image(images)
     cluster = json.loads(kubectl("-n", NAMESPACE, "get", "borealiscluster/borealis", "-o", "json"))["spec"]
-    nodes = json.loads(kubectl("get", "nodes", "-l", "borealis.io/engine-node=true", "-o", "json"))["items"]
+    nodes = worker_engine_nodes()
     members = {n["metadata"]["name"] for n in nodes}
     if len(members) != cluster["activeSize"] or len(members) not in (1, 3):
         raise WorkerRolloutPending("expected Engine membership is incomplete")

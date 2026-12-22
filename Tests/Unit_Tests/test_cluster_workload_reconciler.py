@@ -491,7 +491,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         self.assertEqual(MODULE.worker_image_policy("borealis-operator", images, old), f"{old},{target}")
         for mode in ("ready", "old member", "absent member", "old terminating pod", "missing image",
                      "unready operator", "interrupted handoff", "generic still eligible",
-                     "removed", "removed stale", "removed active", "removed terminating", "removed pod", "removed foreign"):
+                     "removed", "removed and survivor drained", "removed stale", "removed active", "removed terminating", "removed pod", "removed foreign"):
             with self.subTest(mode=mode):
                 deployments, pods, nodes, patched = [], [], [], []
                 for base in MODULE.SITE_WORKER_IMAGE_ENV:
@@ -567,12 +567,21 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                     values = nodes if "nodes" in args else pods if "pods" in args else deployments
                     return json.dumps({"items": values})
 
-                with mock.patch.object(MODULE, "kubectl", side_effect=kube):
-                    if mode == "removed":
+                with mock.patch.object(MODULE, "kubectl", side_effect=kube) as calls:
+                    if mode in ("removed", "removed and survivor drained"):
+                        if mode == "removed and survivor drained":
+                            # A single-member update drains the surviving scheduler.
+                            scheduler = next(d for d in deployments if d["metadata"]["name"] == "job-scheduler-a")
+                            scheduler["metadata"]["labels"]["app.kubernetes.io/managed-by"] = "Engine.sh"
+                            scheduler["metadata"]["generation"] = 8
+                            scheduler["spec"]["replicas"] = 0
+                            scheduler["status"] = {"observedGeneration": 8}
+                            pods[:] = [p for p in pods if p["metadata"]["labels"]["app.kubernetes.io/name"] != "job-scheduler"]
                         for obj in deployments + pods:
                             if obj["metadata"]["labels"].get("borealis.io/engine-node") == "a":
                                 obj["metadata"]["labels"]["borealis.io/node-workload"] = "true"
                         self.assertEqual(MODULE.current_worker_images(revision, images, False), (old, old))
+                        self.assertEqual(sum("nodes" in c.args for c in calls.call_args_list), 1)
                     if mode.startswith("removed ") or mode in ("absent member", "old terminating pod", "missing image", "unready operator", "generic still eligible"):
                         with self.assertRaises(MODULE.WorkerRolloutPending):
                             MODULE.advance_worker_image(revision, images, old)
