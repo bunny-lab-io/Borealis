@@ -4447,8 +4447,8 @@ func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operati
 	if preparedRequest != nil {
 		return r.runClusterSSHPreparedAdmissionJob(ctx, operation, step, node, manifest, *preparedRequest)
 	}
-	var existing map[string]any
-	if err := r.kube.getJSON(ctx, path, &existing); err != nil {
+	existing, err := r.readActionJob(ctx, path)
+	if err != nil {
 		if !kubernetesAPIErrorHasStatus(err, http.StatusNotFound) {
 			return err
 		}
@@ -4456,7 +4456,8 @@ func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operati
 			if !kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
 				return err
 			}
-			if err := r.kube.getJSON(ctx, path, &existing); err != nil {
+			existing, err = r.readActionJob(ctx, path)
+			if err != nil {
 				return fmt.Errorf("node action Job %s collision could not be inspected: %w", jobName, err)
 			}
 		}
@@ -4955,6 +4956,37 @@ func clusterStringSlicesEqual(left, right []string) bool {
 		}
 	}
 	return true
+}
+
+// A successor may need to attach to an already running Job while the
+// API is restarting. Retry only its GET, under the current operation lease.
+// Only a definitive initial 404 permits creation. Never replay a POST here.
+func (r *kubernetesClusterStepRunner) readActionJob(ctx context.Context, path string) (map[string]any, error) {
+	interval := r.jobPollInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	delay := interval
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		var job map[string]any
+		err := r.kube.getJSON(ctx, path, &job)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !transientKubernetesAPIError(err) {
+			return job, err
+		}
+		if attempt == 5 {
+			return nil, fmt.Errorf("action Job observation unavailable after %d reads in %s: %w", attempt, time.Since(start).Round(time.Millisecond), err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay = min(2*delay+interval, 65*time.Second)
+	}
 }
 
 func (r *kubernetesClusterStepRunner) waitJob(ctx context.Context, name string) error {

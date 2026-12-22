@@ -2311,6 +2311,67 @@ func TestCandidateHealthJobDuringManagerReplacement(t *testing.T) {
 	}
 }
 
+func TestActionJobObservationHonorsLostLease(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads++
+		cancel()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	runner := &kubernetesClusterStepRunner{
+		kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()},
+	}
+	_, err := runner.readActionJob(ctx, "/jobs/previous")
+	server.Close()
+	if err != context.Canceled || reads != 1 {
+		t.Fatalf("lost authority during lookup: reads %d err %v", reads, err)
+	}
+}
+
+func TestConversionSuccessorObservesExistingJobAfterOutage(t *testing.T) {
+	op := clusterControllerOperation{ID: "11111111-1111-4111-8111-111111111111", Kind: "cluster_enable", Attempt: 2}
+	step := clusterControllerStep{Name: "apply_cluster_foundation"}
+	node := clusterControllerNode{ID: op.ID, Name: "engine-1"}
+	image := "registry.example/borealis@sha256:" + strings.Repeat("a", 64)
+	name := clusterActionJobName(op.ID, "attempt:2:"+step.Name)
+	job := clusterActionJobManifest(name, "borealis", node.Name, image, clusterNodeActionArgs(op, "EnrollCluster"), op.ID, step.Name)
+	job["status"] = map[string]any{"succeeded": 1}
+	for _, tc := range []struct {
+		name                    string
+		status, failures, reads int
+		want                    string
+	}{
+		{"restored", 503, 4, 6, ""}, {"exhausted", 503, 5, 5, "after 5 reads"}, {"denied", 403, 1, 1, "403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/apis/batch/v1/namespaces/borealis/jobs/"+name {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(400)
+					return
+				}
+				reads++
+				if reads <= tc.failures {
+					w.WriteHeader(tc.status)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(job)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis", actionImage: image, jobPollInterval: time.Millisecond}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := runner.nodeActionJob(ctx, op, step, node, "EnrollCluster")
+			if reads != tc.reads || (tc.want == "" && err != nil) || (tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want))) {
+				t.Fatalf("reads %d err %v", reads, err)
+			}
+		})
+	}
+}
+
 func TestNodeActionJobResumesMatchingAlreadyExistsCollision(t *testing.T) {
 	operation := clusterControllerOperation{ID: "11111111-1111-4111-8111-111111111111", Attempt: 2}
 	step := clusterControllerStep{Name: "admit:22222222-2222-4222-8222-222222222222:candidate_health", NodeID: "22222222-2222-4222-8222-222222222222"}
