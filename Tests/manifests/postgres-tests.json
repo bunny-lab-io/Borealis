@@ -137,6 +137,7 @@
       "TestAegisClusterPostgresRenewedHolderUnlocksJoiningReplica",
       "TestClusterAutomaticRecoveryPostgresReservationAndGenericFences",
       "TestClusterMaintenanceStorePostgresRecoveryGates",
+      "TestClusterRemovalCompletionPostgresExternalReservation",
       "TestClusterRemovalCompletionPostgresRejectsDrift",
       "TestClusterRemovalCompletionPostgresReleasesOnlyFencedAdmission",
       "TestClusterRemovalCompletionPostgresRetainsValidatedCohort",
