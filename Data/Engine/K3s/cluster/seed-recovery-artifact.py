@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 
@@ -78,18 +79,48 @@ def seed_marker(api_root):
             "manifest_sha256": hashlib.sha256(body).hexdigest()}
 
 
+# Four delays cover a control-plane restart. Retry only the failed read,
+# never the database import or marker publication.
+READ_BACKOFF = (5, 15, 35, 65)
+
+
 def metadata(namespace, resource, fields):
+    kind = resource.split("/")[0]
     args = ["k3s", "kubectl", "--request-timeout=5s"]
     if namespace:
         args += ["-n", namespace]
-    try:
-        result = subprocess.run(args + ["get", resource, "-o", "jsonpath=" + " ".join(fields)],
-                                check=True, capture_output=True, text=True, timeout=6)
-    except (OSError, subprocess.SubprocessError):
-        raise SeedError(f"original {resource.split('/')[0]} identity unreadable") from None
+    args += ["get", resource, "-o", "jsonpath=" + " ".join(fields)]
+    start = time.monotonic()
+    for attempt, delay in enumerate((*READ_BACKOFF, 0), 1):
+        try:
+            result = subprocess.run(args, check=True, capture_output=True, text=True, timeout=6)
+            break
+        except subprocess.TimeoutExpired:
+            reason = "client timeout"
+        except subprocess.CalledProcessError as exc:
+            text = (exc.stderr or "").lower()
+            if any(code in text for code in ("forbidden", "unauthorized", "notfound", "x509:")):
+                raise SeedError(f"original {kind} identity rejected (kubectl exit {exc.returncode})") from None
+            if not any(code in text for code in ("connection refused", "connection reset",
+                       "context deadline exceeded", "i/o timeout", "tls handshake timeout",
+                       "unexpected eof", "serviceunavailable", "server is currently unable to handle",
+                       "too many requests", "timeout awaiting response headers")):
+                raise SeedError(f"original {kind} identity unreadable (kubectl exit {exc.returncode})") from None
+            reason = f"API unavailable, kubectl exit {exc.returncode}"
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            raise SeedError(f"original {kind} identity unreadable") from None
+        detail = (f"original {kind} identity unreadable ({reason}, attempt {attempt} of "
+                  f"{len(READ_BACKOFF) + 1}, elapsed {time.monotonic() - start:.1f}s)")
+        if not delay:
+            raise SeedError(detail)
+        print(f"{detail}. Retrying this read in {delay}s.", file=sys.stderr, flush=True)
+        time.sleep(delay)
     values = result.stdout.split()
     if len(values) != len(fields):
-        raise SeedError(f"original {resource.split('/')[0]} identity incomplete")
+        raise SeedError(f"original {kind} identity incomplete")
+    if attempt > 1:
+        print(f"Original {kind} identity read restored on attempt {attempt} "
+              f"after {time.monotonic() - start:.1f}s.", file=sys.stderr, flush=True)
     return values
 
 

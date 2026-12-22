@@ -9,12 +9,51 @@ import socket
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 class EngineClusterRecoveryTests(unittest.TestCase):
+    def test_conversion_retries_only_unavailable_volume_read(self):
+        seed = runpy.run_path(str(REPO_ROOT / "Data/Engine/K3s/cluster/seed-recovery-artifact.py"))
+        reference = seed["seed_reference"]
+        uid = "9438bf4d-970d-419b-9528-c4ba893cb900"
+        pv = "pvc-" + uid
+        ok = subprocess.CompletedProcess([], 0, stdout=uid)
+        responses = [subprocess.CompletedProcess([], 0, stdout=f"{uid} {pv}"), ok,
+                     subprocess.TimeoutExpired([], 6),
+                     subprocess.CalledProcessError(1, [], stderr="connection refused PRIVATE"),
+                     subprocess.CalledProcessError(1, [], stderr="ServiceUnavailable PRIVATE"),
+                     subprocess.CalledProcessError(1, [], stderr="context deadline exceeded"),
+                     ok, ok]
+        with mock.patch("subprocess.run", side_effect=responses) as read, mock.patch("time.sleep") as wait, \
+                mock.patch("sys.stderr") as log, mock.patch.dict(reference.__globals__, {"seed_marker": mock.Mock(return_value={})}):
+            self.assertEqual(reference(None)["pv_uid"], uid)
+            reference.__globals__["seed_marker"].assert_called_once()
+        self.assertEqual([call.args[0][call.args[0].index("get") + 1] for call in read.call_args_list],
+                         ["pvc/borealis-agent-artifacts", "namespace/borealis"] + ["pv/" + pv] * 5
+                         + ["volumes.longhorn.io/" + pv])
+        self.assertEqual(wait.call_args_list, [mock.call(d) for d in seed["READ_BACKOFF"]])
+        self.assertNotIn("PRIVATE", str(log.mock_calls))
+
+    def test_conversion_seed_read_stops_at_safety_boundaries(self):
+        seed = runpy.run_path(str(REPO_ROOT / "Data/Engine/K3s/cluster/seed-recovery-artifact.py"))
+        for message, attempts in (("i/o timeout", 5), ("Forbidden", 1), ("Unauthorized", 1),
+                                  ("NotFound", 1), ("x509: connection refused", 1), ("unknown", 1), ("", 1)):
+            with self.subTest(message=message), mock.patch("time.sleep") as wait, mock.patch("sys.stderr") as log, \
+                    mock.patch("subprocess.run") as read:
+                if message:
+                    read.side_effect = subprocess.CalledProcessError(1, [], stderr=message + " PRIVATE")
+                else:
+                    read.return_value = subprocess.CompletedProcess([], 0, stdout="")
+                with self.assertRaisesRegex(seed["SeedError"], "original pv identity") as err:
+                    seed["metadata"]("", "pv/volume", ["{.metadata.uid}"])
+                self.assertEqual(read.call_count, attempts)
+                self.assertEqual(wait.call_count, attempts - 1)
+                self.assertNotIn("PRIVATE", str(err.exception) + str(log.mock_calls))
+
     def test_conversion_seeds_original_publisher_manifest_once(self):
         cluster = REPO_ROOT / "Data/Engine/K3s/cluster"
         module = runpy.run_path(str(cluster / "seed-recovery-artifact.py"))

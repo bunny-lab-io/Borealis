@@ -81,6 +81,8 @@ Verify your recovery point and review the [controller](#set-controller-resource-
 
 On the original Engine, unlock Aegis and configure **Access Management → Credentials → GitHub API Token**. **Enable Cluster** checks that the token can read the installed release and its node bootstrap manifest and has available GitHub API quota. For a local development baseline it checks repository release access. If verification fails, the Engine continues serving standalone. Correct the reported issue or wait until the displayed quota reset time, then confirm again.
 
+During conversion, Borealis retries a temporary Kubernetes connection failure while reading the original recovery volume identifiers. Allow the current operation to finish. If a volume identity is missing or access is denied, check **Cluster Events** and resolve the reported problem before retrying the existing operation.
+
 #### Prepare the first host for conversion
 
 If the [initial setup](deploying-the-engine.md#review-the-installation-settings) allowed the management addresses of all three Engines and the installer completed probe conformance, continue to **Convert the First Engine** in the WebUI. The installer applied the peer firewall rules and supplied the check result to the API before displaying the WebUI address.
