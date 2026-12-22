@@ -2501,6 +2501,11 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			}
 			return r.deleteNodeResource(ctx, node.Name)
 		case "verify_member_removed":
+			if plannedClusterRemoval(operation) {
+				if err := r.awaitLocalRetirement(ctx, operation, removalFence); err != nil {
+					return err
+				}
+			}
 			return r.verifyMemberRemoved(ctx, operation, node.Name, nodes)
 		case "fetch_release":
 			return r.nodeActionJob(ctx, operation, step, node, "FetchRelease")

@@ -14,7 +14,9 @@ import (
 func removalRecoveryPair() (clusterControllerOperation, []clusterControllerNode, []clusterRemovalFence) {
 	operation, first, firstFence := removalFenceFixture()
 	second := clusterControllerNode{ID: "33333333-3333-4333-8333-333333333333", Name: "engine-3", ApplicationState: "drained"}
+	firstFence.Retired = true
 	secondFence := firstFence
+	secondFence.JobUID = newClusterUUID()
 	secondFence.NodeID, secondFence.NodeName = second.ID, second.Name
 	secondFence.NodeUID, secondFence.EtcdMemberName = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "engine-3-id"
 	setRemovalFenceRecord(operation, firstFence)

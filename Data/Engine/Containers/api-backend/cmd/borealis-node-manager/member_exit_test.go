@@ -55,7 +55,7 @@ func TestMemberRemovalOnlySignalsOriginalServiceAfterPermanentRemoval(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	bound := removalMarker{id, live, true}
+	bound := removalMarker{memberRemovalIdentity: id, Service: live, Disabled: true}
 	persist := func(record removalMarker) {
 		data, err := json.Marshal(record)
 		if err != nil {

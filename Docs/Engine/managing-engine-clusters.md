@@ -539,6 +539,10 @@ Each target is then processed in sequence:
 * Ask K3s to transfer leadership and remove embedded-etcd membership
 * Wait for durable removal confirmation and local K3s exit
 * Delete the Kubernetes Node resource
+* Verify that storage has detached from the removed Engine and that the surviving cluster serves storage, DNS and applications
+* Gracefully stop any remaining local K3s workloads and confirm their exit
+
+If Borealis cannot verify ownership or confirm shutdown, removal stays incomplete. Keep the Engine fenced. Review Cluster Events and the local node manager log before taking further action. Do not reconnect the removed Engine to clear the warning.
 
 Remaining servers must stay `Ready=True` and `EtcdIsVoter=True` through the required soak before the next target starts.
 
@@ -2624,7 +2628,7 @@ Before upgrading from a release without this ownership protocol, let active work
     - Systemd `ExecStop` invokes local-only `shutdown-handoff`.  The exact `systemctl is-system-running=stopping` gate makes an ordinary service restart or update a no-op.
     - A real host shutdown with a Ready peer temporarily labels the local node `borealis.io/engine-node=false`, waits up to 25 seconds for the fixed Cluster Virtual IP lease to name an alternate holder, and then allows K3s to stop.
     - Persistent K3s configuration restores the Engine-node label after reboot.
-    - Planned removal binds the local fence to the original K3s systemd invocation, main PID and process start time. The node manager requires the exact local etcd member name and a new native permanent-removal tombstone after arming. It checks the durable disable and restart policy again and requests SIGTERM through a pinned process descriptor. No network request selects a PID or signal. A changed invocation, missing proof or incomplete fence cannot authorize termination. The controller observes membership and Node readiness separately. Container shims can survive K3s exit, so check workload exit independently.
+    - Planned removal binds the local fence to the original K3s systemd invocation, main PID and process start time. The node manager requires the exact local etcd member name and a new native permanent-removal tombstone after arming. It checks the durable disable and restart policy again and requests SIGTERM through a pinned process descriptor. No network request selects a PID or signal. A changed invocation, missing proof or incomplete fence cannot authorize termination. The controller observes membership and Node readiness separately. Container shims can survive K3s exit. For planned permanent removal only, the manager checks the original boot and service, local listeners, original Job UID, Node absence, VIP lease, voting survivor, volume attachments, Longhorn replicas and ready service endpoints through the original join VIP. It binds container and sandbox identities to embedded K3s runtime descriptors, shim arguments and Pod cgroups. It requests SIGTERM on pinned container init processes before sandbox processes, without forced escalation. The controller requires the matching terminal Job receipt and saves it with the fence before completing removal. A maintenance drain or an outage cannot authorize this path.
     - The installer precreates the exact `/etc/systemd/system/k3s.service.d` path, and the service sandbox grants only that systemd subtree for the persistent member-removal fence.  `ProtectSystem=strict` remains enabled.
     - This ordering prevents a surviving kube-vip containerd shim from renewing a dead ingress lease after Traefik exits.
     - Rolling schema work runs the target revision's `site-worker` image in a non-root, tokenless, node-pinned Job.

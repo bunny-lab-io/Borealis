@@ -14,6 +14,8 @@ import (
 var clusterEtcdMemberNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,127}$`)
 
 type clusterRemovalFence struct {
+	JobUID         string `json:"job_uid,omitempty"`
+	Retired        bool   `json:"retired,omitempty"`
 	OperationID    string `json:"operation_id"`
 	NodeID         string `json:"node_id"`
 	NodeName       string `json:"node_name"`
@@ -48,6 +50,8 @@ func removalFenceRecord(operation clusterControllerOperation, node clusterContro
 		fence.NodeName != node.Name || !clusterControllerNodeRegex.MatchString(fence.NodeName) ||
 		!clusterUUIDRE.MatchString(fence.NodeUID) || !clusterEtcdMemberNameRE.MatchString(fence.EtcdMemberName) ||
 		fence.ActionAttempt < 1 || fence.ActionAttempt > operation.Attempt || fence.AcknowledgedAt < 0 ||
+		(fence.AcknowledgedAt == 0 && (fence.JobUID != "" || fence.Retired)) ||
+		(fence.AcknowledgedAt > 0 && !clusterUUIDRE.MatchString(fence.JobUID)) ||
 		fence.ActionImage != clusterOperationActionImage(operation, "") || !borealisOperatorImmutableImageRefPattern.MatchString(fence.ActionImage) {
 		return fence, true, errors.New("durable removal fence operation or target identity mismatch")
 	}
@@ -104,7 +108,7 @@ func (r *kubernetesClusterStepRunner) persistFence(ctx context.Context, operatio
 
 // A completed, identity-checked action can recover an acknowledgement lost before
 // its database commit. The durable intent predates the Job and pins its arguments.
-func (r *kubernetesClusterStepRunner) completedFenceAction(ctx context.Context, operation clusterControllerOperation, fence clusterRemovalFence) (bool, error) {
+func (r *kubernetesClusterStepRunner) completedFenceAction(ctx context.Context, operation clusterControllerOperation, fence clusterRemovalFence) (map[string]any, error) {
 	action, step := removalFenceAction(operation, fence)
 	jobName := clusterActionJobName(action.ID, fmt.Sprintf("attempt:%d:%s", action.Attempt, step.Name))
 	args := append(clusterNodeActionArgs(action, "PrepareMemberRemoval"), removalFenceArgs(fence)...)
@@ -112,14 +116,61 @@ func (r *kubernetesClusterStepRunner) completedFenceAction(ctx context.Context, 
 	var job map[string]any
 	if err := r.kube.getJSON(ctx, fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", r.namespace, jobName), &job); err != nil {
 		if kubernetesAPIErrorHasStatus(err, http.StatusNotFound) {
-			return false, nil
+			return nil, nil
 		}
-		return false, err
+		return nil, err
 	}
 	if err := validateClusterActionJobIdentity(job, expected); err != nil {
-		return false, fmt.Errorf("removal fence acknowledgement Job mismatch: %w", err)
+		return nil, fmt.Errorf("removal fence acknowledgement Job mismatch: %w", err)
 	}
-	return coerceInt64(nestedMap(job, "status")["succeeded"]) == 1, nil
+	if coerceInt64(nestedMap(job, "status")["succeeded"]) != 1 {
+		return nil, nil
+	}
+	meta := nestedMap(job, "metadata")
+	if !clusterUUIDRE.MatchString(cleanText(meta["uid"])) || meta["deletionTimestamp"] != nil {
+		return nil, errors.New("removal Job UID missing or retiring")
+	}
+	return meta, nil
+}
+
+// NotReady and Node deletion cannot prove local termination. The native
+// manager writes a terminal result to the original, identity-checked Job.
+func (r *kubernetesClusterStepRunner) awaitLocalRetirement(ctx context.Context, op clusterControllerOperation, fence clusterRemovalFence) error {
+	if fence.Retired {
+		return nil
+	}
+	wait, cancel := context.WithTimeout(ctx, 6*time.Minute)
+	defer cancel()
+	ticker := time.NewTicker(3 * time.Second)
+	defer ticker.Stop()
+	for {
+		meta, err := r.completedFenceAction(wait, op, fence)
+		if err != nil {
+			return err
+		}
+		if meta == nil || cleanText(meta["uid"]) != fence.JobUID {
+			return fmt.Errorf("original fence Job for %s unavailable or replaced; keep the Engine fenced", fence.NodeName)
+		}
+		proof := clusterStringMap(meta["annotations"])["borealis.io/local-retirement"]
+		prefix := fence.NodeUID + "/" + fence.JobUID + "/"
+		switch proof {
+		case prefix + "complete":
+			fence.Retired = true
+			return r.persistFence(ctx, op, fence)
+		case prefix + "workloads-incomplete":
+			return fmt.Errorf("workloads on %s could not be safely retired; keep the Engine fenced and inspect node manager logs before retry", fence.NodeName)
+		case prefix + "unconfirmed":
+			return fmt.Errorf("exit, storage detachment or survivor health unconfirmed for %s; keep the Engine fenced and review Cluster Events and node manager logs", fence.NodeName)
+		case "":
+		default:
+			return fmt.Errorf("invalid local retirement receipt for %s; keep the Engine fenced", fence.NodeName)
+		}
+		select {
+		case <-wait.Done():
+			return fmt.Errorf("no workload exit receipt for %s; keep the Engine fenced and verify node manager connectivity: %w", fence.NodeName, wait.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func (r *kubernetesClusterStepRunner) removalFenceStatus(ctx context.Context, operation clusterControllerOperation, node clusterControllerNode) (clusterRemovalFence, map[string]any, error) {
@@ -149,7 +200,8 @@ func (r *kubernetesClusterStepRunner) removalFenceStatus(ctx context.Context, op
 			if err != nil {
 				return fence, observed, err
 			}
-			if completed {
+			if completed != nil {
+				fence.JobUID = cleanText(completed["uid"])
 				fence.AcknowledgedAt = time.Now().UTC().Unix()
 				if err := r.persistFence(ctx, operation, fence); err != nil {
 					return fence, observed, err
@@ -214,6 +266,9 @@ func (r *kubernetesClusterStepRunner) requireRemovalCohortAbsent(ctx context.Con
 		}
 		if !exists || fence.AcknowledgedAt == 0 {
 			return removalFenceRequired(node.Name)
+		}
+		if !fence.Retired {
+			return fmt.Errorf("local workload retirement unconfirmed for %s; keep the Engine fenced", node.Name)
 		}
 		var observed map[string]any
 		if err := r.kube.getJSON(ctx, "/api/v1/nodes/"+node.Name, &observed); err != nil {
@@ -293,11 +348,19 @@ func (c *clusterController) persistRemovalFence(ctx context.Context, operation c
 			return tx.Commit()
 		}
 		comparison := fence
-		comparison.AcknowledgedAt, comparison.ActionAttempt = previous.AcknowledgedAt, previous.ActionAttempt
-		if comparison != previous || previous.AcknowledgedAt != 0 ||
-			(fence.AcknowledgedAt != 0 && fence.ActionAttempt != previous.ActionAttempt) ||
-			(fence.AcknowledgedAt == 0 && fence.ActionAttempt != operation.Attempt) {
-			return errors.New("removal fence identity or acknowledged action cannot change")
+		if previous.AcknowledgedAt > 0 {
+			comparison.Retired = false
+			if previous.Retired || !fence.Retired || comparison != previous || operation.CurrentStep != "node:"+node.ID+":verify_member_removed" {
+				return errors.New("only verified local retirement can advance an acknowledged fence")
+			}
+		} else {
+			comparison.JobUID = ""
+			comparison.AcknowledgedAt, comparison.ActionAttempt = previous.AcknowledgedAt, previous.ActionAttempt
+			if comparison != previous || fence.Retired ||
+				(fence.AcknowledgedAt != 0 && fence.ActionAttempt != previous.ActionAttempt) ||
+				(fence.AcknowledgedAt == 0 && fence.ActionAttempt != operation.Attempt) {
+				return errors.New("removal fence identity or acknowledged action cannot change")
+			}
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations
@@ -310,7 +373,12 @@ func (c *clusterController) persistRemovalFence(ctx context.Context, operation c
 	if fence.AcknowledgedAt > 0 {
 		event = "member_fence_acknowledged"
 	}
-	if err := insertClusterEvent(ctx, tx, operation.ID, "", "", event, "running", "Member removal fence evidence recorded.", map[string]any{"fence": fence}, c.now().UTC().Unix()); err != nil {
+	message := "Member removal fence evidence recorded."
+	if fence.Retired {
+		event = "member_workloads_retired"
+		message = "Removed Engine confirmed K3s exit and workload retirement after survivor and storage verification."
+	}
+	if err := insertClusterEvent(ctx, tx, operation.ID, "", "", event, "running", message, map[string]any{"fence": fence}, c.now().UTC().Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()

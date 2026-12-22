@@ -49,6 +49,7 @@ func validateRemovalAcknowledgement(raw []byte, identity memberRemovalIdentity) 
 		Verb   string `json:"verb"`
 		Result struct {
 			memberRemovalIdentity
+			Witness         removalWitness    `json:"witness"`
 			Original        removalInvocation `json:"original_service"`
 			ServiceDisabled bool              `json:"service_disabled"`
 			K3sState        string            `json:"k3s_state"`
@@ -59,7 +60,7 @@ func validateRemovalAcknowledgement(raw []byte, identity memberRemovalIdentity) 
 	}
 	if json.Unmarshal(raw, &response) != nil || !response.OK || response.Verb != "PrepareMemberRemoval" ||
 		response.Result.memberRemovalIdentity != identity || !response.Result.ServiceDisabled || response.Result.K3sState != "active" ||
-		response.Result.Original.PID < 2 || response.Result.Original.Start == 0 || !validServiceInvocation(response.Result.Original.Invocation) ||
+		!response.Result.Witness.valid() || response.Result.Original.PID < 2 || response.Result.Original.Start == 0 || !validServiceInvocation(response.Result.Original.Invocation) ||
 		response.Result.FenceMarker != memberFencePath || response.Result.FenceDropIn != memberFenceDropIn {
 		return errors.New("successful identity-bound persistent fence response required; upgrade the installed node manager before planned removal")
 	}
@@ -92,7 +93,11 @@ func (m *manager) prepareMemberRemoval(ctx context.Context, params map[string]an
 	if err != nil {
 		return nil, err
 	}
-	result, err := prepareMemberRemovalFence(ctx, identity, requiredReason(params), run, memberFencePath, memberFenceDropIn, removalEtcdDir)
+	witness, err := bindRemovalWitness(ctx, identity)
+	if err != nil {
+		return nil, err
+	}
+	result, err := prepareMemberRemovalFence(ctx, identity, requiredReason(params), run, memberFencePath, memberFenceDropIn, removalEtcdDir, witness)
 	if err == nil {
 		select {
 		case m.removalArmed <- struct{}{}:
@@ -102,7 +107,7 @@ func (m *manager) prepareMemberRemoval(ctx context.Context, params map[string]an
 	return result, err
 }
 
-func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdentity, reason string, command memberRemovalRun, markerPath, dropInPath, etcdDir string) (map[string]any, error) {
+func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdentity, reason string, command memberRemovalRun, markerPath, dropInPath, etcdDir string, witness removalWitness) (map[string]any, error) {
 	original, err := originalService(ctx, command)
 	if err != nil {
 		return nil, err
@@ -119,7 +124,7 @@ func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdenti
 	}
 	if previous, err := readFenceEvidence(markerPath, 0600); err == nil {
 		var recorded removalMarker
-		if json.Unmarshal(previous, &recorded) != nil || recorded.memberRemovalIdentity != identity || recorded.Service != original {
+		if json.Unmarshal(previous, &recorded) != nil || recorded.memberRemovalIdentity != identity || recorded.Service != original || recorded.Witness != witness {
 			return nil, errors.New("existing removal fence belongs to another operation, target or invocation")
 		}
 		if recorded.Disabled {
@@ -152,7 +157,7 @@ func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdenti
 	marker := map[string]any{
 		"operation_id": identity.OperationID, "node_id": identity.NodeID, "node_name": identity.NodeName,
 		"node_uid": identity.NodeUID, "etcd_member_name": identity.EtcdMemberName,
-		"original_service": original, "reason": reason, "armed_at": time.Now().UTC().Format(time.RFC3339Nano),
+		"witness": witness, "original_service": original, "reason": reason, "armed_at": time.Now().UTC().Format(time.RFC3339Nano),
 		"recovery": "Remove this marker and member-removal systemd drop-in, run systemctl daemon-reload, then explicitly enable and start k3s.service only after cluster membership recovery approval.",
 	}
 	encoded, err := json.Marshal(marker)

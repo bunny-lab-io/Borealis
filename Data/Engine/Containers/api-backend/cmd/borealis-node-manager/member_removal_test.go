@@ -36,11 +36,12 @@ func TestMemberRemovalRejectsMissingAndMalformedIdentityBeforeHostWork(t *testin
 
 func TestMemberRemovalClientRejectsLegacyOrMismatchedAcknowledgement(t *testing.T) {
 	identity, _ := memberRemovalFixture()
-	for _, changed := range []string{"", "operation_id", "node_id", "node_name", "node_uid", "etcd_member_name", "service_disabled", "fence_marker", "fence_drop_in", "k3s_state", "armed_at", "original_service", "legacy"} {
+	for _, changed := range []string{"", "operation_id", "node_id", "node_name", "node_uid", "etcd_member_name", "service_disabled", "fence_marker", "fence_drop_in", "k3s_state", "armed_at", "original_service", "witness", "legacy"} {
 		_, result := memberRemovalFixture()
 		result["service_disabled"], result["k3s_state"] = true, "active"
 		result["fence_marker"], result["fence_drop_in"] = memberFencePath, memberFenceDropIn
 		result["original_service"] = removalInvocation{1234, "12345678123456781234567812345678", 22}
+		result["witness"] = removalWitness{"https://10.0.0.1:6443", identity.NodeUID, "cluster-abcd", identity.OperationID, "1234"}
 		result["armed_at"] = "2026-09-05T12:00:00Z"
 		if changed == "legacy" {
 			delete(result, "operation_id")
@@ -96,7 +97,7 @@ func TestMemberRemovalFenceChecksIdentityAndPersistsAcknowledgement(t *testing.T
 		return "", errors.New("unexpected command")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		result, err := prepareMemberRemovalFence(context.Background(), identity, "planned pair removal", command, markerPath, dropInPath, root)
+		result, err := prepareMemberRemovalFence(context.Background(), identity, "planned pair removal", command, markerPath, dropInPath, root, removalWitness{})
 		if err != nil || result["service_disabled"] != true || result["node_uid"] != identity.NodeUID || result["operation_id"] != identity.OperationID {
 			t.Fatalf("fence/replay acknowledgement failed: %#v %v", result, err)
 		}
@@ -113,7 +114,7 @@ func TestMemberRemovalFenceChecksIdentityAndPersistsAcknowledgement(t *testing.T
 	changed := identity
 	changed.OperationID = "33333333-3333-4333-8333-333333333333"
 	before := len(commands)
-	if _, err := prepareMemberRemovalFence(context.Background(), changed, "stale replay", command, markerPath, dropInPath, root); err == nil || len(commands) != before+2 {
+	if _, err := prepareMemberRemovalFence(context.Background(), changed, "stale replay", command, markerPath, dropInPath, root, removalWitness{}); err == nil || len(commands) != before+2 {
 		t.Fatalf("different operation replaced existing fence: err=%v commands=%v", err, commands[before:])
 	}
 }
@@ -144,7 +145,7 @@ func TestMemberRemovalRefusesReusedHostnameAndChangedEtcdIdentity(t *testing.T) 
 				}
 				return removalIdentityJSON(observed), nil
 			}
-			if _, err := prepareMemberRemovalFence(context.Background(), identity, "test", command, filepath.Join(root, "fence.json"), filepath.Join(root, "fence.conf"), root); err == nil || calls != 2 {
+			if _, err := prepareMemberRemovalFence(context.Background(), identity, "test", command, filepath.Join(root, "fence.json"), filepath.Join(root, "fence.conf"), root, removalWitness{}); err == nil || calls != 2 {
 				t.Fatalf("reused/missing identity reached service mutation: %v calls=%d", err, calls)
 			}
 			entries, _ := os.ReadDir(root)

@@ -30,6 +30,8 @@ func TestClusterRemovalCompletionPostgresRetainsValidatedCohort(t *testing.T) {
 			for _, node := range nodes[1:] {
 				fence.OperationID, fence.NodeID, fence.NodeName = operation.ID, node.ID, node.Name
 				fence.NodeUID, fence.EtcdMemberName, fence.AcknowledgedAt = newClusterUUID(), node.Name+"-member", now-1
+				fence.Retired = true
+				fence.JobUID = newClusterUUID()
 				setRemovalFenceRecord(operation, fence)
 			}
 			success := mode == "legacy pair" || mode == "explicit pair"
@@ -169,6 +171,8 @@ func newRemovalCompletionFixture(t *testing.T) removalCompletionFixture {
 	for _, node := range nodes[1:] {
 		fence.OperationID, fence.NodeID, fence.NodeName = operation.ID, node.ID, node.Name
 		fence.NodeUID, fence.EtcdMemberName, fence.AcknowledgedAt = newClusterUUID(), node.Name+"-member", now-1
+		fence.Retired = true
+		fence.JobUID = newClusterUUID()
 		setRemovalFenceRecord(operation, fence)
 	}
 	f := removalCompletionFixture{c: c, ctx: ctx, operation: operation, nodes: nodes, now: now}

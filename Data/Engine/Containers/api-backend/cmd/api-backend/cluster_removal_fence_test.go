@@ -23,7 +23,7 @@ func removalFenceFixture() (clusterControllerOperation, clusterControllerNode, c
 	}
 	fence := clusterRemovalFence{OperationID: operation.ID, NodeID: node.ID, NodeName: node.Name,
 		NodeUID: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", EtcdMemberName: "engine-2-id", ActionAttempt: 1,
-		ActionImage: cleanText(operation.Payload["action_image"]), AcknowledgedAt: 1}
+		ActionImage: cleanText(operation.Payload["action_image"]), AcknowledgedAt: 1, JobUID: "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd"}
 	return operation, node, fence
 }
 
@@ -86,6 +86,7 @@ func TestRemovalFenceRetryRequiresMatchingIdentity(t *testing.T) {
 				observed["metadata"].(map[string]any)["annotations"].(map[string]any)[clusterK3sEtcdRemovedNameAnnotation] = "engine-2-old"
 			case "intent_only":
 				fence.AcknowledgedAt = 0
+				fence.JobUID = ""
 			}
 			operation.Payload["removal_fences"] = map[string]any{node.ID: fence}
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -167,6 +168,7 @@ func TestRemovalFenceRecoversInterruptedAcknowledgementFromExactJob(t *testing.T
 			}
 			creates++
 			_ = json.NewDecoder(request.Body).Decode(&job)
+			job["metadata"].(map[string]any)["uid"] = expected.JobUID
 			job["status"] = map[string]any{"succeeded": 1}
 		}
 		if job == nil {
@@ -201,6 +203,25 @@ func TestRemovalFenceRecoversInterruptedAcknowledgementFromExactJob(t *testing.T
 	fence, _, err := restarted.removalFenceStatus(context.Background(), operation, node)
 	if err != nil || fence.AcknowledgedAt == 0 || persisted.AcknowledgedAt == 0 || creates != 1 {
 		t.Fatalf("restart failed to recover exact acknowledgement: fence=%#v creates=%d err=%v", fence, creates, err)
+	}
+	operation.CurrentStep = "node:" + node.ID + ":verify_member_removed"
+	meta := job["metadata"].(map[string]any)
+	annotations := meta["annotations"].(map[string]any)
+	prefix := fence.NodeUID + "/" + fence.JobUID + "/"
+	for _, invalid := range []string{"complete", prefix + "unconfirmed", prefix + "workloads-incomplete", "wrong/" + prefix + "complete"} {
+		annotations["borealis.io/local-retirement"] = invalid
+		if err := restarted.awaitLocalRetirement(context.Background(), operation, fence); err == nil || persisted.Retired {
+			t.Fatal("unverified local retirement accepted")
+		}
+	}
+	annotations["borealis.io/local-retirement"] = prefix + "complete"
+	meta["uid"] = newClusterUUID()
+	if err := restarted.awaitLocalRetirement(context.Background(), operation, fence); err == nil || persisted.Retired {
+		t.Fatal("replacement Job accepted")
+	}
+	meta["uid"] = fence.JobUID
+	if err := restarted.awaitLocalRetirement(context.Background(), operation, fence); err != nil || !persisted.Retired || creates != 1 {
+		t.Fatalf("original Job receipt rejected: %v", err)
 	}
 	// Subsequent restart uses PostgreSQL evidence even after Job TTL cleanup.
 	job = nil
@@ -256,6 +277,7 @@ func TestRemovalDeleteCarriesFenceUIDAndResourceVersion(t *testing.T) {
 func TestRemovalRejectsSuccessfulJobForDifferentOperation(t *testing.T) {
 	operation, node, fence := removalFenceFixture()
 	fence.AcknowledgedAt = 0
+	fence.JobUID = ""
 	setRemovalFenceRecord(operation, fence)
 	action, step := removalFenceAction(operation, fence)
 	jobName := clusterActionJobName(operation.ID, "attempt:1:"+step.Name)
@@ -331,10 +353,12 @@ func TestClusterRemovalFencePostgresPersistsAndFencesStaleWriters(t *testing.T) 
 		t.Fatal("acknowledgement accepted without durable intent")
 	}
 	fence.AcknowledgedAt = 0
+	fence.JobUID = ""
 	if err := controller.persistRemovalFence(ctx, operation, fence); err != nil {
 		t.Fatal(err)
 	}
 	fence.AcknowledgedAt = now
+	fence.JobUID = newClusterUUID()
 	if err := controller.persistRemovalFence(ctx, operation, fence); err != nil {
 		t.Fatal(err)
 	}
@@ -352,6 +376,22 @@ func TestClusterRemovalFencePostgresPersistsAndFencesStaleWriters(t *testing.T) 
 	if err := controller.persistRemovalFence(ctx, operation, changed); err == nil {
 		t.Fatal("acknowledged target identity overwritten")
 	}
+	retired := fence
+	retired.Retired = true
+	if err := controller.persistRemovalFence(ctx, operation, retired); err == nil {
+		t.Fatal("retirement accepted before verification step")
+	}
+	operation.CurrentStep = "node:" + node.ID + ":verify_member_removed"
+	if _, err := db.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step=$2 WHERE id=$1`, operation.ID, operation.CurrentStep); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.persistRemovalFence(ctx, operation, retired); err != nil {
+		t.Fatal(err)
+	}
+	if err := controller.persistRemovalFence(ctx, operation, fence); err == nil {
+		t.Fatal("retirement receipt erased")
+	}
+	fence = retired
 	if _, err := db.ExecContext(ctx, `UPDATE engine.cluster_operations SET attempt=2,current_step='preflight' WHERE id=$1`, operation.ID); err != nil {
 		t.Fatal(err)
 	}

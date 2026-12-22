@@ -101,7 +101,7 @@ func completeFencedSSHTarget(ctx context.Context, tx *sql.Tx, op clusterControll
 	if err != nil {
 		return err
 	}
-	if !found {
+	if !found || !fence.Retired {
 		return removalFenceRequired(node.Name)
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets t

@@ -25,6 +25,7 @@ type removalInvocation struct {
 }
 
 type removalMarker struct {
+	Witness removalWitness `json:"witness"`
 	memberRemovalIdentity
 	Service  removalInvocation `json:"original_service"`
 	Disabled bool              `json:"service_disabled"`
@@ -173,6 +174,13 @@ func (m *manager) monitorRemoval(ctx context.Context) {
 		log.Printf("local removal monitor unavailable: %v", err)
 		return
 	}
+	if !marker.Witness.valid() {
+		return
+	}
+	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil || strings.TrimSpace(string(boot)) != marker.Witness.Boot {
+		return
+	}
 	start := time.Now()
 	log.Printf("local removal operation=%s target=%s waiting for permanent etcd removal", marker.OperationID, m.nodeName)
 	ticker := time.NewTicker(time.Second)
@@ -185,6 +193,7 @@ func (m *manager) monitorRemoval(ctx context.Context) {
 			cancel()
 			m.memberLifecycle.Unlock()
 			log.Printf("local removal operation=%s target=%s original K3s exit confirmed=%t elapsed=%s error=%v", marker.OperationID, m.nodeName, err == nil, time.Since(start), err)
+			retireRemovedWorkloads(ctx, marker)
 			return
 		}
 		select {
