@@ -224,6 +224,7 @@
       "TestClusterSSHQualificationPostgresExpiredClaimResume",
       "TestClusterSSHSourceBrokerPostgresStorageRuntime",
       "TestClusterSSHWorkerPostgresOwnedInspection",
+      "TestRestoreRefreshPostgres",
       "TestSchedulerPostgresWorkflowDispatchRetainsIdentity",
       "TestWorkerOperationActivityPostgresDeletionCustody"
     ]
