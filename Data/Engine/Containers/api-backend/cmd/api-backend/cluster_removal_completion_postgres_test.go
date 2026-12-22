@@ -495,7 +495,7 @@ func TestClusterRemovalCompletionPostgresReleasesOnlyFencedAdmission(t *testing.
 }
 
 func TestClusterRemovalCompletionPostgresExternalReservation(t *testing.T) {
-	for _, mode := range []string{"matched", "other cohort", "other target", "live lease", "unconfirmed"} {
+	for _, mode := range []string{"matched", "other cohort", "other target", "live lease", "unconfirmed", "retry", "no receipt", "stale receipt", "first attempt"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newRemovalCompletionFixture(t)
 			tx, err := f.c.store.db.BeginTx(f.ctx, nil)
@@ -541,6 +541,31 @@ func TestClusterRemovalCompletionPostgresExternalReservation(t *testing.T) {
 				a = newClusterUUID()
 			}
 			exec(`UPDATE engine.cluster_state SET config_json=$1 WHERE id=1`, marshalClusterJSON(map[string]any{"current_admission_operation_id": a}))
+			if mode == "retry" || mode == "no receipt" || mode == "stale receipt" || mode == "first attempt" {
+				op.Attempt = 2
+				if mode != "no receipt" {
+					op.Payload["removed_admission_id"] = a
+				}
+				if mode == "first attempt" {
+					op.Attempt = 1
+				}
+				if mode != "stale receipt" {
+					exec(`UPDATE engine.cluster_state SET config_json='{}' WHERE id=1`)
+				} else {
+					exec(`UPDATE engine.cluster_state SET config_json=$1 WHERE id=1`, marshalClusterJSON(map[string]any{"current_admission_operation_id": newClusterUUID()}))
+				}
+				incident := newClusterUUID()
+				op.Payload["supersedes_automatic_incident"] = incident
+				exec(`INSERT INTO engine.cluster_operations(id,kind,state,current_step,target_node_id,requested_by,payload_json,attempt,created_at,updated_at) VALUES($1,'node_maintenance','waiting',$2,$3,'fixture',$4,1,$5,$5)`, incident, automaticAwaitOriginal, target.ID, marshalClusterJSON(map[string]any{"automatic_recovery": map[string]any{"cluster_id": cluster, "admission_operation_id": a}}), f.now-4)
+				exec(`INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at) VALUES($1,$2,$3,'waiting','fixture','{"host_action_dispatched":false}',$4)`, incident, cluster, automaticAwaitOriginal, f.now-4)
+				if err := settleSupersededAutomaticIncident(f.ctx, tx, op, target.ID, f.now); err != nil {
+					t.Fatal(err)
+				}
+				var ended bool
+				if err := tx.QueryRowContext(f.ctx, "SELECT state='succeeded' AND current_step='operator_recovery_completed' FROM engine.cluster_operations WHERE id=$1", incident).Scan(&ended); err != nil || ended != (mode == "retry") {
+					t.Fatalf("maintenance completion %v: %v", ended, err)
+				}
+			}
 			exec(`UPDATE engine.cluster_nodes SET membership_state='Removed' WHERE id=$1`, target.ID)
 			if mode == "live lease" {
 				exec(`UPDATE engine.cluster_onboarding_targets SET lease_holder='other',lease_expires_at=$1 WHERE id=$2`, f.now+90, id)
@@ -553,7 +578,7 @@ func TestClusterRemovalCompletionPostgresExternalReservation(t *testing.T) {
 				t.Fatalf("unexpected result %v", err)
 			}
 			var state string
-			if err = tx.QueryRowContext(f.ctx, "SELECT state FROM engine.cluster_onboarding_targets WHERE id=$1", id).Scan(&state); err != nil || (state == "completed") != (mode == "matched") {
+			if err = tx.QueryRowContext(f.ctx, "SELECT state FROM engine.cluster_onboarding_targets WHERE id=$1", id).Scan(&state); err != nil || (state == "completed") != (mode == "matched" || mode == "retry") {
 				t.Fatalf("state %s: %v", state, err)
 			}
 		})

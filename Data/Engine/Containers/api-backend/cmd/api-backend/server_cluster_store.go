@@ -690,6 +690,14 @@ func queueClusterOperation(ctx context.Context, tx *sql.Tx, actor string, mutati
 			return nil, err
 		}
 		delete(mutation.Payload, "supersedes_automatic_incident")
+		// This historical identifier only links terminal bookkeeping. Failure
+		// must still invalidate active admission and recovery authority.
+		delete(mutation.Payload, "removed_admission_id")
+		if confirmedSingleEmergencyRemoval(mutation) {
+			if id := cleanText(parseClusterJSON(configJSON)["current_admission_operation_id"]); vipScopeUUID(id) {
+				mutation.Payload["removed_admission_id"] = id
+			}
+		}
 		target := ""
 		if mutation.Kind == "node_maintenance" && cleanText(mutation.Payload["action"]) == "exit" {
 			target = mutation.TargetNodeID

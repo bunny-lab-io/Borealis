@@ -102,16 +102,16 @@ func completeFencedSSHTarget(ctx context.Context, tx *sql.Tx, op clusterControll
 			return errClusterConflict
 		}
 		// An external power fence cannot supply a local retirement receipt.
-		// Only the locked cluster's current, successful admission can bind
+		// Only the admission pinned while the cluster was locked can bind
 		// this tombstone to a prior SSH reservation.
 		var raw []byte
 		var admission, cluster string
 		var attempt int64
 		err := tx.QueryRowContext(ctx, `SELECT e.details_json::jsonb->'admitted_members',a.id,s.cluster_id,a.attempt
- FROM engine.cluster_state s JOIN engine.cluster_operations a ON a.id=s.config_json::jsonb->>'current_admission_operation_id'
+ FROM engine.cluster_state s JOIN engine.cluster_operations a ON a.id=COALESCE(s.config_json::jsonb->>'current_admission_operation_id',NULLIF($2::text,''))
  JOIN engine.cluster_operation_events e ON e.operation_id=a.id AND e.cluster_id=s.cluster_id AND e.event_type='membership_admitted'
  WHERE s.id=1 AND s.active_operation_id=$1 AND a.kind='ssh_onboarding' AND a.state='succeeded' AND a.current_step='complete'
- AND (SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=a.id AND event_type='membership_admitted')=1`, op.ID).Scan(&raw, &admission, &cluster, &attempt)
+ AND (SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=a.id AND event_type='membership_admitted')=1`, op.ID, removedAdmissionForSettlement(op, node.ID)).Scan(&raw, &admission, &cluster, &attempt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -159,4 +159,16 @@ func settleRemovedSSHTarget(ctx context.Context, tx *sql.Tx, node clusterControl
 		return fmt.Errorf("settle fenced SSH reservation for %s: %w", node.Name, err)
 	}
 	return nil
+}
+
+// A failed membership step clears the active admission. On retry, only use
+// the original operation's reference to close records for the removed node.
+// Never restore it in cluster_state or use it to authorize execution.
+func removedAdmissionForSettlement(op clusterControllerOperation, target string) string {
+	id := cleanText(op.Payload["removed_admission_id"])
+	if op.Attempt > 1 && op.CurrentStep == "verify_quorum" && op.TargetNodeID == target && vipScopeUUID(id) &&
+		confirmedSingleEmergencyRemoval(clusterMutation{Kind: op.Kind, TargetNodeID: op.TargetNodeID, Payload: op.Payload}) {
+		return id
+	}
+	return ""
 }

@@ -536,11 +536,11 @@ func settleSupersededAutomaticIncident(ctx context.Context, tx *sql.Tx, op clust
         finished_at=$4,updated_at=$4,error_text=NULL FROM engine.cluster_state c
         WHERE c.id=1 AND c.active_operation_id=$1 AND o.id=$2 AND o.target_node_id=$3 AND o.kind='node_maintenance'
         AND o.state IN ('waiting','failed') AND o.current_step IN ($5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
-        AND o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'=c.config_json::jsonb->>'current_admission_operation_id'
+        AND o.payload_json::jsonb#>>'{automatic_recovery,admission_operation_id}'=COALESCE(c.config_json::jsonb->>'current_admission_operation_id',NULLIF($16::text,''))
         AND o.payload_json::jsonb#>>'{automatic_recovery,cluster_id}'=c.cluster_id
         AND EXISTS(SELECT 1 FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.cluster_id=c.cluster_id
           AND e.event_type=o.current_step AND (e.details_json::jsonb->'host_action_dispatched'='false'::jsonb OR e.details_json::jsonb->'terminal_execution_fenced'='true'::jsonb))
-        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep, originalAPIStorageVerified, survivingEdgeVerified, completion).Scan(&cluster)
+        RETURNING c.cluster_id`, op.ID, id, target, now, automaticDispatchWithdrawn, automaticAwaitOriginal, automaticOriginalMissing, automaticOriginalReturned, originalDrainPersisted, originalRepairNeedsOperator, originalRepairReadbackRequired, originalRepairStep, originalAPIStorageVerified, survivingEdgeVerified, completion, removedAdmissionForSettlement(op, target)).Scan(&cluster)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
