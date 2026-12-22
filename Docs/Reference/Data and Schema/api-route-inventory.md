@@ -47,7 +47,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `/api/scheduled_jobs` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/scheduled_jobs.go:134` |
 | `/api/scheduled_jobs/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/scheduled_jobs.go:135` |
 | `/api/server/ansible-runner-settings` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_settings.go:21` |
-| `/api/server/k3s/operator` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:2382` |
+| `/api/server/k3s/operator` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:2386` |
 | `/api/server/logs` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_logs.go:24` |
 | `/api/server/logs/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_logs.go:25` |
 | `/api/server/overview` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_overview.go:53` |
@@ -68,14 +68,14 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `/api/watchdogs/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/watchdogs.go:169` |
 | `/api/workflows/` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/workflows.go:105` |
 | `/health` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:150` |
-| `/healthz` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:226` |
-| `/live` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:228` |
+| `/healthz` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:227` |
+| `/live` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:229` |
 | `/live` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:152` |
-| `/ready` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:229` |
+| `/ready` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:230` |
 | `/ready` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:153` |
-| `/startup` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:227` |
+| `/startup` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:228` |
 | `/startup` | `health` | `none` | `Data/Engine/Containers/api-backend/cmd/api-backend/main.go:151` |
-| `/v1/command` | `operator` | `operator-hmac` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:230` |
+| `/v1/command` | `operator` | `operator-hmac` | `Data/Engine/Containers/api-backend/cmd/api-backend/borealis_operator.go:231` |
 | `DELETE /api/admin/enrollment-codes/{code_id}` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/admin_approvals.go:49` |
 | `GET /api/aegis/status` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/aegis.go:19` |
 | `GET /api/agent/hash_list` | `agent` | `device-token-dpop` | `Data/Engine/Containers/api-backend/cmd/api-backend/agent_hash.go:54` |
@@ -105,7 +105,7 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `GET /api/patches/audit` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/patches.go:60` |
 | `GET /api/realtime/events` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/operator_realtime.go:38` |
 | `GET /api/repo/current_hash` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/repo_hash.go:38` |
-| `GET /api/server/backup/export` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:118` |
+| `GET /api/server/backup/export` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:119` |
 | `GET /api/server/cluster` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:117` |
 | `GET /api/server/cluster/banner` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:118` |
 | `GET /api/server/cluster/events` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:119` |
@@ -154,8 +154,8 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `POST /api/bootstrap/admin/setup` | `public-bootstrap` | `bootstrap-contract` | `Data/Engine/Containers/api-backend/cmd/api-backend/auth.go:337` |
 | `POST /api/bootstrap/aegis/setup` | `public-bootstrap` | `bootstrap-contract` | `Data/Engine/Containers/api-backend/cmd/api-backend/auth.go:335` |
 | `POST /api/bootstrap/aegis/unlock` | `public-bootstrap` | `bootstrap-contract` | `Data/Engine/Containers/api-backend/cmd/api-backend/auth.go:336` |
-| `POST /api/bootstrap/backup/analyze` | `public-bootstrap` | `bootstrap-contract` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:121` |
-| `POST /api/bootstrap/backup/restore` | `public-bootstrap` | `bootstrap-contract` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:122` |
+| `POST /api/bootstrap/backup/analyze` | `public-bootstrap` | `bootstrap-contract` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:122` |
+| `POST /api/bootstrap/backup/restore` | `public-bootstrap` | `bootstrap-contract` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:123` |
 | `POST /api/bootstrap/cluster/join` | `public-bootstrap` | `bootstrap-contract` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:135` |
 | `POST /api/device/description/{hostname}` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/devices.go:94` |
 | `POST /api/device/patches/{hostname}/refresh` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/patches.go:64` |
@@ -181,8 +181,8 @@ Regenerate with `python3 Tests/tools/generate_api_route_inventory.py`, then run 
 | `POST /api/notifications/notify` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/notifications.go:16` |
 | `POST /api/remote-ops/session` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/remote_ops_sessions.go:85` |
 | `POST /api/scripts/quick_run` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/quick_run.go:34` |
-| `POST /api/server/backup/analyze` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:119` |
-| `POST /api/server/backup/restore` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:120` |
+| `POST /api/server/backup/analyze` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:120` |
+| `POST /api/server/backup/restore` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_backup.go:121` |
 | `POST /api/server/cluster/admissions/{id}/approve` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:123` |
 | `POST /api/server/cluster/admissions/{id}/cancel` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:124` |
 | `POST /api/server/cluster/enable` | `operator-api` | `operator-session` | `Data/Engine/Containers/api-backend/cmd/api-backend/server_cluster.go:121` |
