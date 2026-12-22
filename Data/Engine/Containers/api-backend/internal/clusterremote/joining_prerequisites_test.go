@@ -138,7 +138,13 @@ exit 23
 			if err != nil {
 				t.Fatal(err)
 			}
-			server := newFakeSSH(t, "prerequisite", func(command string, ch ssh.Channel) uint32 {
+			// Refuse the session on a live transport. Racing NewSession against
+			// local mux teardown can strand the channel-open acknowledgement.
+			serverMode := "prerequisite"
+			if mode == "session unavailable" {
+				serverMode = "reject session"
+			}
+			server := newFakeSSH(t, serverMode, func(command string, ch ssh.Channel) uint32 {
 				if strings.Contains(command, secret) || strings.Contains(command, marker) {
 					t.Error("credential or script bytes in SSH command")
 					return 1
@@ -205,9 +211,6 @@ exit 23
 			}
 			if mode == "unverified" {
 				proof = &clusterbootstrap.JoiningPrerequisiteScript{}
-			}
-			if mode == "session unavailable" {
-				client.Close()
 			}
 			if mode == "cancel before start" {
 				cancelled, cancel := context.WithCancel(ctx)

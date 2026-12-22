@@ -145,6 +145,10 @@ func newFakeSSH(t *testing.T, mode string, execute ...func(string, ssh.Channel) 
 						incoming.Reject(ssh.UnknownChannelType, "unsupported")
 						continue
 					}
+					if mode == "reject session" {
+						incoming.Reject(ssh.ResourceShortage, "session unavailable")
+						continue
+					}
 					channel, requests, err := incoming.Accept()
 					if err != nil {
 						return
