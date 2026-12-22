@@ -517,7 +517,13 @@ For initial deployment, follow [WebUI Cluster Deployment](#webui-cluster-deploym
 !!! info "Existing-member identity recovery still needs live qualification"
     Confirmed recovery requests verify one explicitly selected, maintenance-drained member over pinned SSH. The original controller can then authorize journaled delivery of shared identity from the selected source Engine, which must remain available with Aegis unlocked. Interrupted delivery requires proof-based reconciliation, not blind replay. Successful recovery leaves operator maintenance in effect and retains rollback journals. Exit maintenance through its normal guarded workflow after recovery completes; recovery does not restart services or change membership itself.
 
-If the failed Engine cannot be repaired, first [power it off and confirm emergency removal](#emergency-remove-a-failed-node). Keep its old disks fenced. Provision a clean Ubuntu host that meets the [joining-host requirements](#requirements). After Borealis shows `2 active / 3 desired` and **Degraded Quorum**, create one invitation and approve one replacement. Verify **Healthy 3/3**, PostgreSQL replication and workload readiness.
+If the failed Engine cannot be repaired, [power it off and confirm emergency removal](#emergency-remove-a-failed-node). Keep both survivors online. Wait for permanent removal to complete and verify **2 active / 3 desired** and **Degraded Quorum**.
+
+1. Save the failure diagnostics and the old Kubernetes Node UID and etcd member ID.
+2. Use a clean Ubuntu host that meets the [joining-host requirements](#requirements). To reuse the same VM, keep it off until you have replaced its old installation with a verified clean baseline. Never boot the removed installation again.
+3. Verify that the old membership is absent on both survivors. Check that the clean host has no old cluster credentials, K3s data or attached application volumes. Stop if any check is uncertain.
+4. In **Cluster Management**, select **Inspect Engine Hosts**. Verify the replacement host key against its console and follow the single-host admission prompts. Use only one invitation.
+5. Verify a new Kubernetes Node UID and a new etcd voter ID, even if the hostname is unchanged. Confirm **Healthy 3/3**, three voters with no learners, synchronous PostgreSQL replication and ready workloads.
 
 Normal cluster-changing operations remain blocked until supported three-node membership is restored.
 
@@ -578,7 +584,7 @@ Successful planned removal releases the SSH address reservation when the origina
 Emergency removal is a single-node recovery path for a host that is already unreachable.
 
 !!! danger "Externally Fence the Target First"
-    Power the target off through external management before using emergency removal. Keep it powered off through replacement. If automatic startup repair was interrupted, the survivors can accept emergency removal of that same Engine. Cluster Events records the power-off confirmation and the last known repair step. A failed or cancelled removal keeps the Engine drained. Retry removal of the same Engine.
+    Power the target off through external management before using emergency removal. Keep the removed installation offline permanently. For hardware reuse, follow [clean replacement](#replace-an-externally-fenced-failed-node). If automatic startup repair was interrupted, the survivors can accept emergency removal of that same Engine. Cluster Events records the power-off confirmation and the last known repair step. A failed or cancelled removal keeps the Engine drained. Retry removal of the same Engine.
 
 In Cluster Management, confirm both required phrases:
 
@@ -590,7 +596,7 @@ Borealis deletes the Node resource, verifies surviving etcd voters, scales Postg
 Create one new invitation and approve its replacement admission to restore supported three-node membership.  Normal cluster-changing operations remain blocked during replacement recovery.
 
 !!! danger "Never Fake Emergency Fencing"
-Deleting live K3s server membership can allow the removed host to retain or rebuild conflicting local control-plane state.  The safe removal path uses the node-manager persistent fence instead.
+    A missing Node does not prove that its old control plane has stopped. Keep the old installation fenced even after membership removal.
 
 ## Read Cluster State
 
