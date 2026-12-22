@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"time"
 )
 
 func (s *postgresOperatorStore) loadClusterSSHTargetKey(ctx context.Context, lease clusterSSHTargetLease) (clusterremote.HostKey, error) {
@@ -81,4 +83,69 @@ func (s *postgresOperatorStore) completeClusterSSHInspection(ctx context.Context
 		return errClusterUnavailable
 	}
 	return nil
+}
+
+// Only the read-only inspection can be repeated without reconciling effects.
+// Keep the original claim deadline as the retry interval. Never renew a
+// credential, reopen a completed sibling or persist a remote error string.
+func (s *postgresOperatorStore) recordInspectionFailure(parent context.Context, l clusterSSHTargetLease, generation, phase string) error {
+	if l.Step != "inspect" || l.OperationStep != clusterSSHInspectionOperationStep || l.OperationKind != "ssh_onboarding" {
+		return errClusterConflict
+	}
+	var reason string
+	switch phase {
+	case "connect":
+		reason = "SSH connection or login failed. Check host availability and login credentials."
+	case "host_key":
+		reason = "SSH host key changed. Verify the host identity independently before inspecting again."
+	case "host":
+		reason = "SSH host inspection failed. Check the host and inspection prerequisites."
+	case "sudo":
+		reason = "Privileged inspection failed. Check sudo access and host readiness."
+	default:
+		return errClusterConflict
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 3*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errClusterUnavailable
+	}
+	defer tx.Rollback()
+	if err = lockClusterSSHWorkerAuthority(ctx, tx, l.OperationID, l.TargetID); err != nil {
+		return err
+	}
+	var cluster, address string
+	var port, prior, now int64
+	err = tx.QueryRowContext(ctx, `SELECT t.cluster_id,t.management_ip,t.ssh_port,floor(extract(epoch FROM clock_timestamp()))::bigint,
+ (SELECT count(*) FROM engine.cluster_operation_events e WHERE e.operation_id=o.id AND e.event_type='ssh_inspection_interrupted'
+ AND e.details_json::jsonb->>'target_id'=t.id AND e.details_json::jsonb->>'attempt'=o.attempt::text
+ AND NOT EXISTS (SELECT 1 FROM engine.cluster_operation_events done WHERE done.operation_id=o.id
+ AND done.event_type='ssh_target_inspected' AND done.details_json::jsonb->>'target_id'=t.id AND done.id>e.id))
+ FROM engine.cluster_operations o JOIN engine.cluster_state c ON c.active_operation_id=o.id
+ JOIN engine.cluster_onboarding_targets t ON t.operation_id=o.id AND t.cluster_id=c.cluster_id
+ JOIN engine.cluster_onboarding_credentials p ON p.target_id=t.id
+ JOIN engine.aegis_cipher_state a ON a.id=1 AND a.verification_token=p.aegis_generation
+ JOIN engine.cluster_application_leases l ON l.name=$1 AND l.holder=$2
+ WHERE o.id=$3 AND o.kind='ssh_onboarding' AND o.current_step='inspect_ssh_targets' AND o.state='running' AND o.attempt=$4
+ AND t.id=$5 AND t.state='running' AND t.current_step='inspect' AND t.operation_attempt=o.attempt
+ AND t.lease_holder=$6 AND t.lease_generation=$7 AND p.aegis_generation=$8 AND t.credential_state='available'
+ AND least(t.lease_expires_at,l.expires_at,p.expires_at)>extract(epoch FROM clock_timestamp())
+ FOR UPDATE OF t`, clusterControllerLeaseName, l.ControllerHolder, l.OperationID, l.OperationAttempt, l.TargetID, l.Holder, l.Generation, generation).Scan(&cluster, &address, &port, &now, &prior)
+	if err != nil {
+		return errClusterConflict
+	}
+	count := prior + 1
+	step, next := "inspect", "Borealis will retry while authorization remains valid."
+	if phase == "host_key" || count >= 5 {
+		step, next = "inspection_blocked", "Inspection stopped. Review the host before starting a new inspection."
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets SET current_step=$2,lease_holder='',updated_at=$3 WHERE id=$1`, l.TargetID, step, now); err != nil {
+		return errClusterUnavailable
+	}
+	message := fmt.Sprintf("%s:%d — %s Read-only inspection failure %d of 5. %s", address, port, reason, count, next)
+	if err := insertClusterEvent(ctx, tx, l.OperationID, "", cluster, "ssh_inspection_interrupted", "running", message, map[string]any{"step": l.OperationStep, "phase": phase, "attempt": l.OperationAttempt, "target_id": l.TargetID, "generation": l.Generation, "failures": count}, now); err != nil {
+		return errClusterUnavailable
+	}
+	return tx.Commit()
 }

@@ -204,6 +204,8 @@ During preparation, the installer checks for existing multipath maps before chan
 
 On the original Engine, open **Admin Settings → Cluster Management → Inspect Engine Hosts**. This opens one inspection for the pair. If an inspection is already active, select **View Host Inspection** to reopen it.
 
+If an SSH inspection fails, check **Cluster Events** for the host and failed step. Borealis retries a read-only inspection up to five attempts while access remains valid. A changed SSH key stops inspection immediately. Verify the host identity from its console before starting again.
+
 If inspection stops, open **Cluster Events → View inspection**. If Borealis cannot confirm a clean installation, check the host address and cluster membership. Inspect a clean Ubuntu host. Do not erase a former member to clear the warning.
 
 1. Enter each joining host’s private address and SSH port. Use **Next host** to advance from the first host to the second. Compare the displayed fingerprint with the fingerprint obtained directly from that host. Approve it before supplying administrative SSH and sudo credentials.

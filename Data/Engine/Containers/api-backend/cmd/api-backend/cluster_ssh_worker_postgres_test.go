@@ -13,6 +13,64 @@ import (
 )
 
 func TestClusterSSHWorkerPostgresOwnedInspection(t *testing.T) {
+	for _, mode := range []string{"offline", "substitution"} {
+		t.Run(mode, func(t *testing.T) {
+			store, aegis, ctx, id, targets, envelopes := clusterSSHCredentialsFixture(t)
+			insertSSHFixtureTargets(t, store, ctx, id, targets)
+			target := targets[1].Binding.TargetID
+			limit := 5
+			if mode == "substitution" {
+				limit = 1
+			}
+			var last clusterSSHTargetLease
+			for i := 1; i <= limit; i++ {
+				worker := newClusterSSHInspectionWorker(store, aegis)
+				worker.connect = func(context.Context, clusterremote.Target, clusterremote.HostKey, *clusterremote.Credential) (clusterSSHInspectionClient, error) {
+					if mode == "substitution" {
+						return nil, clusterremote.ErrHostKeyChanged
+					}
+					return nil, errors.New(envelopes[1].Password)
+				}
+				lease, err := store.claimClusterSSHTarget(ctx, id, target, newClusterUUID())
+				if err != nil {
+					t.Fatal(i, err)
+				}
+				last = lease
+				if worker.inspect(ctx, lease) != errClusterSSHInspectionWorker {
+					t.Fatal("unexpected worker result")
+				}
+				if err := store.recordInspectionFailure(ctx, lease, targets[1].Sealed.generation, "connect"); !errors.Is(err, errClusterConflict) {
+					t.Fatal("stale observation accepted", err)
+				}
+				if _, err := store.claimClusterSSHTarget(ctx, id, target, newClusterUUID()); !errors.Is(err, errClusterConflict) {
+					t.Fatal("overlap or retry without backoff", err)
+				}
+				if _, err := store.db.ExecContext(ctx, "UPDATE engine.cluster_onboarding_targets SET lease_expires_at=1 WHERE id=$1", target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := store.claimClusterSSHTarget(ctx, id, target, newClusterUUID()); !errors.Is(err, errClusterConflict) {
+				t.Fatal("terminal claim", err)
+			}
+			var count int
+			var messages string
+			if err := store.db.QueryRowContext(ctx, `SELECT count(*),string_agg(message||details_json,' ') FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_inspection_interrupted'`, id).Scan(&count, &messages); err != nil || count != limit || !strings.Contains(messages, targets[1].Binding.Address) || strings.Contains(messages, envelopes[1].Password) || !strings.Contains(messages, "Inspection stopped") {
+				t.Fatal("failure accounting or unsafe diagnostic", count, err)
+			}
+			c := &clusterController{store: store, holder: last.ControllerHolder, now: time.Now}
+			op, ok, err := c.claimOperation(ctx)
+			if err != nil || !ok {
+				t.Fatal("claim", err)
+			}
+			if err := c.runSSHInspectionParent(ctx, op, nil); err != nil {
+				t.Fatal(err)
+			}
+			var cleaned bool
+			if err := store.db.QueryRowContext(ctx, `select (select count(*) from engine.cluster_onboarding_targets where operation_id=$1 and state='failed' and credential_state='required')=2 and not exists(select from engine.cluster_onboarding_credentials c join engine.cluster_onboarding_targets t on t.id=c.target_id where t.operation_id=$1)`, id).Scan(&cleaned); err != nil || !cleaned {
+				t.Fatal("parent cleanup", err)
+			}
+		})
+	}
 	for _, mode := range []string{"success", "locked before connect", "locked during SSH", "controller changed during SSH", "remote diagnostic"} {
 		t.Run(mode, func(t *testing.T) {
 			store, aegis, ctx, operationID, targets, envelopes := clusterSSHCredentialsFixture(t)

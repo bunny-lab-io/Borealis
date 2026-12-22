@@ -155,6 +155,7 @@ export function buildClusterOperationTimeline(operation, events = [], nodes = []
     let next = null;
     switch (event.event_type) {
       case "ssh_check_started":
+      case "ssh_inspection_interrupted":
       case "ssh_source_stage_ready":
       case "ssh_worker_storage_blocked":
       case "ssh_source_stage_blocked":

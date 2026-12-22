@@ -19,7 +19,7 @@ type clusterSSHParentProgress struct {
 	Enabled, ActiveSize, DesiredSize, Members          int64
 	Status, HMRState                                   string
 	Targets, SafeTargets, Credentials, Complete, Fresh int64
-	PendingAdmissions                                  int64
+	PendingAdmissions, Blocked                         int64
 }
 
 type clusterSSHParentReader interface {
@@ -36,7 +36,8 @@ func readClusterSSHParentProgress(ctx context.Context, reader clusterSSHParentRe
   (SELECT count(*) FROM engine.cluster_admissions WHERE cluster_id=c.cluster_id AND state IN ('Pending Quorum','Approved','Recovery Required')),
   count(t.id),
   count(t.id) FILTER (WHERE t.cluster_id=c.cluster_id AND t.operation_attempt=o.attempt
-    AND t.state IN ('queued','running','recovery_required') AND t.current_step IN ('inspect','inspection_complete')),
+    AND t.state IN ('queued','running','recovery_required') AND t.current_step IN ('inspect','inspection_complete','inspection_blocked')),
+  count(t.id) FILTER (WHERE t.current_step='inspection_blocked'),
   count(t.id) FILTER (WHERE t.credential_state='available' AND p.expires_at>moment.now AND a.id=1),
   count(t.id) FILTER (WHERE t.current_step='inspection_complete'),
   count(t.id) FILTER (WHERE t.current_step='inspection_complete' AND t.state='queued'
@@ -54,7 +55,7 @@ func readClusterSSHParentProgress(ctx context.Context, reader clusterSSHParentRe
    AND l.expires_at>moment.now
  GROUP BY c.cluster_id,c.enabled,c.active_size,c.desired_size,c.status,c.hmr_state`, operation.ID, holder, operation.Attempt, operation.CurrentStep, clusterControllerLeaseName, clusterSSHFreshEvidenceSeconds).
 		Scan(&p.ClusterID, &p.Enabled, &p.ActiveSize, &p.DesiredSize, &p.Status, &p.HMRState, &p.Members, &p.PendingAdmissions,
-			&p.Targets, &p.SafeTargets, &p.Credentials, &p.Complete, &p.Fresh)
+			&p.Targets, &p.SafeTargets, &p.Blocked, &p.Credentials, &p.Complete, &p.Fresh)
 	if errors.Is(err, sql.ErrNoRows) {
 		return p, errClusterConflict
 	}
@@ -64,7 +65,12 @@ func readClusterSSHParentProgress(ctx context.Context, reader clusterSSHParentRe
 	return p, nil
 }
 
+var errInspectionBlocked = errors.New("SSH inspection stopped. Review the affected host and failed check in Cluster Events.")
+
 func (p clusterSSHParentProgress) valid() error {
+	if p.Blocked > 0 {
+		return errInspectionBlocked
+	}
 	expected, err := currentReleaseAdmissionBatchSize(p.ActiveSize, p.DesiredSize, p.Status)
 	if err != nil || p.Enabled != 1 || !clusterUUIDRE.MatchString(p.ClusterID) || p.HMRState != "inactive" ||
 		p.Members != p.ActiveSize || p.PendingAdmissions != 0 || p.Targets != int64(expected) || p.SafeTargets != p.Targets {
@@ -192,7 +198,7 @@ func (c *clusterController) transitionSSHInspectionParent(ctx context.Context, o
 	} else if action == "fail" {
 		state, step, event, message = "failed", operation.CurrentStep, "ssh_inspection_failed", "SSH inspection stopped without changing cluster membership or application state."
 		errorText = errClusterSSHCohort.Error()
-		for _, known := range []error{errClusterSSHCredentials, errClusterSSHCohortIdentity, errClusterSSHCohortNetwork, errClusterSSHCohortExisting, errClusterSSHCohortPlatform, errClusterSSHPrerequisiteResidue} {
+		for _, known := range []error{errInspectionBlocked, errClusterSSHCredentials, errClusterSSHCohortIdentity, errClusterSSHCohortNetwork, errClusterSSHCohortExisting, errClusterSSHCohortPlatform, errClusterSSHPrerequisiteResidue} {
 			if errors.Is(cause, known) {
 				errorText = known.Error()
 			}

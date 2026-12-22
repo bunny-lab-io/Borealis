@@ -4,6 +4,7 @@ import (
 	"borealis/api-backend/internal/clusterremote"
 	"context"
 	"errors"
+	"log"
 	"net/netip"
 	"regexp"
 	"strings"
@@ -130,6 +131,7 @@ func clusterSSHReport(host clusterremote.HostFacts, privileged clusterremote.Pri
 }
 
 type clusterSSHInspectionStore interface {
+	recordInspectionFailure(context.Context, clusterSSHTargetLease, string, string) error
 	renewClusterSSHTargetGeneration(context.Context, clusterSSHTargetLease, string) error
 	loadClusterSSHTargetCredentials(context.Context, clusterSSHTargetLease) (sealedClusterSSHCredentials, error)
 	loadClusterSSHTargetKey(context.Context, clusterSSHTargetLease) (clusterremote.HostKey, error)
@@ -238,9 +240,20 @@ func (w *clusterSSHInspectionWorker) inspect(parent context.Context, lease clust
 	if check(ctx) != nil {
 		return errClusterSSHInspectionWorker
 	}
-	client, err := w.connect(ctx, clusterremote.Target{Address: sealed.binding.Address, Port: sealed.binding.Port}, key, credential)
-	if err != nil {
+	failed := func(phase string) error {
+		if lease.Step == "inspect" && parent.Err() == nil {
+			if err := w.store.recordInspectionFailure(parent, lease, sealed.generation, phase); err != nil {
+				log.Printf("SSH inspection diagnostic not committed operation=%s target=%s attempt=%d generation=%d phase=%s", lease.OperationID, lease.TargetID, lease.OperationAttempt, lease.Generation, phase)
+			}
+		}
 		return errClusterSSHInspectionWorker
+	}
+	client, err := w.connect(ctx, clusterremote.Target{Address: sealed.binding.Address, Port: sealed.binding.Port}, key, credential)
+	if errors.Is(err, clusterremote.ErrHostKeyChanged) {
+		return failed("host_key")
+	}
+	if err != nil {
+		return failed("connect")
 	}
 	defer client.Close()
 	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
@@ -249,11 +262,17 @@ func (w *clusterSSHInspectionWorker) inspect(parent context.Context, lease clust
 		return errClusterSSHInspectionWorker
 	}
 	host, err := client.Inspect(ctx)
-	if err != nil || check(ctx) != nil {
+	if err != nil {
+		return failed("host")
+	}
+	if check(ctx) != nil {
 		return errClusterSSHInspectionWorker
 	}
 	privileged, err := client.InspectPrivileged(ctx, sudo)
-	if err != nil || check(ctx) != nil {
+	if err != nil {
+		return failed("sudo")
+	}
+	if check(ctx) != nil {
 		return errClusterSSHInspectionWorker
 	}
 	report, err := clusterSSHReport(host, privileged, sealed.binding.Address)

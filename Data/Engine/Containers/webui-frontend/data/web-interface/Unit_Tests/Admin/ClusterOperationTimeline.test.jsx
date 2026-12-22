@@ -12,6 +12,7 @@ it("shows the running check and retained staging failure without advancing prepa
   const rows = [
     { ...event(1, "ssh_check_started"), message: "Checking host profile." },
     { ...event(2, "ssh_source_stage_blocked"), message: "Source staging failed during application image archives." },
+    { ...event(3, "ssh_inspection_interrupted"), message: "Host unavailable. Borealis will retry." },
   ];
   const timeline = build(rows, patch);
   expect(timeline.entries.map(({ label }) => label)).toEqual(rows.map(({ message }) => message));

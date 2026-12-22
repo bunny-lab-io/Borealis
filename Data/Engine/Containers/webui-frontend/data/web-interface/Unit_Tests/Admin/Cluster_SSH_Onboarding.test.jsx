@@ -85,6 +85,17 @@ function mockDiscovery(path, init) {
 describe("SSH cohort inspection dialog", () => {
   afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); window.sessionStorage.clear(); });
 
+  it("keeps paired inspection separate from replacement preparation during SSH retries", async () => {
+    const value = progress("running");
+    value.current_step = "inspect_ssh_targets";
+    Object.assign(value.targets[1], { current_step: "inspect", inspected_at: 0, inspected_generation: 0, inspected_attempt: 0 });
+    delete value.targets[1].report;
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(response(value))));
+    render(<ClusterSSHOnboarding initialOperationID={requestID} onClose={vi.fn()} />);
+    expect(await screen.findByText(/SSH inspection pending/)).toHaveTextContent("Cluster Events");
+    expect(screen.queryByText(/review the replacement host/i)).toBeNull();
+  });
+
   it("identifies the unclean host after paired inspection fails without offering replacement preparation", async () => {
     const value = progress("failed");
     value.current_step = "inspect_ssh_targets";
