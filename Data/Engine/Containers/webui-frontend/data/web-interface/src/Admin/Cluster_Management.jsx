@@ -628,6 +628,7 @@ export function friendlyClusterOperationName(operation) {
     membership_scale: "Cluster Nodes Added",
     membership_admit: "Cluster Node Added",
     ssh_onboarding: "SSH Host Inspection",
+    restore_refresh: "Backup Restore Runtime Refresh",
     postgres_switchover: "PostgreSQL Primary Switched",
     postgres_emergency_failover: "PostgreSQL Emergency Failover",
     hmr_start: "Cluster-Wide Node Isolation Enabled",

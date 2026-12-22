@@ -87,6 +87,7 @@ type engineBackupAnalysisRow struct {
 }
 
 type engineBackupRestoreResult struct {
+	refreshID      string
 	TablesRestored int `json:"tables_restored"`
 	RowsRestored   int `json:"rows_restored"`
 	FilesRestored  int `json:"files_restored"`
@@ -258,7 +259,7 @@ func engineBackupRestoreHandler(auth *authService, bootstrapOnly bool) http.Hand
 		if nextState, err := currentBootstrapState(ctx, auth); err == nil {
 			bootstrapPayload = publicBootstrapState(nextState)
 		}
-		runtimeRefresh := scheduleEngineBackupPostRestoreRefresh()
+		runtimeRefresh := scheduleEngineBackupPostRestoreRefresh(result.refreshID)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":           "ok",
 			"restart_required": boolFromAny(runtimeRefresh["manual_restart_required"]),
@@ -274,7 +275,7 @@ func engineBackupRestoreHandler(auth *authService, bootstrapOnly bool) http.Hand
 	}
 }
 
-func scheduleEngineBackupPostRestoreRefresh() map[string]any {
+func scheduleEngineBackupPostRestoreRefresh(refreshID string) map[string]any {
 	result := map[string]any{
 		"scheduled":               false,
 		"manual_restart_required": true,
@@ -292,7 +293,7 @@ func scheduleEngineBackupPostRestoreRefresh() map[string]any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	payload, err := client.startPostRestoreRefresh(ctx)
+	payload, err := client.startPostRestoreRefresh(ctx, refreshID != "")
 	if err != nil {
 		result["reason"] = "borealis_operator_request_failed"
 		result["message"] = err.Error()
@@ -301,6 +302,9 @@ func scheduleEngineBackupPostRestoreRefresh() map[string]any {
 	operatorResult := schedulerAnyMap(payload["result"])
 	if len(operatorResult) == 0 {
 		operatorResult = payload
+	}
+	if refreshID != "" {
+		operatorResult["cluster_operation_id"] = refreshID
 	}
 	return map[string]any{
 		"scheduled":               true,
@@ -895,10 +899,16 @@ func (s *postgresOperatorStore) restoreEngineBackupPayload(ctx context.Context, 
 			_ = tx.Rollback()
 		}
 	}()
+	result := engineBackupRestoreResult{}
+	if clusterWireGuardEnabled() {
+		result.refreshID, err = reserveRestoreRefresh(ctx, tx)
+		if err != nil {
+			return engineBackupRestoreResult{}, err
+		}
+	}
 	if err := deleteEngineBackupTargetState(ctx, tx); err != nil {
 		return engineBackupRestoreResult{}, err
 	}
-	result := engineBackupRestoreResult{}
 	for _, spec := range engineBackupTableSpecs() {
 		if !spec.Restore {
 			continue
@@ -925,6 +935,11 @@ func (s *postgresOperatorStore) restoreEngineBackupPayload(ctx context.Context, 
 	committedFiles = true
 	result.FilesRestored = filesRestored
 	result.LogsCleared = clearEngineBackupRuntimeLogs()
+	if result.refreshID != "" {
+		if err := s.publishRestoreRefresh(ctx, result.refreshID); err != nil {
+			return engineBackupRestoreResult{}, err
+		}
+	}
 	return result, nil
 }
 

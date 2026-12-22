@@ -630,6 +630,7 @@ describe("Cluster Management", () => {
     expect(clusterNodeStatusLabel({ membership_state: "Active", application_state: "active", cordoned: true })).toBe("Active / Cordoned");
     expect(friendlyClusterOperationName({ kind: "node_maintenance", payload: { action: "enter" } })).toBe("Maintenance Mode Enabled");
     expect(friendlyClusterOperationName({ kind: "node_maintenance", payload: { action: "exit" } })).toBe("Maintenance Mode Disabled");
+    expect(friendlyClusterOperationName({ kind: "restore_refresh" })).toBe("Backup Restore Runtime Refresh");
     expect(friendlyClusterOperationName({ kind: "hmr_start" })).toBe("Cluster-Wide Node Isolation Enabled");
     expect(friendlyClusterOperationName({ kind: "hmr_exit" })).toBe("Cluster-Wide Node Isolation Disabled");
     expect(formatClusterTimestamp(1_787_770_000)).toMatch(/^\d{2}\/\d{2}\/\d{4} @ \d{2}:\d{2}:\d{2}$/);

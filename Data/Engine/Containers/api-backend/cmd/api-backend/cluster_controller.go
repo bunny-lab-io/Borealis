@@ -1247,6 +1247,8 @@ func clusterControllerStepTimeout(step string) time.Duration {
 func clusterOperationSteps(operation clusterControllerOperation, nodes []clusterControllerNode) ([]clusterControllerStep, error) {
 	base := []clusterControllerStep{{Name: "preflight"}}
 	switch operation.Kind {
+	case restoreRefreshKind:
+		return restoreSteps(operation, nodes)
 	case "ssh_onboarding":
 		return append(base, clusterControllerStep{Name: clusterSSHInspectionOperationStep}, clusterControllerStep{Name: clusterSSHQualificationStep}), nil
 	case "engine_update":
@@ -1596,6 +1598,8 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 		  JOIN engine.cluster_state c ON c.active_operation_id=o.id
 		 WHERE o.state IN ('queued','running','waiting')
 		   AND o.kind<>'ssh_identity_recovery'
+           AND (o.kind<>'restore_refresh' OR o.payload_json::jsonb->'files_ready'='true'::jsonb
+                OR o.created_at+300<=extract(epoch FROM statement_timestamp()))
 		   AND NOT(o.kind='node_maintenance' AND o.payload_json::jsonb ? 'automatic_recovery')
 		   AND (o.kind<>'ssh_onboarding' OR o.current_step<>'prepare_ssh_targets'
 		     OR o.payload_json::jsonb->'ssh_preparation'->>'version' IN ('1','2')
@@ -1801,9 +1805,9 @@ func (c *clusterController) failOperation(ctx context.Context, operation cluster
 		}
 	}
 	isHMR := operation.Kind == "hmr_start" || operation.Kind == "hmr_exit"
-	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET status='Degraded Quorum',hmr_state=CASE WHEN $3 THEN 'restore_failed' ELSE hmr_state END,
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET status=CASE WHEN $5 THEN status ELSE 'Degraded Quorum' END,hmr_state=CASE WHEN $3 THEN 'restore_failed' ELSE hmr_state END,
  config_json=CASE WHEN $4 AND (config_json::jsonb ?| array['current_admission_operation_id','current_recovery_artifact_admission_id']) THEN (config_json::jsonb-'current_admission_operation_id'-'current_recovery_artifact_admission_id')::text ELSE config_json END,
- active_operation_id=NULL,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, operation.ID, isHMR, changesClusterMembership(operation.Kind)); err != nil {
+ active_operation_id=NULL,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, operation.ID, isHMR, changesClusterMembership(operation.Kind), operation.Kind == restoreRefreshKind); err != nil {
 		return errors.Join(cause, err)
 	}
 	notice := "Operation halted. Check node drain state and review the failed step before retrying or recovering."
@@ -1856,6 +1860,7 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 		return err
 	}
 	switch operation.Kind {
+	case restoreRefreshKind: // A rollout cannot declare quorum healthy.
 	case "cluster_enable":
 		if artifactOrigin != nil || artifactWait != "" {
 			var current bool
@@ -2126,6 +2131,9 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 	}
 	if r == nil || r.kube == nil {
 		return errors.New("Kubernetes cluster runner is unavailable")
+	}
+	if operation.Kind == restoreRefreshKind {
+		return r.refreshRestoredService(ctx, operation, step)
 	}
 	if step.Name == "preflight" {
 		if plannedClusterRemoval(operation) {

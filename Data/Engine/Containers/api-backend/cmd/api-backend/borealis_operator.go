@@ -138,6 +138,7 @@ type borealisOperatorRetireSiteWorkerRequest struct {
 }
 
 type borealisOperatorPostRestoreRefreshRequest struct {
+	WorkersOnly  bool  `json:"workers_only,omitempty"`
 	DelaySeconds int64 `json:"delay_seconds"`
 }
 
@@ -751,7 +752,10 @@ func (o *borealisOperator) startPostRestoreRefresh(req borealisOperatorPostResto
 	if delaySeconds > 30 {
 		delaySeconds = 30
 	}
-	workloads := []string{"api-backend", "wireguard-tunnel", "traefik-edge", "job-scheduler"}
+	workloads := restoreServices()
+	if req.WorkersOnly {
+		workloads = nil
+	}
 	go o.runPostRestoreRefresh(time.Duration(delaySeconds)*time.Second, workloads)
 	return map[string]any{
 		"scheduled":            true,
@@ -2356,9 +2360,9 @@ func (c *borealisOperatorClient) retireSiteWorker(ctx context.Context, workerGUI
 	return c.command(ctx, "RetireSiteWorker", args)
 }
 
-func (c *borealisOperatorClient) startPostRestoreRefresh(ctx context.Context) (map[string]any, error) {
+func (c *borealisOperatorClient) startPostRestoreRefresh(ctx context.Context, workersOnly bool) (map[string]any, error) {
 	return c.command(ctx, "StartPostRestoreRefresh", map[string]any{
-		"delay_seconds": 2,
+		"delay_seconds": 2, "workers_only": workersOnly,
 	})
 }
 

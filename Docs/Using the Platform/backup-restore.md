@@ -61,9 +61,11 @@ Use **Analyze** first when validating a backup on a running production Engine. A
 !!! danger
     **Import** is destructive on K3s too. It clears allow-listed Engine configuration and trust tables in the active K3s PostgreSQL database, replaces allow-listed secret/config files on mounted Engine paths, clears mounted Engine service log roots, clears the in-memory Aegis key, and starts an automatic runtime refresh. Run full Import validation on a fresh or disposable Engine unless production data replacement is intentional.
 
-After a K3s import completes, Borealis asks the in-cluster operator to retire stale site-workers and restart the API, WireGuard, Traefik, and scheduler workloads against the restored state. The restore page stays open, explains what is happening, and waits for the API to become stable again before sending you to Aegis unlock or login. Do not enter the Aegis Cipher or try to sign in from another tab until the restore page says the Engine is ready.
+After a K3s import, Borealis retires stale Site Workers and restarts the API, WireGuard, Traefik and scheduler with the restored settings. The restore page stays open, explains what is happening, and waits for the API to become stable again before sending you to Aegis unlock or login. Do not enter the Aegis Cipher or try to sign in from another tab until the restore page says the Engine is ready.
 
-If the restore response says a manual restart is required, redeploy the Engine in the same network mode:
+On a cluster, start the import while the cluster is healthy and no other operation is active. After sign-in, open **Cluster Management** and check **Backup Restore Runtime Refresh**. The API can return before all services finish restarting. Wait for the operation to succeed before reconnecting Agents. If it fails, review the affected Engine and service in Cluster Events. Preserve the backup and avoid repeating the import.
+
+If a standalone restore reports that a manual restart is required, redeploy the Engine in the same network mode:
 
 ```sh
 cd /opt/Borealis
@@ -134,7 +136,8 @@ Use `--network-mode local` for Internal-Only restore validation. After the clust
     - Clustered import compares both WireGuard keys against the read-only Secret before staging files. Matching keys stay in place. Missing, empty or different keys reject the import. Standalone import continues to restore its local key files.
     - Restore deletes allow-listed configuration/trust tables plus runtime/history-adjacent tables, imports backup rows, resets serial sequences where applicable, replaces allow-listed key/config files, clears mounted Engine service log roots on a best-effort basis, clears pending device approvals and saved views, clears the in-memory Aegis key, clears operator cookies, and asks `borealis-operator` to run the post-restore runtime refresh.
     - The installer creates Traefik’s ACME store at mode `0600` with the Engine runtime owner before the first edge pod starts. Redeployment preserves the existing ACME contents. The API uses this file when exporting the encrypted backup.
-    - The post-restore runtime refresh retires existing site-worker pods, then restarts `api-backend`, `wireguard-tunnel`, `traefik-edge`, and `job-scheduler` so restored auth keys, Engine secret material, WireGuard state, and Traefik TLS state are loaded before agents reconnect. If `borealis-operator` is unavailable, restore returns `restart_required: true` and operators should run the documented deploy command.
+    - The operator retires existing Site Worker Pods. On standalone Engines it then restarts `api-backend`, `wireguard-tunnel`, `traefik-edge`, and `job-scheduler` so restored auth keys, Engine secret material, WireGuard state, and Traefik TLS state are loaded before agents reconnect. If `borealis-operator` is unavailable, restore returns `restart_required: true`.
+    - On clustered Engines, `cluster_restore_refresh.go` reserves `restore_refresh` in the import transaction and requires file publication before execution. The controller rolls the four services on active members in order. Each step checks the managed Deployment and Pod template, current lease and operation, uses a UID and resource-version precondition and waits for the marked rollout. The same operation marker lets a successor verify an acknowledged or uncertain rollout without issuing another restart. Removed members and idle standalone Deployments cannot satisfy these checks.
     - WebUI restore waits through the expected API outage by polling `/api/bootstrap/state`. It requires a minimum refresh window plus two stable API responses before navigation so operators do not land on Aegis unlock or login while pods are still restarting.
 
     ### Included state
