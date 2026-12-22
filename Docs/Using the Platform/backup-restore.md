@@ -52,6 +52,8 @@ Agents keep trust when the restored Engine remains reachable at the same FQDN th
 
 K3s Engines use the same encrypted Backup/Restore workflow. Export, Analyze, and Import run through the K3s `api-backend` pod and the active `BOREALIS_DATABASE_URL`, which points at the ClusterIP `postgres-db.borealis.svc:5432` after K3s PostgreSQL cutover.
 
+On a clustered Engine, select a backup with the same WireGuard identity. If either key is unavailable or differs, import stops before changing the database. Check that the cluster keys are available and that you selected the correct backup.
+
 Clustered Engines also create daily CloudNativePG/Longhorn snapshots with fourteen-snapshot retention plus pre-change snapshots. Those snapshots support in-cluster rollback and PostgreSQL recovery only. They do not replace encrypted off-cluster exports or off-cluster disaster recovery. Cluster conversion retains standalone PostgreSQL PVC plus encrypted migration dump indefinitely.
 
 Use **Analyze** first when validating a backup on a running production Engine. Analyze decrypts the backup, verifies the Aegis metadata, checks supported table/file identifiers, and compares backup columns against the current PostgreSQL schema without deleting current data or writing imported rows.
@@ -129,6 +131,7 @@ Use `--network-mode local` for Internal-Only restore validation. After the clust
     - Analyze uses the same decrypt and validation path as restore, but does not clear current state or import rows.
     - Clean K3s restore-target validation must use a fresh or disposable Engine because the restore path deletes allow-listed configuration/trust tables before importing rows.
     - Restore rejects malformed backups, wrong ciphers, unsupported table IDs, unsupported file IDs, and target columns not present in the running Engine schema.
+    - Clustered import compares both WireGuard keys against the read-only Secret before staging files. Matching keys stay in place. Missing, empty or different keys reject the import. Standalone import continues to restore its local key files.
     - Restore deletes allow-listed configuration/trust tables plus runtime/history-adjacent tables, imports backup rows, resets serial sequences where applicable, replaces allow-listed key/config files, clears mounted Engine service log roots on a best-effort basis, clears pending device approvals and saved views, clears the in-memory Aegis key, clears operator cookies, and asks `borealis-operator` to run the post-restore runtime refresh.
     - The installer creates Traefik’s ACME store at mode `0600` with the Engine runtime owner before the first edge pod starts. Redeployment preserves the existing ACME contents. The API uses this file when exporting the encrypted backup.
     - The post-restore runtime refresh retires existing site-worker pods, then restarts `api-backend`, `wireguard-tunnel`, `traefik-edge`, and `job-scheduler` so restored auth keys, Engine secret material, WireGuard state, and Traefik TLS state are loaded before agents reconnect. If `borealis-operator` is unavailable, restore returns `restart_required: true` and operators should run the documented deploy command.

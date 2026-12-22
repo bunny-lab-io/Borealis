@@ -6,6 +6,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
@@ -1139,10 +1140,39 @@ type engineBackupStagedFile struct {
 	Mode    fs.FileMode
 }
 
+// The cluster owns the WireGuard key pair through a read-only Secret.
+// A matched restore can retain it. Never stage a local shadow copy or
+// accept an incomplete backup that would remove a key after SQL commit.
+func verifyProjectedWireGuardKeys(files map[string]engineBackupFile, specs map[string]engineBackupFileSpec) error {
+	for _, id := range []string{"wireguard_server_private_key", "wireguard_server_public_key"} {
+		path, err := specs[id].Path()
+		if err != nil {
+			return err
+		}
+		current, readErr := os.ReadFile(path)
+		content, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(files[id].ContentB64))
+		if readErr != nil || decodeErr != nil || len(content) == 0 || subtle.ConstantTimeCompare(current, content) != 1 {
+			return backupUserError(http.StatusConflict, "backup_wireguard_identity_mismatch", "Restore stopped before import. Verify the cluster WireGuard keys are available and select a backup with the same WireGuard identity.")
+		}
+	}
+	return nil
+}
+
 func stageEngineBackupFiles(files map[string]engineBackupFile) ([]engineBackupStagedFile, error) {
 	specs := engineBackupFileSpecMap()
+	projected := clusterWireGuardEnabled()
+	if projected {
+		if err := verifyProjectedWireGuardKeys(files, specs); err != nil {
+			return nil, err
+		}
+	}
 	staged := []engineBackupStagedFile{}
+	// A later staging failure must not leave temporary copies of earlier secrets.
+	defer func() { cleanupEngineBackupStagedFiles(staged) }()
 	for id, file := range files {
+		if projected && (id == "wireguard_server_private_key" || id == "wireguard_server_public_key") {
+			continue
+		}
 		spec, ok := specs[id]
 		if !ok {
 			return nil, backupUserError(http.StatusBadRequest, "unknown_file_id", "Backup contains unsupported file "+id+".")
@@ -1183,7 +1213,9 @@ func stageEngineBackupFiles(files map[string]engineBackupFile) ([]engineBackupSt
 		}
 		staged = append(staged, engineBackupStagedFile{ID: id, Path: path, TmpPath: tmpPath, Mode: mode})
 	}
-	return staged, nil
+	result := staged
+	staged = nil
+	return result, nil
 }
 
 func commitEngineBackupFiles(staged []engineBackupStagedFile, files map[string]engineBackupFile) (int, error) {
