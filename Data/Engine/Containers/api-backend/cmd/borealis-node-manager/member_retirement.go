@@ -136,15 +136,22 @@ func (w removalWitness) report(ctx context.Context, m removalMarker, result stri
 	if !job.matches(m.memberRemovalIdentity) || job.Metadata.UID != w.UID || job.Status.Succeeded != 1 {
 		return errors.New("successful original removal Job not confirmed")
 	}
-	if job.Metadata.ResourceVersion == "" || job.Metadata.Annotations["borealis.io/local-retirement"] != "" {
+	key := localExitReceipt
+	if strings.HasPrefix(result, "shutdown-requested/") {
+		key = shutdownReceipt
+		if job.Metadata.Annotations[localExitReceipt] != m.NodeUID+"/"+w.UID+"/grace-expired" {
+			return errors.New("verified workload grace expiry missing")
+		}
+	}
+	if job.Metadata.ResourceVersion == "" || job.Metadata.Annotations[key] != "" {
 		return errors.New("cannot overwrite existing retirement evidence")
 	}
 	value := m.NodeUID + "/" + w.UID + "/" + result
-	patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": job.Metadata.ResourceVersion, "uid": w.UID, "annotations": map[string]string{"borealis.io/local-retirement": value}}})
+	patch, _ := json.Marshal(map[string]any{"metadata": map[string]any{"resourceVersion": job.Metadata.ResourceVersion, "uid": w.UID, "annotations": map[string]string{key: value}}})
 	if err := w.query(ctx, &job, "patch", "job", w.Job, "-n", "borealis", "--type=merge", "-p", string(patch)); err != nil {
 		return err
 	}
-	if job.Metadata.Annotations["borealis.io/local-retirement"] != value {
+	if job.Metadata.Annotations[key] != value {
 		return errors.New("retirement receipt not persisted")
 	}
 	return nil
@@ -226,6 +233,9 @@ func retireRemovedWorkloads(ctx context.Context, m removalMarker) {
 	}
 	result = "workloads-incomplete"
 	if err = stopRemovedTasks(wait, m); err != nil {
+		if errors.Is(err, errGraceExpired) {
+			result = "grace-expired"
+		}
 		return
 	}
 	if err = localRetirementFence(wait, m); err != nil {
@@ -349,6 +359,9 @@ func (s retirementState) verify(target, owner string) error {
 }
 
 func (w removalWitness) survivorReady(ctx context.Context, m removalMarker) error {
+	return w.checkSurvivor(ctx, m, "")
+}
+func (w removalWitness) checkSurvivor(ctx context.Context, m removalMarker, expected string) error {
 	var job removalJob
 	if err := w.query(ctx, &job, "get", "job", w.Job, "-n", "borealis"); err != nil {
 		return err
@@ -356,7 +369,10 @@ func (w removalWitness) survivorReady(ctx context.Context, m removalMarker) erro
 	if !job.matches(m.memberRemovalIdentity) || job.Metadata.UID != w.UID || job.Status.Succeeded != 1 {
 		return errors.New("original fence Job not confirmed")
 	}
-	if job.Metadata.Annotations["borealis.io/local-retirement"] != "" {
+	if expected != "" {
+		expected = m.NodeUID + "/" + w.UID + "/" + expected
+	}
+	if job.Metadata.Annotations[localExitReceipt] != expected || job.Metadata.Annotations[shutdownReceipt] != "" {
 		return errors.New("local retirement result already recorded")
 	}
 	var lease struct {

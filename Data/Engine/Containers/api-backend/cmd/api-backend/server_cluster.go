@@ -67,7 +67,7 @@ type clusterStore interface {
 	clusterAdmissionStatus(ctx context.Context, admissionID string, claims map[string]any) (map[string]any, error)
 	approveClusterAdmission(ctx context.Context, actor string, admissionID string) (map[string]any, error)
 	cancelClusterAdmission(ctx context.Context, actor string, admissionID string) (map[string]any, error)
-	retryClusterOperation(ctx context.Context, actor string, operationID string) (map[string]any, error)
+	retryClusterOperation(ctx context.Context, actor string, operationID string, off ...string) (map[string]any, error)
 	cancelClusterOperation(ctx context.Context, actor string, operationID string) (map[string]any, error)
 }
 
@@ -952,7 +952,10 @@ func clusterOperationControlHandler(auth *authService, action string) http.Handl
 		}
 		errs := rejectUnknownClusterFields(body, map[string]bool{"confirmation": true})
 		required := strings.ToUpper(action) + " OPERATION"
-		if cleanText(body["confirmation"]) != required {
+		var off []string
+		if code, ok := strings.CutPrefix(cleanText(body["confirmation"]), "VERIFIED OFF "); action == "retry" && ok && clusterUUIDRE.MatchString(code) {
+			off = []string{code}
+		} else if cleanText(body["confirmation"]) != required {
 			errs = append(errs, publicValidationError{Field: "confirmation", Message: "must equal " + required})
 		}
 		if len(errs) > 0 {
@@ -968,7 +971,7 @@ func clusterOperationControlHandler(auth *authService, action string) http.Handl
 		defer cancel()
 		var result map[string]any
 		if action == "retry" {
-			result, err = store.retryClusterOperation(ctx, identity.Username, operationID)
+			result, err = store.retryClusterOperation(ctx, identity.Username, operationID, off...)
 		} else {
 			result, err = store.cancelClusterOperation(ctx, identity.Username, operationID)
 		}

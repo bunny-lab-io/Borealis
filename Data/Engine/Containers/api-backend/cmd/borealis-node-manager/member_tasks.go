@@ -188,7 +188,7 @@ func stopTaskPhase(ctx context.Context, tasks []removalTask, sandbox bool) error
 				return err
 			}
 			if time.Now().After(deadline) {
-				return errors.New("K3s workloads did not exit cleanly; keep Engine fenced")
+				return errGraceExpired
 			}
 			n, err := unix.Poll(pinned[i:i+1], 250)
 			if err == unix.EINTR {

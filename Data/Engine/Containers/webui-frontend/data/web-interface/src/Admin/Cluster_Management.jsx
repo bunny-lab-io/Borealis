@@ -1051,6 +1051,8 @@ export default function ClusterManagement() {
   const [developmentCatalog, setDevelopmentCatalog] = useState({ entries: [], message: "" });
   const [selectedDevelopment, setSelectedDevelopment] = useState("");
   const [outageAccepted, setOutageAccepted] = useState(false);
+  const shutdownDialog = dialog?.kind === "verify_shutdown";
+  const shutdownConfirmed = /^VERIFIED OFF [0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(confirmation);
   const developmentDialog = dialog?.kind === "update_development";
   useEffect(() => {
     if (!developmentDialog) return;
@@ -1329,12 +1331,16 @@ export default function ClusterManagement() {
       if (!canExpandToThree || Number(desiredSize) !== 3) return setError("Current release supports only one-to-three membership expansion.");
       return mutate("/api/server/cluster/membership/scale", { desired_size: 3, reason: sanitizedReason });
     }
+    if (kind === "verify_shutdown") {
+      if (!shutdownConfirmed) return;
+      return mutate(`/api/server/cluster/operations/${node.id}/retry`, { confirmation: sanitizedConfirmation });
+    }
     if (kind === "remove") return mutate(`/api/server/cluster/nodes/${node.id}/remove`, { emergency: false, paired_node_id: pairedNode, confirmation: sanitizedConfirmation, reason: sanitizedReason });
     if (kind === "emergency_remove") return mutate(`/api/server/cluster/nodes/${node.id}/remove`, { emergency: true, confirmation: sanitizedConfirmation, fencing_confirmation: sanitizedFencingConfirmation, reason: sanitizedReason });
     if (kind === "switchover") return mutate("/api/server/cluster/postgres/switchover", { target_node_id: selectedNode, confirmation: "", reason: sanitizedReason });
     if (kind === "emergency_failover") return mutate("/api/server/cluster/postgres/emergency-failover", { target_node_id: selectedNode, confirmation: sanitizedConfirmation, reason: sanitizedReason });
     return undefined;
-  }, [activeSize, developmentConfirmed, outageAccepted, selectedDevelopment, canExpandToThree, canPrepareMembership, cluster?.active_size, cluster?.hmr?.state, clusterVIP, confirmation, desiredSize, dialog, fencingConfirmation, k3sTargetVersion, mutate, nodeName, pairedNode, reason, selectedNode, selectedQualificationRelease, selectedRelease]);
+  }, [shutdownConfirmed, activeSize, developmentConfirmed, outageAccepted, selectedDevelopment, canExpandToThree, canPrepareMembership, cluster?.active_size, cluster?.hmr?.state, clusterVIP, confirmation, desiredSize, dialog, fencingConfirmation, k3sTargetVersion, mutate, nodeName, pairedNode, reason, selectedNode, selectedQualificationRelease, selectedRelease]);
 
   const operationRows = useMemo(
     () => {
@@ -1603,6 +1609,10 @@ export default function ClusterManagement() {
         const label = clusterOperationStatusLabel(operation);
         const sshInspection = operation.kind === "ssh_onboarding" && validSSHInspectionID(operation.id);
         const cancellable = !["ssh_onboarding", "membership_admit"].includes(operation.kind) && ["queued", "waiting"].includes(state);
+        const removedID = /^node:([0-9a-f-]{36}):verify_member_removed$/.exec(operation.current_step)?.[1];
+        const removed = operation.payload?.removal_fences?.[removedID];
+        const shutdown = operation.kind === "node_remove" && operation.payload?.emergency === false
+          && removed?.node_name && !removed.retired && String(operation.error || "").includes("workload grace expired on ");
         const retryable = validSSHInspectionID(operation.id) && !operation.superseded_by
           && ((operation.kind === "membership_admit" && ["failed", "cancelled"].includes(state))
             || (operation.kind === "node_remove" && state === "failed"));
@@ -1613,8 +1623,13 @@ export default function ClusterManagement() {
             {retryable ? (
               <Button size="small" disabled={busy} onClick={(event) => {
                 event.stopPropagation();
+                if (shutdown) {
+                  setDialog({ kind: "verify_shutdown", node: { id: operation.id, name: removed.node_name } });
+                  setConfirmation("");
+                  return;
+                }
                 void mutate(`/api/server/cluster/operations/${operation.id}/retry`, { confirmation: "RETRY OPERATION" });
-              }}>Retry</Button>
+              }}>{shutdown ? "Verify shutdown" : "Retry"}</Button>
             ) : null}
             {cancellable ? (
               <>
@@ -1907,6 +1922,13 @@ export default function ClusterManagement() {
             {dialog.error ? <Alert severity="error">{dialog.error}</Alert> : null}
           </Stack> : null}
           {maintenanceExitDisablesIsolation ? <Alert severity="warning" sx={{ mb: 2 }}>Cluster-Wide Node Isolation will be disabled if the node exits maintenance mode.</Alert> : null}
+          {shutdownDialog ? <Alert severity="warning" sx={{ mb: 2 }}>
+            Verified workloads on <strong>{dialog.node.name}</strong> did not stop. Keep the Engine fenced.
+            On its local console, run <code>sudo /usr/local/sbin/borealis-node-manager shutdown-removed-engine</code> for operation {dialog.node.id}.
+            Authorizing this will shut down the entire Engine and all host services. Record the shutdown reference.
+            Independently verify that this Engine is powered off in the host management console. Keep it off.
+            Only then confirm below to continue the same removal. This button does not shut down the host.
+          </Alert> : null}
           {dialog?.kind === "remove" ? <Alert severity="warning" sx={{ mb: 2 }}>Safe downscale removes two nodes sequentially. PostgreSQL replicas must vacate both targets before Borealis self-fences K3s and deletes membership.</Alert> : null}
           {dialog?.kind === "emergency_remove" ? <Alert severity="error" sx={{ mb: 2 }}>Emergency removal is only safe after external power fencing. Target must be powered off and unable to rejoin.</Alert> : null}
           {dialog?.kind === "k3s_update" ? <Alert severity="warning" sx={{ mb: 2 }}>K3s control-plane update stays separate from Engine release update. Failure halts sequence and leaves affected node drained.</Alert> : null}
@@ -1939,10 +1961,10 @@ export default function ClusterManagement() {
           {dialog?.kind === "remove" ? <FormControl fullWidth sx={{ ...DIALOG_SELECT_SX, mt: 1.25, mb: 2 }}><InputLabel id="paired-removal-node-label">Paired removal node</InputLabel><Select labelId="paired-removal-node-label" label="Paired removal node" value={pairedNode} onChange={(event) => setPairedNode(event.target.value)}>{nodes.filter((candidate) => candidate.id !== dialog?.node?.id && candidate.membership_state === "Active").map((candidate) => <MenuItem key={candidate.id} value={candidate.id}>{candidate.node_name}</MenuItem>)}</Select></FormControl> : null}
           {dialog?.kind === "emergency_remove" ? <TextField fullWidth sx={{ ...DIALOG_INPUT_SX, mb: 2 }} label="External fencing confirmation" value={fencingConfirmation} onChange={(event) => setFencingConfirmation(event.target.value)} inputProps={{ maxLength: 21 }} helperText="Type TARGET IS POWERED OFF" /> : null}
           {["maintenance", "scale", "remove", "emergency_remove", "switchover", "emergency_failover"].includes(dialog?.kind) && !maintenanceExitDisablesIsolation ? <TextField fullWidth sx={DIALOG_INPUT_SX} label="Reason" value={reason} onChange={(event) => setReason(event.target.value.slice(0, 256))} inputProps={{ maxLength: 256 }} helperText={`${reason.length}/256 · single-line operational text`} /> : null}
-          {maintenanceExitDisablesIsolation || !['cluster_enable', 'maintenance', 'invite', 'scale', 'switchover'].includes(dialog?.kind) ? <TextField autoFocus fullWidth sx={{ ...DIALOG_INPUT_SX, mt: 2 }} label="Typed confirmation" inputProps={{ maxLength: 32 }} value={confirmation} onChange={(event) => setConfirmation(event.target.value)} helperText={maintenanceExitDisablesIsolation ? "Type EXIT HMR to disable isolation" : dialog?.kind === "hmr_exit" ? "Type EXIT HMR to disable isolation" : dialog?.kind === "remove" ? "Type REMOVE NODE PAIR" : dialog?.kind === "emergency_remove" ? "Type EMERGENCY REMOVE NODE" : dialog?.kind === "k3s_update" ? "Type UPDATE K3S" : dialog?.kind === "emergency_failover" ? "Type EMERGENCY FAILOVER" : developmentDialog ? "Type DEPLOY DEVELOPMENT" : dialog?.kind === "update_qualification" ? "Type DEPLOY QUALIFICATION" : "Type UPDATE CLUSTER"} /> : null}
+          {maintenanceExitDisablesIsolation || !['cluster_enable', 'maintenance', 'invite', 'scale', 'switchover'].includes(dialog?.kind) ? <TextField autoFocus fullWidth sx={{ ...DIALOG_INPUT_SX, mt: 2 }} label="Typed confirmation" inputProps={{ maxLength: shutdownDialog ? 49 : 32 }} value={confirmation} onChange={(event) => setConfirmation(event.target.value)} helperText={shutdownDialog ? "Type VERIFIED OFF followed by a space and the shutdown reference" : maintenanceExitDisablesIsolation ? "Type EXIT HMR to disable isolation" : dialog?.kind === "hmr_exit" ? "Type EXIT HMR to disable isolation" : dialog?.kind === "remove" ? "Type REMOVE NODE PAIR" : dialog?.kind === "emergency_remove" ? "Type EMERGENCY REMOVE NODE" : dialog?.kind === "k3s_update" ? "Type UPDATE K3S" : dialog?.kind === "emergency_failover" ? "Type EMERGENCY FAILOVER" : developmentDialog ? "Type DEPLOY DEVELOPMENT" : dialog?.kind === "update_qualification" ? "Type DEPLOY QUALIFICATION" : "Type UPDATE CLUSTER"} /> : null}
           {dialog?.kind !== "cluster_enable" ? <Typography variant="body2" sx={{ ...DIALOG_BODY_TEXT_SX, mt: 2 }}>Administrator access required. Destructive actions also require exact typed confirmation.</Typography> : null}
         </DialogContent>
-        <DialogActions sx={DIALOG_ACTIONS_SX}><Button sx={DIALOG_BUTTON_SX} onClick={() => setDialog(null)} disabled={busy}>Cancel</Button><Button color={dialog?.kind === "update_qualification" ? "warning" : "primary"} sx={dialog?.kind === "emergency_remove" ? DIALOG_DANGER_BUTTON_SX : DIALOG_PRIMARY_BUTTON_SX} onClick={() => void submitDialog()} disabled={busy || (developmentDialog && !developmentConfirmed)}>{dialog?.kind === "cluster_enable" ? "Enable Cluster" : dialog?.kind === "emergency_remove" ? "Remove Node" : "Submit"}</Button></DialogActions>
+        <DialogActions sx={DIALOG_ACTIONS_SX}><Button sx={DIALOG_BUTTON_SX} onClick={() => setDialog(null)} disabled={busy}>Cancel</Button><Button color={dialog?.kind === "update_qualification" ? "warning" : "primary"} sx={dialog?.kind === "emergency_remove" ? DIALOG_DANGER_BUTTON_SX : DIALOG_PRIMARY_BUTTON_SX} onClick={() => void submitDialog()} disabled={busy || (shutdownDialog && !shutdownConfirmed) || (developmentDialog && !developmentConfirmed)}>{dialog?.kind === "cluster_enable" ? "Enable Cluster" : dialog?.kind === "emergency_remove" ? "Remove Node" : "Submit"}</Button></DialogActions>
       </Dialog>
     </PageBodyFrame>
   );

@@ -2502,6 +2502,9 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			return r.deleteNodeResource(ctx, node.Name)
 		case "verify_member_removed":
 			if plannedClusterRemoval(operation) {
+				if removalNode != nil {
+					return errors.New("removed Engine still registered; keep it fenced")
+				}
 				if err := r.awaitLocalRetirement(ctx, operation, removalFence); err != nil {
 					return err
 				}

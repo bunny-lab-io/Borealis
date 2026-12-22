@@ -1055,8 +1055,8 @@ func (s *postgresOperatorStore) approveClusterAdmission(ctx context.Context, act
 	return map[string]any{"operation_id": operationID, "admission_ids": ids, "state": "queued"}, nil
 }
 
-func (s *postgresOperatorStore) retryClusterOperation(ctx context.Context, actor string, operationID string) (map[string]any, error) {
-	return s.transitionClusterOperation(ctx, actor, operationID, "retry")
+func (s *postgresOperatorStore) retryClusterOperation(ctx context.Context, actor string, operationID string, off ...string) (map[string]any, error) {
+	return s.transitionClusterOperation(ctx, actor, operationID, "retry", off...)
 }
 
 func (s *postgresOperatorStore) cancelClusterOperation(ctx context.Context, actor string, operationID string) (map[string]any, error) {
@@ -1068,7 +1068,7 @@ func (s *postgresOperatorStore) cancelClusterOperation(ctx context.Context, acto
 	return result, err
 }
 
-func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, actor string, operationID string, action string) (map[string]any, error) {
+func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, actor string, operationID string, action string, off ...string) (map[string]any, error) {
 	conn, err := s.db.Conn(ctx)
 	if err != nil {
 		return nil, errors.Join(errClusterUnavailable, err)
@@ -1131,6 +1131,12 @@ func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, 
 			}
 		}
 		payload := parseClusterJSON(payloadJSON)
+		if len(off) > 0 {
+			op := clusterControllerOperation{ID: operationID, Kind: kind, State: state, CurrentStep: currentStep, TargetNodeID: targetNodeID, Attempt: attempt, Payload: payload}
+			if len(off) != 1 || !bindRemovalShutdown(op, off[0]) {
+				return nil, fmt.Errorf("%w: expected an incomplete planned removal at its original verification step", errClusterConflict)
+			}
+		}
 		if kind == "node_remove" && payload["emergency"] == true {
 			// An admission can reuse the old logical node row. An earlier
 			// removal request cannot carry forward to that new membership.
@@ -1310,10 +1316,15 @@ func (s *postgresOperatorStore) transitionClusterOperation(ctx context.Context, 
 	if action == "retry" && retryResumeStep != "" {
 		details["resume_step"] = retryResumeStep
 	}
+	if len(off) == 1 {
+		details["shutdown_reference"] = off[0]
+		message = "Administrator confirmed external power off. Verifying the original removal fence and local shutdown request."
+	}
 	if err := insertClusterEvent(ctx, tx, operationID, "", clusterID, "operation_"+action, nextState, message, details, now); err != nil {
 		return nil, err
 	}
-	if err := insertClusterAudit(ctx, tx, actor, "operation_"+action, operationID, nextState, map[string]any{"kind": kind, "attempt": attempt}, now); err != nil {
+	details["kind"] = kind
+	if err := insertClusterAudit(ctx, tx, actor, "operation_"+action, operationID, nextState, details, now); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -544,6 +544,16 @@ Each target is then processed in sequence:
 
 If Borealis cannot verify ownership or confirm shutdown, removal stays incomplete. Keep the Engine fenced. Review Cluster Events and the local node manager log before taking further action. Do not reconnect the removed Engine to clear the warning.
 
+!!! warning "When a removed Engine still runs workloads"
+    If **Verify shutdown** appears after the workload grace period expires, check the Engine name and operation in the WebUI. Authorizing shutdown stops **the entire host**, including other services. Keep the surviving Engines online.
+
+    1. Open the removed Engine’s local console. Run `sudo /usr/local/sbin/borealis-node-manager shutdown-removed-engine`.
+    2. Check the operation and hostname against the WebUI. To authorize graceful shutdown, type `SHUT DOWN` followed by a space and the exact hostname. Record the shutdown reference.
+    3. Verify the exact guest is **stopped** in its hypervisor console. A disconnected terminal or missing Node cannot confirm shutdown.
+    4. Keep the guest off. In **Verify shutdown**, enter `VERIFIED OFF` followed by a space and the reference. Submit to resume verification of the same removal.
+
+    If a check fails, the reference is missing or power is uncertain, leave the Engine fenced and the operation incomplete. Do not force power off or start a second removal.
+
 Remaining servers must stay `Ready=True` and `EtcdIsVoter=True` through the required soak before the next target starts.
 
 The surviving controllers stay online. Verify that removed Engines no longer serve the Kubernetes API or run cluster workloads and that they stay out of the cluster after reboot. A missing Node alone cannot prove local shutdown.
@@ -2624,6 +2634,8 @@ Before upgrading from a release without this ownership protocol, let active work
     - Only final activation clears drain after controller health gates.
     - Joined-server configuration initially persists drained, role-ineligible labels.
     - Every successful enter/exit drain transition atomically rewrites those runtime labels in `20-borealis-cluster-join.yaml`, preventing a later K3s restart from undoing controller-approved activation or maintenance fencing.
+    - Planned paired removal distinguishes verified workload grace expiry from unknown ownership. Only the former permits local interactive escalation on the original boot. The manager verifies the native removal, restart fence, original service exit, detached storage and surviving services. It records the request on the original Job with a resource version precondition before requesting graceful shutdown. No socket verb can request host shutdown.
+    - The request cannot prove power state. An administrator checks the hypervisor independently and supplies the matching reference to the existing retry route. The controller binds confirmation to the operation, target, Job UID and retry attempt, resumes at `verify_member_removed` after preflight and checks surviving voters. Missing or replaced evidence, including an expired Job before receipt persistence, blocks continuation. Preserve older incomplete receipts without reinterpreting them as timeouts.
     - The manager never exposes arbitrary command or remote-shell execution and remains active across controlled K3s restarts so enrollment and one-node-at-a-time K3s upgrades can wait for control-plane recovery without losing the operation process.
     - Systemd `ExecStop` invokes local-only `shutdown-handoff`.  The exact `systemctl is-system-running=stopping` gate makes an ordinary service restart or update a no-op.
     - A real host shutdown with a Ready peer temporarily labels the local node `borealis.io/engine-node=false`, waits up to 25 seconds for the fixed Cluster Virtual IP lease to name an alternate holder, and then allows K3s to stop.

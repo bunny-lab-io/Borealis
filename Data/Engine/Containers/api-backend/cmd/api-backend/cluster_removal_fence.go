@@ -157,6 +157,12 @@ func (r *kubernetesClusterStepRunner) awaitLocalRetirement(ctx context.Context, 
 		case prefix + "complete":
 			fence.Retired = true
 			return r.persistFence(ctx, op, fence)
+		case prefix + "grace-expired":
+			if !shutdownConfirmed(op, fence, clusterStringMap(meta["annotations"])) {
+				return fmt.Errorf("workload grace expired on %s. Keep this removed Engine fenced. Authorize graceful shutdown at its console, then verify power off independently before continuing removal", fence.NodeName)
+			}
+			fence.Retired = true
+			return r.persistFence(ctx, op, fence)
 		case prefix + "workloads-incomplete":
 			return fmt.Errorf("workloads on %s could not be safely retired; keep the Engine fenced and inspect node manager logs before retry", fence.NodeName)
 		case prefix + "unconfirmed":
@@ -377,9 +383,46 @@ func (c *clusterController) persistRemovalFence(ctx context.Context, operation c
 	if fence.Retired {
 		event = "member_workloads_retired"
 		message = "Removed Engine confirmed K3s exit and workload retirement after survivor and storage verification."
+		if v := mapStringAny(durable.Payload["verified_shutdown"]); cleanText(v["job_uid"]) == fence.JobUID && coerceInt64(v["attempt"]) == operation.Attempt {
+			message = "Administrator verified external power off following the local shutdown request. Original incomplete workload evidence retained."
+		}
 	}
 	if err := insertClusterEvent(ctx, tx, operation.ID, "", "", event, "running", message, map[string]any{"fence": fence}, c.now().UTC().Unix()); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// The console request is separate from the administrator's observation of
+// power state at the hypervisor. A timeout, missing Node or lost SSH session
+// is never evidence of power-off. Bind the confirmation to one retry only.
+func bindRemovalShutdown(op clusterControllerOperation, reference string) bool {
+	if op.Kind != "node_remove" || op.State != "failed" || op.Payload["emergency"] != false || !clusterUUIDRE.MatchString(reference) || op.Attempt < 1 {
+		return false
+	}
+	ids := clusterRemovalNodeIDs(op.TargetNodeID, op.Payload)
+	if len(ids) != 2 || ids[0] == ids[1] || !clusterUUIDRE.MatchString(ids[0]) || !clusterUUIDRE.MatchString(ids[1]) {
+		return false
+	}
+	for _, id := range ids {
+		if op.CurrentStep != "node:"+id+":verify_member_removed" {
+			continue
+		}
+		raw := mapStringAny(mapStringAny(op.Payload["removal_fences"])[id])
+		fence, exists, err := removalFenceRecord(op, clusterControllerNode{ID: id, Name: cleanText(raw["node_name"])})
+		if err != nil || !exists || fence.Retired || fence.AcknowledgedAt == 0 {
+			return false
+		}
+		op.Payload["verified_shutdown"] = map[string]any{"reference": reference, "node_id": id, "job_uid": fence.JobUID, "attempt": op.Attempt + 1}
+		return true
+	}
+	return false
+}
+
+func shutdownConfirmed(op clusterControllerOperation, fence clusterRemovalFence, annotations map[string]string) bool {
+	value := mapStringAny(op.Payload["verified_shutdown"])
+	code := cleanText(value["reference"])
+	return op.CurrentStep == "node:"+fence.NodeID+":verify_member_removed" && op.Attempt > fence.ActionAttempt &&
+		coerceInt64(value["attempt"]) == op.Attempt && cleanText(value["node_id"]) == fence.NodeID && cleanText(value["job_uid"]) == fence.JobUID &&
+		clusterUUIDRE.MatchString(code) && annotations["borealis.io/removed-engine-shutdown"] == fence.NodeUID+"/"+fence.JobUID+"/shutdown-requested/"+code
 }

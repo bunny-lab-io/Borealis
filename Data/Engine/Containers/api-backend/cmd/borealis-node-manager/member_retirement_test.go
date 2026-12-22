@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -111,5 +112,40 @@ func TestMemberRemovalWitnessRequiresOriginalPlannedJob(t *testing.T) {
 	job.Metadata.Annotations["borealis.io/operation-step"] = "node:" + id.NodeID + ":enter_drain"
 	if job.matches(id) {
 		t.Fatal("ordinary drain authorized retirement")
+	}
+}
+
+func TestMemberRemovalShutdownIsExplicitAndLocal(t *testing.T) {
+	id, _ := memberRemovalFixture()
+	for _, tc := range []struct {
+		input  string
+		reject bool
+		called bool
+	}{
+		{"", false, false}, {"SHUT DOWN engine-2", false, false}, {"SHUT DOWN engine-1\n", false, false}, {"SHUT DOWN engine-2\n", true, false}, {"SHUT DOWN engine-2\n", false, true},
+	} {
+		var output strings.Builder
+		count := 0
+		err := authorizeRemovedShutdown(strings.NewReader(tc.input), &output, removalMarker{memberRemovalIdentity: id}, func() error {
+			if tc.reject {
+				return errors.New("fence or survivor invalid")
+			}
+			return nil
+		}, func() error { count++; return nil })
+		if (err == nil) != tc.called || (count == 1) != tc.called || !strings.Contains(output.String(), "entire Engine engine-2 will shut down") {
+			t.Errorf("unexpected authority for %q", tc.input)
+		}
+	}
+}
+
+func TestMemberRemovalShutdownHostMounts(t *testing.T) {
+	root := "23 19 8:1 / / rw - ext4 /dev/sda1 rw"
+	if !removedStorageDetached(root + "\n24 23 0:1 / /var/lib/kubelet/pods/x/volumes/kubernetes.io~projected/y rw - tmpfs tmpfs rw\n") {
+		t.Fatal("projected mount blocked")
+	}
+	for _, line := range []string{"", "broken", root + "\n25 23 8:2 / /mnt rw - ext4 /dev/longhorn/pvc-x rw", root + "\n26 23 8:3 / /var/lib/kubelet/pods/x/volumes/kubernetes.io~csi/pvc-x/mount rw - ext4 /dev/sdb rw"} {
+		if removedStorageDetached(line) {
+			t.Fatal("unverified storage accepted")
+		}
 	}
 }

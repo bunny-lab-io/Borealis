@@ -131,6 +131,10 @@ func main() {
 		}
 	case "activate-update":
 		activateUpdate(os.Args[2:])
+	case "shutdown-removed-engine":
+		if err := shutdownRemovedEngine(); err != nil {
+			fatalf("Engine remains fenced: %v", err)
+		}
 	case "shutdown-handoff":
 		shutdownHandoff()
 	case "bootstrap-session":

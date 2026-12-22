@@ -1058,6 +1058,29 @@ describe("Cluster Management", () => {
     expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
   });
 
+  it("requires the local shutdown reference and external power verification for the failed Engine", async () => {
+    const id = "11111111-1111-4111-8111-111111111199";
+    const node = "22222222-2222-4222-8222-222222222222";
+    state.operations = [{ id, kind: "node_remove", state: "failed", current_step: `node:${node}:verify_member_removed`,
+      attempt: 1, error: "workload grace expired on engine-2", target_node_id: node,
+      payload: { emergency: false, removal_fences: { [node]: { node_name: "engine-2" } } } }];
+    const fetchMock = vi.fn(async () => ({ ok: true, status: 202, json: async () => ({ operation_id: id }) }));
+    vi.stubGlobal("fetch", fetchMock);
+    renderClusterManagement("/cluster-management?tab=operations");
+    fireEvent.click(await screen.findByRole("button", { name: "Verify shutdown" }));
+    expect(screen.getByText(/shut down the entire Engine/)).toBeInTheDocument();
+    const field = screen.getByLabelText("Typed confirmation");
+    const submit = screen.getByRole("button", { name: "Submit" });
+    fireEvent.change(field, { target: { value: "RETRY OPERATION" } });
+    expect(submit).toBeDisabled();
+    const confirmation = "VERIFIED OFF 99999999-9999-4999-8999-999999999999";
+    fireEvent.change(field, { target: { value: confirmation } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      `/api/server/cluster/operations/${id}/retry`, expect.objectContaining({ method: "POST", body: JSON.stringify({ confirmation }) })
+    ));
+  });
+
   it("renders failed node removal with friendly timestamp and retries through existing operation contract", async () => {
     state.operations = [{
       id: "11111111-1111-4111-8111-111111111199",

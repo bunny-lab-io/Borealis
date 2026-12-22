@@ -164,7 +164,7 @@ func (s *clusterTestStore) cancelClusterAdmission(_ context.Context, _ string, a
 	return map[string]any{"admission_id": admissionID, "state": "Cancelled"}, s.mutationErr
 }
 
-func (s *clusterTestStore) retryClusterOperation(_ context.Context, _ string, operationID string) (map[string]any, error) {
+func (s *clusterTestStore) retryClusterOperation(_ context.Context, _ string, operationID string, off ...string) (map[string]any, error) {
 	s.retriedID = operationID
 	return map[string]any{"state": "queued"}, s.mutationErr
 }
