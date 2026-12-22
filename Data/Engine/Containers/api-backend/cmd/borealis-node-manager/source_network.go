@@ -112,6 +112,7 @@ const (
 	sourceHTTPStartup
 	sourceHTTPNetworkObservation
 	sourceHTTPAdmissionHealth
+	sourceHTTPQuorumRead
 )
 
 func sourceNetworkHTTPGet(ctx context.Context, client *http.Client, base, path string) (raw []byte, resultErr error) {
@@ -157,7 +158,8 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 	copyClient.Transport = sourceNetworkResponseTransport{transport}
 	healthGET := purpose == sourceHTTPAdmissionHealth && request.Method == http.MethodGet && request.URL.Host == "127.0.0.1:6443" && strings.HasPrefix(request.URL.Path, "/api/v1/nodes/")
 	var authenticated atomic.Bool
-	if startup || healthGET {
+	quorumRead := purpose == sourceHTTPQuorumRead && request.Method == http.MethodPost && request.URL.String() == bootstrapMembershipQuorumURL
+	if startup || healthGET || quorumRead {
 		trace := &httptrace.ClientTrace{TLSHandshakeDone: func(state tls.ConnectionState, err error) {
 			authenticated.Store(err == nil && len(state.VerifiedChains) > 0)
 		}}
@@ -165,6 +167,9 @@ func sourceNetworkHTTPRequestStatus(client *http.Client, request *http.Request, 
 	}
 	response, err := copyClient.Do(request)
 	if err != nil {
+		if quorumRead && response == nil && authenticated.Load() && ctx.Err() == context.DeadlineExceeded && errors.Is(err, context.DeadlineExceeded) {
+			return nil, context.DeadlineExceeded
+		}
 		if (startup || healthGET) && authenticated.Load() && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 			return nil, errBootstrapStartupReadTimeout
 		}

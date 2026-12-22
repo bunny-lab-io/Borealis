@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -66,11 +67,37 @@ func parseBootstrapMembershipQuorum(raw []byte, memberID uint64) (bootstrapMembe
 
 func readBootstrapMembershipQuorum(parent context.Context, files []bootstrapHostFile, memberID uint64,
 	refresh, listener func(context.Context) error, clientFor func(*tls.Config) *http.Client) (bootstrapMembershipQuorumRead, error) {
-	fail := func() (bootstrapMembershipQuorumRead, error) {
+	if len(files) != 3 || refresh == nil || listener == nil || clientFor == nil || parent.Err() != nil {
 		return bootstrapMembershipQuorumRead{}, errBootstrapSource
 	}
-	if len(files) != 3 || refresh == nil || listener == nil || clientFor == nil || parent.Err() != nil {
-		return fail()
+	// Retry only the fixed, authenticated count-only read before a response.
+	// The same observation owns the descriptors and the 15s outer deadline.
+	// Never replay a membership change or reuse a failed response.
+	const attempts = 3
+	for attempt := 1; ; attempt++ {
+		value, err := bootstrapMembershipQuorumAttempt(parent, files, memberID, refresh, listener, clientFor)
+		if err != context.DeadlineExceeded {
+			if attempt > 1 {
+				log.Printf("membership quorum read member=%d attempt=%d verified=%t", memberID, attempt, err == nil)
+			}
+			return value, err
+		}
+		log.Printf("membership quorum read member=%d attempt=%d limit=%d reason=authenticated_response_deadline", memberID, attempt, attempts)
+		if attempt == attempts || parent.Err() != nil {
+			return bootstrapMembershipQuorumRead{}, clusterbootstrap.MembershipFailure("membership_quorum_deadline")
+		}
+		select {
+		case <-parent.Done():
+			return bootstrapMembershipQuorumRead{}, errBootstrapSource
+		case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+		}
+	}
+}
+
+func bootstrapMembershipQuorumAttempt(parent context.Context, files []bootstrapHostFile, memberID uint64,
+	refresh, listener func(context.Context) error, clientFor func(*tls.Config) *http.Client) (bootstrapMembershipQuorumRead, error) {
+	fail := func() (bootstrapMembershipQuorumRead, error) {
+		return bootstrapMembershipQuorumRead{}, errBootstrapSource
 	}
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
@@ -102,8 +129,11 @@ func readBootstrapMembershipQuorum(parent context.Context, files []bootstrapHost
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Content-Type", "application/json")
-	raw, err := sourceNetworkHTTPRequest(client, request, 4096)
+	raw, err := sourceNetworkHTTPRequestStatus(client, request, 4096, sourceHTTPQuorumRead)
 	defer clear(raw)
+	if err == context.DeadlineExceeded {
+		return bootstrapMembershipQuorumRead{}, err
+	}
 	if ctx.Err() == context.DeadlineExceeded {
 		return bootstrapMembershipQuorumRead{}, clusterbootstrap.MembershipFailure("membership_quorum_deadline")
 	}

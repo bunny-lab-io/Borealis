@@ -150,7 +150,7 @@ func TestBootstrapMembershipQuorumParser(t *testing.T) {
 }
 
 func TestBootstrapMembershipQuorumNative(t *testing.T) {
-	for _, mode := range []string{"valid single voter", "valid recovering two", "valid recovering three", "recovering extra voter", "recovering learner", "recovering renamed", "recovery with learner", "valid source", "valid target", "valid admitted target", "valid second admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
+	for _, mode := range []string{"valid single voter", "valid recovering two", "valid recovering three", "recovering extra voter", "recovering learner", "recovering renamed", "recovery with learner", "valid source", "valid target", "valid admitted target", "valid admitted first timeout", "valid admitted closing timeout", "admitted repeated timeout", "admitted timeout CA replaced", "valid second admitted target", "admitted target missing flag", "admitted mixed roles", "admitted stale UID", "closing source changed", "closing source unavailable", "missing gateway listener", "foreign gateway listener", "gateway drift", "wrong member", "cluster drift", "revision backwards", "term backwards", "gateway redirect", "gateway error", "key mode", "certificate mode", "certificate writable", "CA unrecognized mode", "CA mode changed", "CA replaced", "key replaced", "key late drift", "old capability", "listener close failed", "close failed", "client expiry", "cancel close"} {
 		t.Run(mode, func(t *testing.T) {
 			index := 0
 			if mode == "valid target" || strings.Contains(mode, "admitted") {
@@ -292,6 +292,20 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 				if r.Method != "POST" || r.Host != "127.0.0.1:2382" || r.URL.Path != "/v3/kv/range" || string(body) != bootstrapMembershipQuorumBody || len(r.TLS.PeerCertificates) < 1 || r.TLS.PeerCertificates[0].Subject.CommonName != "etcd-client" {
 					t.Error("fixed quorum request escaped")
 				}
+				if mode == "admitted repeated timeout" || (round == 1 && (mode == "valid admitted first timeout" || mode == "admitted timeout CA replaced")) || (round == 2 && mode == "valid admitted closing timeout") {
+					if mode == "admitted timeout CA replaced" {
+						raw, err := root.ReadFile(caPath)
+						if err != nil || root.WriteFile(caPath+".new", raw, 0600) != nil || root.Rename(caPath+".new", caPath) != nil {
+							t.Error("replace CA during expired request")
+						}
+					}
+					select {
+					case <-r.Context().Done():
+					case <-time.After(4 * time.Second):
+						t.Error("quorum request was not cancelled")
+					}
+					return
+				}
 				if mode == "gateway redirect" {
 					http.Redirect(w, r, "https://127.0.0.1:6443/other", 302)
 					return
@@ -415,15 +429,25 @@ func TestBootstrapMembershipQuorumNative(t *testing.T) {
 					t.Fatalf("expected %s, got %v", expected, err)
 				}
 			}
+			expectedReads := int32(2)
+			if mode == "valid admitted first timeout" || mode == "valid admitted closing timeout" {
+				expectedReads++
+			}
+			if mode == "admitted repeated timeout" && (gateways.Load() != 3 || err == nil || err.Error() != "membership_quorum_deadline") {
+				t.Fatalf("quorum read limit: %d %v", gateways.Load(), err)
+			}
+			if mode == "admitted timeout CA replaced" && gateways.Load() != 1 {
+				t.Fatal("reused changed CA")
+			}
 			if strings.HasPrefix(mode, "valid ") {
-				if err != nil || !got.Valid(clusterbootstrap.MembershipObservationRequest(request)) || got.Quorum == nil || got.Quorum.MemberID != localID || got.Quorum.ClusterID != 100 || gateways.Load() != 2 || reads.Load() != 6 {
+				if err != nil || !got.Valid(clusterbootstrap.MembershipObservationRequest(request)) || got.Quorum == nil || got.Quorum.MemberID != localID || got.Quorum.ClusterID != 100 || gateways.Load() != expectedReads || reads.Load() != 6 {
 					t.Fatal("complete native quorum proof", err, gateways.Load(), reads.Load())
 				}
 			} else if err == nil || !reflect.DeepEqual(got, bootstrapMembershipObservation{}) {
 				t.Fatal("invalid quorum evidence returned", err)
 			}
 			if strings.HasPrefix(mode, "valid ") || strings.HasPrefix(mode, "closing source ") {
-				if !slices.Equal(sourceReadAfterGateways, []int32{0, 2}) {
+				if !slices.Equal(sourceReadAfterGateways, []int32{0, expectedReads}) {
 					t.Fatalf("source identity must bracket both quorum reads: %v", sourceReadAfterGateways)
 				}
 			}
