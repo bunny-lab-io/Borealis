@@ -490,7 +490,8 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         self.assertEqual(MODULE.worker_image_policy("job-scheduler", images, old), old)
         self.assertEqual(MODULE.worker_image_policy("borealis-operator", images, old), f"{old},{target}")
         for mode in ("ready", "old member", "absent member", "old terminating pod", "missing image",
-                     "unready operator", "interrupted handoff", "generic still eligible"):
+                     "unready operator", "interrupted handoff", "generic still eligible",
+                     "removed", "removed stale", "removed active", "removed terminating", "removed pod", "removed foreign"):
             with self.subTest(mode=mode):
                 deployments, pods, nodes, patched = [], [], [], []
                 for base in MODULE.SITE_WORKER_IMAGE_ENV:
@@ -524,6 +525,27 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                             nodes.append({"metadata": {"name": n}, "status": {
                                 "conditions": [{"type": "Ready", "status": "True"}],
                                 "images": [{"names": [target]}]}})
+                if mode.startswith("removed"):
+                    nodes = nodes[:1]
+                    pods = [p for p in pods if p["spec"]["nodeName"] == "a"]
+                    for obj in deployments:
+                        meta = obj["metadata"]
+                        if meta["labels"]["borealis.io/engine-node"] not in ("b", "c"):
+                            continue
+                        meta["labels"].update({"borealis.io/node-workload": "true", "app.kubernetes.io/managed-by": "Engine.sh"})
+                        meta["generation"] = 3
+                        meta["annotations"]["borealis.io/revision"] = "d" * 40
+                        obj["spec"]["replicas"] = int(mode == "removed active")
+                        obj["status"] = {"observedGeneration": 2 if mode == "removed stale" else 3,
+                                         "terminatingReplicas": int(mode == "removed terminating")}
+                        # A retired template may reference a release older than
+                        # the incumbent. It cannot choose the next worker image.
+                        obj["spec"]["template"]["spec"]["containers"][0]["env"][0]["value"] = (
+                            "docker.io/borealis-engine/site-worker@sha256:" + "e" * 64)
+                        if mode == "removed foreign":
+                            meta["name"] += "-other"
+                        if mode == "removed pod":
+                            pods.append({"metadata": meta, "spec": obj["spec"]["template"]["spec"], "status": {}})
                 if mode == "absent member":
                     nodes.pop()
                 if mode == "old terminating pod":
@@ -541,19 +563,26 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                         self.assertEqual(args[4], patched[-1])
                         return ""
                     if "borealiscluster/borealis" in args:
-                        return json.dumps({"spec": {"activeSize": 3}})
+                        return json.dumps({"spec": {"activeSize": 1 if mode.startswith("removed") else 3}})
                     values = nodes if "nodes" in args else pods if "pods" in args else deployments
                     return json.dumps({"items": values})
 
                 with mock.patch.object(MODULE, "kubectl", side_effect=kube):
-                    if mode in ("absent member", "old terminating pod", "missing image", "unready operator", "generic still eligible"):
+                    if mode == "removed":
+                        for obj in deployments + pods:
+                            if obj["metadata"]["labels"].get("borealis.io/engine-node") == "a":
+                                obj["metadata"]["labels"]["borealis.io/node-workload"] = "true"
+                        self.assertEqual(MODULE.current_worker_images(revision, images, False), (old, old))
+                    if mode.startswith("removed ") or mode in ("absent member", "old terminating pod", "missing image", "unready operator", "generic still eligible"):
                         with self.assertRaises(MODULE.WorkerRolloutPending):
                             MODULE.advance_worker_image(revision, images, old)
                     else:
                         MODULE.advance_worker_image(revision, images, old)
                 expected = [f"deployment/{base}{suffix}" for base in ("job-scheduler", "borealis-operator")
                             for suffix in ("-a", "-b", "-c", "")]
-                self.assertEqual(patched, expected if mode == "ready" else
+                if mode == "removed":
+                    expected = [x for x in expected if not x.endswith(("-b", "-c"))]
+                self.assertEqual(patched, expected if mode in ("ready", "removed") else
                                  expected[1:] if mode == "interrupted handoff" else [])
 
     def test_only_recognized_legacy_image_gets_the_original_worker_mount(self):

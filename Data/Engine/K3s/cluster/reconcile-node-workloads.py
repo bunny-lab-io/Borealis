@@ -419,6 +419,23 @@ def worker_roles(kind: str) -> list[dict]:
     return json.loads(kubectl("-n", NAMESPACE, "get", kind, "-l", selector, "-o", "json"))["items"]
 
 
+def inactive_worker_deployment(obj: dict) -> bool:
+    # Shrink retains node templates. A desired zero alone does not prove
+    # withdrawal. Both callers still inspect Pods, including terminating ones.
+    meta, status = obj["metadata"], obj.get("status", {})
+    labels = meta["labels"]
+    node = labels.get("borealis.io/engine-node")
+    generation = meta.get("generation")
+    return bool(node and labels.get("borealis.io/node-workload") == "true"
+                and labels.get("app.kubernetes.io/managed-by") == "Engine.sh"
+                and labels.get(CANDIDATE_LABEL) == "false"
+                and meta["name"] == deployment_name(labels["app.kubernetes.io/name"], node)
+                and not meta.get("deletionTimestamp") and obj["spec"].get("replicas") == 0
+                and generation and status.get("observedGeneration") == generation
+                and all(status.get(field, 0) == 0 for field in
+                        ("replicas", "readyReplicas", "availableReplicas", "updatedReplicas", "terminatingReplicas")))
+
+
 def current_worker_images(revision: str, images: dict, initialize: bool) -> tuple[str, str]:
     target = staged_site_worker_image(images)
     policies = set()
@@ -428,6 +445,8 @@ def current_worker_images(revision: str, images: dict, initialize: bool) -> tupl
         for role in worker_roles(kind):
             meta = role["metadata"]
             base = meta["labels"]["app.kubernetes.io/name"]
+            if kind == "deployments" and inactive_worker_deployment(role):
+                continue
             per_node = meta["labels"].get("borealis.io/node-workload") == "true"
             if not per_node:
                 if kind == "deployments" and role["spec"].get("replicas", 1) == 0:
@@ -501,6 +520,8 @@ def advance_worker_image(revision: str, images: dict[str, str], incumbent: str) 
             continue
         node = meta["labels"].get("borealis.io/engine-node", "")
         key = (base, node)
+        if node not in members and inactive_worker_deployment(obj):
+            continue
         if key not in expected or meta["name"] != deployment_name(base, node):
             raise WorkerRolloutPending("worker role is outside the admitted membership")
         if meta.get("annotations", {}).get("borealis.io/revision") != revision:
