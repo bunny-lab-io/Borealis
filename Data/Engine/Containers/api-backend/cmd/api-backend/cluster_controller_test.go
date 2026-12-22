@@ -3782,3 +3782,50 @@ func TestK3sUpgradeRestartWaitsForAppliedNodeReceipt(t *testing.T) {
 		t.Fatalf("node reads=%d err=%v", reads.Load(), err)
 	}
 }
+
+func TestPlannedRemovalWaitsForFencedWorkloads(t *testing.T) {
+	for _, tc := range []struct {
+		label, body string
+		allow       bool
+	}{
+		{"empty", `{"items":[]}`, true},
+		{"terminal", `{"items":[{"status":{"phase":"Succeeded"}}]}`, true},
+		{"incomplete", `{}`, false},
+		{"paginated", `{"metadata":{"continue":"more"},"items":[]}`, false},
+		{"terminating", `{"items":[{"metadata":{"deletionTimestamp":"2026-12-21T23:00:00Z"},"status":{"phase":"Running"}}]}`, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			calls := make(chan bool, 4)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/apis/apps/v1/namespaces/borealis/deployments" && r.Method == "GET":
+					selector := r.URL.Query().Get("labelSelector")
+					if !strings.HasPrefix(selector, "borealis.io/engine-node=engine-2,borealis.io/node-workload=true,app.kubernetes.io/name=") {
+						t.Errorf("wrong selector %s", selector)
+					}
+					_, app, _ := strings.Cut(selector, "app.kubernetes.io/name=")
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": app + "-engine-2"}}}})
+				case strings.HasPrefix(r.URL.Path, "/apis/apps/v1/namespaces/borealis/deployments/") && r.Method == "PATCH" && strings.HasSuffix(r.URL.Path, "-engine-2"):
+					calls <- true
+					w.Write([]byte("{}"))
+				case r.URL.Path == "/api/v1/namespaces/borealis/pods" && r.Method == "GET":
+					if len(calls) != 3 || r.URL.Query().Get("fieldSelector") != "spec.nodeName=engine-2" || r.URL.Query().Get("labelSelector") != "borealis.io/node-workload=true" {
+						t.Error("wrong fence scope or ordering")
+					}
+					calls <- true
+					w.Write([]byte(tc.body))
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected", 400)
+				}
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := runner.drainFencedWorkloads(ctx, "engine-2"); (err == nil) != tc.allow || len(calls) != 4 {
+				t.Fatalf("calls=%d err=%v", len(calls), err)
+			}
+		})
+	}
+}

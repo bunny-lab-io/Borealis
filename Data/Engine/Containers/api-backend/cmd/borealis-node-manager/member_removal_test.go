@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,10 +36,11 @@ func TestMemberRemovalRejectsMissingAndMalformedIdentityBeforeHostWork(t *testin
 
 func TestMemberRemovalClientRejectsLegacyOrMismatchedAcknowledgement(t *testing.T) {
 	identity, _ := memberRemovalFixture()
-	for _, changed := range []string{"", "operation_id", "node_id", "node_name", "node_uid", "etcd_member_name", "service_disabled", "fence_marker", "fence_drop_in", "k3s_state", "armed_at", "legacy"} {
+	for _, changed := range []string{"", "operation_id", "node_id", "node_name", "node_uid", "etcd_member_name", "service_disabled", "fence_marker", "fence_drop_in", "k3s_state", "armed_at", "original_service", "legacy"} {
 		_, result := memberRemovalFixture()
 		result["service_disabled"], result["k3s_state"] = true, "active"
 		result["fence_marker"], result["fence_drop_in"] = memberFencePath, memberFenceDropIn
+		result["original_service"] = removalInvocation{1234, "12345678123456781234567812345678", 22}
 		result["armed_at"] = "2026-09-05T12:00:00Z"
 		if changed == "legacy" {
 			delete(result, "operation_id")
@@ -62,6 +64,9 @@ func TestMemberRemovalFenceChecksIdentityAndPersistsAcknowledgement(t *testing.T
 	}
 	root := t.TempDir()
 	markerPath, dropInPath := filepath.Join(root, "borealis", "fence.json"), filepath.Join(root, "k3s.service.d", "fence.conf")
+	if err := os.WriteFile(filepath.Join(root, "name"), []byte(identity.EtcdMemberName), 0600); err != nil {
+		t.Fatal(err)
+	}
 	commands := []string{}
 	command := func(_ context.Context, _, executable string, args ...string) (string, error) {
 		invocation := executable + " " + strings.Join(args, " ")
@@ -69,8 +74,10 @@ func TestMemberRemovalFenceChecksIdentityAndPersistsAcknowledgement(t *testing.T
 		switch invocation {
 		case "k3s kubectl get node engine-2 -o json":
 			return removalIdentityJSON(identity), nil
-		case "systemctl show --property=LoadState --value k3s.service":
-			return "loaded", nil
+		case "systemctl show k3s.service --property=Id,MainPID,InvocationID,ActiveState,SubState --no-pager":
+			return serviceFixture(os.Getpid()), nil
+		case "systemctl show --property=UnitFileState --value k3s.service":
+			return "disabled", nil
 		case "systemctl disable k3s.service":
 			var recorded memberRemovalIdentity
 			raw, err := os.ReadFile(markerPath)
@@ -89,12 +96,12 @@ func TestMemberRemovalFenceChecksIdentityAndPersistsAcknowledgement(t *testing.T
 		return "", errors.New("unexpected command")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		result, err := prepareMemberRemovalFence(context.Background(), identity, "planned pair removal", command, markerPath, dropInPath)
+		result, err := prepareMemberRemovalFence(context.Background(), identity, "planned pair removal", command, markerPath, dropInPath, root)
 		if err != nil || result["service_disabled"] != true || result["node_uid"] != identity.NodeUID || result["operation_id"] != identity.OperationID {
 			t.Fatalf("fence/replay acknowledgement failed: %#v %v", result, err)
 		}
 	}
-	if commands[0] != "k3s kubectl get node engine-2 -o json" || len(commands) != 12 {
+	if commands[1] != "k3s kubectl get node engine-2 -o json" || len(commands) != 12 {
 		t.Fatalf("unsafe command sequence: %v", commands)
 	}
 	for path, mode := range map[string]os.FileMode{markerPath: 0o600, dropInPath: 0o644} {
@@ -106,7 +113,7 @@ func TestMemberRemovalFenceChecksIdentityAndPersistsAcknowledgement(t *testing.T
 	changed := identity
 	changed.OperationID = "33333333-3333-4333-8333-333333333333"
 	before := len(commands)
-	if _, err := prepareMemberRemovalFence(context.Background(), changed, "stale replay", command, markerPath, dropInPath); err == nil || len(commands) != before+1 {
+	if _, err := prepareMemberRemovalFence(context.Background(), changed, "stale replay", command, markerPath, dropInPath, root); err == nil || len(commands) != before+2 {
 		t.Fatalf("different operation replaced existing fence: err=%v commands=%v", err, commands[before:])
 	}
 }
@@ -126,6 +133,9 @@ func TestMemberRemovalRefusesReusedHostnameAndChangedEtcdIdentity(t *testing.T) 
 			calls := 0
 			command := func(_ context.Context, _, _ string, _ ...string) (string, error) {
 				calls++
+				if calls == 1 {
+					return serviceFixture(os.Getpid()), nil
+				}
 				if field == "missing" {
 					return "", errors.New("Node not found")
 				}
@@ -134,7 +144,7 @@ func TestMemberRemovalRefusesReusedHostnameAndChangedEtcdIdentity(t *testing.T) 
 				}
 				return removalIdentityJSON(observed), nil
 			}
-			if _, err := prepareMemberRemovalFence(context.Background(), identity, "test", command, filepath.Join(root, "fence.json"), filepath.Join(root, "fence.conf")); err == nil || calls != 1 {
+			if _, err := prepareMemberRemovalFence(context.Background(), identity, "test", command, filepath.Join(root, "fence.json"), filepath.Join(root, "fence.conf"), root); err == nil || calls != 2 {
 				t.Fatalf("reused/missing identity reached service mutation: %v calls=%d", err, calls)
 			}
 			entries, _ := os.ReadDir(root)
@@ -143,4 +153,8 @@ func TestMemberRemovalRefusesReusedHostnameAndChangedEtcdIdentity(t *testing.T) 
 			}
 		})
 	}
+}
+
+func serviceFixture(pid int) string {
+	return fmt.Sprintf("Id=k3s.service\nMainPID=%d\nInvocationID=12345678123456781234567812345678\nActiveState=active\nSubState=running", pid)
 }

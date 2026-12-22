@@ -50,15 +50,22 @@ func parseSourceKubeletService(raw []byte) (sourceKubeletService, error) {
 	}
 	pid, err := strconv.ParseUint(values["MainPID"], 10, 31)
 	invocation := values["InvocationID"]
-	if err != nil || pid < 2 || strconv.FormatUint(pid, 10) != values["MainPID"] || len(values) != 5 || values["Id"] != "k3s.service" || values["ActiveState"] != "active" || values["SubState"] != "running" || len(invocation) != 32 || invocation == strings.Repeat("0", 32) {
+	if err != nil || pid < 2 || strconv.FormatUint(pid, 10) != values["MainPID"] || len(values) != 5 || values["Id"] != "k3s.service" || values["ActiveState"] != "active" || values["SubState"] != "running" || !validServiceInvocation(invocation) {
 		return fail()
+	}
+	return sourceKubeletService{pid, invocation}, nil
+}
+
+func validServiceInvocation(invocation string) bool {
+	if len(invocation) != 32 || invocation == strings.Repeat("0", 32) {
+		return false
 	}
 	for _, b := range []byte(invocation) {
 		if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') {
-			return fail()
+			return false
 		}
 	}
-	return sourceKubeletService{pid, invocation}, nil
+	return true
 }
 
 func sourceKubeletRead(root *os.Root, name string, limit int64) ([]byte, error) {

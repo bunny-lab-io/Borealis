@@ -2449,9 +2449,10 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 		}
 		action := strings.TrimPrefix(step.Name, "node:"+step.NodeID+":")
 		var removalFence clusterRemovalFence
+		var removalNode map[string]any
 		if plannedClusterRemoval(operation) {
 			var err error
-			removalFence, _, err = r.removalFenceStatus(ctx, operation, node)
+			removalFence, removalNode, err = r.removalFenceStatus(ctx, operation, node)
 			if err != nil {
 				return err
 			}
@@ -2480,6 +2481,14 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			}
 			return r.prepareRemovalFence(ctx, operation, node)
 		case "remove_etcd_membership":
+			// Keep kubelet available until the target workloads actually exit.
+			// K3s uses KillMode=process and surviving shims can outlive membership.
+			annotations := clusterStringMap(nestedMap(removalNode, "metadata")["annotations"])
+			if removalFence.AcknowledgedAt > 0 && removalNode != nil && annotations[clusterK3sEtcdRemoveAnnotation] != "true" && annotations[clusterK3sEtcdRemovedNameAnnotation] == "" {
+				if err := r.drainFencedWorkloads(ctx, node.Name); err != nil {
+					return err
+				}
+			}
 			return r.removeEtcdMembership(ctx, node.Name, removalFence)
 		case "wait_member_fenced":
 			return r.waitNodeNotReady(ctx, node.Name)
@@ -5348,6 +5357,43 @@ func (r *kubernetesClusterStepRunner) memberRemovalStateHealthy(ctx context.Cont
 		}
 	}
 	return true, nil
+}
+
+func (r *kubernetesClusterStepRunner) drainFencedWorkloads(ctx context.Context, node string) error {
+	if err := r.retireMemberWorkloads(ctx, node); err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?fieldSelector=%s&labelSelector=%s", r.namespace, url.QueryEscape("spec.nodeName="+node), url.QueryEscape("borealis.io/node-workload=true"))
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		var pods struct {
+			Items    []map[string]any `json:"items"`
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+		}
+		if err := r.kube.getJSON(ctx, path, &pods); err != nil {
+			return fmt.Errorf("verify workload exit on %s: %w", node, err)
+		}
+		if pods.Items == nil || pods.Metadata.Continue != "" {
+			return fmt.Errorf("incomplete workload observation for %s", node)
+		}
+		pending := 0
+		for _, pod := range pods.Items {
+			if !textInSet(cleanText(nestedMap(pod, "status")["phase"]), "Succeeded", "Failed") {
+				pending++
+			}
+		}
+		if pending == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for %d node workloads to exit on %s before etcd removal: %w", pending, node, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 func (r *kubernetesClusterStepRunner) retireMemberWorkloads(ctx context.Context, nodeName string) error {

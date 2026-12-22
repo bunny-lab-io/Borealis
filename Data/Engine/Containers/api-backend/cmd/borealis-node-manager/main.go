@@ -65,6 +65,7 @@ type actionRequest struct {
 
 type manager struct {
 	memberLifecycle sync.Mutex
+	removalArmed    chan struct{}
 	repoRoot        string
 	nodeName        string
 	secret          []byte
@@ -506,6 +507,11 @@ func serve() {
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	m.removalArmed = make(chan struct{}, 1)
+	if marker, err := loadRemovalMarker(memberFencePath, m.nodeName); err == nil && marker.Disabled {
+		m.removalArmed <- struct{}{}
+	}
+	go m.monitorRemoval(rootCtx)
 	go m.reportEtcdLeadership(rootCtx)
 	exited := make(chan error, 1)
 	go func() {

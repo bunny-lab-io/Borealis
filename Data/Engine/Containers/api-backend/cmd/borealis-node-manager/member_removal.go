@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 	"time"
 )
 
@@ -50,15 +49,17 @@ func validateRemovalAcknowledgement(raw []byte, identity memberRemovalIdentity) 
 		Verb   string `json:"verb"`
 		Result struct {
 			memberRemovalIdentity
-			ServiceDisabled bool   `json:"service_disabled"`
-			K3sState        string `json:"k3s_state"`
-			FenceMarker     string `json:"fence_marker"`
-			FenceDropIn     string `json:"fence_drop_in"`
-			ArmedAt         string `json:"armed_at"`
+			Original        removalInvocation `json:"original_service"`
+			ServiceDisabled bool              `json:"service_disabled"`
+			K3sState        string            `json:"k3s_state"`
+			FenceMarker     string            `json:"fence_marker"`
+			FenceDropIn     string            `json:"fence_drop_in"`
+			ArmedAt         string            `json:"armed_at"`
 		} `json:"result"`
 	}
 	if json.Unmarshal(raw, &response) != nil || !response.OK || response.Verb != "PrepareMemberRemoval" ||
 		response.Result.memberRemovalIdentity != identity || !response.Result.ServiceDisabled || response.Result.K3sState != "active" ||
+		response.Result.Original.PID < 2 || response.Result.Original.Start == 0 || !validServiceInvocation(response.Result.Original.Invocation) ||
 		response.Result.FenceMarker != memberFencePath || response.Result.FenceDropIn != memberFenceDropIn {
 		return errors.New("successful identity-bound persistent fence response required; upgrade the installed node manager before planned removal")
 	}
@@ -91,10 +92,21 @@ func (m *manager) prepareMemberRemoval(ctx context.Context, params map[string]an
 	if err != nil {
 		return nil, err
 	}
-	return prepareMemberRemovalFence(ctx, identity, requiredReason(params), run, memberFencePath, memberFenceDropIn)
+	result, err := prepareMemberRemovalFence(ctx, identity, requiredReason(params), run, memberFencePath, memberFenceDropIn, removalEtcdDir)
+	if err == nil {
+		select {
+		case m.removalArmed <- struct{}{}:
+		default:
+		}
+	}
+	return result, err
 }
 
-func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdentity, reason string, command memberRemovalRun, markerPath, dropInPath string) (map[string]any, error) {
+func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdentity, reason string, command memberRemovalRun, markerPath, dropInPath, etcdDir string) (map[string]any, error) {
+	original, err := originalService(ctx, command)
+	if err != nil {
+		return nil, err
+	}
 	raw, err := command(ctx, "", "k3s", "kubectl", "get", "node", identity.NodeName, "-o", "json")
 	if err != nil {
 		return nil, err
@@ -102,17 +114,30 @@ func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdenti
 	if err := verifyRemovalIdentity([]byte(raw), identity); err != nil {
 		return nil, err
 	}
-	if previous, err := os.ReadFile(markerPath); err == nil {
-		var recorded memberRemovalIdentity
-		if json.Unmarshal(previous, &recorded) != nil || recorded != identity {
-			return nil, errors.New("existing removal fence belongs to another operation or target; explicit membership recovery required")
+	if err := verifyNativeRemoval(etcdDir, identity.EtcdMemberName, false); err != nil {
+		return nil, err
+	}
+	if previous, err := readFenceEvidence(markerPath, 0600); err == nil {
+		var recorded removalMarker
+		if json.Unmarshal(previous, &recorded) != nil || recorded.memberRemovalIdentity != identity || recorded.Service != original {
+			return nil, errors.New("existing removal fence belongs to another operation, target or invocation")
+		}
+		if recorded.Disabled {
+			current, err := originalService(ctx, command)
+			if err != nil || current != original {
+				return nil, errors.New("k3s.service changed during fence replay")
+			}
+			if err := verifyRestartFence(ctx, command, dropInPath); err != nil {
+				return nil, err
+			}
+			var result map[string]any
+			if err := json.Unmarshal(previous, &result); err != nil {
+				return nil, err
+			}
+			return result, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
-	}
-	loadState, err := command(ctx, "", "systemctl", "show", "--property=LoadState", "--value", "k3s.service")
-	if err != nil || strings.TrimSpace(loadState) != "loaded" {
-		return nil, errors.New("k3s.service is unavailable for controlled membership fence")
 	}
 	if err := os.MkdirAll(filepath.Dir(markerPath), 0o750); err != nil {
 		return nil, err
@@ -127,7 +152,7 @@ func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdenti
 	marker := map[string]any{
 		"operation_id": identity.OperationID, "node_id": identity.NodeID, "node_name": identity.NodeName,
 		"node_uid": identity.NodeUID, "etcd_member_name": identity.EtcdMemberName,
-		"reason": reason, "armed_at": time.Now().UTC().Format(time.RFC3339Nano),
+		"original_service": original, "reason": reason, "armed_at": time.Now().UTC().Format(time.RFC3339Nano),
 		"recovery": "Remove this marker and member-removal systemd drop-in, run systemctl daemon-reload, then explicitly enable and start k3s.service only after cluster membership recovery approval.",
 	}
 	encoded, err := json.Marshal(marker)
@@ -137,7 +162,7 @@ func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdenti
 	if err := writeRemovalFenceFile(markerPath, append(encoded, '\n'), 0o600); err != nil {
 		return nil, err
 	}
-	if err := writeRemovalFenceFile(dropInPath, []byte("[Service]\nRestart=no\n"), 0o644); err != nil {
+	if err := writeRemovalFenceFile(dropInPath, []byte(restartFence), 0o644); err != nil {
 		return nil, err
 	}
 	if _, err := command(ctx, "", "systemctl", memberRemovalFenceSystemctlArgs()...); err != nil {
@@ -146,16 +171,25 @@ func prepareMemberRemovalFence(ctx context.Context, identity memberRemovalIdenti
 	if _, err := command(ctx, "", "systemctl", "daemon-reload"); err != nil {
 		return nil, err
 	}
-	restartPolicy, err := command(ctx, "", "systemctl", "show", "--property=Restart", "--value", "k3s.service")
-	if err != nil || strings.TrimSpace(restartPolicy) != "no" {
-		return nil, errors.New("k3s.service restart policy was not fenced")
+	if err := verifyRestartFence(ctx, command, dropInPath); err != nil {
+		return nil, err
 	}
-	activeState, err := command(ctx, "", "systemctl", "is-active", "k3s.service")
-	if err != nil || strings.TrimSpace(activeState) != "active" {
-		return nil, errors.New("k3s.service stopped before managed etcd membership removal")
+	current, err := originalService(ctx, command)
+	if err != nil || current != original {
+		return nil, errors.New("k3s.service changed during membership fence")
+	}
+	if err := verifyNativeRemoval(etcdDir, identity.EtcdMemberName, false); err != nil {
+		return nil, err
 	}
 	marker["fence_marker"], marker["fence_drop_in"] = markerPath, dropInPath
 	marker["service_disabled"], marker["k3s_state"] = true, "active"
+	encoded, err = json.Marshal(marker)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeRemovalFenceFile(markerPath, append(encoded, '\n'), 0600); err != nil {
+		return nil, err
+	}
 	return marker, nil
 }
 
