@@ -381,6 +381,16 @@ func clusterSSHPostgresVolumeAffinity(raw any, node string) bool {
 }
 
 func clusterSSHStorageBoundVolume(claim, pv, volume map[string]any) (clusterSSHStorageVolume, error) {
+	v, err := inspectClusterVolumeBinding(claim, pv, volume)
+	if err == nil && !textInSet(v.Robustness, "healthy", "degraded", "unknown") {
+		return clusterSSHStorageVolume{}, clusterbootstrap.ErrPreparationConfig
+	}
+	return v, err
+}
+
+// Binding remains independently verifiable for an offline retained disk.
+// Admission still rejects faulted volumes.
+func inspectClusterVolumeBinding(claim, pv, volume map[string]any) (clusterSSHStorageVolume, error) {
 	fail := func() (clusterSSHStorageVolume, error) {
 		return clusterSSHStorageVolume{}, clusterbootstrap.ErrPreparationConfig
 	}
@@ -425,7 +435,7 @@ func clusterSSHStorageBoundVolume(claim, pv, volume map[string]any) (clusterSSHS
 		return fail()
 	}
 	state, robustness := clusterSSHStorageText(vt, "state"), clusterSSHStorageText(vt, "robustness")
-	if !textInSet(state, "attached", "detached") || !textInSet(robustness, "healthy", "degraded", "unknown") {
+	if !textInSet(state, "attached", "detached") || !textInSet(robustness, "healthy", "degraded", "unknown", "faulted") {
 		return fail()
 	}
 	result := clusterSSHStorageVolume{Claim: c.Name, ClaimUID: c.UID, PV: p.Name, PVUID: p.UID, VolumeUID: v.UID, StorageClass: class, Role: "other", Bytes: capacity, Replicas: replicas, DataLocality: locality, State: state, Robustness: robustness,

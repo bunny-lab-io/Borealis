@@ -309,7 +309,20 @@ def validate_cluster_controller_contract() -> None:
     application_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-application-health"]
     if len(application_bindings) != 1 or application_bindings[0].get("metadata") != {"name": "borealis-cluster-application-health", "namespace": "borealis"} or application_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-application-health"} or application_bindings[0].get("subjects") != binding.get("subjects"):
         fail("application health RoleBinding must bind only controller ServiceAccount")
-    if sum(item.get("kind") == "Role" for item in objects) != 8 or sum(item.get("kind") == "RoleBinding" for item in objects) != 8:
+    retirement = "borealis-retain-removed-replica"
+    retirement_metadata = {"name": retirement, "namespace": "borealis"}
+    replicas = ["borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"]
+    retirement_rules = [
+        {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "resourceNames": replicas, "verbs": ["patch"]},
+        {"apiGroups": [""], "resources": ["pods"], "resourceNames": replicas, "verbs": ["delete"]},
+    ]
+    roles = [obj for obj in objects if obj.get("metadata") == retirement_metadata and obj.get("kind") == "Role"]
+    bindings = [obj for obj in objects if obj.get("metadata") == retirement_metadata and obj.get("kind") == "RoleBinding"]
+    if len(roles) != 1 or roles[0].get("rules") != retirement_rules:
+        fail("replica retirement requires only named PVC patch and Pod delete permissions")
+    if len(bindings) != 1 or bindings[0].get("subjects") != binding.get("subjects") or bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": retirement}:
+        fail("replica retirement must bind only the controller in borealis")
+    if sum(item.get("kind") == "Role" for item in objects) != 9 or sum(item.get("kind") == "RoleBinding" for item in objects) != 9:
         fail("controller must not gain additional namespaced permissions")
     storage_class_rules = [rule for rule in rules if "storageclasses" in (rule.get("resources") or [])]
     if storage_class_rules != [{"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ["get"]}]:

@@ -21,6 +21,35 @@ metadata:
 automountServiceAccountToken: true
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: borealis-retain-removed-replica
+  namespace: borealis
+rules:
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    resourceNames: ["borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"]
+    verbs: ["patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    resourceNames: ["borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"]
+    verbs: ["delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: borealis-retain-removed-replica
+  namespace: borealis
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: borealis-retain-removed-replica
+subjects:
+  - kind: ServiceAccount
+    name: borealis-cluster-controller
+    namespace: borealis
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: borealis-cluster-controller

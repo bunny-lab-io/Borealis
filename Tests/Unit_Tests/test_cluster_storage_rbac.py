@@ -25,6 +25,24 @@ class ClusterStorageRBACTests(unittest.TestCase):
         with mock.patch.object(policy.yaml, "safe_load_all", return_value=objects):
             policy.validate_cluster_controller_contract()
 
+    def test_replica_retirement_rejects_broader_grants(self):
+        for change in ("namespace", "delete claim", "all pods", "other account", "extra name"):
+            with self.subTest(change=change):
+                objects = copy.deepcopy(self.objects)
+                role, binding = [obj for obj in objects if obj.get("metadata", {}).get("name") == "borealis-retain-removed-replica"]
+                if change == "namespace":
+                    role["metadata"]["namespace"] = "default"
+                elif change == "delete claim":
+                    role["rules"][0]["verbs"].append("delete")
+                elif change == "all pods":
+                    del role["rules"][1]["resourceNames"]
+                elif change == "other account":
+                    binding["subjects"][0]["name"] = "default"
+                else:
+                    role["rules"][1]["resourceNames"].append("other")
+                with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                    self.validate(objects)
+
     def test_committed_controller_passes(self):
         self.validate(self.objects)
 

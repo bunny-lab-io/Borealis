@@ -164,7 +164,7 @@ func TestClusterSSHStorageBrokerProjection(t *testing.T) {
 			},
 			"no artifact capacity": func(v *clusterSSHStorageSnapshot) { v.Requirements.ArtifactReplicaBytes = 0 },
 			"PG overflow":          func(v *clusterSSHStorageSnapshot) { v.Requirements.PostgresInstanceBytes = uint64(math.MaxInt64) + 1 },
-			"wrong instances":      func(v *clusterSSHStorageSnapshot) { v.Requirements.ConfiguredPostgresInstances = 2 },
+			"wrong instances":      func(v *clusterSSHStorageSnapshot) { v.Requirements.ConfiguredPostgresInstances = 4 },
 			"no volumes":           func(v *clusterSSHStorageSnapshot) { v.Requirements.Volumes = nil },
 			"unknown role":         func(v *clusterSSHStorageSnapshot) { v.Requirements.Volumes[0].Role = "free" },
 			"artifact renamed":     func(v *clusterSSHStorageSnapshot) { v.Requirements.Volumes[0].Claim = "aaa" },

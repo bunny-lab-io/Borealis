@@ -166,11 +166,7 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 	pgClass := clusterSSHStorageText(storage, "storageClass")
 	instances, instancesOK := clusterSSHStorageInteger(spec["instances"])
 	ready, readyOK := clusterSSHStorageInteger(status["readyInstances"])
-	wantInstances := int64(1)
-	if len(source.Members) == 2 {
-		wantInstances = 3
-	}
-	if !ok || owner.Name != "borealis-postgres" || !sizeOK || !clusterSSHStorageName(pgClass) || !instancesOK || instances != wantInstances || !readyOK || ready != int64(len(source.Members)) ||
+	if !ok || owner.Name != "borealis-postgres" || !sizeOK || !clusterSSHStorageName(pgClass) || !instancesOK || !validSourceDatabaseSize(len(source.Members), instances) || !readyOK || ready != int64(len(source.Members)) ||
 		!clusterSSHStorageEmptyMap(spec["walStorage"]) || !clusterSSHStorageEmptyList(spec["tablespaces"]) || !clusterSSHStorageEmptyMap(spec["ephemeralVolumeSource"]) || !clusterSSHStorageEmptyMap(storage["pvcTemplate"]) {
 		return fail("PostgreSQL cluster sizing and readiness")
 	}
@@ -294,12 +290,16 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 		if err != nil {
 			return fail("Longhorn volume")
 		}
-		value, err := clusterSSHStorageBoundVolume(claim, pv, volume)
+		value, err := inspectClusterVolumeBinding(claim, pv, volume)
 		if err != nil || seenPVUID[value.PVUID] || seenVolumeUID[value.VolumeUID] {
 			return fail("bound volume identity")
 		}
 		seenPVUID[value.PVUID], seenVolumeUID[value.VolumeUID] = true, true
-		if id.Name == clusterSharedArtifactPVCName {
+		if _, serving := activeClaims[id.Name]; !serving && retainedReplicaInventory(owner, claim, pv, volume, value) {
+			value.Role = "retained"
+		} else if value.Robustness == "faulted" {
+			return fail("faulted volume without fenced retirement evidence")
+		} else if id.Name == clusterSharedArtifactPVCName {
 			if !clusterSSHStorageEmptyList(clusterSSHStorageMap(claim, "metadata")["ownerReferences"]) || !clusterSSHStorageStrings(cs["accessModes"], "ReadWriteMany") || value.DataLocality != "disabled" || value.Replicas < int64(len(source.Members)) || value.State != "attached" || !textInSet(value.Robustness, "healthy", "degraded") {
 				return fail("shared artifact volume health and placement")
 			}
@@ -316,7 +316,7 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 			activeFound++
 		}
 		affinity := clusterSSHStorageMap(pv, "spec")["nodeAffinity"]
-		if !clusterSSHStorageEmptyMap(affinity) {
+		if value.Role != "retained" && !clusterSSHStorageEmptyMap(affinity) {
 			// Only a healthy, owned strict-local PostgreSQL volume has an observed Node.
 			if value.Role != "postgres" || !clusterSSHPostgresVolumeAffinity(affinity, value.Node) {
 				return fail("PostgreSQL volume affinity")
@@ -430,4 +430,24 @@ func (c *kubernetesAPIClient) getClusterSSHStorageJSON(ctx context.Context, path
 		return clusterbootstrap.ErrPreparationConfig
 	}
 	return c.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, out)
+}
+
+// Approved emergency removal converges to two configured instances. Existing
+// three-instance plans still require the exact two healthy source Pods.
+func validSourceDatabaseSize(members int, instances int64) bool {
+	return members == 1 && instances == 1 || members == 2 && (instances == 2 || instances == 3)
+}
+
+// A retired replica consumes capacity. It provides no availability, backup,
+// free space or authority to reuse the old disk, even on the same hostname.
+func retainedReplicaInventory(owner clusterSSHStorageIdentity, claim, pv, volume map[string]any, v clusterSSHStorageVolume) bool {
+	meta := clusterSSHStorageMap(claim, "metadata")
+	labels, ann := clusterSSHStorageMap(meta, "labels"), clusterSSHStorageMap(meta, "annotations")
+	parts := strings.Split(clusterSSHStorageText(ann, removalClaimReceipt), "/")
+	ps := clusterSSHStorageMap(pv, "spec")
+	vs, vt := clusterSSHStorageMap(volume, "spec"), clusterSSHStorageMap(volume, "status")
+	return len(parts) == 4 && vipScopeUUID(parts[0]) && parts[1] == owner.UID && vipScopeUUID(parts[2]) && parts[3] == v.ClaimUID &&
+		removableInstance(v.Claim) && v.PV == "pvc-"+v.ClaimUID && v.StorageClass == "borealis-longhorn-local" && v.DataLocality == "strict-local" && v.Replicas == 1 && v.State == "detached" &&
+		clusterSSHStorageEmptyList(meta["ownerReferences"]) && ann["cnpg.io/pvcStatus"] == "detached" && labels["cnpg.io/cluster"] == owner.Name && labels["cnpg.io/instanceName"] == v.Claim && labels["cnpg.io/pvcRole"] == "PG_DATA" && labels["cnpg.io/instanceRole"] == "replica" &&
+		ps["persistentVolumeReclaimPolicy"] == "Retain" && vs["nodeID"] == "" && vt["currentNodeID"] == "" && clusterSSHStorageEmptyText(vt["pendingNodeID"])
 }

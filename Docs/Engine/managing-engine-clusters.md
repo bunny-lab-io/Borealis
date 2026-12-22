@@ -519,6 +519,11 @@ For initial deployment, follow [WebUI Cluster Deployment](#webui-cluster-deploym
 
 If the failed Engine cannot be repaired, [power it off and confirm emergency removal](#emergency-remove-a-failed-node). Keep both survivors online. Wait for permanent removal to complete and verify **2 active / 3 desired** and **Degraded Quorum**.
 
+!!! warning "Preserve the failed Engine’s storage"
+    If an inactive database replica is pinned to the failed Engine, Borealis checks both survivors, synchronous replication and a recovery backup before detaching its claim and retiring the pending replica. Keep the failed Engine powered off. If removal stops, review Cluster Events and verify the reported condition before retrying the same operation. Do not delete volumes or force promotion.
+
+    A retained claim does not copy the data. Replacing a disk or restoring a clean baseline can permanently erase its only local replica. Verify authoritative surviving data and recoverable backups before reusing the host.
+
 1. Save the failure diagnostics and the old Kubernetes Node UID and etcd member ID.
 2. Use a clean Ubuntu host that meets the [joining-host requirements](#requirements). To reuse the same VM, keep it off until you have replaced its old installation with a verified clean baseline. Never boot the removed installation again.
 3. Verify that the old membership is absent on both survivors. Check that the clean host has no old cluster credentials, K3s data or attached application volumes. Stop if any check is uncertain.
@@ -2542,6 +2547,7 @@ Before upgrading from a release without this ownership protocol, let active work
     - `POST /api/server/cluster/postgres/emergency-failover`
     - Safe `3 -> 1` removal requires canonical `paired_node_id` plus `REMOVE NODE PAIR`.
     - Emergency removal requires `TARGET IS POWERED OFF` plus `EMERGENCY REMOVE NODE`.
+    - During emergency scale-down, `cluster_removed_replica.go` implements the claim-preserving portion of CloudNativePG 1.30.3 `destroy --keep-pvc`. The namespaced Role permits PVC patch and Pod deletion for `borealis-postgres-1` through `-3` only. Later serials require review. A serial never establishes Engine placement. Match the exact retained PV affinity, Longhorn detachment, cluster owner and unscheduled replica. Recheck controller authority and synchronous survivors at mutation boundaries. A conditional patch records operation, cluster, Pod and claim UIDs for resumption. The Pod deletion uses UID and resource version preconditions. Keep detached capacity occupied and exclude it from serving redundancy. At settlement release only the exact completed SSH admission with no live lease or credentials. Review permission hardening in [#559](https://github.com/bunny-lab-io/Borealis/issues/559).
     - Release, HMR, and operation endpoints:
     - `GET /api/server/cluster/releases`
     - `POST /api/server/cluster/hmr/start` — legacy bounded contract; returns `409 cluster_hmr_entry_disabled` after Admin/input validation.

@@ -97,6 +97,38 @@ func (c *clusterController) requireRemovalCompletion(ctx context.Context, tx *sq
 // the admission that matches this persistent fence. Legacy and unrelated
 // reservations stay untouched, even if a hostname or IP has been reused.
 func completeFencedSSHTarget(ctx context.Context, tx *sql.Tx, op clusterControllerOperation, node clusterControllerNode, now int64) error {
+	if confirmedSingleEmergencyRemoval(clusterMutation{Kind: op.Kind, TargetNodeID: op.TargetNodeID, Payload: op.Payload}) {
+		if op.TargetNodeID != node.ID || op.CurrentStep != "verify_quorum" || !sourceJSONEqual(op.Payload["target_size"], 2) {
+			return errClusterConflict
+		}
+		// An external power fence cannot supply a local retirement receipt.
+		// Only the locked cluster's current, successful admission can bind
+		// this tombstone to a prior SSH reservation.
+		var raw []byte
+		var admission, cluster string
+		var attempt int64
+		err := tx.QueryRowContext(ctx, `SELECT e.details_json::jsonb->'admitted_members',a.id,s.cluster_id,a.attempt
+ FROM engine.cluster_state s JOIN engine.cluster_operations a ON a.id=s.config_json::jsonb->>'current_admission_operation_id'
+ JOIN engine.cluster_operation_events e ON e.operation_id=a.id AND e.cluster_id=s.cluster_id AND e.event_type='membership_admitted'
+ WHERE s.id=1 AND s.active_operation_id=$1 AND a.kind='ssh_onboarding' AND a.state='succeeded' AND a.current_step='complete'
+ AND (SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=a.id AND event_type='membership_admitted')=1`, op.ID).Scan(&raw, &admission, &cluster, &attempt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		receipt, err := parseClusterSSHAdmittedMembers(raw)
+		if err != nil || receipt.OperationID != admission || receipt.ClusterID != cluster || receipt.Attempt != attempt {
+			return nil
+		}
+		for _, m := range receipt.Members {
+			if m.NodeID == node.ID && m.NodeName == node.Name && m.TargetID != "" {
+				return settleRemovedSSHTarget(ctx, tx, node, now, m.NodeUID, m.MemberName, admission)
+			}
+		}
+		return nil
+	}
 	fence, found, err := removalFenceRecord(op, node)
 	if err != nil {
 		return err
@@ -104,7 +136,11 @@ func completeFencedSSHTarget(ctx context.Context, tx *sql.Tx, op clusterControll
 	if !found || !fence.Retired {
 		return removalFenceRequired(node.Name)
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets t
+	return settleRemovedSSHTarget(ctx, tx, node, now, fence.NodeUID, fence.EtcdMemberName, "")
+}
+
+func settleRemovedSSHTarget(ctx context.Context, tx *sql.Tx, node clusterControllerNode, now int64, uid, member, admission string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE engine.cluster_onboarding_targets t
  SET state='completed', updated_at=$1
  FROM engine.cluster_nodes n, engine.cluster_operations a, engine.cluster_operation_events e
  WHERE n.id=$2 AND n.node_name=$3 AND n.membership_state='Removed'
@@ -112,13 +148,13 @@ func completeFencedSSHTarget(ctx context.Context, tx *sql.Tx, op clusterControll
  AND t.state='joined' AND t.current_step='complete' AND t.credential_state='required'
  AND t.lease_holder='' AND t.lease_expires_at=0
  AND NOT EXISTS (SELECT 1 FROM engine.cluster_onboarding_credentials WHERE target_id=t.id)
- AND a.id=t.operation_id AND a.kind='ssh_onboarding' AND a.state='succeeded' AND a.current_step='complete'
+ AND ($6::text='' OR a.id=$6) AND a.id=t.operation_id AND a.kind='ssh_onboarding' AND a.state='succeeded' AND a.current_step='complete'
  AND e.operation_id=a.id AND e.cluster_id=t.cluster_id AND e.event_type='membership_admitted'
  AND (e.details_json::jsonb->'admitted_members') @> jsonb_build_object(
     'version',1,'operation_id',a.id,'cluster_id',t.cluster_id,'attempt',a.attempt,
     'members',jsonb_build_array(jsonb_build_object('node_id',n.id,'node_name',n.node_name,
       'target_id',t.id,'node_uid',$4::text,'etcd_member_name',$5::text)))`,
-		now, node.ID, node.Name, fence.NodeUID, fence.EtcdMemberName)
+		now, node.ID, node.Name, uid, member, admission)
 	if err != nil {
 		return fmt.Errorf("settle fenced SSH reservation for %s: %w", node.Name, err)
 	}

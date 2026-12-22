@@ -1,0 +1,140 @@
+package main
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+func removalReplicaFixture() (map[string]any, map[string]any, map[string]any) {
+	const name = "borealis-postgres-3"
+	pg := sshStorageObject("postgresql.cnpg.io/v1", "Cluster", "borealis", "borealis-postgres")
+	clusterSSHStorageMap(pg, "metadata")["labels"] = map[string]any{"app.kubernetes.io/part-of": "borealis"}
+	pg["spec"] = map[string]any{"instances": 2, "postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}}
+	pg["status"] = map[string]any{"instances": 3, "readyInstances": 2, "currentPrimary": "borealis-postgres-1", "targetPrimary": "borealis-postgres-1", "instancesReportedState": map[string]any{"borealis-postgres-1": map[string]any{"isPrimary": true}, "borealis-postgres-2": map[string]any{"isPrimary": false}}, "instancesStatus": map[string]any{"failed": []any{name}}}
+	pod := sshStorageObject("v1", "Pod", "borealis", name)
+	pvc := sshStorageObject("v1", "PersistentVolumeClaim", "borealis", name)
+	for _, o := range []map[string]any{pod, pvc} {
+		meta := clusterSSHStorageMap(o, "metadata")
+		meta["ownerReferences"] = []any{map[string]any{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "name": "borealis-postgres", "uid": clusterSSHStorageMap(pg, "metadata")["uid"], "controller": true}}
+		meta["labels"] = map[string]any{"cnpg.io/cluster": "borealis-postgres", "cnpg.io/instanceName": name, "app.kubernetes.io/managed-by": "cloudnative-pg"}
+	}
+	pod["spec"] = map[string]any{"volumes": []any{map[string]any{"name": "pgdata", "persistentVolumeClaim": map[string]any{"claimName": name}}}}
+	pod["status"] = map[string]any{"phase": "Pending", "conditions": []any{map[string]any{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}}}
+	labels := clusterSSHStorageMap(clusterSSHStorageMap(pvc, "metadata"), "labels")
+	labels["cnpg.io/instanceRole"] = "replica"
+	labels["cnpg.io/pvcRole"] = "PG_DATA"
+	labels["role"] = "replica"
+	clusterSSHStorageMap(pvc, "metadata")["annotations"] = map[string]any{"cnpg.io/pvcStatus": "ready"}
+	return pg, pod, pvc
+}
+
+func TestRemovedReplicaRejectsUnsafeCleanup(t *testing.T) {
+	for _, which := range []string{"primary", "promotion", "active", "assigned", "reported", "container", "not-pending", "claim-owner", "pod-owner", "wrong-volume", "foreign-namespace", "not-replica", "unmanaged", "deleting", "quorum", "unexpected-failure"} {
+		t.Run(which, func(t *testing.T) {
+			pg, pod, pvc := removalReplicaFixture()
+			status := clusterSSHStorageMap(pg, "status")
+			meta := clusterSSHStorageMap(pvc, "metadata")
+			switch which {
+			case "primary":
+				status["currentPrimary"] = "borealis-postgres-3"
+			case "promotion":
+				status["targetPrimary"] = "borealis-postgres-3"
+			case "active":
+				clusterSSHStorageMap(pod, "status")["phase"] = "Running"
+			case "assigned":
+				clusterSSHStorageMap(pod, "spec")["nodeName"] = "some-node"
+			case "reported":
+				clusterSSHStorageMap(status, "instancesReportedState")["borealis-postgres-3"] = map[string]any{"isPrimary": false}
+			case "container":
+				clusterSSHStorageMap(pod, "status")["containerStatuses"] = []any{map[string]any{}}
+			case "not-pending":
+				delete(clusterSSHStorageMap(pod, "status"), "conditions")
+			case "claim-owner":
+				meta["ownerReferences"].([]any)[0].(map[string]any)["uid"] = newClusterUUID()
+			case "pod-owner":
+				delete(clusterSSHStorageMap(pod, "metadata"), "ownerReferences")
+			case "wrong-volume":
+				clusterSSHStorageMap(pod, "spec")["volumes"] = []any{}
+			case "foreign-namespace":
+				meta["namespace"] = "default"
+			case "not-replica":
+				clusterSSHStorageMap(meta, "labels")["cnpg.io/instanceRole"] = "primary"
+			case "unmanaged":
+				delete(clusterSSHStorageMap(meta, "labels"), "app.kubernetes.io/managed-by")
+			case "deleting":
+				meta["deletionTimestamp"] = "now"
+			case "quorum":
+				delete(clusterSSHStorageMap(pg, "spec"), "postgresql")
+			case "unexpected-failure":
+				clusterSSHStorageMap(status, "instancesStatus")["failed"] = []any{"other"}
+			}
+			if _, err := inactiveReplica(pg, pod, pvc, newClusterUUID()); err == nil {
+				t.Fatal("unsafe retirement accepted")
+			}
+		})
+	}
+}
+
+func TestRemovedReplicaResumesOnlyExactInterruptedDetach(t *testing.T) {
+	pg, pod, pvc := removalReplicaFixture()
+	op := newClusterUUID()
+	v, err := inactiveReplica(pg, pod, pvc, op)
+	if err != nil || v.detached {
+		t.Fatalf("unexpected initial disposition: %v", err)
+	}
+	patch := v.detachPatch(op)
+	if len(patch) != 5 || patch[0]["op"] != "test" || patch[0]["value"] != v.claim.UID || patch[1]["op"] != "test" || patch[1]["value"] != v.claim.Revision {
+		t.Fatal("missing detach preconditions")
+	}
+	wire, _ := json.Marshal(patch)
+	if strings.Contains(string(wire), "/spec") || strings.Contains(string(wire), "finalizers") {
+		t.Fatal("unsafe claim mutation")
+	}
+	meta := clusterSSHStorageMap(pvc, "metadata")
+	delete(meta, "ownerReferences")
+	annotations := clusterSSHStorageMap(meta, "annotations")
+	annotations["cnpg.io/pvcStatus"] = "detached"
+	if _, err = inactiveReplica(pg, pod, pvc, op); err == nil {
+		t.Fatal("adopted unrelated detach")
+	}
+	annotations[removalClaimReceipt] = patch[4]["value"]
+	meta["resourceVersion"] = "2"
+	if resumed, err := inactiveReplica(pg, pod, pvc, op); err != nil || !resumed.detached {
+		t.Fatalf("did not resume after lost acknowledgment: %v", err)
+	}
+	if _, err = inactiveReplica(pg, pod, pvc, newClusterUUID()); err == nil {
+		t.Fatal("accepted different operation")
+	}
+	for _, o := range []map[string]any{pod, pvc, pg} {
+		m := clusterSSHStorageMap(o, "metadata")
+		old := m["uid"]
+		m["uid"] = newClusterUUID()
+		if _, err = inactiveReplica(pg, pod, pvc, op); err == nil {
+			t.Fatal("accepted substituted resource")
+		}
+		m["uid"] = old
+	}
+}
+
+func TestRemovedReplicaNeedsCompletedSurvivorBackup(t *testing.T) {
+	pg, _, _ := removalReplicaFixture()
+	op := newClusterUUID()
+	const name = "cluster-backup"
+	backup := sshStorageObject("postgresql.cnpg.io/v1", "Backup", "borealis", name)
+	clusterSSHStorageMap(backup, "metadata")["labels"] = map[string]any{"borealis.io/operation-id": op}
+	backup["spec"] = map[string]any{"method": "volumeSnapshot", "cluster": map[string]any{"name": "borealis-postgres"}}
+	status := map[string]any{"phase": "completed", "method": "volumeSnapshot", "backupId": name, "instanceID": map[string]any{"podName": "borealis-postgres-2"}, "snapshotBackupStatus": map[string]any{"elements": []any{map[string]any{"name": name, "type": "PG_DATA"}}}}
+	backup["status"] = status
+	if !replicaRecoveryBackup(backup, pg, op, name) || replicaRecoveryBackup(backup, pg, newClusterUUID(), name) {
+		t.Fatal("backup not bound to operation")
+	}
+	for k, v := range map[string]any{"phase": "failed", "instanceID": map[string]any{"podName": "borealis-postgres-3"}, "snapshotBackupStatus": nil, "backupId": "other"} {
+		old := status[k]
+		status[k] = v
+		if replicaRecoveryBackup(backup, pg, op, name) {
+			t.Fatalf("accepted invalid %s", k)
+		}
+		status[k] = old
+	}
+}

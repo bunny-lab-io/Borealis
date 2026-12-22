@@ -3890,3 +3890,29 @@ func TestPlannedRemovalWaitsForFencedWorkloads(t *testing.T) {
 		})
 	}
 }
+
+func TestCNPGScaleDeadlineReportsOnlyValidatedFailedInstance(t *testing.T) {
+	var writes, reads atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/apis/postgresql.cnpg.io/v1/namespaces/borealis/clusters/borealis-postgres" {
+			t.Errorf("unexpected observation %s", req.URL.Path)
+		}
+		switch req.Method {
+		case http.MethodPatch:
+			writes.Add(1)
+		case http.MethodGet:
+			reads.Add(1)
+		default:
+			t.Errorf("unexpected mutation %s", req.Method)
+		}
+		fmt.Fprint(w, `{"spec":{"instances":2,"postgresql":{"synchronous":{"method":"any","number":1,"dataDurability":"required","failoverQuorum":true}}},"status":{"instances":3,"readyInstances":2,"phaseReason":"confidential","instancesStatus":{"failed":["borealis-postgres-3","borealis-postgres-4 confidential"]}}}`)
+	}))
+	defer server.Close()
+	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := runner.scaleCNPG(ctx, 2)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "desired=2 observed=3 ready=2 failed=borealis-postgres-3") || strings.Contains(err.Error(), "confidential") || writes.Load() != 1 || reads.Load() != 1 {
+		t.Fatalf("writes=%d reads=%d error=%v", writes.Load(), reads.Load(), err)
+	}
+}

@@ -1957,7 +1957,7 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 				return err
 			}
 			_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET membership_state='Removed',application_state='drained',drain_reason=$1,roles_json='{}',updated_at=$2 WHERE id=$3`, firstText(cleanText(operation.Payload["reason"]), "removed"), now, node.ID)
-			if err == nil && plannedClusterRemoval(operation) {
+			if err == nil {
 				err = completeFencedSSHTarget(ctx, tx, operation, node, now)
 			}
 			if err != nil {
@@ -2234,7 +2234,7 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 		return r.preparePostgresRemoval(ctx, operation, nodes)
 	}
 	if step.Name == "scale_postgres_membership" {
-		return r.scaleCNPG(ctx, int(coerceInt64(operation.Payload["target_size"])))
+		return r.scaleCNPGMembership(ctx, int(coerceInt64(operation.Payload["target_size"])), operation, nodes)
 	}
 	if step.Name == "scale_shared_artifact_membership" {
 		if plannedClusterRemoval(operation) {
@@ -3235,6 +3235,11 @@ func admissionStandbysReady(status map[string]any, rows []clusterAutomaticRecove
 }
 
 func (r *kubernetesClusterStepRunner) scaleCNPG(ctx context.Context, size int) error {
+	return r.scaleCNPGMembership(ctx, size, clusterControllerOperation{}, nil)
+}
+
+func (r *kubernetesClusterStepRunner) scaleCNPGMembership(ctx context.Context, size int, op clusterControllerOperation, nodes []clusterControllerNode) error {
+	cleaned := false
 	if err := validateCNPGMembershipSize(size); err != nil {
 		return err
 	}
@@ -3262,9 +3267,26 @@ func (r *kubernetesClusterStepRunner) scaleCNPG(ctx context.Context, size int) e
 		if coerceInt64(status["instances"]) == int64(size) && coerceInt64(status["readyInstances"]) == int64(size) {
 			return nil
 		}
+		if !cleaned && size == 2 && op.Kind == "node_remove" && op.Payload["emergency"] == true && sourceJSONEqual(status["instances"], 3) && sourceJSONEqual(status["readyInstances"], 2) {
+			failed := anySlice(nestedMap(status, "instancesStatus")["failed"])
+			if len(failed) == 1 && removableInstance(cleanText(failed[0])) {
+				if err := r.retireInactiveReplica(ctx, op, nodes, cleanText(failed[0])); err != nil {
+					return fmt.Errorf("preserve removed Engine database claim: %w", err)
+				}
+				cleaned = true
+			}
+		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("CloudNativePG did not reach %d ready instances: %w", size, ctx.Err())
+			// Report the last poll without another API call or untrusted phase text.
+			failed := "unknown"
+			for _, value := range anySlice(nestedMap(status, "instancesStatus")["failed"]) {
+				if name, ok := value.(string); ok && clusterSSHStorageInstanceRE.MatchString(name) {
+					failed = name
+					break
+				}
+			}
+			return fmt.Errorf("CloudNativePG membership pending: desired=%d observed=%d ready=%d failed=%s. Check replica scheduling and storage before retrying: %w", size, coerceInt64(status["instances"]), coerceInt64(status["readyInstances"]), failed, ctx.Err())
 		case <-ticker.C:
 		}
 	}

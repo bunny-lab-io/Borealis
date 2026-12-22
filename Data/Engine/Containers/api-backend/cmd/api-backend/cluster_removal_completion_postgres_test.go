@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -308,6 +309,7 @@ func TestClusterRemovalCompletionPostgresAllowsObservationChanges(t *testing.T) 
 			f := newRemovalCompletionFixture(t)
 			if mode == "emergency" {
 				f.operation.Payload["emergency"] = true
+				f.operation.Payload["fencing_confirmation"] = "TARGET IS POWERED OFF"
 				f.operation.Payload["target_size"] = 2
 				f.operation.Payload["removal_node_ids"] = []any{f.nodes[1].ID}
 				delete(f.operation.Payload, "paired_node_id")
@@ -487,6 +489,72 @@ func TestClusterRemovalCompletionPostgresReleasesOnlyFencedAdmission(t *testing.
 				if err != nil || got != want || (conflicts == 0) != (want == "completed") {
 					t.Errorf("target %d got %q want %q conflicts=%d: %v", i, got, want, conflicts, err)
 				}
+			}
+		})
+	}
+}
+
+func TestClusterRemovalCompletionPostgresExternalReservation(t *testing.T) {
+	for _, mode := range []string{"matched", "other cohort", "other target", "live lease", "unconfirmed"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newRemovalCompletionFixture(t)
+			tx, err := f.c.store.db.BeginTx(f.ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			exec := func(q string, args ...any) {
+				if _, err := tx.ExecContext(f.ctx, q, args...); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var cluster string
+			if err := tx.QueryRowContext(f.ctx, "SELECT cluster_id FROM engine.cluster_state WHERE id=1").Scan(&cluster); err != nil {
+				t.Fatal(err)
+			}
+			a := newClusterUUID()
+			target := f.nodes[2]
+			op := f.operation
+			op.TargetNodeID = target.ID
+			op.Payload = map[string]any{"emergency": true, "fencing_confirmation": "TARGET IS POWERED OFF", "target_size": 2}
+			receipt := clusterSSHAdmittedMembers{Version: 1, OperationID: a, ClusterID: cluster, KubeSystemUID: newClusterUUID(), Controller: "controller", PayloadSHA256: strings.Repeat("a", 64), Attempt: 1}
+			for i, n := range f.nodes {
+				m := clusterSSHAdmittedMember{NodeID: n.ID, NodeName: n.Name, NodeUID: newClusterUUID()}
+				if i > 0 {
+					m.TargetID = newClusterUUID()
+					m.MemberName = n.Name + "-12345678"
+				}
+				receipt.Members = append(receipt.Members, m)
+			}
+			if !receipt.valid() {
+				t.Fatal("invalid fixture")
+			}
+			exec(`INSERT INTO engine.cluster_operations(id,kind,state,current_step,requested_by,payload_json,attempt,created_at,updated_at) VALUES($1,'ssh_onboarding','succeeded','complete','fixture','{}',1,$2,$2)`, a, f.now-5)
+			exec(`INSERT INTO engine.cluster_operation_events(operation_id,cluster_id,event_type,state,message,details_json,created_at) VALUES($1,$2,'membership_admitted','running','fixture',$3,$4)`, a, cluster, marshalClusterJSON(map[string]any{"admitted_members": receipt}), f.now-5)
+			id := receipt.Members[2].TargetID
+			if mode == "other target" {
+				id = newClusterUUID()
+			}
+			exec(`INSERT INTO engine.cluster_onboarding_targets(id,operation_id,cluster_id,ordinal,management_ip,ssh_port,host_key_algorithm,host_key_fingerprint,host_key_base64,state,current_step,credential_state,created_at,updated_at)
+ SELECT $1,$2,$3,2,management_ip,22,'ssh-ed25519',$4,'fixture','joined','complete','required',$5,$5 FROM engine.cluster_nodes WHERE id=$6`, id, a, cluster, newClusterUUID(), f.now-5, target.ID)
+			if mode == "other cohort" {
+				a = newClusterUUID()
+			}
+			exec(`UPDATE engine.cluster_state SET config_json=$1 WHERE id=1`, marshalClusterJSON(map[string]any{"current_admission_operation_id": a}))
+			exec(`UPDATE engine.cluster_nodes SET membership_state='Removed' WHERE id=$1`, target.ID)
+			if mode == "live lease" {
+				exec(`UPDATE engine.cluster_onboarding_targets SET lease_holder='other',lease_expires_at=$1 WHERE id=$2`, f.now+90, id)
+			}
+			if mode == "unconfirmed" {
+				delete(op.Payload, "fencing_confirmation")
+			}
+			err = completeFencedSSHTarget(f.ctx, tx, op, target, f.now)
+			if (err != nil) != (mode == "unconfirmed") {
+				t.Fatalf("unexpected result %v", err)
+			}
+			var state string
+			if err = tx.QueryRowContext(f.ctx, "SELECT state FROM engine.cluster_onboarding_targets WHERE id=$1", id).Scan(&state); err != nil || (state == "completed") != (mode == "matched") {
+				t.Fatalf("state %s: %v", state, err)
 			}
 		})
 	}

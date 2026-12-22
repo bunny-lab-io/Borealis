@@ -258,11 +258,7 @@ func validClusterSSHServingStorage(value clusterSSHStorageSnapshot, source clust
 		len(r.Volumes) < len(source.Members)+1 || len(r.Volumes) > 16 {
 		return false
 	}
-	instances := int64(1)
-	if len(source.Members) == 2 {
-		instances = 3
-	}
-	if r.ConfiguredPostgresInstances != instances {
+	if !validSourceDatabaseSize(len(source.Members), r.ConfiguredPostgresInstances) {
 		return false
 	}
 	nodes := map[string]bool{}
@@ -280,7 +276,7 @@ func validClusterSSHServingStorage(value clusterSSHStorageSnapshot, source clust
 	for _, v := range r.Volumes {
 		if !v.engineImagesValid() || !clusterSSHStorageName(v.Claim) || v.Claim <= previous || !clusterSSHStorageName(v.PV) || !clusterSSHStorageName(v.StorageClass) ||
 			!validBytes(v.Bytes) || (v.Replicas != 1 && v.Replicas != 3) || !textInSet(v.DataLocality, "disabled", "strict-local") ||
-			(v.DataLocality == "strict-local" && v.Replicas != 1) || !textInSet(v.State, "attached", "detached") || !textInSet(v.Robustness, "healthy", "degraded", "unknown") {
+			(v.DataLocality == "strict-local" && v.Replicas != 1) || !textInSet(v.State, "attached", "detached") || (!textInSet(v.Robustness, "healthy", "degraded", "unknown") && !(v.Role == "retained" && v.Robustness == "faulted")) {
 			return false
 		}
 		for _, id := range []string{v.ClaimUID, v.PVUID, v.VolumeUID} {
@@ -309,6 +305,10 @@ func validClusterSSHServingStorage(value clusterSSHStorageSnapshot, source clust
 			pgClass = v.StorageClass
 			occupied[v.Node] = true
 			pg++
+		case "retained":
+			if !removableInstance(v.Claim) || v.Node != "" || v.PV != "pvc-"+v.ClaimUID || v.StorageClass != "borealis-longhorn-local" || v.State != "detached" || v.DataLocality != "strict-local" || v.Replicas != 1 {
+				return false
+			}
 		case "other":
 			if v.Claim == clusterSharedArtifactPVCName || v.Node != "" {
 				return false

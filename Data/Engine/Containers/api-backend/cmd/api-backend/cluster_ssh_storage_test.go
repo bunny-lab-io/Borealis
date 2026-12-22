@@ -496,3 +496,43 @@ func TestClusterSSHStorageParsers(t *testing.T) {
 		t.Fatal("large integer rounded")
 	}
 }
+
+func TestReplacementRetainsOfflineReplicaWithoutCountingItAsServing(t *testing.T) {
+	f := newSSHStorageFixture(t, true)
+	pg := f.objects[clusterSSHStoragePostgresPath]
+	clusterSSHStorageMap(pg, "spec")["instances"] = 2
+	// Model a successful emergency detach, retaining the original PV affinity.
+	claim, pv, vol := f.claim(3), f.pv(3), f.volume(3)
+	meta := clusterSSHStorageMap(claim, "metadata")
+	name := "borealis-postgres-3"
+	id := strings.TrimPrefix(clusterSSHStorageText(clusterSSHStorageMap(pv, "metadata"), "name"), "pvc-")
+	meta["name"], meta["uid"] = name, id
+	meta["labels"] = map[string]any{"cnpg.io/cluster": "borealis-postgres", "cnpg.io/instanceName": name, "cnpg.io/pvcRole": "PG_DATA", "cnpg.io/instanceRole": "replica"}
+	meta["annotations"] = map[string]any{"cnpg.io/pvcStatus": "detached", removalClaimReceipt: strings.Join([]string{newClusterUUID(), clusterSSHStorageText(clusterSSHStorageMap(pg, "metadata"), "uid"), newClusterUUID(), id}, "/")}
+	ps := clusterSSHStorageMap(pv, "spec")
+	for _, o := range []map[string]any{ps, clusterSSHStorageMap(claim, "spec")} {
+		o["storageClassName"] = "borealis-longhorn-local"
+	}
+	ps["persistentVolumeReclaimPolicy"] = "Retain"
+	ps["nodeAffinity"] = map[string]any{"required": map[string]any{"nodeSelectorTerms": []any{map[string]any{"matchExpressions": []any{map[string]any{"key": "kubernetes.io/hostname", "operator": "In", "values": []any{"removed-engine"}}}}}}}
+	ref := clusterSSHStorageMap(ps, "claimRef")
+	ref["name"], ref["uid"] = name, id
+	clusterSSHStorageMap(vol, "spec")["dataLocality"] = "strict-local"
+	vt := clusterSSHStorageMap(vol, "status")
+	vt["robustness"] = "faulted"
+	clusterSSHStorageMap(vt, "kubernetesStatus")["pvcName"] = name
+	got, err := observeClusterSSHStorage(context.Background(), f.a.Source, f.get)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := got.Requirements
+	observation := r.observation
+	r.observation = ""
+	if !validClusterSSHStorageSnapshot(clusterSSHStorageSnapshot{Requirements: r, Observation: observation}, f.a.Source) || len(r.Volumes) != 4 || r.Volumes[3].Role != "retained" || r.Volumes[3].Bytes != 20<<30 || r.ConfiguredPostgresInstances != 2 {
+		t.Fatal("lost retained capacity, or rejected two configured survivors")
+	}
+	delete(clusterSSHStorageMap(meta, "annotations"), removalClaimReceipt)
+	if _, err := observeClusterSSHStorage(context.Background(), f.a.Source, f.get); err == nil {
+		t.Fatal("unverified faulted volume accepted")
+	}
+}
