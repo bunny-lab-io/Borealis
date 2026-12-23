@@ -32,7 +32,7 @@ func installNetworkCloudFixture(t *testing.T, root string) {
 }
 
 func TestNetworkBootCloudFiles(t *testing.T) {
-	for _, mode := range []string{"disabled", "missing marker", "symlink marker", "writable marker", "hardlink marker", "writable directory", "unknown unit", "unknown timer", "partial units", "alias", "dropin", "unit override", "missing condition", "reset condition", "trigger condition", "service text condition"} {
+	for _, mode := range []string{"disabled", "split", "split missing guard", "mixed layout", "partial split", "missing marker", "symlink marker", "writable marker", "hardlink marker", "writable directory", "unknown unit", "unknown timer", "partial units", "alias", "dropin", "unit override", "missing condition", "reset condition", "trigger condition", "service text condition"} {
 		t.Run(mode, func(t *testing.T) {
 			root := t.TempDir()
 			installNetworkBootFixture(t, root)
@@ -41,6 +41,12 @@ func TestNetworkBootCloudFiles(t *testing.T) {
 r=pathlib.Path(ROOT)
 marker=r/"etc/cloud/cloud-init.disabled"
 unit=r/"usr/lib/systemd/system/cloud-init-local.service"
+if MODE in ("split", "split missing guard", "mixed layout", "partial split"):
+    old = unit.with_name("cloud-init.service")
+    unit.with_name("cloud-init-main.service").write_bytes(old.read_bytes())
+    if MODE != "partial split":
+        unit.with_name("cloud-init-network.service").write_bytes(b"[Unit]\n" if MODE == "split missing guard" else old.read_bytes())
+    if MODE != "mixed layout": old.unlink()
 if MODE == "missing marker": marker.unlink()
 if MODE == "symlink marker": marker.unlink(); marker.symlink_to("/dev/null")
 if MODE == "writable marker": marker.chmod(0o666)
@@ -64,7 +70,7 @@ main(lambda: bool(boot_files(os.open(ROOT,os.O_RDONLY|os.O_DIRECTORY))))
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			out, err := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", script).Output()
-			want := mode == "disabled"
+			want := mode == "disabled" || mode == "split"
 			if ctx.Err() != nil || (err == nil) != want || want && !bytes.Equal(bytes.TrimSpace(out), []byte("true")) || !want && len(out) != 0 {
 				t.Fatalf("cloud-init file outcome: error=%v timeout=%v output bytes=%d", err, ctx.Err(), len(out))
 			}

@@ -4,8 +4,10 @@ package clusterremote
 // marker prevents every service/socket from starting. File presence alone is
 // insufficient: retain vendor conditions, overrides and loaded writer state.
 const networkBootCloudLibraryScript = `
-BOOT_CLOUD_UNITS = {"cloud-init-local.service", "cloud-init.service", "cloud-config.service", "cloud-final.service",
+BOOT_CLOUD_CLASSIC = {"cloud-init-local.service", "cloud-init.service", "cloud-config.service", "cloud-final.service",
                     "cloud-init-hotplugd.service", "cloud-init-hotplugd.socket", "cloud-init.target", "cloud-config.target"}
+BOOT_CLOUD_SPLIT = (BOOT_CLOUD_CLASSIC - {"cloud-init.service"}) | {"cloud-init-main.service", "cloud-init-network.service"}
+BOOT_CLOUD_UNITS = BOOT_CLOUD_CLASSIC | BOOT_CLOUD_SPLIT
 
 def boot_cloud_name(name):
     return name.startswith(("cloud-init", "cloud-config.", "cloud-final."))

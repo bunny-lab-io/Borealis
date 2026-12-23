@@ -127,7 +127,7 @@ def boot_files(root):
         units.append(default)
     cloud_units = sorted(name for name in effective if boot_cloud_name(name))
     if cloud_units:
-        if set(cloud_units) != BOOT_CLOUD_UNITS:
+        if set(cloud_units) not in (BOOT_CLOUD_CLASSIC, BOOT_CLOUD_SPLIT):
             raise ValueError()
         result["cloud-init.disabled"] = boot_cloud_marker(root)
     # A disabled service flag alone never establishes writer quiescence. Only
@@ -255,7 +255,30 @@ def boot_unit(owner, unit, capabilities):
         raise ValueError()
     return (expected, values, invocation)
 
-def boot_snapshot(root):
+def boot_network_dependencies(owner, wants):
+    required = {"network.target", "systemd-networkd.socket"}
+    extra = set(wants) - required - {"netplan-ovs-cleanup.service"}
+    if not required <= set(wants):
+        raise ValueError()
+    if not extra:
+        return
+    # systemd 259 loads these networkd companion units together.
+    if extra != {"systemd-networkd-persistent-storage.service", "systemd-networkd-varlink.socket", "systemd-networkd-resolve-hook.socket"}:
+        raise ValueError()
+    for unit in sorted(extra):
+        boot_vendor_dependency(owner, unit)
+
+def boot_vendor_dependency(owner, unit):
+    path = "/org/freedesktop/systemd1/unit/"+unit.replace("-", "_2d").replace(".", "_2e")
+    values = boot_properties(owner, path, "org.freedesktop.systemd1.Unit")
+    for key, expected in (("Id", unit), ("LoadState", "loaded"), ("ActiveState", "active"), ("FragmentPath", "/usr/lib/systemd/system/"+unit)):
+        if boot_value(values, key, "s") != expected:
+            raise ValueError()
+    if boot_value(values, "NeedDaemonReload", "b") is not False or boot_value(values, "DropInPaths", "as") != []:
+        raise ValueError()
+    return values
+
+def boot_snapshot(root, tools):
     files = boot_files(root)
     own, init = os.stat(ROOT+"/proc/self/ns/mnt"), os.stat(ROOT+"/proc/1/ns/mnt")
     if not os.path.samestat(own, init):
@@ -271,6 +294,11 @@ def boot_snapshot(root):
     if [boot_canonical(path) for path in paths] != ["/"+path for path in BOOT_PATHS]:
         raise ValueError()
     observed = {"cloud-init": boot_cloud_loaded(owner, files[5])}
+    if "usr/libexec/netplan/configure" in tools:
+        configure = boot_vendor_dependency(owner, "netplan-configure.service")
+        if boot_value(configure, "UnitFileState", "s") != "enabled" or "sysinit.target" not in boot_value(configure, "WantedBy", "as") or "systemd-networkd.service" not in boot_value(configure, "Before", "as"):
+            raise ValueError()
+        observed["netplan-configure.service"] = boot_value(configure, "InvocationID", "ay")
     for unit in files[1]:
         path, values, invocation = boot_unit(owner, unit, capabilities)
         # Native properties can change without restarting the unit. Retain
@@ -280,8 +308,7 @@ def boot_snapshot(root):
         for name in ("Wants", "Requires"):
             observed[unit][name] = sorted(boot_value(values, name, "as"))
         if unit == "systemd-networkd.service":
-            if not {"network.target", "systemd-networkd.socket"} <= set(boot_value(values, "Wants", "as")) or not set(boot_value(values, "Wants", "as")) <= {"network.target", "systemd-networkd.socket", "netplan-ovs-cleanup.service"}:
-                raise ValueError()
+            boot_network_dependencies(owner, boot_value(values, "Wants", "as"))
             if not set(boot_value(values, "Requires", "as")) <= {"-.mount", "system.slice"} or "multi-user.target" not in boot_value(values, "Before", "as") or "systemd-networkd.socket" not in boot_value(values, "After", "as"):
                 raise ValueError()
             service = boot_properties(owner, path, "org.freedesktop.systemd1.Service")

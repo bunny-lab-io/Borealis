@@ -49,6 +49,9 @@ func installNetworkRenderFixture(t *testing.T, root string) {
 }
 
 func TestNetworkRenderNativeCorrespondence(t *testing.T) {
+	for _, mode := range []string{"installer", "wrong MAC", "assigned MAC", "second link", "renamed NIC", "changed link", "changed udev", "shadow link"} {
+		t.Run(mode, func(t *testing.T) { testNetworkRenderCorrespondence(t, mode, false) })
+	}
 	for _, mode := range []string{"success", "vendor shadow", "lexical merge", "earlier Ethernet", "later Ethernet", "merged usr", "later foreign", "changed DNS", "stale bytes", "empty mask", "symlink mask", "etc override", "earlier foreign", "vendor earlier", "legacy earlier", "local earlier", "dropin", "generic dropin", "malformed", "runtime Netplan", "unsupported auth", "unsupported match", "unsupported renderer", "unsupported device", "source drift", "runtime drift", "host drift", "link drift", "tool drift", "missing tool", "wrong generator", "generator writable", "generator failure", "generator hang", "generator overflow", "generator file overflow", "generator TERM", "generator incomplete", "generator writable output", "too many files", "oversize file", "writable directory", "symlink directory"} {
 		t.Run(mode, func(t *testing.T) {
 			testNetworkRenderCorrespondence(t, mode, false)
@@ -100,10 +103,43 @@ func testNetworkRenderCorrespondence(t *testing.T, mode string, boot bool) {
 			t.Fatal(err)
 		}
 	}
+	switch mode {
+	case "installer", "wrong MAC", "assigned MAC", "second link", "renamed NIC", "changed link", "changed udev", "shadow link":
+		name := "ens18"
+		if mode == "renamed NIC" {
+			name = "ens19"
+		}
+		write("etc/netplan/10-static.yaml", persistentNetplanFixture+"      match: {macaddress: '02:00:00:00:00:01'}\n      set-name: "+name+"\n", 0o600)
+		write("sys/class/net/lo/address", "00:00:00:00:00:00\n", 0o600)
+		write("sys/class/net/ens18/address", "02:00:00:00:00:01\n", 0o600)
+		write("sys/class/net/ens18/addr_assign_type", "0\n", 0o600)
+		switch mode {
+		case "wrong MAC":
+			write("sys/class/net/ens18/address", "02:00:00:00:00:02\n", 0o600)
+		case "assigned MAC":
+			write("sys/class/net/ens18/addr_assign_type", "3\n", 0o600)
+		case "second link":
+			write("sys/class/net/ens19/address", "02:00:00:00:00:01\n", 0o600)
+		}
+	}
 	installNetworkRenderFixture(t, root)
+	switch mode {
+	case "changed link":
+		write("run/systemd/network/10-netplan-ens18.link", "changed", 0o600)
+	case "changed udev":
+		write("run/udev/rules.d/99-netplan-ens18.rules", "changed", 0o600)
+	case "shadow link":
+		write("etc/systemd/network/10-netplan-ens18.link", "override", 0o600)
+	}
 	write("daemon.json", networkdDescriptionFixture, 0o600)
 	write("kernel.json", targetManagementKernelFixture, 0o600)
 	write("routing.json", routingStateFixture, 0o600)
+	if strings.HasPrefix(mode, "boot split ") {
+		write("usr/libexec/netplan/configure", "trusted fixture tool identity", 0o700)
+		// The fixture's classic generator has already rendered the files.
+		// Only accept the native configure invocation against that private root.
+		write("bin/configure", "#!/usr/bin/python3\nimport pathlib,sys\nassert len(sys.argv)==3 and sys.argv[1]=='--root-dir'\nassert (pathlib.Path(sys.argv[2])/'etc/netplan/observation.yaml').is_file()\nassert "+strconv.Quote(mode)+"!='boot split failed'\n", 0o700)
+	}
 	write("usr/libexec/netplan/generate", "trusted fixture tool identity", 0o700)
 	write("usr/lib/x86_64-linux-gnu/libnetplan.so.1", "trusted fixture library identity", 0o600)
 	write("usr/lib/systemd/system-generators/unused", "", 0o600)
@@ -226,6 +262,7 @@ func testNetworkRenderCorrespondence(t *testing.T, mode string, boot bool) {
 	script = strings.Replace(script, `ROOT = "/"`, "ROOT = "+strconv.Quote(root), 1)
 	script = strings.Replace(script, "EXPECTED_UID = 0", "EXPECTED_UID = "+strconv.Itoa(os.Getuid()), 1)
 	script = strings.ReplaceAll(script, `"/usr/bin/busctl"`, strconv.Quote(filepath.Join(root, "bin/busctl")))
+	script = strings.ReplaceAll(script, `"/usr/libexec/netplan/configure"`, strconv.Quote(filepath.Join(root, "bin/configure")))
 	script = strings.ReplaceAll(script, `"/usr/sbin/ip"`, strconv.Quote(filepath.Join(root, "bin/ip")))
 	script = strings.ReplaceAll(script, `"/usr/lib/systemd/system-generators/netplan"`, strconv.Quote(filepath.Join(root, "bin/systemd/system-generators/netplan")))
 	raw, _ := json.Marshal(routedNetworkFixture(t).Targets)
@@ -234,7 +271,7 @@ func testNetworkRenderCorrespondence(t *testing.T, mode string, boot bool) {
 	command := exec.CommandContext(ctx, "/usr/bin/python3", "-I", "-B", "-c", script, base64.StdEncoding.EncodeToString(raw))
 	command.Env = append(os.Environ(), "NETPLAN_PARSER_IGNORE_ERRORS=1", "DBUS_SYSTEM_BUS_ADDRESS=invalid-inherited-bus", "SNAP=invalid-inherited-snap")
 	out, err := command.Output()
-	want := mode == "success" || mode == "boot running socket" || mode == "boot cleared execution" || mode == "boot current capability" || mode == "boot graphical" || mode == "boot cloud disabled" || mode == "boot cloud unloaded" || mode == "vendor shadow" || mode == "lexical merge" || mode == "later Ethernet" || mode == "merged usr" || mode == "later foreign"
+	want := mode == "boot split renderer" || mode == "installer" || mode == "boot companions" || mode == "success" || mode == "boot running socket" || mode == "boot cleared execution" || mode == "boot current capability" || mode == "boot graphical" || mode == "boot cloud disabled" || mode == "boot cloud unloaded" || mode == "vendor shadow" || mode == "lexical merge" || mode == "later Ethernet" || mode == "merged usr" || mode == "later foreign"
 	if ctx.Err() != nil || (err == nil) != want || bytes.Contains(out, []byte("private-")) {
 		t.Fatalf("native correspondence outcome: error=%v deadline=%v bytes=%d", err, ctx.Err(), len(out))
 	}

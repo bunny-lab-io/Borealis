@@ -63,6 +63,9 @@ func installNetworkBootFixture(t *testing.T, root string) {
 }
 
 func TestNetworkBootNativeCorrespondence(t *testing.T) {
+	for _, mode := range []string{"boot split renderer", "boot split disabled", "boot split wrong order", "boot split failed", "boot companions", "boot companion override", "boot companion missing", "boot companion foreign"} {
+		t.Run(mode, func(t *testing.T) { testNetworkRenderCorrespondence(t, mode, true) })
+	}
 	t.Run("graphical", func(t *testing.T) { testNetworkRenderCorrespondence(t, "boot graphical", true) })
 	t.Run("current capability", func(t *testing.T) { testNetworkRenderCorrespondence(t, "boot current capability", true) })
 	t.Run("cleared execution", func(t *testing.T) { testNetworkRenderCorrespondence(t, "boot cleared execution", true) })
@@ -148,6 +151,18 @@ if pathlib.Path(sys.argv[0]).name == "busctl":
         unit = path.removeprefix(manager+"/unit/").replace("_2d", "-").replace("_2e", ".")
         values = {}
         def prop(name, signature, data): values[name] = {"type": signature, "data": data}
+        companions = ["systemd-networkd-varlink.socket","systemd-networkd-resolve-hook.socket","systemd-networkd-persistent-storage.service"]
+        if unit == "netplan-configure.service":
+            prop("UnitFileState","s","disabled" if MODE == "boot split disabled" else "enabled")
+            prop("WantedBy","as",["sysinit.target"])
+            prop("Before","as",[] if MODE == "boot split wrong order" else ["systemd-networkd.service"])
+            prop("InvocationID","ay",[1]*16)
+        if unit in companions or unit == "netplan-configure.service":
+            for key,value in {"Id":unit,"LoadState":"loaded","ActiveState":"active","FragmentPath":"/usr/lib/systemd/system/"+unit}.items():
+                prop(key,"s",value)
+            prop("NeedDaemonReload","b",False)
+            prop("DropInPaths","as",["override.conf"] if MODE=="boot companion override" else [])
+            emit("a{sv}", values)
         if unit == "cloud-init-local.service":
             if args[-1] == "org.freedesktop.systemd1.Service":
                 prop("MainPID","u",44 if MODE == "boot cloud process" else 0); prop("ControlPID","u",0)
@@ -175,6 +190,10 @@ if pathlib.Path(sys.argv[0]).name == "busctl":
             if unit == "graphical.target": prop("Requires", "as", ["multi-user.target"])
             prop("Before", "as", ["multi-user.target"]); prop("After", "as", ["systemd-networkd.socket"])
             prop("Wants", "as", ["systemd-networkd.service"] if unit == "multi-user.target" else ["systemd-networkd.socket"] if unit == "sockets.target" else ["network.target", "systemd-networkd.socket"] if unit.endswith(".service") else [])
+            if unit == "systemd-networkd.service" and MODE.startswith("boot companion"):
+                if MODE == "boot companion missing": companions.pop()
+                if MODE == "boot companion foreign": companions.append("foreign.service")
+                prop("Wants", "as", ["network.target","systemd-networkd.socket"]+companions)
             if MODE == "boot property drift" and unit.endswith(".service") and int((root/"boot-round").read_text()) > 1: values["Wants"]["data"].append("netplan-ovs-cleanup.service")
             if MODE == "boot runtime enabled": prop("UnitFileState", "s", "enabled-runtime")
             if MODE == "boot transient": prop("Transient", "b", True)

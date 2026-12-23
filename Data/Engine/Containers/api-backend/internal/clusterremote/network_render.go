@@ -171,18 +171,21 @@ def render_payload(state):
     ethernets = network.get("ethernets", {})
     if not 1 <= len(ethernets) <= 64 or len(state) != len(ethernets):
         raise ValueError()
-    # No authentication, device creation, match/rename, SR-IOV, OVS, hooks or
+    # No authentication, device creation, arbitrary match/rename, SR-IOV, OVS, hooks or
     # udev/link changes. Unknown settings stay unsupported. Native Netplan owns
     # validation and rendering of the complete remaining settings, including
     # DNS/routes and other Ethernet definitions, not only management addresses.
     allowed = {"renderer", "addresses", "dhcp4", "dhcp6", "optional", "accept-ra",
                "link-local", "nameservers", "routes", "gateway4", "gateway6", "ipv6-privacy"}
+    bound = installer_binding(network)
+    if bound:
+        allowed.update(("match", "set-name"))
     for name, config in ethernets.items():
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", name) or set(config) - allowed or config.get("renderer", "networkd") != "networkd":
             raise ValueError()
     # Dumped state removes source comments/origins; excluded secret-bearing
     # definitions never reach disk. Preserve the whole accepted merged state.
-    return raw.encode(), {"10-netplan-"+name+".network" for name in ethernets}
+    return raw.encode(), {"10-netplan-"+name+".network" for name in ethernets}, next(iter(ethernets)) if bound else None
 
 def render_tools(root):
     result = {}
@@ -195,16 +198,21 @@ def render_tools(root):
         result["generator"] = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, link)
     finally:
         os.close(fd)
-    for path in ("usr/libexec/netplan/generate", "usr/lib/x86_64-linux-gnu/libnetplan.so.1"):
+    for path in ("usr/libexec/netplan/generate", "usr/lib/x86_64-linux-gnu/libnetplan.so.1", "usr/libexec/netplan/configure"):
         parent, name = path.rsplit("/", 1)
         fd = directory(root, parent)
         try:
-            child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+            try:
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                if name == "configure":
+                    continue
+                raise
             try:
                 info = os.fstat(child)
                 if not stat.S_ISREG(info.st_mode) or info.st_uid != EXPECTED_UID or info.st_mode & 0o022 or info.st_nlink != 1 or not 0 < info.st_size <= 4194304:
                     raise ValueError()
-                if name == "generate" and not info.st_mode & 0o111:
+                if name in ("generate", "configure") and not info.st_mode & 0o111:
                     raise ValueError()
                 result[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
             finally:
@@ -254,7 +262,29 @@ def network_file_snapshot(root):
             os.close(fd)
     return result
 
-def native_render(root, payload, names):
+def binding_files(root, name):
+    if name is None:
+        return {}
+    result = {}
+    for path, filename in (("systemd/network", "10-netplan-"+name+".link"), ("udev/rules.d", "99-netplan-"+name+".rules")):
+        for area in ("etc", "run"):
+            try:
+                fd = directory(root, area+"/"+path)
+            except FileNotFoundError:
+                if area == "run":
+                    raise
+                continue
+            try:
+                if area == "etc":
+                    if filename in os.listdir(fd):
+                        raise ValueError()
+                else:
+                    result[filename] = read_file(fd, filename)
+            finally:
+                os.close(fd)
+    return result
+
+def native_render(root, payload, names, tools, bound):
     # Never invoke netplan CLI: even --root-dir calls udev/systemd reload.
     # Nor invoke generate in CLI mode: its JIT branch can start real units.
     # The installed C generator's fixed argv[0] selects generator mode. Every
@@ -274,8 +304,17 @@ def native_render(root, payload, names):
             os.makedirs(path, mode=0o700)
         command = ["/usr/lib/systemd/system-generators/netplan", "--root-dir", scratch, *outputs]
         bounded_command(command)
+        # Netplan 1.2 splits unit generation from network file generation.
+        # Run the native renderer only with our isolated root, never the
+        # configure service (whose post-start hooks reload udev).
+        if "usr/libexec/netplan/configure" in tools:
+            bounded_command(["/usr/libexec/netplan/configure", "--root-dir", scratch])
         generated = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
         try:
+            selected = binding_files(generated, bound)
+            installed = binding_files(root, bound)
+            if any(not entry[1] or installed[key][1] != entry[1] for key, entry in selected.items()):
+                raise ValueError()
             files = network_file_snapshot(generated)
             if set(files) != {("run", name) for name in names}:
                 raise ValueError()
@@ -317,17 +356,18 @@ def observe_network_render(boot_snapshot=None):
     try:
         checked(os.fstat(root), True)
         host, files, tools = identity(root), snapshot(root), render_tools(root)
-        boot = boot_snapshot(root) if boot_snapshot is not None else None
+        boot = boot_snapshot(root, tools) if boot_snapshot is not None else None
         installed = network_file_snapshot(root)
-        payload, names = render_payload(parse_snapshot(files))
+        payload, names, bound = render_payload(parse_snapshot(files))
+        binding = binding_files(root, bound)
         before = observe_management_link()
-        generated = native_render(root, payload, names)
+        generated = native_render(root, payload, names, tools, bound)
         management = observe_management_link()
         declarations = management["routing"]["active"]["declarations"]
-        if before != management or [declarations["machine_id"], declarations["boot_id"]] != host:
+        if binding != binding_files(root, bound) or before != management or [declarations["machine_id"], declarations["boot_id"]] != host:
             raise ValueError()
         render_selection(installed, generated, management["link"]["interface"])
-        if boot_snapshot is not None and boot != boot_snapshot(root):
+        if boot_snapshot is not None and boot != boot_snapshot(root, tools):
             raise ValueError()
         if host != identity(root) or files != snapshot(root) or tools != render_tools(root) or installed != network_file_snapshot(root):
             raise ValueError()

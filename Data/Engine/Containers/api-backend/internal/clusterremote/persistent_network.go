@@ -219,19 +219,39 @@ def parse_snapshot(files):
     state.import_parser_results(parser)
     return state
 
+def installer_binding(network):
+    # Ubuntu Server may pin its only Ethernet by permanent MAC and assign
+    # its existing name. Never infer uniqueness from a Netplan ID alone.
+    entries = network.get("ethernets", {})
+    if len(entries) != 1 or set(network) - {"version", "renderer", "ethernets"}:
+        return False
+    name, config = next(iter(entries.items()))
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,15}", name) or config.get("set-name") != name:
+        return False
+    match = config.get("match")
+    if type(match) is not dict or set(match) != {"macaddress"} or "macaddress" in config:
+        return False
+    mac = match["macaddress"]
+    if type(mac) is not str or not re.fullmatch(r"[0-9a-f]{2}(?::[0-9a-f]{2}){5}", mac) or mac == "00:00:00:00:00:00" or int(mac[:2], 16) & 1:
+        return False
+    path = ROOT+"/sys/class/net/"
+    if set(os.listdir(path)) != {"lo", name}:
+        return False
+    with open(path+name+"/addr_assign_type", "rb") as kind, open(path+name+"/address", "rb") as address:
+        return kind.read(8) == b"0\n" and address.read(32) == mac.encode()+b"\n"
+
 def project(state):
     import ipaddress, yaml
     if len(state) > 64:
         raise ValueError()
-    # A second physical definition can match/rename the same live interface.
-    # Hardware matching needs separate proof; do not infer exclusion from IDs.
-    if any(item._has_match or item.set_name for item in state.netdefs.values()):
-        return []
     rendered = io.StringIO()
     state._dump_yaml(rendered)
     if len(rendered.getvalue()) > 1048576:
         raise ValueError()
     network = yaml.safe_load(rendered.getvalue())["network"]
+    bound = installer_binding(network)
+    if not bound and any(item._has_match or item.set_name for item in state.netdefs.values()):
+        return []
     blocked = set()
     for kind in ("bonds", "bridges", "vrfs"):
         for config in network.get(kind, {}).values():
@@ -241,9 +261,9 @@ def project(state):
         config = network["ethernets"][name]
         if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", name) or name in blocked:
             continue
-        if definition.backend != "networkd" or definition._has_match or definition.set_name or definition.dhcp4 or definition.links:
+        if definition.backend != "networkd" or definition.dhcp4 or definition.links:
             continue
-        if any(key in config for key in ("activation-mode", "networkmanager", "openvswitch", "match", "set-name")):
+        if any(key in config for key in ("activation-mode", "networkmanager", "openvswitch")):
             continue
         addresses = []
         for value in definition.addresses:
