@@ -654,6 +654,23 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         MODULE.local_image_digest(ref)
 
+    def test_removed_replica_grants_precede_controller_upgrade_only(self):
+        manifest = str(MODULE_PATH.with_name("removed-replica.yaml"))
+        apply = mock.call("apply", "--server-side", "--field-manager=borealis-engine", "-f", manifest)
+        argv = ["reconcile", "--node", "engine-01", "--revision", "a" * 40,
+                "--image-manifest", "manifest", "--service", "api-backend"]
+        for flags, required in [(["--promote-candidate"], True), (["--candidate"], False),
+                                (["--promote-candidate", "--admission"], False)]:
+            with self.subTest(flags=flags), mock.patch.object(MODULE.sys, "argv", argv + flags), \
+                    mock.patch.object(MODULE, "load_images", return_value={}), \
+                    mock.patch.object(MODULE, "ensure_aegis_trust_bundle"), \
+                    mock.patch.object(MODULE, "kubectl") as kube, \
+                    mock.patch.object(MODULE, "edge_network_mode", side_effect=RuntimeError("before workload changes")):
+                with self.assertRaisesRegex(RuntimeError, "before workload changes"):
+                    MODULE.main()
+                self.assertEqual(kube.call_args_list.count(apply), int(required))
+        self.assertIn('/removed-replica.yaml"', (REPO_ROOT / "Engine.sh").read_text())
+
     def test_worker_release_replays_the_normal_promotion_after_candidate_cleanup(self):
         revision = "a" * 40
         target = "docker.io/borealis-engine/site-worker@sha256:" + "e" * 64

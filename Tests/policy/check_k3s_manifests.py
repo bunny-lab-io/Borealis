@@ -164,6 +164,15 @@ def validate_cluster_controller_contract() -> None:
     path = ROOT / "Data/Engine/K3s/cluster/controller.yaml"
     try:
         objects = [item for item in yaml.safe_load_all(path.read_text(encoding="utf-8")) if item]
+        retirement_objects = list(yaml.safe_load_all(path.with_name("removed-replica.yaml").read_text(encoding="utf-8")))
+        if len(retirement_objects) != 2 or any(
+            not isinstance(item, dict) or item.get("apiVersion") != "rbac.authorization.k8s.io/v1"
+            or item.get("kind") not in {"Role", "RoleBinding"}
+            or item.get("metadata") != {"name": "borealis-retain-removed-replica", "namespace": "borealis"}
+            for item in retirement_objects
+        ):
+            fail("the upgrade manifest must contain only the replica retirement Role and RoleBinding")
+        objects.extend(retirement_objects)
     except (OSError, yaml.YAMLError) as exc:
         fail(f"cannot parse cluster controller manifest: {exc}")
     deployments = [

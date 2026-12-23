@@ -12000,6 +12000,7 @@ ensure_cluster_controller_baseline() {
   sed "s|borealis-engine/api-backend:sha-000000000000|${api_image}|g" "${K3S_CLUSTER_ASSET_DIR}/controller.yaml" > "${manifest_file}"
   k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${manifest_file}" >> "${BUILD_LOG}" 2>&1
   find "$(dirname -- "${manifest_file}")" -maxdepth 1 -type f -name "$(basename -- "${manifest_file}")" -delete
+  k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/removed-replica.yaml" >> "${BUILD_LOG}" 2>&1
   k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/application-availability.yaml" >> "${BUILD_LOG}" 2>&1
   if cluster_mode_enabled; then
     k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/worker-identity-review.yaml" >> "${BUILD_LOG}" 2>&1

@@ -20,9 +20,14 @@ class ClusterStorageRBACTests(unittest.TestCase):
         self.objects = list(yaml.safe_load_all(
             (ROOT / "Data/Engine/K3s/cluster/controller.yaml").read_text(encoding="utf-8")
         ))
+        self.objects.extend(yaml.safe_load_all(
+            (ROOT / "Data/Engine/K3s/cluster/removed-replica.yaml").read_text(encoding="utf-8")
+        ))
 
     def validate(self, objects):
-        with mock.patch.object(policy.yaml, "safe_load_all", return_value=objects):
+        grants = [item for item in objects if item["metadata"]["name"] == "borealis-retain-removed-replica"]
+        controller = [item for item in objects if item not in grants]
+        with mock.patch.object(policy.yaml, "safe_load_all", side_effect=[controller, grants]):
             policy.validate_cluster_controller_contract()
 
     def test_replica_retirement_rejects_broader_grants(self):

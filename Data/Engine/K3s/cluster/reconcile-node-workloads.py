@@ -1259,8 +1259,10 @@ def main() -> int:
     if "api-backend" in selected_bases:
         ensure_aegis_trust_bundle()
         if args.promote_candidate and not args.admission:
-            shell = pathlib.Path(__file__).with_name("worker-shell.yaml")
-            kubectl("apply", "--server-side", "--field-manager=borealis-engine", "-f", str(shell))
+            # Upgrade only the named controller permissions, never the bootstrap Deployment.
+            for manifest in ("worker-shell.yaml", "removed-replica.yaml"):
+                path = pathlib.Path(__file__).with_name(manifest)
+                kubectl("apply", "--server-side", "--field-manager=borealis-engine", "-f", str(path))
     initialize_edge = args.initialize and not args.candidate and not args.promote_candidate and "traefik-edge" in selected_bases
     tls_setup = [sys.executable, str(pathlib.Path(__file__).with_name("public-edge-tls.py"))]
     runtime = str(args.image_manifest.parent / "runtime.env")
