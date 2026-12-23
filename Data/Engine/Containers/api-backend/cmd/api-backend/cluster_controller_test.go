@@ -697,7 +697,9 @@ func TestAdmissionCNPGReadInterruption(t *testing.T) {
 		{"read timeout then recovery", 3, 2, true},
 		{"gateway timeout then recovery", 3, 2, true},
 		{"response cleanup failed", 1, 1, false},
-		{"persistent timeout", 3, 1, false},
+		{"persistent timeout", 6, 1, false},
+		{"restart during streaming", 7, 2, true},
+		{"unknown transport", 1, 1, false},
 		{"authority lost", 1, 1, false},
 		{"parent canceled", 1, 1, false},
 		{"forbidden", 1, 1, false},
@@ -719,6 +721,21 @@ func TestAdmissionCNPGReadInterruption(t *testing.T) {
 				case http.MethodGet:
 					reads++
 					switch {
+					case tc.name == "restart during streaming" && reads <= 5:
+						switch reads {
+						case 1:
+							return nil, context.DeadlineExceeded
+						case 2:
+							return nil, io.EOF
+						case 3:
+							code = http.StatusServiceUnavailable
+						case 4:
+							code = http.StatusTooManyRequests
+						case 5:
+							code = http.StatusBadGateway
+						}
+					case tc.name == "unknown transport":
+						return nil, errors.New("unclassified failure")
 					case tc.name == "forbidden":
 						code = http.StatusForbidden
 					case tc.name == "parent canceled":
@@ -772,7 +789,7 @@ func TestAdmissionCNPGReadInterruption(t *testing.T) {
 				},
 			}
 			err := runner.expandSingleCNPGForAdmission(ctx)
-			if tc.name == "persistent timeout" && !strings.Contains(diagnostic, "reason=cluster_status_read_timeout reobservations=2") {
+			if tc.name == "persistent timeout" && !strings.Contains(diagnostic, "reason=cluster_status_read_timeout reobservations=5") {
 				t.Fatalf("missing bounded read failure evidence: %s", diagnostic)
 			}
 			if (err == nil) != tc.success || reads != tc.wantReads || patches != tc.wantPatches || tc.success && !scope.clean() {

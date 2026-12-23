@@ -23,6 +23,29 @@ func interruptedAdmissionConnection(err error) bool {
 	return errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
+// Only for scoped, read-only admission observations. A lost mutation
+// acknowledgement must instead be reconciled against its original receipt.
+func admissionStatusFailure(ctx context.Context, err error) (string, bool) {
+	var status *kubernetesAPIError
+	switch {
+	case ctx.Err() != nil:
+		return "admission_context_ended", false
+	case errors.As(err, &status):
+		reason := fmt.Sprintf("http_%d", status.StatusCode)
+		switch status.StatusCode {
+		case 429, 500, 502, 503, 504:
+			return reason, true
+		}
+		return reason, false
+	case errors.Is(err, context.DeadlineExceeded):
+		return "read_timeout", true
+	case errors.Is(err, errAdmissionConnection):
+		return "connection_interrupted", true
+	default:
+		return "response_unverified", false
+	}
+}
+
 // Prepared admission never adopts an earlier name-only Job. Exact Job/Pod
 // custody and bounded host reconciliation keep cancellation from becoming an
 // unobserved native action after original controller authority is lost.
@@ -120,24 +143,9 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 		podsCtx = context.WithValue(ctx, admissionJobReadKey{}, podsPath)
 	}
 	reobserve := func(check string, err error) bool {
-		var status *kubernetesAPIError
-		switch {
-		case ctx.Err() != nil:
-			readReason = "admission_context_ended"
-			return false
-		case errors.As(err, &status):
-			readReason = fmt.Sprintf("http_%d", status.StatusCode)
-			switch status.StatusCode {
-			case 429, 500, 502, 503, 504:
-			default:
-				return false
-			}
-		case errors.Is(err, context.DeadlineExceeded):
-			readReason = "read_timeout"
-		case errors.Is(err, errAdmissionConnection):
-			readReason = "connection_interrupted"
-		default:
-			readReason = "response_unverified"
+		var retry bool
+		readReason, retry = admissionStatusFailure(ctx, err)
+		if !retry {
 			return false
 		}
 		if !canReobserve || retries >= pairRecoveryAttempts {

@@ -3096,26 +3096,23 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 		}
 		cluster = nil
 		if err := r.kube.getJSON(readCtx, path, &cluster); err != nil {
-			reason = "cluster_status_read_failed"
-			var statusErr *kubernetesAPIError
-			if errors.As(err, &statusErr) {
-				reason = fmt.Sprintf("cluster_status_http_%d", statusErr.StatusCode)
-			} else if errors.Is(err, context.DeadlineExceeded) {
-				reason = "cluster_status_read_timeout"
-			}
+			failure, retry := admissionStatusFailure(ctx, err)
+			reason = "cluster_status_" + failure
 			if ctx.Err() != nil {
 				reason = "admission_context_ended"
 				return ctx.Err()
 			}
-			if bound == nil || reobservations >= 2 ||
-				!(errors.Is(err, context.DeadlineExceeded) || kubernetesAPIErrorHasStatus(err, http.StatusGatewayTimeout)) {
+			if !retry || bound == nil || r.kube == bound.cleanupKube || reobservations >= pairRecoveryAttempts {
 				return err
 			}
+			// Share the Job observation window across both replication phases.
+			// Never replay either PATCH or outlive the original authority.
+			delay := (8 * min(interval, time.Second)) << reobservations
 			select {
 			case <-ctx.Done():
 				reason = "admission_context_ended"
 				return ctx.Err()
-			case <-time.After(interval):
+			case <-time.After(delay):
 			}
 			if bound.check == nil || bound.check(ctx) != nil {
 				reason = "original_authority_or_response_custody_unavailable"
