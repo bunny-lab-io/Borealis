@@ -263,13 +263,9 @@ func (c *clusterController) withPreparationArtifacts(parent context.Context, sna
 	}
 	// Own the full proposal before exposing closures; copied caller slices cannot
 	// relabel either the original source or any target after scope construction.
-	wire, err := json.Marshal(snapshot.work)
-	if err != nil || len(snapshot.work.Claims) != 0 {
-		return clusterbootstrap.ErrPreparationConfig
-	}
-	var work clusterSSHPreparationWork
-	if json.Unmarshal(wire, &work) != nil {
-		return clusterbootstrap.ErrPreparationConfig
+	work, wire, err := snapshot.work.cloneProposal()
+	if err != nil {
+		return err
 	}
 	snapshot = clusterSSHPreparationApprovalSnapshot{work: work, credentials: slices.Clone(snapshot.credentials)}
 	plan, err := clusterSSHPreparationPlanDigest(work.Authorization)

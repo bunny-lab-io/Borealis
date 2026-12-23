@@ -167,9 +167,7 @@ func newClusterSSHPreparationCapacityRead(snapshot clusterSSHPreparationApproval
 func newClusterSSHPreparationCapacityStorageRead(snapshot clusterSSHPreparationApprovalSnapshot, check func(context.Context) error,
 	getJSON func(context.Context, string, any) error, configuration clusterSSHPreparationConfigurationProjectionRead,
 	targets clusterSSHPreparationTargetsRead, census clusterSSHWorkerCensusRead) (func(context.Context, string) (string, error), clusterSSHPreparationTargetsRead, clusterSSHPreparationStorageGateSourceRead) {
-	wire, wireErr := json.Marshal(snapshot.work)
-	var work clusterSSHPreparationWork
-	decodeErr := json.Unmarshal(wire, &work)
+	work, _, copyErr := snapshot.work.cloneProposal()
 	owned := clusterSSHPreparationApprovalSnapshot{work: work}
 	plan, planErr := clusterSSHPreparationPlanDigest(work.Authorization)
 	serial := make(chan struct{}, 1)
@@ -184,7 +182,7 @@ func newClusterSSHPreparationCapacityStorageRead(snapshot clusterSSHPreparationA
 			failed.Store(true)
 			return "", clusterSSHPreparationGateBlocked{"complete_capacity", reason}
 		}
-		if wireErr != nil || decodeErr != nil || planErr != nil || requested != plan || len(work.Claims) != 0 ||
+		if copyErr != nil || planErr != nil || requested != plan || len(work.Claims) != 0 ||
 			check == nil || getJSON == nil || configuration == nil || targets == nil || census == nil || parent.Err() != nil || failed.Load() {
 			return fail("Fresh waiting-proposal CPU, inherited-profile, workload census or Longhorn evidence is unavailable; inspect and retry the original proposal.")
 		}

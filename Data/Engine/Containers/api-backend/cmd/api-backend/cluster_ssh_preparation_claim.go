@@ -46,6 +46,18 @@ type clusterSSHPreparationWork struct {
 	IdentitySource engineidentity.Binding
 }
 
+func (proposal clusterSSHPreparationWork) cloneProposal() (clusterSSHPreparationWork, []byte, error) {
+	var work clusterSSHPreparationWork
+	wire, err := json.Marshal(proposal)
+	if err != nil || len(proposal.Claims) != 0 || json.Unmarshal(wire, &work) != nil {
+		return clusterSSHPreparationWork{}, nil, clusterbootstrap.ErrPreparationConfig
+	}
+	// Source is a value-only SQL observation. Its private database identity
+	// and normalized configuration intentionally never enter the wire format.
+	work.Source = proposal.Source
+	return work, wire, nil
+}
+
 func (clusterSSHPreparationWork) String() string   { return "SSH preparation work [redacted]" }
 func (clusterSSHPreparationWork) GoString() string { return "SSH preparation work [redacted]" }
 

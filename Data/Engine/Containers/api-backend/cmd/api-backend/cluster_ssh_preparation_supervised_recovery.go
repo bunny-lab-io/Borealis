@@ -3,7 +3,6 @@ package main
 import (
 	"borealis/api-backend/internal/clusterremote"
 	"context"
-	"encoding/json"
 	"sync/atomic"
 	"time"
 )
@@ -28,11 +27,9 @@ const (
 // cleanup remain owned by that synchronous artifact scope.
 func newClusterSSHPreparationSupervisedRecoveryRead(snapshot clusterSSHPreparationApprovalSnapshot,
 	artifacts clusterSSHPreparationArtifactGate, cleanTargets func(context.Context, string) (string, error)) func(context.Context, string) (string, error) {
-	wire, wireErr := json.Marshal(snapshot.work)
-	var work clusterSSHPreparationWork
-	decodeErr := json.Unmarshal(wire, &work)
+	work, _, copyErr := snapshot.work.cloneProposal()
 	plan, planErr := clusterSSHPreparationPlanDigest(work.Authorization)
-	valid := wireErr == nil && decodeErr == nil && planErr == nil && clusterremote.PreparationProposalVersion == 5 &&
+	valid := copyErr == nil && planErr == nil && clusterremote.PreparationProposalVersion == 5 &&
 		len(work.Claims) == 0 && work.Baseline.Validate() == nil && validateClusterSSHInspectionCohort(work.Proof.Cohort, work.Proof.Source) == nil &&
 		work.Authorization.OperationID == work.Proof.Cohort.OperationID && work.Authorization.Attempt == work.Proof.Cohort.Attempt &&
 		work.Authorization.ControllerHolder == work.Proof.Cohort.ControllerHolder && artifacts != nil && cleanTargets != nil

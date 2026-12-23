@@ -19,14 +19,12 @@ import (
 // worker capability. Every invocation creates
 // fresh native source Jobs; a previous receipt cannot satisfy this gate.
 func (c *clusterController) preparationConfigurationRead(snapshot clusterSSHPreparationApprovalSnapshot) func(context.Context, string) (string, error) {
-	wire, wireErr := json.Marshal(snapshot.work)
-	var work clusterSSHPreparationWork
-	decodeErr := json.Unmarshal(wire, &work)
+	work, wire, copyErr := snapshot.work.cloneProposal()
 	credentials := slices.Clone(snapshot.credentials)
 	operation := clusterControllerOperation{ID: work.Authorization.OperationID, Attempt: work.Authorization.Attempt,
 		Kind: "ssh_onboarding", State: "waiting", CurrentStep: clusterSSHQualificationStep}
 	check := func(parent context.Context) error {
-		if c == nil || c.store == nil || c.store.db == nil || wireErr != nil || decodeErr != nil || len(work.Claims) != 0 || c.holder != work.Authorization.ControllerHolder {
+		if c == nil || c.store == nil || c.store.db == nil || copyErr != nil || len(work.Claims) != 0 || c.holder != work.Authorization.ControllerHolder {
 			return clusterbootstrap.ErrPreparationConfig
 		}
 		ctx, cancel := context.WithTimeout(parent, 3*time.Second)
@@ -145,9 +143,7 @@ func newClusterSSHPreparationConfigurationRead(work clusterSSHPreparationWork, c
 func newClusterSSHPreparationConfigurationReadWithProjection(work clusterSSHPreparationWork, check func(context.Context) error,
 	getJSON func(context.Context, string, any) error, network clusterSSHSourceNetworkRead,
 	publish func(clusterSSHPreparationConfigurationProjection) error) func(context.Context, string) (string, error) {
-	wire, wireErr := json.Marshal(work)
-	var owned clusterSSHPreparationWork
-	decodeErr := json.Unmarshal(wire, &owned)
+	owned, _, copyErr := work.cloneProposal()
 	plan, planErr := clusterSSHPreparationPlanDigest(owned.Authorization)
 	var version string
 	versionErr := clusterBootstrapObject([]byte(owned.Payload), map[string]any{"source_k3s_version": &version})
@@ -156,7 +152,7 @@ func newClusterSSHPreparationConfigurationReadWithProjection(work clusterSSHPrep
 	var retained string
 	return func(parent context.Context, requested string) (string, error) {
 		fail := func() (string, error) { failed.Store(true); return "", clusterbootstrap.ErrPreparationConfig }
-		if failed.Load() || parent.Err() != nil || wireErr != nil || decodeErr != nil || planErr != nil || versionErr != nil || requested != plan ||
+		if failed.Load() || parent.Err() != nil || copyErr != nil || planErr != nil || versionErr != nil || requested != plan ||
 			len(owned.Claims) != 0 || check == nil || getJSON == nil || network == nil || owned.Baseline.Validate() != nil || version != clusterbootstrap.K3sPins().Version ||
 			validateClusterSSHInspectionCohort(owned.Proof.Cohort, owned.Proof.Source) != nil {
 			return fail()

@@ -80,9 +80,7 @@ func (v clusterSSHPreparationStorageGateSource) plan(snapshot clusterSSHPreparat
 func newClusterSSHPreparationStorageRead(snapshot clusterSSHPreparationApprovalSnapshot, check func(context.Context) error,
 	source clusterSSHPreparationStorageGateSourceRead, completeDemand clusterSSHPreparationCompleteStorageDemandRead,
 	filesystems clusterSSHPreparationFilesystemReader) func(context.Context, string) (string, error) {
-	wire, wireErr := json.Marshal(snapshot.work)
-	var work clusterSSHPreparationWork
-	decodeErr := json.Unmarshal(wire, &work)
+	work, _, copyErr := snapshot.work.cloneProposal()
 	owned := clusterSSHPreparationApprovalSnapshot{work: work}
 	plan, planErr := clusterSSHPreparationPlanDigest(work.Authorization)
 	serial := make(chan struct{}, 1)
@@ -95,7 +93,7 @@ func newClusterSSHPreparationStorageRead(snapshot clusterSSHPreparationApprovalS
 			failed.Store(true)
 			return "", clusterSSHPreparationGateBlocked{"persistent_storage", reason}
 		}
-		if wireErr != nil || decodeErr != nil || planErr != nil || requested != plan || len(work.Claims) != 0 ||
+		if copyErr != nil || planErr != nil || requested != plan || len(work.Claims) != 0 ||
 			check == nil || source == nil || completeDemand == nil || filesystems == nil || ctx.Err() != nil || failed.Load() {
 			return fail("Complete proposal-bound installation/runtime demand or persistent filesystem evidence is unavailable; preparation remains blocked.")
 		}

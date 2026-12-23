@@ -95,12 +95,10 @@ func newClusterSSHPreparationTargetsRead(snapshot clusterSSHPreparationApprovalS
 func newClusterSSHPreparationTargetsFilesystemRead(snapshot clusterSSHPreparationApprovalSnapshot, proposal func(context.Context) error,
 	aegis clusterSSHWorkerAegis, connect clusterSSHPreparationProposalConnect, paths []string) clusterSSHPreparationTargetsRead {
 	paths = slices.Clone(paths)
-	wire, wireErr := json.Marshal(snapshot.work)
-	var work clusterSSHPreparationWork
-	decodeErr := json.Unmarshal(wire, &work)
+	work, _, copyErr := snapshot.work.cloneProposal()
 	credentials := slices.Clone(snapshot.credentials)
 	plan, planErr := clusterSSHPreparationPlanDigest(work.Authorization)
-	valid := validClusterSSHPreparationFilesystemPaths(paths) && wireErr == nil && decodeErr == nil && planErr == nil && len(work.Claims) == 0 && work.Baseline.Validate() == nil &&
+	valid := validClusterSSHPreparationFilesystemPaths(paths) && copyErr == nil && planErr == nil && len(work.Claims) == 0 && work.Baseline.Validate() == nil &&
 		validateClusterSSHInspectionCohort(work.Proof.Cohort, work.Proof.Source) == nil && len(credentials) == len(work.Proof.Cohort.Targets) &&
 		len(work.Authorization.Targets) == len(credentials) && len(credentials) > 0 && proposal != nil && aegis != nil && connect != nil &&
 		work.Authorization.OperationID == work.Proof.Cohort.OperationID && work.Authorization.Attempt == work.Proof.Cohort.Attempt &&

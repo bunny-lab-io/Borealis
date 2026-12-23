@@ -197,6 +197,20 @@ func TestClusterSSHPreparationControllerPostgresApprovalDispatchFence(t *testing
 				if waiting(ctx) == nil {
 					t.Fatal("waiting proposal still readable after approval commit")
 				}
+				// The native artifact scope owns a private copy before approval.
+				owned, _, err := snapshot.work.cloneProposal()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if owned.Source != snapshot.work.Source {
+					t.Fatal("private source identity lost during artifact handoff")
+				}
+				snapshot.work = owned
+				other := snapshot
+				other.work.Source.databaseSystemID = "1" + owned.Source.databaseSystemID
+				if _, err := f.c.clusterSSHPreparationArtifactTerminal(other, receipt, receipt.Checks[0].SHA256); err == nil {
+					t.Fatal("artifact terminal accepted different database identity")
+				}
 				terminal, err := f.c.clusterSSHPreparationArtifactTerminal(snapshot, receipt, receipt.Checks[0].SHA256)
 				if err != nil || terminal(ctx) != nil {
 					t.Fatal("terminal reader did not recognize the exact committed payload")
