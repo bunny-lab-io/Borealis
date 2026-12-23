@@ -15,6 +15,7 @@ func TestClusterSSHQualificationDistinguishesSourceFromProfileFailure(t *testing
 		f := newSSHNetworkTargetsFixture(t, false, "peer")
 		reads := 0
 		err := runClusterSSHNetworkTargets(context.Background(), f.a.Baseline, f.claims, f.deps, func(ctx context.Context, readers clusterSSHNetworkTargetReaders) error {
+			ctx = context.WithValue(ctx, clusterSSHPrejoinDiagnosticKey{}, &clusterSSHPrejoinDiagnostic{started: time.Now()})
 			sourceRead, profileErr := qualifyClusterSSHHostProfile(ctx, readers, func(context.Context) (clusterSSHPreparationSnapshot, error) {
 				reads++
 				if !sourceOK {
@@ -23,6 +24,13 @@ func TestClusterSSHQualificationDistinguishesSourceFromProfileFailure(t *testing
 				// Acquired successfully, but insufficient to establish profile sizing.
 				return clusterSSHPreparationSnapshot{}, nil
 			})
+			want := "profile source read"
+			if sourceOK {
+				want = "profile configuration"
+			}
+			if rejection := clusterSSHPrejoinRejectionFor(ctx); rejection == nil || rejection.Check != want || rejection.Observation != "check_rejected" {
+				t.Fatal("missing sanitized qualification predicate", rejection)
+			}
 			if sourceRead != sourceOK || profileErr == nil {
 				t.Fatalf("source success %t, acquired %t, profile error %v", sourceOK, sourceRead, profileErr)
 			}

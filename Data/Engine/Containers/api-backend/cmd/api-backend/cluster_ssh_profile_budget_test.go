@@ -121,7 +121,7 @@ func TestClusterSSHTargetProfileSizing(t *testing.T) {
 					return nil
 				})
 			})
-			valid := mode == "expansion" || mode == "replacement" || mode == "worker override" || mode == "worker millicores"
+			valid := mode == "receipt drift" || mode == "expansion" || mode == "replacement" || mode == "worker override" || mode == "worker millicores"
 			if (err == nil) != valid || (valid && !consumed) {
 				t.Fatal("profile qualification result", consumed, err)
 			}

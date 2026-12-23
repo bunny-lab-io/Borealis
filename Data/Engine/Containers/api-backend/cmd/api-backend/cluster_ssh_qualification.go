@@ -23,6 +23,7 @@ type clusterSSHQualificationReport struct {
 	missingGitTarget string
 	vipFailure       clusterSSHVIPFailure
 	vipElapsedMS     int64
+	profileFailure   *clusterSSHPrejoinRejection
 	Version          int                               `json:"version"`
 	Attempt          int64                             `json:"attempt"`
 	ObservedAt       int64                             `json:"observed_at"`
@@ -163,7 +164,15 @@ func runClusterSSHQualification(ctx context.Context, store *postgresOperatorStor
 			return inspectClusterSSHPair(ctx, work, readers, fetch, &report, &stage, observe)
 		}
 		source := fetch
-		profileSourceRead, err := qualifyClusterSSHHostProfile(ctx, readers, source)
+		// Preserve the first failed predicate before nested scopes return a
+		// generic configuration error. Only the fenced event receives it.
+		profileCtx := context.WithValue(ctx, clusterSSHPrejoinDiagnosticKey{}, &clusterSSHPrejoinDiagnostic{operation: anchor.Lease.OperationID, started: time.Now()})
+		profileCtx = context.WithValue(profileCtx, clusterSSHPrejoinLeaseKey{}, anchor.Lease)
+		profileSourceRead, err := qualifyClusterSSHHostProfile(profileCtx, readers, source)
+		if err != nil {
+			reportClusterSSHPrejoinCheck(profileCtx, "target host evidence or sizing")
+			report.profileFailure = clusterSSHPrejoinRejectionFor(profileCtx)
+		}
 		if profileSourceRead {
 			report.Checks[0].State = "passed"
 			stage = 1

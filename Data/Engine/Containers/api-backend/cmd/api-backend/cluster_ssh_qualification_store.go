@@ -358,10 +358,18 @@ func (s *postgresOperatorStore) completeClusterSSHQualification(ctx context.Cont
 		details["target_id"] = report.missingGitTarget
 		details["installation_effects"] = "none_read_only_qualification"
 	}
-	if report.vipFailure.valid() {
-		message += " Source VIP check: " + string(report.vipFailure) + "."
-		details["controller_check"] = string(report.vipFailure)
-		details["elapsed_ms"] = report.vipElapsedMS
+	var check string
+	var elapsed int64
+	if failure := report.profileFailure; failure != nil {
+		check, elapsed = failure.Check, failure.ElapsedMS
+		message += " Host profile check: " + check + " (" + failure.Observation + ")."
+	} else if report.vipFailure.valid() {
+		check, elapsed = string(report.vipFailure), report.vipElapsedMS
+		message += " Source VIP check: " + check + "."
+	}
+	if check != "" {
+		details["controller_check"] = check
+		details["elapsed_ms"] = elapsed
 		details["target_id"] = operation.TargetID
 		details["claim_generation"] = operation.Generation
 		details["installation_effects"] = "none_read_only_qualification"

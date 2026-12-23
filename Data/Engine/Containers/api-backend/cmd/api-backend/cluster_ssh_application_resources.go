@@ -167,8 +167,9 @@ func observeClusterSSHApplicationResources(read func(string) (map[string]any, er
 const clusterSSHHostMemoryReserveBytes uint64 = 1_500_000_000 + 2_000_000_000 + 4_000_000_000
 
 // Reuse the original sizing scope for full source binding, claim lifetime and
-// repeated native target readings. Freeze this subtotal and its source receipt
-// too; a caller cannot bypass drift by returning otherwise unchanged settings.
+// repeated native target readings. Require a valid receipt on each read,
+// but compare sizing inputs. Controller metadata can change a full-object
+// receipt without changing the resource plan validated by the source broker.
 func withClusterSSHTargetApplicationSizing(parent context.Context, readers clusterSSHNetworkTargetReaders,
 	source clusterSSHPreparationSnapshotRead, consume func(context.Context, []clusterSSHTargetHostEvidence) error) error {
 	var retained []clusterSSHApplicationResource
@@ -189,7 +190,6 @@ func withClusterSSHTargetApplicationSizing(parent context.Context, readers clust
 	var workers []clusterSSHSiteWorkerResource
 	var sites []int64
 	var policy clusterSSHWorkerPolicy
-	observation := ""
 	var cpu, memory uint64
 	settings := func(ctx context.Context) (clusterbootstrap.PreparationExpected, map[string]string, error) {
 		if source == nil {
@@ -200,10 +200,11 @@ func withClusterSSHTargetApplicationSizing(parent context.Context, readers clust
 		var ok bool
 		cpu, memory, ok = clusterSSHDesiredWorkerWorkloadBudget(v)
 		if err != nil || !ok || !clusterSSHSourceObservationRE.MatchString(v.Storage.Observation) ||
-			(retained != nil && (!slices.Equal(retained, values) || !slices.Equal(workers, v.Storage.Requirements.SiteWorkers) || !slices.Equal(sites, v.DesiredWorkerSites) || policy != v.Storage.Requirements.WorkerPolicy || postgres != v.Storage.Requirements.PostgresResources || operator != v.Storage.Requirements.CNPGOperatorResources || upgrade != v.Storage.Requirements.SystemUpgradeResources || snapshot != v.Storage.Requirements.SnapshotResources || certManager != v.Storage.Requirements.CertManagerResources || webhook != v.Storage.Requirements.CertManagerWebhookResources || cainjector != v.Storage.Requirements.CertManagerCainjectorResources || kubeVIP != v.Storage.Requirements.KubeVIP.Resources || manager != v.Storage.Requirements.LonghornManagerResources || driver != v.Storage.Requirements.LonghornDriverResources || attacher != v.Storage.Requirements.LonghornAttacherResources || provisioner != v.Storage.Requirements.LonghornProvisionerResources || resizer != v.Storage.Requirements.LonghornResizerResources || snapshotter != v.Storage.Requirements.LonghornSnapshotterResources || plugin != v.Storage.Requirements.LonghornPluginResources || instance != v.Storage.Requirements.LonghornInstanceManagerResources || ui != v.Storage.Requirements.LonghornUIResources || observation != v.Storage.Observation)) {
+			(retained != nil && (!slices.Equal(retained, values) || !slices.Equal(workers, v.Storage.Requirements.SiteWorkers) || !slices.Equal(sites, v.DesiredWorkerSites) || policy != v.Storage.Requirements.WorkerPolicy || postgres != v.Storage.Requirements.PostgresResources || operator != v.Storage.Requirements.CNPGOperatorResources || upgrade != v.Storage.Requirements.SystemUpgradeResources || snapshot != v.Storage.Requirements.SnapshotResources || certManager != v.Storage.Requirements.CertManagerResources || webhook != v.Storage.Requirements.CertManagerWebhookResources || cainjector != v.Storage.Requirements.CertManagerCainjectorResources || kubeVIP != v.Storage.Requirements.KubeVIP.Resources || manager != v.Storage.Requirements.LonghornManagerResources || driver != v.Storage.Requirements.LonghornDriverResources || attacher != v.Storage.Requirements.LonghornAttacherResources || provisioner != v.Storage.Requirements.LonghornProvisionerResources || resizer != v.Storage.Requirements.LonghornResizerResources || snapshotter != v.Storage.Requirements.LonghornSnapshotterResources || plugin != v.Storage.Requirements.LonghornPluginResources || instance != v.Storage.Requirements.LonghornInstanceManagerResources || ui != v.Storage.Requirements.LonghornUIResources)) {
+			reportClusterSSHPrejoinCheck(ctx, "application sizing inputs or receipt")
 			return clusterbootstrap.PreparationExpected{}, nil, clusterbootstrap.ErrPreparationConfig
 		}
-		retained, observation = slices.Clone(values), v.Storage.Observation
+		retained = slices.Clone(values)
 		postgres = v.Storage.Requirements.PostgresResources
 		manager = v.Storage.Requirements.LonghornManagerResources
 		attacher = v.Storage.Requirements.LonghornAttacherResources
@@ -234,6 +235,7 @@ func withClusterSSHTargetApplicationSizing(parent context.Context, readers clust
 			totalMemory := target.MemoryKiB * 1024
 			if cpu > uint64(target.CPUCount)*1000 || totalMemory < clusterSSHHostMemoryReserveBytes ||
 				memory > totalMemory-clusterSSHHostMemoryReserveBytes {
+				reportClusterSSHPrejoinCheck(ctx, "target workload CPU and memory fit")
 				return clusterbootstrap.ErrPreparationConfig
 			}
 		}

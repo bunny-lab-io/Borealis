@@ -71,20 +71,24 @@ func withClusterSSHTargetProfileSizing(ctx context.Context, readers clusterSSHNe
 		}
 		value, err := source(ctx)
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "profile source read")
 			return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
 		}
 		configuration, err := clusterbootstrap.NewPreparationConfiguration(value.Expected, value.Settings)
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "profile configuration")
 			return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
 		}
 		applications, postgres, err := clusterSSHProfileApplications(configuration)
 		if err != nil || !slices.Equal(value.Storage.Requirements.Applications, applications) || value.Storage.Requirements.PostgresResources != postgres {
+			reportClusterSSHPrejoinCheck(ctx, "profile application and database limits")
 			return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
 		}
 		planned, err := configuration.ProfileWorkerLimits()
 		observed, valid := value.Storage.Requirements.WorkerPolicy.resources()
 		pids, pidsErr := strconv.ParseUint(value.Storage.Requirements.WorkerPolicy.Limits.PIDs, 10, 64)
 		if err != nil || !valid || pidsErr != nil || planned.CPULimitMilli != observed.CPULimitMilli || planned.MemoryLimitBytes != observed.MemoryLimitBytes || planned.PIDs != pids {
+			reportClusterSSHPrejoinCheck(ctx, "profile worker limits")
 			return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
 		}
 		return value, nil
