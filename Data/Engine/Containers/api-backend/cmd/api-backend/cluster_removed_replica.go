@@ -22,6 +22,24 @@ type removedReplica struct {
 	detached            bool
 }
 
+func replicaRemovalSize(pg map[string]any) bool {
+	spec := nestedMap(pg, "spec")
+	// CNPG skips the non-reporting Pod wait in a maintenance window.
+	return nestedMap(spec, "nodeMaintenanceWindow")["inProgress"] != true && (sourceJSONEqual(spec["instances"], 3) || sourceJSONEqual(spec["instances"], 2))
+}
+
+func (v removedReplica) scalePatch() []map[string]any {
+	if !v.detached {
+		return nil
+	}
+	return []map[string]any{
+		{"op": "test", "path": "/metadata/uid", "value": v.cluster.UID},
+		{"op": "test", "path": "/metadata/resourceVersion", "value": v.cluster.Revision},
+		{"op": "test", "path": "/spec/instances", "value": 3},
+		{"op": "replace", "path": "/spec/instances", "value": 2},
+	}
+}
+
 func inactiveReplica(pg, pod, claim map[string]any, operation string) (removedReplica, error) {
 	var out removedReplica
 	cluster, ok := clusterSSHStorageMetadata(pg, "postgresql.cnpg.io/v1", "Cluster", "borealis")
@@ -30,7 +48,7 @@ func inactiveReplica(pg, pod, claim map[string]any, operation string) (removedRe
 	primary := cleanText(status["currentPrimary"])
 	reported := nestedMap(status, "instancesReportedState")
 	if !ok || cluster.Name != "borealis-postgres" || nestedMap(nestedMap(pg, "metadata"), "labels")["app.kubernetes.io/part-of"] != "borealis" ||
-		!managedFailoverQuorum(pg) || !sourceJSONEqual(nestedMap(pg, "spec")["instances"], 2) || !sourceJSONEqual(status["instances"], 3) || !sourceJSONEqual(status["readyInstances"], 2) ||
+		!managedFailoverQuorum(pg) || !replicaRemovalSize(pg) || !sourceJSONEqual(status["instances"], 3) || !sourceJSONEqual(status["readyInstances"], 2) ||
 		!removableInstance(name) || !clusterSSHStorageInstanceRE.MatchString(primary) || primary == name || status["targetPrimary"] != primary || len(reported) != 2 || reported[name] != nil || nestedMap(reported, primary)["isPrimary"] != true ||
 		!clusterSSHStorageStrings(nestedMap(status, "instancesStatus")["failed"], name) {
 		return out, errors.New("failed replica or stable surviving primary unverified")
@@ -153,7 +171,12 @@ func (r *kubernetesClusterStepRunner) verifyReplicaSurvivors(ctx context.Context
 		return errors.New("expected two distinct survivors")
 	}
 	standby := ""
-	for name, raw := range nestedMap(status, "instancesReportedState") {
+	reported := nestedMap(status, "instancesReportedState")
+	primary := cleanText(status["currentPrimary"])
+	if len(reported) != 2 || primary == "" || status["targetPrimary"] != primary || nestedMap(reported, primary)["isPrimary"] != true {
+		return errors.New("stable surviving database primary unverified")
+	}
+	for name, raw := range reported {
 		if !clusterSSHStorageInstanceRE.MatchString(name) {
 			return errors.New("unrecognized surviving instance")
 		}
@@ -218,7 +241,8 @@ func (r *kubernetesClusterStepRunner) retireInactiveReplica(ctx context.Context,
 	// Re-observe after backup and after the conditional detach. Never retry a
 	// DELETE by name. A successor can only consume the original UID receipt.
 	var original removedReplica
-	for stage := 0; stage < 3; stage++ {
+	scaled := false
+	for stage := 0; stage < 4; stage++ {
 		pg, err := r.removalObject(ctx, clusterSSHStoragePostgresPath)
 		if err != nil {
 			return err
@@ -267,6 +291,19 @@ func (r *kubernetesClusterStepRunner) retireInactiveReplica(ctx context.Context,
 			}
 			if err = r.kube.doJSON(ctx, http.MethodPatch, claimPath, v.detachPatch(op.ID), "application/json-patch+json", nil, 5*time.Second); err != nil {
 				return err
+			}
+			continue
+		}
+		// Keep the unschedulable Pod in place until CNPG has the new
+		// desired size. Its missing status prevents native scale-down,
+		// and deleting it earlier could create a third replacement.
+		if sourceJSONEqual(nestedMap(pg, "spec")["instances"], 3) {
+			if scaled {
+				return errors.New("replica scale-down was not preserved")
+			}
+			scaled = true
+			if err = r.kube.doJSON(ctx, http.MethodPatch, clusterSSHStoragePostgresPath, v.scalePatch(), "application/json-patch+json", nil, 5*time.Second); err != nil {
+				return fmt.Errorf("conditional database scale-down: %w", err)
 			}
 			continue
 		}

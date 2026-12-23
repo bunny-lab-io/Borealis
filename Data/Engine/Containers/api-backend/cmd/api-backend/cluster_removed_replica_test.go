@@ -1,9 +1,15 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func removalReplicaFixture() (map[string]any, map[string]any, map[string]any) {
@@ -136,5 +142,82 @@ func TestRemovedReplicaNeedsCompletedSurvivorBackup(t *testing.T) {
 			t.Fatalf("accepted invalid %s", k)
 		}
 		status[k] = old
+	}
+}
+
+// CNPG still counted the old Pod as Ready after Node deletion. A size
+// patch at this point selected the live, higher-serial standby for deletion.
+func TestEmergencyRemovalWaitsForInactiveReplicaBeforeScale(t *testing.T) {
+	for _, phase := range []string{"stale-ready", "between-pods", "no-standby"} {
+		t.Run(phase, func(t *testing.T) {
+			pg, _, _ := removalReplicaFixture()
+			clusterSSHStorageMap(pg, "spec")["instances"] = 3
+			status := clusterSSHStorageMap(pg, "status")
+			delete(status, "instancesStatus")
+			switch phase {
+			case "stale-ready":
+				status["readyInstances"] = 3
+			case "between-pods":
+				status["instances"] = 2
+			case "no-standby":
+				status["readyInstances"] = 1
+			}
+			var writes, reads atomic.Int64
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodGet {
+					writes.Add(1)
+				} else {
+					reads.Add(1)
+				}
+				json.NewEncoder(w).Encode(pg)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
+			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+			defer cancel()
+			op := clusterControllerOperation{Kind: "node_remove", CurrentStep: "scale_postgres_membership", Payload: map[string]any{"emergency": true, "target_size": 2}}
+			err := runner.scaleCNPGMembership(ctx, 2, op, nil)
+			if writes.Load() != 0 || reads.Load() == 0 || !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("unsafe scale or premature completion writes=%d reads=%d err=%v", writes.Load(), reads.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRemovedReplicaScaleRequiresRetainedClaim(t *testing.T) {
+	pg, pod, claim := removalReplicaFixture()
+	op := newClusterUUID()
+	spec := clusterSSHStorageMap(pg, "spec")
+	spec["instances"] = 3
+	v, err := inactiveReplica(pg, pod, claim, op)
+	if err != nil || v.scalePatch() != nil {
+		t.Fatalf("expected unscaled, managed replica: %v", err)
+	}
+	meta := clusterSSHStorageMap(claim, "metadata")
+	delete(meta, "ownerReferences")
+	annotations := clusterSSHStorageMap(meta, "annotations")
+	annotations["cnpg.io/pvcStatus"] = "detached"
+	annotations[removalClaimReceipt] = v.receipt(op)
+	retained, err := inactiveReplica(pg, pod, claim, op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	patch := retained.scalePatch()
+	if len(patch) != 4 || patch[0]["path"] != "/metadata/uid" || patch[0]["value"] != v.cluster.UID || patch[1]["path"] != "/metadata/resourceVersion" || patch[1]["value"] != v.cluster.Revision || patch[2]["path"] != "/spec/instances" || patch[2]["value"] != 3 || patch[3]["op"] != "replace" || patch[3]["path"] != "/spec/instances" || patch[3]["value"] != 2 {
+		t.Fatal("scale is not limited to original cluster and count")
+	}
+	for _, p := range patch[:3] {
+		if p["op"] != "test" {
+			t.Fatal("missing scale precondition")
+		}
+	}
+	spec["nodeMaintenanceWindow"] = map[string]any{"inProgress": true, "reusePVC": true}
+	if _, err = inactiveReplica(pg, pod, claim, op); err == nil {
+		t.Fatal("accepted maintenance override")
+	}
+	delete(spec, "nodeMaintenanceWindow")
+	spec["instances"] = 2
+	if resumed, err := inactiveReplica(pg, pod, claim, op); err != nil || !resumed.detached {
+		t.Fatal("cannot recover after scale acknowledgement loss")
 	}
 }

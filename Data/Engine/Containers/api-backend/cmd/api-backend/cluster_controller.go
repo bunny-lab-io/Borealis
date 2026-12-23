@@ -3244,14 +3244,20 @@ func (r *kubernetesClusterStepRunner) scaleCNPGMembership(ctx context.Context, s
 		return err
 	}
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
-	var synchronous any
-	if size > 1 {
-		synchronous = requiredCNPGSynchronousPolicy()
-	}
-	patch := map[string]any{"spec": map[string]any{"instances": size, "postgresql": map[string]any{"synchronous": synchronous}}}
-	var result map[string]any
-	if err := r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", &result, 30*time.Second); err != nil {
-		return err
+	// An unconstrained decrease lets CNPG choose a healthy survivor while
+	// the failed Engine's Pod is still cached as Ready. Wait for positive
+	// inactivity evidence and retain the exact claim before reducing size.
+	emergency := size == 2 && op.Kind == "node_remove" && op.Payload["emergency"] == true
+	if !emergency {
+		var synchronous any
+		if size > 1 {
+			synchronous = requiredCNPGSynchronousPolicy()
+		}
+		patch := map[string]any{"spec": map[string]any{"instances": size, "postgresql": map[string]any{"synchronous": synchronous}}}
+		var result map[string]any
+		if err := r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", &result, 30*time.Second); err != nil {
+			return err
+		}
 	}
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
@@ -3264,10 +3270,18 @@ func (r *kubernetesClusterStepRunner) scaleCNPGMembership(ctx context.Context, s
 		if size > 1 && !managedFailoverQuorum(cluster) {
 			return errors.New("CloudNativePG synchronous failover quorum policy unavailable")
 		}
-		if coerceInt64(status["instances"]) == int64(size) && coerceInt64(status["readyInstances"]) == int64(size) {
+		if coerceInt64(status["instances"]) == int64(size) && coerceInt64(status["readyInstances"]) == int64(size) && (!emergency || sourceJSONEqual(nestedMap(cluster, "spec")["instances"], 2)) {
+			if emergency {
+				owner, ok := clusterSSHStorageMetadata(cluster, "postgresql.cnpg.io/v1", "Cluster", "borealis")
+				target := clusterNodeByID(nodes, op.TargetNodeID)
+				if !ok || owner.Name != "borealis-postgres" || target.Name == "" || r.db == nil {
+					return errors.New("cannot verify final removed Engine database topology")
+				}
+				return r.verifyReplicaSurvivors(ctx, op, nodes, cluster, target.Name, owner)
+			}
 			return nil
 		}
-		if !cleaned && size == 2 && op.Kind == "node_remove" && op.Payload["emergency"] == true && sourceJSONEqual(status["instances"], 3) && sourceJSONEqual(status["readyInstances"], 2) {
+		if !cleaned && emergency && sourceJSONEqual(status["instances"], 3) && sourceJSONEqual(status["readyInstances"], 2) {
 			failed := anySlice(nestedMap(status, "instancesStatus")["failed"])
 			if len(failed) == 1 && removableInstance(cleanText(failed[0])) {
 				if err := r.retireInactiveReplica(ctx, op, nodes, cleanText(failed[0])); err != nil {
