@@ -72,6 +72,8 @@ func newClusterSSHPreparationSourceRead(authority clusterSSHPreparationAuthority
 	getJSON func(context.Context, string, any) error, network clusterSSHSourceNetworkRead) clusterSSHPreparationRead {
 	read := newClusterSSHPreparationSnapshotRead(authority, getJSON, network)
 	return func(ctx context.Context) (clusterbootstrap.PreparationExpected, map[string]string, error) {
+		ctx, cancel := context.WithTimeout(ctx, clusterSSHSourceSnapshotTimeout)
+		defer cancel()
 		value, err := read(ctx)
 		return value.Expected, value.Settings, err
 	}
@@ -92,8 +94,13 @@ func newClusterSSHPreparationSnapshotRead(authority clusterSSHPreparationAuthori
 		if authority == nil || getJSON == nil || network == nil || parent.Err() != nil {
 			return fail("inputs")
 		}
-		ctx, cancel := context.WithTimeout(parent, 30*time.Second)
-		defer cancel()
+		// The broker already bounds the complete storage and configuration read.
+		// Two survivors require four independent Jobs across the Secret read.
+		// Keep their individual deadlines, but do not truncate the shared window.
+		if deadline, ok := parent.Deadline(); !ok || time.Until(deadline) > clusterSSHReadOnlySnapshotTimeout {
+			return fail("source observation deadline")
+		}
+		ctx := parent
 		select {
 		case gate <- struct{}{}:
 			defer func() { <-gate }()

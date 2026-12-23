@@ -38,7 +38,14 @@ func TestClusterSSHPreparationSourceFreshAuthorityAndPrivateReceipt(t *testing.T
 				cohort.Targets = cohort.Targets[:1]
 			}
 			current := clusterSSHPreparationAuthority{Cohort: cohort, Source: source, Lease: lease, Baseline: baseline, K3sVersion: "v1.36.3+k3s1"}
-			ctx, cancel := context.WithCancel(context.Background())
+			// The replacement fixture has two survivors and four sequential network Jobs.
+			// Model the time left after the initial storage read in the 60s broker scope.
+			budget := clusterSSHSourceSnapshotTimeout
+			if mode == "replacement" {
+				budget = clusterSSHReadOnlySnapshotTimeout - 12*time.Second
+			}
+			deadline := time.Now().Add(budget)
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
 			defer cancel()
 			authorityCalls, secretCalls, networkCalls := 0, 0, 0
 			authority := func(context.Context) (clusterSSHPreparationAuthority, error) {
@@ -98,6 +105,9 @@ func TestClusterSSHPreparationSourceFreshAuthorityAndPrivateReceipt(t *testing.T
 				return json.Unmarshal(raw, out)
 			}
 			network := func(ctx context.Context, member clusterSSHSourceMember) (clusterbootstrap.SourceNetwork, error) {
+				if got, ok := ctx.Deadline(); !ok || !got.Equal(deadline) {
+					t.Fatalf("network observation lost broker deadline: got %v, want %v", got, deadline)
+				}
 				networkCalls++
 				value := sshSourceNetworkFixture(member, "v1.36.3+k3s1")
 				if (mode == "link drift during read" && networkCalls > len(source.Members)) || (mode == "link changed later" && networkCalls > 2*len(source.Members)) {
@@ -121,6 +131,15 @@ func TestClusterSSHPreparationSourceFreshAuthorityAndPrivateReceipt(t *testing.T
 				return value, nil
 			}
 			read := newClusterSSHPreparationSnapshotRead(authority, get, network)
+			if mode == "replacement" {
+				oversized, stop := context.WithTimeout(context.Background(), 2*clusterSSHReadOnlySnapshotTimeout)
+				defer stop()
+				for _, unbound := range []context.Context{context.Background(), oversized} {
+					if _, err := read(unbound); err == nil || authorityCalls != 0 || networkCalls != 0 {
+						t.Fatal("source read accepted work outside the bounded broker scope")
+					}
+				}
+			}
 			started := time.Now()
 			value, err := read(ctx)
 			expected, settings := value.Expected, value.Settings
