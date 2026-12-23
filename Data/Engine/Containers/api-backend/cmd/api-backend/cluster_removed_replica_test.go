@@ -104,6 +104,9 @@ func TestRemovedReplicaResumesOnlyExactInterruptedDetach(t *testing.T) {
 	if _, err = inactiveReplica(pg, pod, pvc, op); err == nil {
 		t.Fatal("adopted unrelated detach")
 	}
+	// The controller has stopped counting the detached PVC, but the
+	// original unscheduled Pod still appears in instancesStatus.failed.
+	clusterSSHStorageMap(pg, "status")["instances"] = 2
 	annotations[removalClaimReceipt] = patch[4]["value"]
 	meta["resourceVersion"] = "2"
 	if resumed, err := inactiveReplica(pg, pod, pvc, op); err != nil || !resumed.detached {
@@ -219,5 +222,78 @@ func TestRemovedReplicaScaleRequiresRetainedClaim(t *testing.T) {
 	spec["instances"] = 2
 	if resumed, err := inactiveReplica(pg, pod, claim, op); err != nil || !resumed.detached {
 		t.Fatal("cannot recover after scale acknowledgement loss")
+	}
+}
+
+func TestRemovedReplicaDetachedCountTransition(t *testing.T) {
+	pg, pod, claim := removalReplicaFixture()
+	op := newClusterUUID()
+	status := clusterSSHStorageMap(pg, "status")
+	spec := clusterSSHStorageMap(pg, "spec")
+	spec["instances"] = 3
+	initial, err := inactiveReplica(pg, pod, claim, op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status["instances"] = 2
+	if _, err = inactiveReplica(pg, pod, claim, op); err == nil {
+		t.Fatal("two instances without detach receipt")
+	}
+	meta := clusterSSHStorageMap(claim, "metadata")
+	delete(meta, "ownerReferences")
+	annotations := clusterSSHStorageMap(meta, "annotations")
+	annotations["cnpg.io/pvcStatus"] = "detached"
+	annotations[removalClaimReceipt] = initial.receipt(op)
+	clusterSSHStorageMap(pg, "metadata")["resourceVersion"] = "next"
+	v, err := inactiveReplica(pg, pod, claim, op)
+	if err != nil || !v.detached || v.scalePatch()[1]["value"] != "next" {
+		t.Fatalf("failed to refresh detached replica: %v", err)
+	}
+	spec["instances"] = 2
+	if _, err = inactiveReplica(pg, pod, claim, op); err != nil {
+		t.Fatal(err)
+	}
+	status["instances"] = 1
+	if _, err = inactiveReplica(pg, pod, claim, op); err == nil {
+		t.Fatal("accepted missing survivor")
+	}
+}
+
+func TestRemovedReplicaConditionalScaleBudget(t *testing.T) {
+	for _, code := range []int{403, 404, 409, 422, 429, 500} {
+		err := &kubernetesAPIError{StatusCode: code}
+		if refreshReplicaScale(err, "") != (code == 409 || code == 422) || refreshReplicaScale(err, "already-refreshed") {
+			t.Fatalf("incorrect refresh policy for %d", code)
+		}
+	}
+	if refreshReplicaScale(context.DeadlineExceeded, "") {
+		t.Fatal("replayed uncertain request")
+	}
+}
+
+// A failed Pod can outlive both the PVC detach and scale acknowledgement.
+// The runner must route both observations through guarded cleanup, even
+// after restart. Missing removal authority must prevent all writes.
+func TestEmergencyRemovalDoesNotSettleOnCountAlone(t *testing.T) {
+	for _, desired := range []int{3, 2} {
+		pg, _, _ := removalReplicaFixture()
+		clusterSSHStorageMap(pg, "status")["instances"] = 2
+		clusterSSHStorageMap(pg, "spec")["instances"] = desired
+		var writes atomic.Int64
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			if req.Method != http.MethodGet {
+				writes.Add(1)
+			}
+			json.NewEncoder(w).Encode(pg)
+		}))
+		runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		op := clusterControllerOperation{Kind: "node_remove", CurrentStep: "scale_postgres_membership", Payload: map[string]any{"emergency": true, "target_size": 2}}
+		err := runner.scaleCNPGMembership(ctx, 2, op, nil)
+		cancel()
+		server.Close()
+		if writes.Load() != 0 || !errors.Is(err, errClusterConflict) || !strings.Contains(err.Error(), "preserve removed Engine database claim") {
+			t.Fatalf("desired %d: expected guarded cleanup, writes=%d err=%v", desired, writes.Load(), err)
+		}
 	}
 }

@@ -3270,7 +3270,11 @@ func (r *kubernetesClusterStepRunner) scaleCNPGMembership(ctx context.Context, s
 		if size > 1 && !managedFailoverQuorum(cluster) {
 			return errors.New("CloudNativePG synchronous failover quorum policy unavailable")
 		}
-		if coerceInt64(status["instances"]) == int64(size) && coerceInt64(status["readyInstances"]) == int64(size) && (!emergency || sourceJSONEqual(nestedMap(cluster, "spec")["instances"], 2)) {
+		// CNPG may count only the two surviving claims while the failed Pod
+		// still needs UID-bound cleanup, including after a controller restart.
+		failedInstances := nestedMap(status, "instancesStatus")["failed"]
+		settled := !emergency || (sourceJSONEqual(nestedMap(cluster, "spec")["instances"], 2) && clusterSSHStorageEmptyList(failedInstances))
+		if settled && coerceInt64(status["instances"]) == int64(size) && coerceInt64(status["readyInstances"]) == int64(size) {
 			if emergency {
 				owner, ok := clusterSSHStorageMetadata(cluster, "postgresql.cnpg.io/v1", "Cluster", "borealis")
 				target := clusterNodeByID(nodes, op.TargetNodeID)
@@ -3281,8 +3285,8 @@ func (r *kubernetesClusterStepRunner) scaleCNPGMembership(ctx context.Context, s
 			}
 			return nil
 		}
-		if !cleaned && emergency && sourceJSONEqual(status["instances"], 3) && sourceJSONEqual(status["readyInstances"], 2) {
-			failed := anySlice(nestedMap(status, "instancesStatus")["failed"])
+		if !cleaned && emergency && sourceJSONEqual(status["readyInstances"], 2) && (sourceJSONEqual(status["instances"], 3) || sourceJSONEqual(status["instances"], 2)) {
+			failed := anySlice(failedInstances)
 			if len(failed) == 1 && removableInstance(cleanText(failed[0])) {
 				if err := r.retireInactiveReplica(ctx, op, nodes, cleanText(failed[0])); err != nil {
 					return fmt.Errorf("preserve removed Engine database claim: %w", err)

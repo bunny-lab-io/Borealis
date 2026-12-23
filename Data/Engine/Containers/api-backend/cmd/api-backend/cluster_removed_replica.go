@@ -28,6 +28,12 @@ func replicaRemovalSize(pg map[string]any) bool {
 	return nestedMap(spec, "nodeMaintenanceWindow")["inProgress"] != true && (sourceJSONEqual(spec["instances"], 3) || sourceJSONEqual(spec["instances"], 2))
 }
 
+// A rejected conditional patch has no effects. Transport errors are uncertain.
+// Never refresh a stale precondition twice in the same cleanup.
+func refreshReplicaScale(err error, rejectedRevision string) bool {
+	return rejectedRevision == "" && (kubernetesAPIErrorHasStatus(err, http.StatusUnprocessableEntity) || kubernetesAPIErrorHasStatus(err, http.StatusConflict))
+}
+
 func (v removedReplica) scalePatch() []map[string]any {
 	if !v.detached {
 		return nil
@@ -48,7 +54,7 @@ func inactiveReplica(pg, pod, claim map[string]any, operation string) (removedRe
 	primary := cleanText(status["currentPrimary"])
 	reported := nestedMap(status, "instancesReportedState")
 	if !ok || cluster.Name != "borealis-postgres" || nestedMap(nestedMap(pg, "metadata"), "labels")["app.kubernetes.io/part-of"] != "borealis" ||
-		!managedFailoverQuorum(pg) || !replicaRemovalSize(pg) || !sourceJSONEqual(status["instances"], 3) || !sourceJSONEqual(status["readyInstances"], 2) ||
+		!managedFailoverQuorum(pg) || !replicaRemovalSize(pg) || !sourceJSONEqual(status["readyInstances"], 2) ||
 		!removableInstance(name) || !clusterSSHStorageInstanceRE.MatchString(primary) || primary == name || status["targetPrimary"] != primary || len(reported) != 2 || reported[name] != nil || nestedMap(reported, primary)["isPrimary"] != true ||
 		!clusterSSHStorageStrings(nestedMap(status, "instancesStatus")["failed"], name) {
 		return out, errors.New("failed replica or stable surviving primary unverified")
@@ -91,10 +97,15 @@ func inactiveReplica(pg, pod, claim map[string]any, operation string) (removedRe
 		return out, errors.New("claim is not a managed replica data volume")
 	}
 	out = removedReplica{cluster, p, c, false}
-	if clusterSSHStorageOwner(claim, cluster) && annotations["cnpg.io/pvcStatus"] == "ready" && annotations[removalClaimReceipt] == nil {
+	if sourceJSONEqual(status["instances"], 3) && clusterSSHStorageOwner(claim, cluster) && annotations["cnpg.io/pvcStatus"] == "ready" && annotations[removalClaimReceipt] == nil {
 		return out, nil
 	}
 	if clusterSSHStorageEmptyList(meta["ownerReferences"]) && annotations["cnpg.io/pvcStatus"] == "detached" && annotations[removalClaimReceipt] == out.receipt(operation) {
+		// CNPG can exclude a detached claim from the instance count before
+		// removing its failed Pod. Only the original receipt can bridge that gap.
+		if !sourceJSONEqual(status["instances"], 3) && !sourceJSONEqual(status["instances"], 2) {
+			return removedReplica{}, errors.New("unexpected instance count after replica detach")
+		}
 		out.detached = true
 		return out, nil
 	}
@@ -242,7 +253,9 @@ func (r *kubernetesClusterStepRunner) retireInactiveReplica(ctx context.Context,
 	// DELETE by name. A successor can only consume the original UID receipt.
 	var original removedReplica
 	scaled := false
-	for stage := 0; stage < 4; stage++ {
+	var rejectedRevision string
+	// Backup, detach, scale, delete and at most one superseded scale request.
+	for stage := 0; stage < 5; stage++ {
 		pg, err := r.removalObject(ctx, clusterSSHStoragePostgresPath)
 		if err != nil {
 			return err
@@ -261,6 +274,9 @@ func (r *kubernetesClusterStepRunner) retireInactiveReplica(ctx context.Context,
 		}
 		if v.pod.Name != name || stage > 0 && original.receipt(op.ID) != v.receipt(op.ID) {
 			return errors.New("replica identity changed during removal")
+		}
+		if rejectedRevision != "" && v.cluster.Revision == rejectedRevision {
+			return errors.New("conditional database scale-down rejected at unchanged cluster revision")
 		}
 		if err = r.replicaVolume(ctx, claim, target, true); err != nil {
 			return fmt.Errorf("retained replica %s: %w", name, err)
@@ -301,10 +317,17 @@ func (r *kubernetesClusterStepRunner) retireInactiveReplica(ctx context.Context,
 			if scaled {
 				return errors.New("replica scale-down was not preserved")
 			}
-			scaled = true
 			if err = r.kube.doJSON(ctx, http.MethodPatch, clusterSSHStoragePostgresPath, v.scalePatch(), "application/json-patch+json", nil, 5*time.Second); err != nil {
+				// A failed JSON Patch test can be HTTP 422. Do not replay the
+				// patch. Read the new state and repeat all authority and survivor
+				// checks before issuing a fresh conditional request.
+				if refreshReplicaScale(err, rejectedRevision) {
+					rejectedRevision = v.cluster.Revision
+					continue
+				}
 				return fmt.Errorf("conditional database scale-down: %w", err)
 			}
+			scaled = true
 			continue
 		}
 		options := map[string]any{"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": map[string]string{"uid": v.pod.UID, "resourceVersion": v.pod.Revision}}
