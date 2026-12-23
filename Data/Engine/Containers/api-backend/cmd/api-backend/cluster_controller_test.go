@@ -699,6 +699,8 @@ func TestAdmissionCNPGReadInterruption(t *testing.T) {
 		{"response cleanup failed", 1, 1, false},
 		{"persistent timeout", 6, 1, false},
 		{"restart during streaming", 7, 2, true},
+		{"restart after policy", 3, 2, true},
+		{"shared budget exhausted", 7, 2, false},
 		{"unknown transport", 1, 1, false},
 		{"authority lost", 1, 1, false},
 		{"parent canceled", 1, 1, false},
@@ -721,6 +723,16 @@ func TestAdmissionCNPGReadInterruption(t *testing.T) {
 				case http.MethodGet:
 					reads++
 					switch {
+					case tc.name == "restart after policy":
+						if patches == 2 && reads == 2 {
+							return nil, io.EOF
+						}
+					case tc.name == "shared budget exhausted":
+						// Four errors, one good observation and a successful policy
+						// write leave just one reobservation for quorum confirmation.
+						if reads != 5 {
+							code = http.StatusServiceUnavailable
+						}
 					case tc.name == "restart during streaming" && reads <= 5:
 						switch reads {
 						case 1:
@@ -789,6 +801,9 @@ func TestAdmissionCNPGReadInterruption(t *testing.T) {
 				},
 			}
 			err := runner.expandSingleCNPGForAdmission(ctx)
+			if tc.name == "shared budget exhausted" && !strings.Contains(diagnostic, "check=admission_cnpg_required_quorum reason=cluster_status_http_503 reobservations=5") {
+				t.Fatalf("budget or phase lost: %s", diagnostic)
+			}
 			if tc.name == "persistent timeout" && !strings.Contains(diagnostic, "reason=cluster_status_read_timeout reobservations=5") {
 				t.Fatalf("missing bounded read failure evidence: %s", diagnostic)
 			}
