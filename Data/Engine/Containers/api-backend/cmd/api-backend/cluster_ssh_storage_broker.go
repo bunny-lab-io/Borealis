@@ -78,7 +78,7 @@ func (r *kubernetesClusterStepRunner) readSSHStoragePreparationSnapshotFor(ctx c
 	var policy clusterSSHWorkerPolicy
 	var capacityCheck func(context.Context, clusterSSHPreparationAuthority) error
 	var capacityAuthority string
-	// Once the two initial storage inventories select scheduler policy, bind
+	// Once storage inspection selects scheduler policy, bind
 	// census to every existing authority boundary, including the joined final
 	// storage inventory. Never retain a DB connection across another read.
 	scopedAuthority := func(ctx context.Context) (clusterSSHPreparationAuthority, error) {
@@ -132,6 +132,9 @@ func (r *kubernetesClusterStepRunner) readSSHStoragePreparationSnapshotFor(ctx c
 		return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrPreparationConfig
 	}
 	stage := "initial storage inventories"
+	if initial.replacementInspection() {
+		stage = "replacement storage inventory"
+	}
 	// Only fixed labels from the synchronous Job reader enter the operation journal.
 	runner.sourceObservationRejected = func(boundary string) {
 		stage = "source network observation: " + boundary
@@ -208,6 +211,9 @@ func (r *kubernetesClusterStepRunner) readSSHStoragePreparationSnapshotFor(ctx c
 			return clusterbootstrap.ErrPreparationConfig
 		}
 		stage = "final storage inventory"
+		if initial.replacementInspection() {
+			stage = "final source membership"
+		}
 		return nil
 	})
 	if err != nil || ctx.Err() != nil || !cleanup.clean() {

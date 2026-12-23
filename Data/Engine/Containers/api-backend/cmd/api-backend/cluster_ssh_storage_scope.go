@@ -23,8 +23,13 @@ func (r *kubernetesClusterStepRunner) withSSHSourceStorage(ctx context.Context, 
 	return withClusterSSHSourceStorage(ctx, authority, r.kube.getClusterSSHStorageJSON, consume)
 }
 
-// Two initial complete observations and a final observation surround synchronous
-// consumption. Explicit checks join the same lifetime, including callers using
+func (a clusterSSHPreparationAuthority) replacementInspection() bool {
+	return a.Lease.isNetworkQualification() && len(a.Cohort.Targets) == 1 && len(a.Source.Members) == 2
+}
+
+// Preparation brackets consumption with inventory checks. Read-only replacement
+// inspection brackets it with membership checks after sizing once.
+// Explicit checks join the same lifetime, including callers using
 // an independent context. Failure is latched even when the consumer ignores it.
 func withClusterSSHSourceStorage(parent context.Context, authority clusterSSHPreparationAuthorityRead,
 	getJSON func(context.Context, string, any) error,
@@ -138,6 +143,17 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 			}
 			return err
 		}
+		checkSource := func(ctx context.Context) error {
+			observed, err := observeClusterSSHSourceCohort(ctx, get, expected.Source)
+			if err != nil || !reflect.DeepEqual(observed, expected.Source) {
+				return clusterbootstrap.ErrPreparationConfig
+			}
+			return nil
+		}
+		// Replacement inspection cannot dispatch preparation. Take one validated
+		// inventory for sizing and keep checking membership and authority around
+		// the source jobs. A later preparation lease takes its own custody proof.
+		qualification := expected.replacementInspection()
 		var retained *clusterSSHStorageObservation
 		inputGate := make(chan struct{}, 1)
 		checkInputs := func(ctx context.Context) error {
@@ -148,18 +164,11 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 				return clusterbootstrap.ErrPreparationConfig
 			}
 			ctx = context.WithValue(ctx, joiningHeartbeatWritersKey{}, make(joiningHeartbeatWriters))
-			checkSource := func() error {
-				observed, err := observeClusterSSHSourceCohort(ctx, get, expected.Source)
-				if err != nil || !reflect.DeepEqual(observed, expected.Source) {
-					return clusterbootstrap.ErrPreparationConfig
-				}
-				return nil
-			}
-			if checkSource() != nil {
+			if checkSource(ctx) != nil {
 				return clusterbootstrap.ErrPreparationConfig
 			}
 			value, err := observeClusterSSHStorage(ctx, expected.Source, get)
-			if err != nil || checkSource() != nil || ctx.Err() != nil || (retained != nil && !value.sameInputs(*retained)) {
+			if err != nil || checkSource(ctx) != nil || ctx.Err() != nil || (retained != nil && !value.sameInputs(*retained)) {
 				return clusterbootstrap.ErrPreparationConfig
 			}
 			retained = &value
@@ -169,7 +178,7 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 			Inputs:    func(ctx context.Context) error { return lifetime.run(ctx, checkInputs) },
 			Authority: func(ctx context.Context) error { return lifetime.run(ctx, checkAuthority) },
 		}
-		if checks.Inputs(readerCtx) != nil || checks.Inputs(readerCtx) != nil {
+		if checks.Inputs(readerCtx) != nil || (!qualification && checks.Inputs(readerCtx) != nil) {
 			return clusterbootstrap.ErrPreparationConfig
 		}
 		value := retained.Requirements
@@ -186,6 +195,9 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 		// cancelled and joined, not allowed to delay closure behind the input gate.
 		if lifetime.close() != nil {
 			return clusterbootstrap.ErrPreparationConfig
+		}
+		if qualification {
+			return checkSource(ctx)
 		}
 		timing = finalTiming
 		if timing != nil {

@@ -395,3 +395,43 @@ func TestClusterSSHStorageControllerTLSBoundary(t *testing.T) {
 		t.Fatal("foreign controller namespace accepted")
 	}
 }
+
+func TestClusterSSHReplacementQualificationInventory(t *testing.T) {
+	for _, change := range []string{"stable", "metadata", "reboot", "lease", "preparation"} {
+		t.Run(change, func(t *testing.T) {
+			f := newSSHStorageFixture(t, true)
+			if change != "preparation" {
+				f.a.Lease.OperationStep, f.a.Lease.Step = clusterSSHQualificationStep, "qualify"
+			}
+			rounds := 0
+			get := func(ctx context.Context, path string, out any) error {
+				if path == clusterSSHStoragePostgresPath {
+					rounds++
+				}
+				return f.get(ctx, path, out)
+			}
+			consumed := false
+			err := withClusterSSHSourceStorage(context.Background(), f.authority, get, func(ctx context.Context, s clusterSSHStorageRequirements, c clusterSSHPreparationChecks) error {
+				consumed = true
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				switch change {
+				case "metadata":
+					clusterSSHStorageMap(f.volume(0), "metadata")["resourceVersion"] = "2"
+				case "reboot":
+					clusterSSHStorageMap(clusterSSHStorageMap(f.objects["/api/v1/nodes"]["items"].([]any)[0].(map[string]any), "status"), "nodeInfo")["bootID"] = newClusterUUID()
+				case "lease":
+					f.a.Lease.Generation++
+				}
+				return nil
+			})
+			want := 1
+			if change == "preparation" {
+				want = 3
+			}
+			if !consumed || rounds != want || (err != nil) != (change == "reboot" || change == "lease") {
+				t.Fatalf("consumed=%v inventories=%d want=%d err=%v", consumed, rounds, want, err)
+			}
+		})
+	}
+}
