@@ -98,7 +98,7 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 			reason = " invalid object"
 			return nil, err
 		}
-		digest, usage, err := clusterSSHStorageTelemetryReceipt(path, object, digest, writers)
+		digest, usage, err := clusterSSHStorageTelemetryReceipt(path, object, digest, voterWriters{joining: writers, survivors: source.Members})
 		if err != nil {
 			reason = " invalid telemetry"
 			return nil, err

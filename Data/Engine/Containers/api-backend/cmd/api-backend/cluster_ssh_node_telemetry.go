@@ -69,11 +69,43 @@ func clusterSSHRequiredPackageOrder(status map[string]any, update *clusterSSHSto
 	return nil
 }
 
-// K3s can delegate the source Node's EtcdIsVoter heartbeat to a
-// registering supervisor. Only a verified peer owning exactly that clock
-// may supply its matching write time. The full field set stays in the receipt.
-func joiningVoterHeartbeatWriter(meta, condition map[string]any, writers joiningHeartbeatWriters) (string, bool) {
-	if len(writers) == 0 {
+type voterWriters struct {
+	joining   joiningHeartbeatWriters
+	survivors []clusterSSHSourceMember
+}
+
+// A registering peer can write only the heartbeat. In degraded quorum a
+// surviving supervisor can own the whole EtcdIsVoter condition on its peer.
+// Only its matching timestamp floats. The full ownership, condition, vote
+// and transition remain in the receipt.
+func (w voterWriters) ownsClock(manager string, fields map[string]any) bool {
+	if fields == nil {
+		return false
+	}
+	if w.joining[manager] && len(fields) == 1 {
+		clock := clusterSSHStorageMap(fields, "f:lastHeartbeatTime")
+		return clock != nil && len(clock) == 0
+	}
+	if len(w.survivors) != 2 || !slices.ContainsFunc(w.survivors, func(m clusterSSHSourceMember) bool {
+		return m.NodeUID != "" && m.Name != "" && manager == "k3s-supervisor@"+m.Name
+	}) {
+		return false
+	}
+	keys := [...]string{".", "f:lastHeartbeatTime", "f:lastTransitionTime", "f:message", "f:reason", "f:status", "f:type"}
+	if len(fields) != len(keys) {
+		return false
+	}
+	for _, key := range keys {
+		leaf := clusterSSHStorageMap(fields, key)
+		if leaf == nil || len(leaf) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func voterHeartbeatWriter(meta, condition map[string]any, writers voterWriters) (string, bool) {
+	if len(writers.joining) == 0 && len(writers.survivors) != 2 {
 		return "", true
 	}
 	fields, _ := meta["managedFields"].([]any)
@@ -82,18 +114,18 @@ func joiningVoterHeartbeatWriter(meta, condition map[string]any, writers joining
 	for _, raw := range fields {
 		entry, _ := raw.(map[string]any)
 		manager, _ := entry["manager"].(string)
-		if !writers[manager] || entry["subresource"] != "status" || entry["operation"] != "Update" || entry["apiVersion"] != "v1" || entry["fieldsType"] != "FieldsV1" {
+		if entry["subresource"] != "status" || entry["operation"] != "Update" || entry["apiVersion"] != "v1" || entry["fieldsType"] != "FieldsV1" {
 			continue
 		}
 		owned := clusterSSHStorageMap(entry, "fieldsV1")
-		for _, key := range []string{"f:status", "f:conditions", `k:{"type":"EtcdIsVoter"}`, "f:lastHeartbeatTime"} {
+		for _, key := range []string{"f:status", "f:conditions", `k:{"type":"EtcdIsVoter"}`} {
 			if len(owned) != 1 {
 				owned = nil
 				break
 			}
 			owned = clusterSSHStorageMap(owned, key)
 		}
-		if owned == nil || len(owned) != 0 || heartbeat == "" || entry["time"] != heartbeat {
+		if !writers.ownsClock(manager, owned) || heartbeat == "" || entry["time"] != heartbeat {
 			continue
 		}
 		if selected != "" {
@@ -104,7 +136,7 @@ func joiningVoterHeartbeatWriter(meta, condition map[string]any, writers joining
 	return selected, true
 }
 
-func clusterSSHKubeNodeReceipt(name string, object map[string]any, exact [32]byte, writers joiningHeartbeatWriters) ([32]byte, *clusterSSHStorageUsage, error) {
+func clusterSSHKubeNodeReceipt(name string, object map[string]any, exact [32]byte, writers voterWriters) ([32]byte, *clusterSSHStorageUsage, error) {
 	id, ok := clusterSSHStorageMetadata(object, "v1", "Node", "")
 	if !ok || id.Name != name {
 		return exact, nil, clusterbootstrap.ErrPreparationConfig
@@ -124,7 +156,7 @@ func clusterSSHKubeNodeReceipt(name string, object map[string]any, exact [32]byt
 			case "Ready", "MemoryPressure", "DiskPressure", "PIDPressure":
 			case "EtcdIsVoter":
 				writer = supervisor + "/status"
-				if peer, ok := joiningVoterHeartbeatWriter(meta, c, writers); !ok {
+				if peer, ok := voterHeartbeatWriter(meta, c, writers); !ok {
 					return exact, nil, clusterbootstrap.ErrPreparationConfig
 				} else if peer != "" {
 					writer = peer + "/status"
