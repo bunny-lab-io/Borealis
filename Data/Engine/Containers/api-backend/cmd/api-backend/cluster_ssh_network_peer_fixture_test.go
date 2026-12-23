@@ -154,7 +154,7 @@ func sshNetworkFixtureTransportWithSudo(t *testing.T, item clusterSSHInspectedTa
 						_, _ = channel.Write(observationWire)
 					} else if strings.Contains(command.Command, "observe_network_render") {
 						version := 1
-						if strings.Contains(command.Command, "def boot_snapshot(root):") {
+						if strings.Contains(command.Command, "main(lambda: observe_network_render(boot_snapshot))") {
 							version = 2
 						}
 						result, _ := json.Marshal(struct {
