@@ -498,8 +498,16 @@ func TestClusterSSHPreparationRecoveryReissuePostgresRechecksAfterWait(t *testin
 				t.Fatal("failed CAS retained partial new holder")
 			}
 			var payload string
-			if f.c.store.db.QueryRowContext(f.ctx, `SELECT payload_json FROM engine.cluster_operations WHERE id=$1`, f.op.ID).Scan(&payload) != nil || strings.Contains(payload, request.ID) || f.c.store.db.Stats().InUse != 0 {
-				t.Fatal("failed reissue retained appended history or connection")
+			if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT payload_json FROM engine.cluster_operations WHERE id=$1`, f.op.ID).Scan(&payload); err != nil {
+				t.Fatalf("read failed reissue history: %v", err)
+			}
+			if strings.Contains(payload, request.ID) {
+				t.Fatal("failed reissue retained appended history")
+			}
+			if mode == "cancel" {
+				requireCanceledRecoveryPoolReleased(t, f)
+			} else if inUse := f.c.store.db.Stats().InUse; inUse != 0 {
+				t.Fatalf("failed reissue retained %d database connections", inUse)
 			}
 		})
 	}

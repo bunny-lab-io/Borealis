@@ -211,16 +211,7 @@ func TestClusterSSHPreparationRecoveryScopePostgresJoinsCancellation(t *testing.
 			if !claim.custody.failed.Load() {
 				t.Fatal("canceled custody not poisoned on scope return")
 			}
-			// database/sql can win the cancellation race and return ErrTxDone
-			// to the deferred Rollback before its own rollback releases the
-			// connection. Only pool cleanup may lag the joined scope.
-			deadline := time.Now().Add(time.Second)
-			for inUse := f.c.store.db.Stats().InUse; inUse != 0; inUse = f.c.store.db.Stats().InUse {
-				if time.Now().After(deadline) {
-					t.Fatalf("canceled scope retained %d database connections after one second", inUse)
-				}
-				time.Sleep(5 * time.Millisecond)
-			}
+			requireCanceledRecoveryPoolReleased(t, f)
 		})
 	}
 }
@@ -315,5 +306,19 @@ func TestClusterSSHPreparationRecoveryAuthorityPostgresRechecksAfterWait(t *test
 				}
 			}
 		})
+	}
+}
+
+func requireCanceledRecoveryPoolReleased(t *testing.T, f sshPreparationAuthorityFixture) {
+	t.Helper()
+	// database/sql can win the cancellation race and return ErrTxDone
+	// to the deferred Rollback before its own rollback releases the
+	// connection. Only pool cleanup may lag the joined scope.
+	deadline := time.Now().Add(time.Second)
+	for inUse := f.c.store.db.Stats().InUse; inUse != 0; inUse = f.c.store.db.Stats().InUse {
+		if time.Now().After(deadline) {
+			t.Fatalf("canceled recovery retained %d database connections after one second", inUse)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
