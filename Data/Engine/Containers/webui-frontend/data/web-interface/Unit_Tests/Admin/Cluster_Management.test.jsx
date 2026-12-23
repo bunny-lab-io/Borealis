@@ -625,6 +625,32 @@ describe("Cluster Management", () => {
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
   });
 
+  it("distinguishes an automatic outage from manual maintenance in Cluster Events", async () => {
+    const recovery = {
+      version: 2, origin: "automatic", operation_id: "op-03", node_id: "engine-3",
+      detected_at: 1798046022, recovery_deadline: 1798046322, phase: "recovering",
+    };
+    const operation = {
+      kind: "node_maintenance", id: recovery.operation_id, target_node_id: recovery.node_id,
+      state: "waiting", current_step: "await_original_engine", updated_at: recovery.detected_at,
+      payload: { action: "enter", automatic_recovery: recovery },
+    };
+    state.operations = [operation];
+    expect(friendlyClusterOperationName(operation)).toBe("Automatic Engine Recovery");
+    renderClusterManagement("/cluster-management?tab=operations");
+    expect(await screen.findByText("Automatic Engine Recovery")).toBeTruthy();
+    expect(screen.getByText(/Waiting for the original Engine/)).toBeTruthy();
+    expect(screen.getByText(/Initial recovery deadline/).textContent).toContain(formatClusterTimestamp(recovery.recovery_deadline));
+    expect(screen.queryByText("Maintenance Mode Enabled")).toBeNull();
+    const unrelated = { ...operation, target_node_id: "another" };
+    expect(friendlyClusterOperationName(unrelated)).toBe("Maintenance origin unverified");
+    expect(buildClusterOperationDetails(unrelated).recovery).toBe("");
+    const blocked = { ...operation, current_step: "original_repair_requires_attention" };
+    expect(buildClusterOperationDetails(blocked).recovery).toContain("Operator action required");
+    expect(buildClusterOperationDetails({ ...blocked, state: "succeeded" }).recovery).not.toContain("Operator action");
+    expect(buildClusterOperationDetails({ ...operation, superseded_by: "next" }).recovery).not.toContain("Waiting");
+  });
+
   it("formats operator-facing node and operation labels", () => {
     expect(clusterNodeStatusLabel({ membership_state: "Active", application_state: "drained" })).toBe("Drained");
     expect(clusterNodeStatusLabel({ membership_state: "Active", application_state: "active", cordoned: true })).toBe("Active / Cordoned");

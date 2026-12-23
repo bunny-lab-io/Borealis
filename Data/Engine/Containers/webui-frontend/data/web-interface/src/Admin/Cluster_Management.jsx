@@ -620,6 +620,31 @@ function clusterNodeProbeSummary(node, stale) {
   };
 }
 
+// Automatic drains also use action "enter". Match the observation to this
+// operation and target before presenting its timing or recovery state.
+function automaticRecoveryRecord(operation) {
+  const record = operation?.payload?.automatic_recovery;
+  return operation?.kind === "node_maintenance" && record?.origin === "automatic"
+    && operation.id && record.operation_id === operation.id
+    && operation.target_node_id && record.node_id === operation.target_node_id ? record : null;
+}
+
+function automaticRecoverySummary(operation) {
+  const record = automaticRecoveryRecord(operation);
+  if (!record) return "";
+  const { detected_at: detected, recovery_deadline: deadline } = record;
+  const parts = [];
+  if (Number.isSafeInteger(detected) && detected > 0 && Number.isSafeInteger(deadline) && deadline > detected
+    && formatClusterTimestamp(deadline) !== "—") {
+    parts.push(`Initial recovery deadline ${formatClusterTimestamp(deadline)}`);
+  }
+  if (operation.state === "waiting" && !operation.superseded_by) {
+    if (operation.current_step === "await_original_engine") parts.push("Waiting for the original Engine");
+    if (operation.current_step === "original_repair_requires_attention") parts.push("Operator action required. Review the failed repair step.");
+  }
+  return parts.join(" · ");
+}
+
 export function friendlyClusterOperationName(operation) {
   const kind = String(operation?.kind || "").trim().toLowerCase();
   const payload = operation?.payload || {};
@@ -638,6 +663,9 @@ export function friendlyClusterOperationName(operation) {
     k3s_update: "K3s Servers Updated",
   };
   if (kind === "node_maintenance") {
+    if (payload.automatic_recovery != null) {
+      return automaticRecoveryRecord(operation) ? "Automatic Engine Recovery" : "Maintenance origin unverified";
+    }
     return String(payload?.action || "").toLowerCase() === "exit"
       ? "Maintenance Mode Disabled"
       : "Maintenance Mode Enabled";
@@ -787,11 +815,13 @@ export function buildClusterOperationDetails(operation, events = [], nodeLabel =
   const latestMessage = [...sortedEvents].reverse().find((event) => String(event?.message || "").trim())?.message || "";
   const currentStep = String(operation?.current_step || "").trim();
   const errorSummary = operationErrorSummary(operation?.error);
+  const recovery = automaticRecoverySummary(operation);
   const summary = errorSummary
     || String(latestMessage).trim()
     || (currentStep && currentStep !== "complete" ? `Current step: ${titleCase(currentStep)}` : "No detailed lifecycle events recorded.");
   const lines = [
     `Operation: ${friendlyClusterOperationName(operation)}`,
+    recovery,
     `Node: ${nodeLabel}`,
     `Status: ${clusterOperationStatusLabel(operation)}`,
     `Operation ID: ${valueLabel(operation?.id)}`,
@@ -819,7 +849,7 @@ export function buildClusterOperationDetails(operation, events = [], nodeLabel =
       if (detailsJSON) lines.push("Details:", detailsJSON);
     });
   }
-  return { summary, copyText: lines.join("\n") };
+  return { summary, recovery, copyText: lines.join("\n") };
 }
 
 async function copyClusterText(text) {
@@ -859,7 +889,12 @@ function OperationDetailsCell({ data }) {
   };
   return (
     <Box sx={{ display: "flex", alignItems: "center", width: "100%", minWidth: 0, gap: 1 }}>
-      <ClusterOperationTimeline timeline={data.timeline} stale={data.timelineStale} formatTimestamp={formatClusterTimestamp} />
+      <Box sx={{ flex: 1, minWidth: 0 }}>
+        <ClusterOperationTimeline timeline={data.timeline} stale={data.timelineStale} formatTimestamp={formatClusterTimestamp} />
+        {data.recoverySummary ? (
+          <Typography variant="caption">{data.timelineStale ? "Last reported · " : ""}{data.recoverySummary}</Typography>
+        ) : null}
+      </Box>
       <Tooltip title={copied ? "Copied" : "Copy full event details"} arrow>
         <IconButton
           size="small"
@@ -1366,6 +1401,7 @@ export default function ClusterManagement() {
           operationLabel: friendlyClusterOperationName(operation),
           nodeLabel,
           detailSummary: details.summary,
+          recoverySummary: details.recovery,
           detailsText: details.copyText,
           timeline: buildClusterOperationTimeline(operation, linkedEvents, nodes, admissions, { clock: soakClock, now: performance.now(), fresh: !timelineStale }),
           timelineStale,
