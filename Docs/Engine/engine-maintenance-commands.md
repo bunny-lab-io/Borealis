@@ -32,6 +32,16 @@ sudo bash Engine.sh --network-mode local --service wireguard-tunnel reconcile
 !!! tip "WebUI HMR"
     Use [WebUI HMR Development](webui-hmr-development.md) for standalone frontend edit loops. Enabled clusters reject dev service commands, including restart/reload; existing isolation recovery stays available through Cluster Management. `webui-frontend rebuild dev` syncs staged WebUI source into the runtime HMR copy and reconciles only the WebUI workload when WebUI inputs changed.
 
+## Restart an Engine
+
+| Situation | What to do |
+| --- | --- |
+| Routine standalone reboot | Pause new work, let active jobs finish and restart the operating system normally. Wait for storage and PostgreSQL to return. Unlock Aegis and verify sign-in and Agent check-ins. |
+| One member of a healthy three-Engine cluster | Use **Maintenance Mode** in Cluster Management. Wait for the drain and verify both survivors before rebooting. Check the returning Engine’s identity and health before exiting maintenance. |
+| Whole-installation checkpoint | Save the [console checklist](managing-engine-clusters.md#prepare-for-a-planned-shutdown) off the cluster. Keep power on until both the observer and external checks pass. Use [resume or cancel](managing-engine-clusters.md#resume-or-cancel-a-planned-shutdown) to restore service. |
+
+If only two voters remain, keep both online. A service restart cannot replace a coordinated checkpoint.
+
 ## Rebuild and Publish Agent Binaries
 
 Use Agent binary redeployment after changing checked-out `Data/Agent` source. Command compiles Windows and Linux Agents, atomically publishes current Engine-hosted artifact, verifies running API can read it, then replaces active site workers still using older site-worker image.

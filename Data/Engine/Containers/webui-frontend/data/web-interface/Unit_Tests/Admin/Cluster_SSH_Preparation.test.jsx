@@ -326,10 +326,15 @@ describe("explicit preparation intent", () => {
     expect(screen.queryByText(/private storage/)).toBeNull();
   });
 
-  it("shows a credential rejection before mutation and disables confirmation until a fresh review", async () => {
+  it.each([
+    [503, "GitHub did not confirm release access. Retry verification when service returns."],
+    [409, "Unlock Aegis on the original Engine."],
+    [409, "GitHub rejected the token."],
+    [409, "GitHub denied access to the selected release or source."],
+    [409, "GitHub API quota is exhausted. Retry after 2030-01-01T00:00:00Z"],
+  ])("requires fresh review after a credential rejection (%i): %s", async (status, message) => {
     const { props, plan } = fixture();
-    const message = "GitHub did not confirm release access. Retry verification when service returns.";
-    const blocked = response({ error: "cluster_github_credential_blocked", message }, 503);
+    const blocked = response({ error: "cluster_github_credential_blocked", message }, status);
     const fetch = vi.fn().mockResolvedValueOnce(response(plan)).mockResolvedValueOnce(response(plan)).mockResolvedValueOnce(blocked);
     vi.stubGlobal("fetch", fetch);
     render(<ClusterSSHPreparation {...props} />);

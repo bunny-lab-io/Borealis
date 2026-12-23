@@ -180,28 +180,52 @@ func TestClusterSSHPreparationAPIPlanProjection(t *testing.T) {
 }
 
 func TestClusterSSHPreparationAPIPairRechecksGitHubAfterReview(t *testing.T) {
-	s, backend, token, raw := sshPreparationAPIService(t)
-	base := "/api/server/cluster/onboarding/operations/" + backend.snapshot.work.Authorization.OperationID
-	review := sshPreparationAPIRequest(t, s, token, http.MethodGet, base+"/preparation-plan", "")
-	if review.Code != http.StatusOK {
-		t.Fatal("valid credential blocked plan review", review.Code, review.Body.String())
-	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+bootstrapTestToken {
-			t.Error("anonymous verification")
-		}
-		http.Error(w, bootstrapTestToken, http.StatusUnauthorized)
-	}))
-	defer server.Close()
-	t.Setenv("BOREALIS_GITHUB_API_BASE_URL", server.URL)
-	for _, suffix := range []string{"/prepare", "/preparation-plan"} {
-		method, body := http.MethodPost, raw
-		if suffix == "/preparation-plan" {
-			method, body = http.MethodGet, ""
-		}
-		result := sshPreparationAPIRequest(t, s, token, method, base+suffix, body)
-		if result.Code != http.StatusConflict || !strings.Contains(result.Body.String(), "cluster_github_credential_blocked") || strings.Contains(result.Body.String(), bootstrapTestToken) || backend.actor != "" {
-			t.Fatal("revoked token failed to block pair confirmation", result.Code, result.Body.String())
-		}
+	for _, tc := range []struct {
+		name   string
+		status int
+		reason string
+	}{
+		{"locked", 0, "unlock Aegis"},
+		{"revoked", http.StatusUnauthorized, "GitHub rejected the token"},
+		{"scope", http.StatusForbidden, "denied access"},
+		{"quota", http.StatusTooManyRequests, "2030-01-01T00:00:00Z"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, backend, token, raw := sshPreparationAPIService(t)
+			base := "/api/server/cluster/onboarding/operations/" + backend.snapshot.work.Authorization.OperationID
+			review := sshPreparationAPIRequest(t, s, token, http.MethodGet, base+"/preparation-plan", "")
+			if review.Code != http.StatusOK {
+				t.Fatal("valid credential blocked plan review", review.Code, review.Body.String())
+			}
+			if tc.status == 0 {
+				s.auth.aegis = &authLoginTestAegis{}
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+bootstrapTestToken {
+					t.Error("anonymous verification")
+				}
+				if tc.status == 0 {
+					t.Error("locked credential reached GitHub")
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				if tc.status == http.StatusTooManyRequests {
+					w.Header().Set("X-RateLimit-Reset", "1893456000")
+				}
+				http.Error(w, bootstrapTestToken, tc.status)
+			}))
+			defer server.Close()
+			t.Setenv("BOREALIS_GITHUB_API_BASE_URL", server.URL)
+			for _, suffix := range []string{"/prepare", "/preparation-plan"} {
+				method, body := http.MethodPost, raw
+				if suffix == "/preparation-plan" {
+					method, body = http.MethodGet, ""
+				}
+				result := sshPreparationAPIRequest(t, s, token, method, base+suffix, body)
+				if result.Code != http.StatusConflict || !strings.Contains(result.Body.String(), "cluster_github_credential_blocked") || strings.Contains(result.Body.String(), bootstrapTestToken) || !strings.Contains(result.Body.String(), tc.reason) || backend.actor != "" {
+					t.Fatal("invalid authorization failed to block pair preparation", result.Code, result.Body.String())
+				}
+			}
+		})
 	}
 }

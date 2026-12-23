@@ -833,6 +833,31 @@ describe("Cluster Management", () => {
     expect(screen.getByText(/46.86 GB of guest-visible RAM/)).toBeInTheDocument();
   });
 
+  it.each([
+    "Unlock Aegis on the original Engine.",
+    "GitHub rejected the token.",
+    "GitHub denied access to the selected release or source.",
+    "GitHub API quota is exhausted. Retry after 2030-01-01T00:00:00Z",
+  ])("keeps the conversion dialog actionable after rejection: %s", async (message) => {
+    state.enabled = false;
+    state.hmrState = "inactive";
+    const fetchMock = vi.fn(async (path, options = {}) => {
+      if (options.method === "POST") {
+        return { ok: false, status: 409, json: async () => ({ error: "cluster_github_credential_blocked", message }) };
+      }
+      return { ok: true, json: async () => ({ enabled: false, cluster_profile_eligible: true, active_size: 1, nodes: [], operations: [] }) };
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderClusterManagement("/cluster-management?tab=maintenance");
+    fireEvent.click(screen.getByRole("button", { name: "Enable Cluster" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.change(dialog.getByLabelText("Cluster Virtual IP"), { target: { value: "192.168.3.249" } });
+    fireEvent.click(dialog.getByRole("button", { name: "Enable Cluster" }));
+    expect(await dialog.findByText(message)).toBeInTheDocument();
+    expect(dialog.getByRole("link", { name: /GitHub API Token/ })).toHaveAttribute("href", "/credentials");
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST").map(([path]) => path)).toEqual(["/api/server/cluster/enable"]);
+  });
+
   it("enables clustering with one private Cluster Virtual IP", async () => {
     state.enabled = false;
     state.hmrState = "inactive";

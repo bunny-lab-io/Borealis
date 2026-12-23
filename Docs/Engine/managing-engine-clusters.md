@@ -765,9 +765,9 @@ ssh ENGINE 'sudo -n python3 /opt/Borealis/Data/Engine/K3s/cluster/checkpoint-rea
 
 These examples assume existing noninteractive console privileges. Otherwise run the commands with sudo directly at the Engine console and transfer the saved file securely. The tool changes no resources. It checks the installation, original members, cordons, workloads, dispatch reservations, PostgreSQL and volume bindings. It accepts records up to two hours old. A read error, unexpected client or expired observation means **keep power on**. If observation was lost after stopping the database, use **Resume or cancel** and start over from verified service. Never infer success from an old message.
 
-Wait for the explicit prompt before stopping PostgreSQL. The observer checks Pod history before that prompt and again after storage detaches. Both checks require Kubernetes to confirm watch progress. If Kubernetes omits progress information, the observer checks the same interval up to three times. Keep power on while it checks. Missing proof, an interrupted watch or a new Pod, even one that has already exited, blocks shutdown. Keep power on and follow **Resume or cancel** if either check fails.
+Wait for **Stop PostgreSQL now** before stopping PostgreSQL. The observer checks Pod history before that prompt and again after storage detaches. Both checks require Kubernetes to confirm watch progress. If Kubernetes omits progress information, the observer checks the same interval up to three times. Keep power on while it checks. Missing proof, an interrupted watch or a new Pod, even one that has already exited, blocks shutdown. Keep power on and follow **Resume or cancel** if either check fails.
 
-A native pass applies only to the current observation. Power-off also requires your fresh confirmation of the independent backup, saved original settings, boot configuration, external client exclusion and absence of unrelated administrative work. Repeat preparation if anything changes. If already offline, start the original set and follow **Resume or cancel** without waiting for the WebUI.
+Wait for **Native shutdown checks passed for this observation only**. The earlier **Database stopped** message means storage checks are still pending. Power-off also requires your fresh confirmation of the independent backup, saved original settings, boot configuration, external client exclusion and absence of unrelated administrative work. Repeat preparation if anything changes. If already offline, start the original set and follow **Resume or cancel** without waiting for the WebUI.
 
 Keep a checklist with the offline copy of this guide. Use one row per participating Engine, workload or volume. Record the original value, any change you made and the last verified step. On a converted installation, also save the current database setting before changing it.
 
@@ -961,9 +961,9 @@ Automatic rollback and destructive schema rollback are not supported.  Recover t
 
 ### Distribute Source and Images
 
-No supported local-only source replication exists between Engine nodes.
+For a published release, each Engine needs access to the release source. A private development snapshot uses the separate lab workflow below.
 
-The update controller requires every target node to fetch the selected published tag from the configured Git origin, verify that the tag resolves to the recorded SHA, and fast-forward a clean checkout before local image staging.  A dirty, diverged, or manually copied worktree fails closed.
+For a published update, the controller requires every target node to fetch the selected tag from the configured Git origin, verify that the tag resolves to the recorded SHA, and fast-forward a clean checkout before local image staging.  A dirty, diverged, or manually copied worktree fails closed.
 
 An untagged clean checkout is allowed only as a commit-backed development baseline.  It cannot be selected as a rolling-update target.
 
