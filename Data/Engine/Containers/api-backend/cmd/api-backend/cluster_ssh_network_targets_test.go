@@ -519,7 +519,7 @@ func TestClusterSSHNetworkQualificationReadsOriginalClaimsWithoutRenewing(t *tes
 }
 
 func TestClusterSSHQualificationNetworkProbesSharePeerScope(t *testing.T) {
-	for _, mode := range []string{"both pass", "boot failed", "source drift between probes", "final source drift", "VIP changed after ARP"} {
+	for _, mode := range []string{"both pass", "ARP lease timeout", "ARP lease unavailable", "ARP lease rejected", "boot failed", "source drift between probes", "final source drift", "VIP changed after ARP"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSSHNetworkTargetsFixture(t, false, "boot")
 			for i := range f.claims {
@@ -533,7 +533,15 @@ func TestClusterSSHQualificationNetworkProbesSharePeerScope(t *testing.T) {
 			broker := newClusterSSHVIPBroker(nil, nil, a.Lease.ControllerHolder, sshBrokerTestSecret)
 			run := sshVIPBrokerRun(a, f.vipLease, &vipChanged, &vipReads)
 			var vipActive atomic.Bool
+			var sessions atomic.Int32
 			broker.run = func(ctx context.Context, start clusterSSHVIPStart, consume func(context.Context, clusterSSHVIPOwner, clusterSSHPreparationChecks) error) error {
+				n := sessions.Add(1)
+				if n == 2 && mode == "ARP lease rejected" {
+					return clusterSSHVIPFailure("vip_lease_get.read_or_parse_rejected")
+				}
+				if n == 2 && mode == "ARP lease timeout" || n >= 2 && mode == "ARP lease unavailable" {
+					return clusterSSHVIPFailure("vip_lease_get.deadline_exceeded")
+				}
 				vipActive.Store(true)
 				defer vipActive.Store(false)
 				return run(ctx, start, consume)
@@ -571,18 +579,55 @@ func TestClusterSSHQualificationNetworkProbesSharePeerScope(t *testing.T) {
 				completed, err = client.observeNetworks(ctx, readers, source, a.Lease, a.Baseline, f.claims[0].Sealed, readers.observeNetworkBoot, arp)
 				return err
 			})
-			wantCompleted := map[string]int{"both pass": 2, "boot failed": 0, "source drift between probes": 1, "final source drift": 2, "VIP changed after ARP": 1}[mode]
+			wantCompleted := map[string]int{"both pass": 2, "ARP lease timeout": 2, "ARP lease unavailable": 1, "ARP lease rejected": 1, "boot failed": 0, "source drift between probes": 1, "final source drift": 2, "VIP changed after ARP": 1}[mode]
 			wantARP := 0
 			if wantCompleted == 2 || mode == "VIP changed after ARP" {
 				wantARP = 1
 			}
-			if (err == nil) != (mode == "both pass") || completed != wantCompleted || arpCalls != wantARP {
+			if strings.HasPrefix(mode, "ARP lease") {
+				want := int32(3)
+				if mode == "ARP lease rejected" {
+					want = 2
+				}
+				if sessions.Load() != want {
+					t.Fatalf("got %d sessions, want %d", sessions.Load(), want)
+				}
+			}
+			if (err == nil) != (mode == "both pass" || mode == "ARP lease timeout") || completed != wantCompleted || arpCalls != wantARP {
 				t.Fatalf("completed %d probes, entered ARP %d times, error %v", completed, arpCalls, err)
 			}
 			if mode == "both pass" && (snapshots != 4 || vipReads.Load() != 6) {
 				t.Fatalf("got %d full peer rounds, %d VIP reads", snapshots, vipReads.Load())
 			}
 			f.assertClosed(t)
+		})
+	}
+}
+
+func TestClusterSSHQualificationVIPTimeoutBoundaries(t *testing.T) {
+	for _, mode := range []string{"preparation", "cancelled", "rejected probe", "changed peer"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			lease := clusterSSHTargetLease{OperationStep: clusterSSHQualificationStep, Step: "qualify"}
+			if mode == "preparation" {
+				lease.Step = "prepare"
+			}
+			calls, inputs := 0, 0
+			checks := clusterSSHPreparationChecks{Inputs: func(context.Context) error { inputs++; return clusterbootstrap.ErrPreparationConfig }}
+			err := qualifySSHVIPSession(ctx, lease, checks, func(ctx context.Context) (bool, error) {
+				calls++
+				if record, ok := ctx.Value(clusterSSHVIPFailureSinkKey{}).(func(clusterSSHVIPFailure)); ok {
+					record("vip_lease_get.deadline_exceeded")
+				}
+				if mode == "cancelled" {
+					cancel()
+				}
+				return mode == "rejected probe", clusterbootstrap.ErrPreparationConfig
+			})
+			if err == nil || calls != 1 || (inputs == 1) != (mode == "changed peer") {
+				t.Fatalf("calls=%d inputs=%d err=%v", calls, inputs, err)
+			}
 		})
 	}
 }

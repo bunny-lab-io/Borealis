@@ -301,6 +301,42 @@ func (c *clusterSSHVIPBrokerClient) withNetworkOwner(parent context.Context, rea
 
 type clusterSSHNetworkProbe func(context.Context, []clusterSSHManagementPeer, clusterSSHVIPOwner, clusterSSHPreparationChecks) error
 
+// A timed-out Lease GET invalidates the entire VIP session. Once it has
+// closed, qualification may observe that probe once more under fresh proof.
+// Never extend the parent deadline, reuse the owner, or replay a rejected probe.
+func qualifySSHVIPSession(ctx context.Context, lease clusterSSHTargetLease, peers clusterSSHPreparationChecks, run func(context.Context) (probeRejected bool, err error)) error {
+	if !lease.isNetworkQualification() {
+		_, err := run(ctx)
+		return err
+	}
+	var failure atomic.Pointer[clusterSSHVIPFailure]
+	attempt := context.WithValue(ctx, clusterSSHVIPFailureSinkKey{}, func(code clusterSSHVIPFailure) { failure.CompareAndSwap(nil, &code) })
+	rejected, err := run(attempt)
+	code := failure.Load()
+	if err == nil || code == nil {
+		return err
+	}
+	if *code != "vip_lease_get.deadline_exceeded" || rejected || ctx.Err() != nil {
+		if record, ok := ctx.Value(clusterSSHVIPFailureSinkKey{}).(func(clusterSSHVIPFailure)); ok {
+			record(*code)
+		}
+		return err
+	}
+	started := time.Now()
+	log.Printf("cluster SSH qualification VIP observation interrupted operation=%s target=%s attempt=%d generation=%d check=%s recovery=fresh_session", lease.OperationID, lease.TargetID, lease.OperationAttempt, lease.Generation, *code)
+	select {
+	case <-ctx.Done():
+		return clusterbootstrap.ErrPreparationConfig
+	case <-time.After(time.Second):
+	}
+	if peers.Inputs(ctx) != nil || ctx.Err() != nil {
+		return clusterbootstrap.ErrPreparationConfig
+	}
+	_, err = run(ctx)
+	log.Printf("cluster SSH qualification VIP observation retried operation=%s target=%s attempt=%d generation=%d verified=%t elapsed_ms=%d", lease.OperationID, lease.TargetID, lease.OperationAttempt, lease.Generation, err == nil, time.Since(started).Milliseconds())
+	return err
+}
+
 // The outer peer scope verifies the initial and final networks. Between read-only
 // probes, verify the peers after the previous VIP session has completely closed.
 // Each controller session independently observes ownership before and after its probe.
@@ -319,41 +355,50 @@ func (c *clusterSSHVIPBrokerClient) observeNetworks(parent context.Context, read
 					return clusterbootstrap.ErrPreparationConfig
 				}
 			}
-			boundary = "vip_session_start"
-			err := c.withOwner(ctx, readers.Authority, lease, baseline, sealed, sources, func(ctx context.Context, owner clusterSSHVIPOwner, vipChecks clusterSSHPreparationChecks) error {
-				scope, cancel := context.WithCancel(ctx)
-				defer cancel()
-				combine := func(full bool) func(context.Context) error {
-					return func(caller context.Context) error {
-						bound, stop := context.WithCancel(caller)
-						defer stop()
-						end := context.AfterFunc(scope, stop)
-						defer end()
-						fail := func() error { cancel(); return clusterbootstrap.ErrPreparationConfig }
-						if scope.Err() != nil || bound.Err() != nil {
-							return fail()
-						}
-						if full {
-							if peerChecks.Inputs(bound) != nil || vipChecks.Inputs(bound) != nil {
+			run := func(ctx context.Context) (bool, error) {
+				boundary = "vip_session_start"
+				rejected := false
+				err := c.withOwner(ctx, readers.Authority, lease, baseline, sealed, sources, func(ctx context.Context, owner clusterSSHVIPOwner, vipChecks clusterSSHPreparationChecks) error {
+					scope, cancel := context.WithCancel(ctx)
+					defer cancel()
+					combine := func(full bool) func(context.Context) error {
+						return func(caller context.Context) error {
+							bound, stop := context.WithCancel(caller)
+							defer stop()
+							end := context.AfterFunc(scope, stop)
+							defer end()
+							fail := func() error { cancel(); return clusterbootstrap.ErrPreparationConfig }
+							if scope.Err() != nil || bound.Err() != nil {
 								return fail()
 							}
-						} else if peerChecks.Authority(bound) != nil || vipChecks.Authority(bound) != nil {
-							return fail()
+							if full {
+								if peerChecks.Inputs(bound) != nil || vipChecks.Inputs(bound) != nil {
+									return fail()
+								}
+							} else if peerChecks.Authority(bound) != nil || vipChecks.Authority(bound) != nil {
+								return fail()
+							}
+							if peerChecks.Authority(bound) != nil || scope.Err() != nil || bound.Err() != nil {
+								return fail()
+							}
+							return nil
 						}
-						if peerChecks.Authority(bound) != nil || scope.Err() != nil || bound.Err() != nil {
-							return fail()
-						}
-						return nil
 					}
-				}
-				checks := clusterSSHPreparationChecks{Inputs: combine(true), Authority: combine(false)}
-				boundary = "native_probe"
-				if consume(scope, slices.Clone(peers), owner, checks) != nil || scope.Err() != nil {
-					return clusterbootstrap.ErrPreparationConfig
-				}
-				boundary = "vip_session_completion"
-				return nil
-			})
+					checks := clusterSSHPreparationChecks{Inputs: combine(true), Authority: combine(false)}
+					boundary = "native_probe"
+					if consume(scope, slices.Clone(peers), owner, checks) != nil {
+						rejected = true
+						return clusterbootstrap.ErrPreparationConfig
+					}
+					if scope.Err() != nil {
+						return clusterbootstrap.ErrPreparationConfig
+					}
+					boundary = "vip_session_completion"
+					return nil
+				})
+				return rejected, err
+			}
+			err := qualifySSHVIPSession(ctx, lease, peerChecks, run)
 			if err != nil {
 				return err
 			}
