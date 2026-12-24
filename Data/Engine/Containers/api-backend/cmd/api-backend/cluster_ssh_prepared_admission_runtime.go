@@ -4,6 +4,7 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
 	"time"
@@ -95,20 +96,42 @@ func (c *clusterController) withClusterSSHPreparedAdmissionRuntime(parent contex
 	}
 	serial := make(chan struct{}, 1)
 	check := func(parent context.Context) error {
+		started := time.Now()
+		reject := func(reason string) error {
+			if emit, ok := parent.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
+				emit(fmt.Sprintf("check=admission_authority reason=%s elapsed_ms=%d", reason, time.Since(started).Milliseconds()))
+			}
+			return errClusterConflict
+		}
 		ctx, cancel := context.WithTimeout(parent, 3*time.Second)
 		defer cancel()
 		select {
 		case serial <- struct{}{}:
 			defer func() { <-serial }()
 		case <-ctx.Done():
-			return errClusterConflict
+			return reject("serialization_canceled_or_expired")
 		}
-		if ctx.Err() != nil || effects.failed.Load() || cleanup.failed.Load() || c.holder != holder || c.runner != runner || runner.controllerHolder != holder {
-			return errClusterConflict
+		if effects.failed.Load() || cleanup.failed.Load() {
+			return reject("response_custody_lost")
+		}
+		if ctx.Err() != nil || c.holder != holder || c.runner != runner || runner.controllerHolder != holder {
+			return reject("controller_or_context_changed")
 		}
 		current, _, err := c.loadClusterSSHPreparedAuthorityWithMarker(ctx, operation, marker)
-		if err != nil || ctx.Err() != nil || !reflect.DeepEqual(current, original) || effects.failed.Load() || cleanup.failed.Load() {
-			return errClusterConflict
+		if ctx.Err() != nil {
+			if parent.Err() != nil {
+				return reject("scope_ended")
+			}
+			return reject("database_proof_deadline")
+		}
+		if err != nil {
+			return reject("database_proof_rejected")
+		}
+		if !reflect.DeepEqual(current, original) {
+			return reject("approval_changed")
+		}
+		if effects.failed.Load() || cleanup.failed.Load() {
+			return reject("response_custody_lost")
 		}
 		return nil
 	}

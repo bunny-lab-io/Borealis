@@ -21,10 +21,10 @@ import (
 // are doubled; SQL, action manifests, quorum parsing, soak and settlement execute
 // their production implementations.
 func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
-	for _, mode := range []string{"pair completes", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations", "final operator config", "final malformed observation", "final asynchronous policy", "final missing standby", "final excluded standby", "final credential expiry"} {
+	for _, mode := range []string{"pair completes", "interrupted storage read", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations", "final operator config", "final malformed observation", "final asynchronous policy", "final missing standby", "final excluded standby", "final credential expiry"} {
 		t.Run(mode, func(t *testing.T) {
 			finalFailure := strings.HasPrefix(mode, "final ")
-			completes := mode == "pair completes" || mode == "legacy unreserved apply completes"
+			completes := mode == "interrupted storage read" || mode == "pair completes" || mode == "legacy unreserved apply completes"
 			lateFailure := mode == "endpoints fail after both activations" || mode == "authority drifts after both activations"
 			f, source, targets := newSSHPreparedAuthorityFixture(t, false)
 			f = recoveryTransportSQLExercise(t, f)
@@ -78,6 +78,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				return rows, nil
 			}
 			artifactReplicas := int64(1)
+			interrupted := false
 			const volume = "pvc-admission-artifacts"
 			const operationCollection = "/apis/engine.borealis.io/v1alpha1/namespaces/borealis/borealisclusteroperations"
 			const jobCollection = "/apis/batch/v1/namespaces/borealis/jobs"
@@ -90,8 +91,9 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(bytes.NewReader(raw)), ContentLength: int64(len(raw)), Request: request}, nil
 			}
 			n.runner.kube.httpClient.Transport = bootstrapRoundTripper(func(request *http.Request) (response *http.Response, err error) {
+				injectedEOF := false
 				defer func() {
-					if err != nil {
+					if err != nil && !(injectedEOF && err == io.EOF) {
 						t.Error("external admission boundary", request.Method, request.URL.Path, err)
 					}
 				}()
@@ -261,6 +263,9 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					if method == http.MethodPatch {
 						artifactReplicas = coerceInt64(nestedMap(submitted, "spec")["numberOfReplicas"])
 						artifactPatches++
+					} else if mode == "interrupted storage read" && artifactPatches == 1 && !interrupted {
+						interrupted, injectedEOF = true, true
+						return nil, io.EOF
 					}
 					return respond(request, http.StatusOK, map[string]any{"spec": map[string]any{"numberOfReplicas": artifactReplicas, "accessMode": "rwx"}, "status": map[string]any{"robustness": "healthy", "kubernetesStatus": map[string]any{"namespace": "borealis", "pvcName": clusterSharedArtifactPVCName, "pvName": volume}}})
 				case path == "/apis/longhorn.io/v1beta2/namespaces/"+clusterLonghornNamespace+"/replicas":
@@ -306,6 +311,9 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				return respond(request, http.StatusServiceUnavailable, map[string]any{"kind": "Status", "code": 503})
 			})
 			n.runner.soak = 2 * time.Millisecond
+			if mode == "interrupted storage read" {
+				n.runner.jobPollInterval = time.Millisecond
+			}
 			n.runner.recordOperationSoak = f.c.recordOperationSoak
 			f.c.runner = n.runner
 			f.c.maxIdleConnections = 1
@@ -453,7 +461,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					t.Fatal("partial operation released custody or claimed completion", members, joined, credentials, soakStarts, soakElapsed, n.posts.Load())
 				}
 			}
-			if artifactPatches != 1 || artifactReplicas != 3 || cnpgPatches != 2 || n.active.Load() != 0 || f.c.store.db.Stats().InUse != 0 {
+			if (mode == "interrupted storage read" && !interrupted) || artifactPatches != 1 || artifactReplicas != 3 || cnpgPatches != 2 || n.active.Load() != 0 || f.c.store.db.Stats().InUse != 0 {
 				t.Fatal("admission lost storage scaling or HTTP/SQL cleanup", artifactPatches, artifactReplicas, cnpgPatches, n.active.Load(), f.c.store.db.Stats().InUse)
 			}
 		})

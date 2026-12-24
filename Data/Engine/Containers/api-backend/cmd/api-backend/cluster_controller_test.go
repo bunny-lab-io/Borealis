@@ -199,6 +199,72 @@ func TestSharedArtifactStorageExpandsAndVerifiesReplicaPerEngine(t *testing.T) {
 	if patches != 1 {
 		t.Fatalf("replica expansion patches=%d", patches)
 	}
+	// Replay the admission transport, including its sticky response custody.
+	// The original volume expansion is already complete. A missed status
+	// response must not poison the session or resubmit the replica patch.
+	for _, mode := range []string{"timeout", "eof", "unavailable", "expired", "forbidden", "exhausted", "lost patch"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			var reads, checks, writes int
+			var diagnostic string
+			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(s string) { diagnostic = s })
+			bound := &clusterSSHPreparedAdmissionRuntime{check: func(context.Context) error {
+				checks++
+				if mode == "expired" {
+					return errClusterConflict
+				}
+				return nil
+			}}
+			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
+			transport := &clusterSSHMembershipHTTP{transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.Method == http.MethodPatch {
+					writes++
+					return nil, io.EOF
+				}
+				if strings.HasSuffix(req.URL.Path, "/volumes/"+volumeName) {
+					reads++
+					if mode == "lost patch" {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"accessMode":"rwx","numberOfReplicas":1},"status":{"kubernetesStatus":{"namespace":"borealis","pvcName":"borealis-agent-artifacts","pvName":"` + volumeName + `"}}}`))}, nil
+					}
+					if reads == 1 || mode == "exhausted" {
+						switch mode {
+						case "eof":
+							return nil, io.EOF
+						case "unavailable", "forbidden":
+							code := 503
+							if mode == "forbidden" {
+								code = 403
+							}
+							return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("private text"))}, nil
+						default:
+							return nil, context.DeadlineExceeded
+						}
+					}
+				}
+				return server.Client().Transport.RoundTrip(req)
+			})}
+			r := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: &http.Client{Transport: transport}}, namespace: "borealis", jobPollInterval: time.Millisecond}
+			err := r.waitForSharedArtifactStorageHA(ctx, nodes)
+			if mode == "timeout" || mode == "eof" || mode == "unavailable" {
+				if err != nil || reads != 2 || checks != 1 || writes != 0 || !transport.clean() {
+					t.Fatalf("read recovery err=%v reads=%d checks=%d writes=%d clean=%v", err, reads, checks, writes, transport.clean())
+				}
+				return
+			}
+			wantReads, wantWrites := 1, 0
+			if mode == "exhausted" {
+				wantReads += pairRecoveryAttempts
+			}
+			if mode == "lost patch" {
+				wantWrites = 1
+			}
+			if err == nil || ctx.Err() != nil || reads != wantReads || writes != wantWrites || !strings.Contains(diagnostic, "check=admission_artifact_volume") || strings.Contains(diagnostic, "private text") {
+				t.Fatalf("unsafe continuation or missing diagnosis reads=%d writes=%d diagnostic=%q", reads, writes, diagnostic)
+			}
+		})
+	}
+
 }
 
 func TestSharedArtifactStorageRetryProtectsSurvivorThenDownscalesExactly(t *testing.T) {

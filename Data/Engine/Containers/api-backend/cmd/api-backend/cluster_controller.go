@@ -2784,6 +2784,18 @@ func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageHA(ctx context
 	return r.waitForSharedArtifactStorageState(ctx, nodes, clusterSharedArtifactReplicaCount, true, false)
 }
 
+type admissionArtifactReadKey struct{}
+
+type artifactAdmissionFailure struct {
+	check string
+	cause error
+}
+
+func (e *artifactAdmissionFailure) Error() string {
+	return "shared artifact admission failed at " + e.check
+}
+func (e *artifactAdmissionFailure) Unwrap() error { return e.cause }
+
 func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageState(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool) error {
 	pollInterval := r.jobPollInterval
 	if pollInterval <= 0 {
@@ -2792,14 +2804,53 @@ func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageState(ctx cont
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	var lastErr error
+	bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
+	started := time.Now()
+	retries := 0
+	report := func(check, reason string) {
+		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
+			emit(fmt.Sprintf("check=admission_artifact_%s reason=%s reobservations=%d elapsed_ms=%d", check, reason, retries, time.Since(started).Milliseconds()))
+		}
+	}
 	for {
 		if err := r.reconcileSharedArtifactStorageState(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount); err == nil {
 			return nil
 		} else {
 			lastErr = err
 		}
+		// Only a failed observation can spend this budget. Never submit the
+		// replica PATCH again after losing its acknowledgement.
+		var failure *artifactAdmissionFailure
+		if bound != nil && errors.As(lastErr, &failure) {
+			reason, retry := admissionStatusFailure(ctx, failure.cause)
+			if failure.check == "volume_patch" {
+				report(failure.check, "outcome_unverified")
+				return lastErr
+			}
+			if !retry || retries >= pairRecoveryAttempts || r.kube == bound.cleanupKube {
+				report(failure.check, reason)
+				return lastErr
+			}
+			delay := (8 * min(pollInterval, time.Second)) << retries
+			log.Printf("SSH admission operation=%s attempt=%d check=admission_artifact_%s reason=%s reobservation=%d delay_ms=%d", bound.operation.ID, bound.operation.Attempt, failure.check, reason, retries+1, delay.Milliseconds())
+			select {
+			case <-ctx.Done():
+				report(failure.check, "context_ended")
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			if ctx.Err() != nil || bound.check == nil || bound.check(ctx) != nil || ctx.Err() != nil {
+				report(failure.check, "original_authority_or_response_custody_unavailable")
+				return errClusterConflict
+			}
+			retries++
+			continue
+		}
 		select {
 		case <-ctx.Done():
+			if bound != nil {
+				report("replica_convergence", "context_ended")
+			}
 			return errors.Join(lastErr, ctx.Err())
 		case <-ticker.C:
 		}
@@ -2825,9 +2876,20 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 		wantedNodes[node.Name] = true
 	}
 
+	bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
+	read := func(check, path string, out any) error {
+		if bound == nil {
+			return r.kube.getJSON(ctx, path, out)
+		}
+		err := r.kube.getJSON(context.WithValue(ctx, admissionArtifactReadKey{}, path), path, out)
+		if err != nil {
+			return &artifactAdmissionFailure{check, err}
+		}
+		return nil
+	}
 	pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", r.namespace, clusterSharedArtifactPVCName)
 	var pvc map[string]any
-	if err := r.kube.getJSON(ctx, pvcPath, &pvc); err != nil {
+	if err := read("pvc", pvcPath, &pvc); err != nil {
 		return fmt.Errorf("read shared Agent artifact PVC: %w", err)
 	}
 	pvcSpec := nestedMap(pvc, "spec")
@@ -2843,7 +2905,7 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 	}
 
 	var pv map[string]any
-	if err := r.kube.getJSON(ctx, "/api/v1/persistentvolumes/"+volumeName, &pv); err != nil {
+	if err := read("pv", "/api/v1/persistentvolumes/"+volumeName, &pv); err != nil {
 		return fmt.Errorf("read shared Agent artifact PV: %w", err)
 	}
 	pvSpec := nestedMap(pv, "spec")
@@ -2861,7 +2923,7 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 
 	volumePath := fmt.Sprintf("/apis/longhorn.io/v1beta2/namespaces/%s/volumes/%s", clusterLonghornNamespace, volumeName)
 	var volume map[string]any
-	if err := r.kube.getJSON(ctx, volumePath, &volume); err != nil {
+	if err := read("volume", volumePath, &volume); err != nil {
 		return fmt.Errorf("read shared Agent artifact Longhorn volume: %w", err)
 	}
 	volumeSpec := nestedMap(volume, "spec")
@@ -2877,6 +2939,9 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 		patch := map[string]any{"spec": map[string]any{"numberOfReplicas": replicaCount}}
 		var patched map[string]any
 		if err := r.kube.doJSON(ctx, http.MethodPatch, volumePath, patch, "application/merge-patch+json", &patched, 30*time.Second); err != nil {
+			if bound != nil {
+				return &artifactAdmissionFailure{"volume_patch", err}
+			}
 			return fmt.Errorf("reconcile shared Agent artifact Longhorn replicas: %w", err)
 		}
 		return fmt.Errorf("Longhorn replica reconciliation started: %d of %d configured", current, replicaCount)
@@ -2891,7 +2956,7 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 
 	replicaPath := fmt.Sprintf("/apis/longhorn.io/v1beta2/namespaces/%s/replicas?labelSelector=%s", clusterLonghornNamespace, url.QueryEscape("longhornvolume="+volumeName))
 	var replicas map[string]any
-	if err := r.kube.getJSON(ctx, replicaPath, &replicas); err != nil {
+	if err := read("replicas", replicaPath, &replicas); err != nil {
 		return fmt.Errorf("read shared Agent artifact Longhorn replicas: %w", err)
 	}
 	healthyNodes := make(map[string]bool, len(wantedNodes))
