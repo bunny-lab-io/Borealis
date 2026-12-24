@@ -2695,15 +2695,11 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 			return contain(err)
 		}
 	}
-	if len(activeNodes) == 1 {
-		if err := r.expandSingleCNPGForAdmission(ctx); err != nil {
-			return contain(err)
-		}
-	} else if err := r.scaleCNPG(ctx, newSize); err != nil {
+	if err := r.expandCNPGForAdmission(ctx, len(activeNodes) == 2); err != nil {
 		return contain(err)
 	}
 	storageNodes := append(append(make([]clusterControllerNode, 0, newSize), activeNodes...), pending...)
-	if err := r.waitForSharedArtifactStorageHA(ctx, storageNodes); err != nil {
+	if err := r.waitForAdmissionArtifacts(ctx, storageNodes); err != nil {
 		return contain(fmt.Errorf("shared Agent artifact storage did not reach one healthy replica per Engine: %w", err))
 	}
 	for _, node := range pending {
@@ -2797,6 +2793,21 @@ func (e *artifactAdmissionFailure) Error() string {
 func (e *artifactAdmissionFailure) Unwrap() error { return e.cause }
 
 func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageState(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool) error {
+	return r.waitForArtifactReplicas(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount, nil)
+}
+
+// Keep progress local to this admission, including a two-survivor replacement.
+// Once the desired count is established, observe convergence only. A different
+// binding or replica intent must never cause a second write.
+type admissionArtifactProgress struct {
+	volume string
+}
+
+func (r *kubernetesClusterStepRunner) waitForAdmissionArtifacts(ctx context.Context, nodes []clusterControllerNode) error {
+	return r.waitForArtifactReplicas(ctx, nodes, clusterSharedArtifactReplicaCount, true, false, &admissionArtifactProgress{})
+}
+
+func (r *kubernetesClusterStepRunner) waitForArtifactReplicas(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool, progress *admissionArtifactProgress) error {
 	pollInterval := r.jobPollInterval
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
@@ -2813,7 +2824,7 @@ func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageState(ctx cont
 		}
 	}
 	for {
-		if err := r.reconcileSharedArtifactStorageState(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount); err == nil {
+		if err := r.observeArtifactReplicas(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount, progress); err == nil {
 			return nil
 		} else {
 			lastErr = err
@@ -2821,13 +2832,13 @@ func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageState(ctx cont
 		// Only a failed observation can spend this budget. Never submit the
 		// replica PATCH again after losing its acknowledgement.
 		var failure *artifactAdmissionFailure
-		if bound != nil && errors.As(lastErr, &failure) {
+		if errors.As(lastErr, &failure) {
 			reason, retry := admissionStatusFailure(ctx, failure.cause)
 			if failure.check == "volume_patch" {
 				report(failure.check, "outcome_unverified")
 				return lastErr
 			}
-			if !retry || retries >= pairRecoveryAttempts || r.kube == bound.cleanupKube {
+			if bound == nil || !retry || retries >= pairRecoveryAttempts || r.kube == bound.cleanupKube {
 				report(failure.check, reason)
 				return lastErr
 			}
@@ -2862,6 +2873,10 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorage(ctx context
 }
 
 func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool) error {
+	return r.observeArtifactReplicas(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount, nil)
+}
+
+func (r *kubernetesClusterStepRunner) observeArtifactReplicas(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool, progress *admissionArtifactProgress) error {
 	if r == nil || r.kube == nil {
 		return errors.New("Kubernetes cluster runner is unavailable")
 	}
@@ -2878,49 +2893,72 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 
 	bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
 	read := func(check, path string, out any) error {
-		if bound == nil {
+		if progress == nil {
 			return r.kube.getJSON(ctx, path, out)
 		}
-		err := r.kube.getJSON(context.WithValue(ctx, admissionArtifactReadKey{}, path), path, out)
+		readCtx := ctx
+		if bound != nil {
+			readCtx = context.WithValue(ctx, admissionArtifactReadKey{}, path)
+		}
+		err := r.kube.getJSON(readCtx, path, out)
 		if err != nil {
 			return &artifactAdmissionFailure{check, err}
 		}
 		return nil
 	}
-	pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", r.namespace, clusterSharedArtifactPVCName)
-	var pvc map[string]any
-	if err := read("pvc", pvcPath, &pvc); err != nil {
-		return fmt.Errorf("read shared Agent artifact PVC: %w", err)
-	}
-	pvcSpec := nestedMap(pvc, "spec")
-	if cleanText(nestedMap(pvc, "status")["phase"]) != "Bound" {
-		return errors.New("shared Agent artifact PVC is not Bound")
-	}
-	if !anyTextSliceContains(pvcSpec["accessModes"], "ReadWriteMany") {
-		return errors.New("shared Agent artifact PVC is not ReadWriteMany")
-	}
-	volumeName := cleanText(pvcSpec["volumeName"])
-	if !clusterControllerNodeRegex.MatchString(volumeName) {
-		return errors.New("shared Agent artifact PVC has invalid bound volume identity")
-	}
+	binding := func() (string, error) {
+		pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", r.namespace, clusterSharedArtifactPVCName)
+		var pvc map[string]any
+		if err := read("pvc", pvcPath, &pvc); err != nil {
+			return "", fmt.Errorf("read shared Agent artifact PVC: %w", err)
+		}
+		pvcSpec := nestedMap(pvc, "spec")
+		if cleanText(nestedMap(pvc, "status")["phase"]) != "Bound" {
+			return "", errors.New("shared Agent artifact PVC is not Bound")
+		}
+		if !anyTextSliceContains(pvcSpec["accessModes"], "ReadWriteMany") {
+			return "", errors.New("shared Agent artifact PVC is not ReadWriteMany")
+		}
+		volumeName := cleanText(pvcSpec["volumeName"])
+		if !clusterControllerNodeRegex.MatchString(volumeName) {
+			return "", errors.New("shared Agent artifact PVC has invalid bound volume identity")
+		}
 
-	var pv map[string]any
-	if err := read("pv", "/api/v1/persistentvolumes/"+volumeName, &pv); err != nil {
-		return fmt.Errorf("read shared Agent artifact PV: %w", err)
-	}
-	pvSpec := nestedMap(pv, "spec")
-	claimRef := nestedMap(pvSpec, "claimRef")
-	if cleanText(claimRef["namespace"]) != r.namespace || cleanText(claimRef["name"]) != clusterSharedArtifactPVCName {
-		return errors.New("shared Agent artifact PV claim ownership does not match fixed Borealis PVC")
-	}
-	if !anyTextSliceContains(pvSpec["accessModes"], "ReadWriteMany") {
-		return errors.New("shared Agent artifact PV is not ReadWriteMany")
-	}
-	csi := nestedMap(pvSpec, "csi")
-	if cleanText(csi["driver"]) != clusterLonghornCSIDriver || cleanText(csi["volumeHandle"]) != volumeName {
-		return errors.New("shared Agent artifact PV is not exact Longhorn volume")
-	}
+		var pv map[string]any
+		if err := read("pv", "/api/v1/persistentvolumes/"+volumeName, &pv); err != nil {
+			return "", fmt.Errorf("read shared Agent artifact PV: %w", err)
+		}
+		pvSpec := nestedMap(pv, "spec")
+		claimRef := nestedMap(pvSpec, "claimRef")
+		if cleanText(claimRef["namespace"]) != r.namespace || cleanText(claimRef["name"]) != clusterSharedArtifactPVCName {
+			return "", errors.New("shared Agent artifact PV claim ownership does not match fixed Borealis PVC")
+		}
+		if !anyTextSliceContains(pvSpec["accessModes"], "ReadWriteMany") {
+			return "", errors.New("shared Agent artifact PV is not ReadWriteMany")
+		}
+		csi := nestedMap(pvSpec, "csi")
+		if cleanText(csi["driver"]) != clusterLonghornCSIDriver || cleanText(csi["volumeHandle"]) != volumeName {
+			return "", errors.New("shared Agent artifact PV is not exact Longhorn volume")
+		}
 
+		return volumeName, nil
+	}
+	var volumeName string
+	if progress != nil {
+		volumeName = progress.volume
+	}
+	polling := volumeName != ""
+	if !polling {
+		var err error
+		volumeName, err = binding()
+		if err != nil {
+			var failure *artifactAdmissionFailure
+			if progress != nil && !errors.As(err, &failure) {
+				return &artifactAdmissionFailure{"binding", err}
+			}
+			return err
+		}
+	}
 	volumePath := fmt.Sprintf("/apis/longhorn.io/v1beta2/namespaces/%s/volumes/%s", clusterLonghornNamespace, volumeName)
 	var volume map[string]any
 	if err := read("volume", volumePath, &volume); err != nil {
@@ -2933,18 +2971,31 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 		cleanText(kubernetesStatus["namespace"]) != r.namespace ||
 		cleanText(kubernetesStatus["pvcName"]) != clusterSharedArtifactPVCName ||
 		cleanText(kubernetesStatus["pvName"]) != volumeName {
-		return errors.New("Longhorn volume ownership or RWX mode does not match fixed shared Agent artifact PVC")
+		err := errors.New("Longhorn volume ownership or RWX mode does not match fixed shared Agent artifact PVC")
+		if progress != nil {
+			return &artifactAdmissionFailure{"volume_ownership", err}
+		}
+		return err
 	}
 	if current := coerceInt64(volumeSpec["numberOfReplicas"]); current < replicaCount || (exactReplicaCount && current != replicaCount) {
+		if polling || (progress != nil && current < 1) {
+			return &artifactAdmissionFailure{"volume_replica_intent", errClusterConflict}
+		}
 		patch := map[string]any{"spec": map[string]any{"numberOfReplicas": replicaCount}}
 		var patched map[string]any
 		if err := r.kube.doJSON(ctx, http.MethodPatch, volumePath, patch, "application/merge-patch+json", &patched, 30*time.Second); err != nil {
-			if bound != nil {
+			if progress != nil {
 				return &artifactAdmissionFailure{"volume_patch", err}
 			}
 			return fmt.Errorf("reconcile shared Agent artifact Longhorn replicas: %w", err)
 		}
+		if progress != nil {
+			progress.volume = volumeName
+		}
 		return fmt.Errorf("Longhorn replica reconciliation started: %d of %d configured", current, replicaCount)
+	}
+	if progress != nil {
+		progress.volume = volumeName
 	}
 	robustness := cleanText(volumeStatus["robustness"])
 	if requireHealthy && robustness != "healthy" {
@@ -2980,6 +3031,20 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return fmt.Errorf("Longhorn lacks healthy running replica on Engine node(s): %s", strings.Join(missing, ", "))
+	}
+	// Recheck the fixed claim before accepting asynchronously converged replicas.
+	if polling {
+		current, err := binding()
+		if err != nil {
+			var failure *artifactAdmissionFailure
+			if errors.As(err, &failure) {
+				return err
+			}
+			return &artifactAdmissionFailure{"binding", err}
+		}
+		if current != volumeName {
+			return &artifactAdmissionFailure{"binding_changed", errClusterConflict}
+		}
 	}
 	return nil
 }
@@ -3120,7 +3185,7 @@ type admissionCNPGStatusReadKey struct{}
 
 // Scaling a sole primary and requiring a synchronous standby in the same patch
 // blocks commits, including controller lease renewals, while the replica copies.
-func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.Context) (resultErr error) {
+func (r *kubernetesClusterStepRunner) expandCNPGForAdmission(ctx context.Context, replacement bool) (resultErr error) {
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
 	check := "admission_cnpg_scale_instances"
 	reason := "scale_request_failed"
@@ -3132,17 +3197,20 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 		}
 	}()
 	var cluster map[string]any
-	if err := r.kube.doJSON(ctx, http.MethodPatch, path, map[string]any{"spec": map[string]any{"instances": 3}},
-		"application/merge-patch+json", &cluster, 30*time.Second); err != nil {
-		return err
+	var uid string
+	if !replacement {
+		if err := r.kube.doJSON(ctx, http.MethodPatch, path, map[string]any{"spec": map[string]any{"instances": 3}},
+			"application/merge-patch+json", &cluster, 30*time.Second); err != nil {
+			return err
+		}
+		uid = cleanText(nestedMap(cluster, "metadata")["uid"])
+		if !clusterUUIDRE.MatchString(uid) {
+			reason = "invalid_cluster_uid"
+			return errClusterConflict
+		}
 	}
-	uid := cleanText(nestedMap(cluster, "metadata")["uid"])
-	if !clusterUUIDRE.MatchString(uid) {
-		reason = "invalid_cluster_uid"
-		return errClusterConflict
-	}
-	policy := requiredCNPGSynchronousPolicy()
-	policyRequested := false
+	policyRequested := replacement
+	scaleRequested := !replacement
 	interval := r.jobPollInterval
 	if interval <= 0 || interval > 3*time.Second {
 		interval = 3 * time.Second
@@ -3153,6 +3221,54 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 	readCtx := ctx
 	if bound != nil {
 		readCtx = context.WithValue(ctx, admissionCNPGStatusReadKey{}, path)
+	}
+	// A rejected resourceVersion consumes the same finite recovery window
+	// as an interrupted status read. A missing acknowledgement is terminal.
+	reobserve := func(cause error) error {
+		if ctx.Err() != nil {
+			reason = "admission_context_ended"
+			return ctx.Err()
+		}
+		if reobservations >= pairRecoveryAttempts || (bound != nil && r.kube == bound.cleanupKube) {
+			return cause
+		}
+		delay := (8 * min(interval, time.Second)) << reobservations
+		select {
+		case <-ctx.Done():
+			reason = "admission_context_ended"
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		if bound != nil {
+			if ctx.Err() != nil || bound.check == nil || bound.check(ctx) != nil || ctx.Err() != nil {
+				reason = "original_authority_or_response_custody_unavailable"
+				return errClusterConflict
+			}
+			log.Printf("SSH admission operation=%s attempt=%d check=%s reason=%s reobservation=%d", bound.operation.ID, bound.operation.Attempt, check, reason, reobservations+1)
+		}
+		reobservations++
+		return nil
+	}
+	var rejectedVersion string
+	// Only a definitive 409 can authorize a new guarded write. The caller
+	// must re-read the object and re-establish the prerequisites first.
+	guardedPatch := func(version string, spec map[string]any) (bool, error) {
+		if version == "" || ctx.Err() != nil {
+			reason = "resource_version_or_context_unavailable"
+			return false, errClusterConflict
+		}
+		patch := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": version}, "spec": spec}
+		err := r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", nil, 30*time.Second)
+		if err == nil {
+			return true, nil
+		}
+		if !kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
+			reason = "patch_outcome_unverified"
+			return false, err
+		}
+		rejectedVersion = version
+		reason = "resource_conflict"
+		return false, reobserve(err)
 	}
 	for {
 		check = "admission_cnpg_streaming_standbys"
@@ -3167,40 +3283,57 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 				reason = "admission_context_ended"
 				return ctx.Err()
 			}
-			if !retry || bound == nil || r.kube == bound.cleanupKube || reobservations >= pairRecoveryAttempts {
+			if !retry || bound == nil {
 				return err
 			}
-			// Share the Job observation window across both replication phases.
-			// Never replay either PATCH or outlive the original authority.
-			delay := (8 * min(interval, time.Second)) << reobservations
-			select {
-			case <-ctx.Done():
-				reason = "admission_context_ended"
-				return ctx.Err()
-			case <-time.After(delay):
+			if err := reobserve(err); err != nil {
+				return err
 			}
-			if bound.check == nil || bound.check(ctx) != nil {
-				reason = "original_authority_or_response_custody_unavailable"
-				return errClusterConflict
-			}
-			reobservations++
-			log.Printf("SSH admission operation=%s attempt=%d check=%s reason=%s reobservation=%d", bound.operation.ID, bound.operation.Attempt, check, reason, reobservations)
 			continue
 		}
 		metadata, spec, status := nestedMap(cluster, "metadata"), nestedMap(cluster, "spec"), nestedMap(cluster, "status")
 		present := nestedMap(spec, "postgresql")["synchronous"]
 		required := managedFailoverQuorum(cluster)
+		if uid == "" {
+			uid = cleanText(metadata["uid"])
+			if !clusterUUIDRE.MatchString(uid) {
+				reason = "invalid_cluster_uid"
+				return errClusterConflict
+			}
+		}
 		switch {
 		case metadata["uid"] != uid:
 			reason = "cluster_uid_changed"
-			return errClusterConflict
-		case coerceInt64(spec["instances"]) != 3:
-			reason = "desired_instance_count_changed"
 			return errClusterConflict
 		case (present != nil || policyRequested) && !required:
 			reason = "synchronous_policy_changed"
 			return errClusterConflict
 		}
+		// A replacement already has mandatory quorum. Never rewrite that policy
+		// or issue another scale after a successful or unacknowledged request.
+		needsScale := !scaleRequested && sourceJSONEqual(spec["instances"], 2)
+		if !needsScale && !sourceJSONEqual(spec["instances"], 3) {
+			reason = "desired_instance_count_changed"
+			return errClusterConflict
+		}
+		version := cleanText(metadata["resourceVersion"])
+		if rejectedVersion != "" && version == rejectedVersion && (needsScale || !required) {
+			reason = "version_still_conflicted"
+			if err := reobserve(errClusterConflict); err != nil {
+				return err
+			}
+			continue
+		}
+		if needsScale {
+			check = "admission_cnpg_scale_instances"
+			accepted, err := guardedPatch(version, map[string]any{"instances": 3})
+			if err != nil {
+				return err
+			}
+			scaleRequested = accepted
+			continue
+		}
+		scaleRequested = true
 		if coerceInt64(status["instances"]) == 3 && coerceInt64(status["readyInstances"]) == 3 {
 			rows, err := r.readAdmissionReplication(ctx)
 			if err != nil {
@@ -3211,22 +3344,14 @@ func (r *kubernetesClusterStepRunner) expandSingleCNPGForAdmission(ctx context.C
 				if required {
 					return nil
 				}
-				version := cleanText(metadata["resourceVersion"])
-				if version == "" || ctx.Err() != nil {
-					reason = "resource_version_or_context_unavailable"
-					return errClusterConflict
-				}
 				check = "admission_cnpg_set_required_quorum"
-				reason = "policy_patch_failed"
-				patch := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": version},
-					"spec": map[string]any{"postgresql": map[string]any{"synchronous": policy}}}
-				err = r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", nil, 30*time.Second)
-				if err != nil && !kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
+				policyRequested, err = guardedPatch(version, map[string]any{"postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}})
+				if err != nil {
 					return err
 				}
-				// A resourceVersion conflict applied nothing. Reobserve the CR
-				// and both standbys before another guarded policy request.
-				policyRequested = err == nil
+				if !policyRequested {
+					continue
+				}
 			}
 		}
 		select {

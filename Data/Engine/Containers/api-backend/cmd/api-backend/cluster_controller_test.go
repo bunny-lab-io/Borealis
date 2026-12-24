@@ -202,11 +202,11 @@ func TestSharedArtifactStorageExpandsAndVerifiesReplicaPerEngine(t *testing.T) {
 	// Replay the admission transport, including its sticky response custody.
 	// The original volume expansion is already complete. A missed status
 	// response must not poison the session or resubmit the replica patch.
-	for _, mode := range []string{"timeout", "eof", "unavailable", "expired", "forbidden", "exhausted", "lost patch"} {
+	for _, mode := range []string{"timeout", "eof", "unavailable", "expired", "forbidden", "exhausted", "lost patch", "stale after patch", "owner drift", "delayed replicas", "binding drift"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			var reads, checks, writes int
+			var reads, checks, writes, bindings int
 			var diagnostic string
 			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(s string) { diagnostic = s })
 			bound := &clusterSSHPreparedAdmissionRuntime{check: func(context.Context) error {
@@ -218,13 +218,31 @@ func TestSharedArtifactStorageExpandsAndVerifiesReplicaPerEngine(t *testing.T) {
 			}}
 			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
 			transport := &clusterSSHMembershipHTTP{transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Path, "/persistentvolume") {
+					bindings++
+					if mode == "binding drift" && bindings == 4 {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"claimRef":{"namespace":"other"}}}`))}, nil
+					}
+				}
 				if req.Method == http.MethodPatch {
 					writes++
+					if mode == "stale after patch" {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"numberOfReplicas":3}}`))}, nil
+					}
 					return nil, io.EOF
 				}
 				if strings.HasSuffix(req.URL.Path, "/volumes/"+volumeName) {
 					reads++
-					if mode == "lost patch" {
+					if mode == "delayed replicas" || mode == "binding drift" {
+						if reads < 5 {
+							return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"accessMode":"rwx","numberOfReplicas":3},"status":{"robustness":"degraded","kubernetesStatus":{"namespace":"borealis","pvcName":"borealis-agent-artifacts","pvName":"` + volumeName + `"}}}`))}, nil
+						}
+						return server.Client().Transport.RoundTrip(req)
+					}
+					if mode == "owner drift" {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"accessMode":"rwx"},"status":{"kubernetesStatus":{"namespace":"unrelated"}}}`))}, nil
+					}
+					if mode == "lost patch" || mode == "stale after patch" {
 						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"accessMode":"rwx","numberOfReplicas":1},"status":{"kubernetesStatus":{"namespace":"borealis","pvcName":"borealis-agent-artifacts","pvName":"` + volumeName + `"}}}`))}, nil
 					}
 					if reads == 1 || mode == "exhausted" {
@@ -245,7 +263,13 @@ func TestSharedArtifactStorageExpandsAndVerifiesReplicaPerEngine(t *testing.T) {
 				return server.Client().Transport.RoundTrip(req)
 			})}
 			r := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: &http.Client{Transport: transport}}, namespace: "borealis", jobPollInterval: time.Millisecond}
-			err := r.waitForSharedArtifactStorageHA(ctx, nodes)
+			err := r.waitForAdmissionArtifacts(ctx, nodes)
+			if mode == "delayed replicas" || mode == "binding drift" {
+				if (err == nil) != (mode == "delayed replicas") || bindings != 4 || reads != 5 || writes != 0 || checks != 0 || ctx.Err() != nil {
+					t.Fatalf("binding verification err=%v reads=%d bindings=%d writes=%d", err, reads, bindings, writes)
+				}
+				return
+			}
 			if mode == "timeout" || mode == "eof" || mode == "unavailable" {
 				if err != nil || reads != 2 || checks != 1 || writes != 0 || !transport.clean() {
 					t.Fatalf("read recovery err=%v reads=%d checks=%d writes=%d clean=%v", err, reads, checks, writes, transport.clean())
@@ -256,10 +280,13 @@ func TestSharedArtifactStorageExpandsAndVerifiesReplicaPerEngine(t *testing.T) {
 			if mode == "exhausted" {
 				wantReads += pairRecoveryAttempts
 			}
+			if mode == "stale after patch" {
+				wantReads, wantWrites = 2, 1
+			}
 			if mode == "lost patch" {
 				wantWrites = 1
 			}
-			if err == nil || ctx.Err() != nil || reads != wantReads || writes != wantWrites || !strings.Contains(diagnostic, "check=admission_artifact_volume") || strings.Contains(diagnostic, "private text") {
+			if err == nil || ctx.Err() != nil || reads != wantReads || writes != wantWrites || (mode == "stale after patch" && bindings != 2) || !strings.Contains(diagnostic, "check=admission_artifact_volume") || strings.Contains(diagnostic, "private text") {
 				t.Fatalf("unsafe continuation or missing diagnosis reads=%d writes=%d diagnostic=%q", reads, writes, diagnostic)
 			}
 		})
@@ -654,7 +681,7 @@ func TestAdmissionCNPGRequiresBothStandbysInEffectivePolicy(t *testing.T) {
 }
 
 func TestAdmissionCNPGStagedDurability(t *testing.T) {
-	for _, mode := range []string{"delayed standbys and reload", "existing required policy", "stronger existing policy", "cancel before streaming", "replication read fails", "no effective quorum", "resource version conflict"} {
+	for _, mode := range []string{"delayed standbys and reload", "existing required policy", "stronger existing policy", "cancel before streaming", "replication read fails", "no effective quorum", "resource version conflict", "persistent conflict", "unchanged conflict", "lost policy acknowledgement"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
@@ -666,6 +693,7 @@ func TestAdmissionCNPGStagedDurability(t *testing.T) {
 			case "stronger existing policy":
 				policy = map[string]any{"method": "any", "number": 2, "dataDurability": "required"}
 			}
+			version := "42"
 			patches, reads, beforeQuorum, afterQuorum := 0, 0, 0, 0
 			runner := &kubernetesClusterStepRunner{namespace: "borealis", jobPollInterval: time.Millisecond}
 			// The production call and this transport are synchronous, so the
@@ -685,11 +713,17 @@ func TestAdmissionCNPGStagedDurability(t *testing.T) {
 							t.Fatal("initial scale changed database policy", patch)
 						}
 					} else {
-						wanted := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": "42"}, "spec": map[string]any{"postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}}}
+						wanted := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": version}, "spec": map[string]any{"postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}}}
 						if beforeQuorum == 0 || !sourceJSONEqual(patch, wanted) {
 							t.Fatal("policy patch preceded both streaming standbys or lost CR custody", patch)
 						}
-						if mode == "resource version conflict" && patches == 2 {
+						if mode == "lost policy acknowledgement" {
+							return nil, io.EOF
+						}
+						if mode == "unchanged conflict" || mode == "persistent conflict" || mode == "resource version conflict" && patches == 2 {
+							if mode != "unchanged conflict" {
+								version = fmt.Sprint(41 + patches)
+							}
 							return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader("{}"))}, nil
 						}
 						policy = requiredCNPGSynchronousPolicy()
@@ -698,6 +732,7 @@ func TestAdmissionCNPGStagedDurability(t *testing.T) {
 					reads++
 				}
 				cluster := admissionCNPGFixture(uid, policy)
+				clusterSSHStorageMap(cluster, "metadata")["resourceVersion"] = version
 				if mode == "delayed standbys and reload" && reads == 1 {
 					clusterSSHStorageMap(cluster, "status")["readyInstances"] = 1
 				}
@@ -727,7 +762,7 @@ func TestAdmissionCNPGStagedDurability(t *testing.T) {
 				}
 				return admissionReplicationFixture(policy != nil), nil
 			}
-			err := runner.expandSingleCNPGForAdmission(ctx)
+			err := runner.expandCNPGForAdmission(ctx, false)
 			switch mode {
 			case "delayed standbys and reload":
 				if err != nil || patches != 2 || beforeQuorum != 2 || afterQuorum != 2 || reads != 5 {
@@ -736,6 +771,18 @@ func TestAdmissionCNPGStagedDurability(t *testing.T) {
 			case "existing required policy":
 				if err != nil || patches != 1 || afterQuorum != 1 {
 					t.Fatal("existing required policy was overwritten or unverified", err, patches)
+				}
+			case "unchanged conflict":
+				if err == nil || ctx.Err() != nil || patches != 2 || reads != 1+pairRecoveryAttempts || beforeQuorum != 1 {
+					t.Fatal("repeated unchanged policy write or SQL probe", err, patches, reads, beforeQuorum)
+				}
+			case "persistent conflict":
+				if err == nil || ctx.Err() != nil || patches != 2+pairRecoveryAttempts || reads != 1+pairRecoveryAttempts {
+					t.Fatal("unbounded policy conflict", err, patches, reads)
+				}
+			case "lost policy acknowledgement":
+				if err == nil || patches != 2 || reads != 1 {
+					t.Fatal("replayed policy", err, patches, reads)
 				}
 			case "resource version conflict":
 				if err != nil || patches != 3 || beforeQuorum != 2 || afterQuorum != 1 {
@@ -749,6 +796,96 @@ func TestAdmissionCNPGStagedDurability(t *testing.T) {
 				if err == nil || patches != 1 {
 					t.Fatal("failed or canceled observation changed existing policy", err, patches)
 				}
+			}
+		})
+	}
+}
+
+func TestAdmissionCNPGReplacement(t *testing.T) {
+	for _, mode := range []string{"status EOF", "lost scale acknowledgement", "policy drift", "already scaled", "swapped UID", "scale conflict", "stale after scale", "authority lost"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			uid := newClusterUUID()
+			reads, writes, probes := 0, 0, 0
+			var policy any = requiredCNPGSynchronousPolicy()
+			var patch map[string]any
+			transport := &clusterSSHMembershipHTTP{transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != clusterSSHStoragePostgresPath {
+					t.Fatal("unexpected path", req.URL.Path)
+				}
+				switch req.Method {
+				case http.MethodPatch:
+					writes++
+					if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "scale conflict" && writes == 1 {
+						return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					if mode == "lost scale acknowledgement" {
+						return nil, io.EOF
+					}
+				case http.MethodGet:
+					reads++
+					if (mode == "status EOF" || mode == "authority lost") && writes == 1 && reads <= 2 {
+						return nil, io.EOF
+					}
+					if mode == "policy drift" {
+						policy = nil
+					}
+					if mode == "swapped UID" && writes > 0 {
+						uid = newClusterUUID()
+					}
+				default:
+					t.Fatal(req.Method)
+				}
+				obj := admissionCNPGFixture(uid, policy)
+				members := clusterSSHStorageMap(clusterSSHStorageMap(obj, "status"), "instancesReportedState")
+				members["borealis-postgres-4"] = members["borealis-postgres-3"]
+				delete(members, "borealis-postgres-3")
+				if mode == "scale conflict" && writes > 0 {
+					clusterSSHStorageMap(obj, "metadata")["resourceVersion"] = "43"
+				}
+				if (writes == 0 && mode != "already scaled") || (mode == "scale conflict" && writes == 1) || mode == "stale after scale" {
+					clusterSSHStorageMap(obj, "spec")["instances"] = 2
+				}
+				data, _ := json.Marshal(obj)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+			})}
+			bound := &clusterSSHPreparedAdmissionRuntime{check: func(context.Context) error {
+				if mode == "authority lost" {
+					return errClusterConflict
+				}
+				return nil
+			}}
+			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
+			runner := &kubernetesClusterStepRunner{namespace: "borealis", jobPollInterval: time.Millisecond, kube: &kubernetesAPIClient{baseURL: "https://kubernetes.fixture", httpClient: &http.Client{Transport: transport}}, admissionReplicationRead: func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+				probes++
+				rows := admissionReplicationFixture(true)
+				rows[1].Application.String = "borealis-postgres-4"
+				for i := range rows {
+					rows[i].Standbys.String = strings.ReplaceAll(rows[i].Standbys.String, "postgres-3", "postgres-4")
+				}
+				return rows, nil
+			}}
+			err := runner.expandCNPGForAdmission(ctx, true)
+			wantSuccess := mode == "scale conflict" || mode == "status EOF" || mode == "already scaled"
+			wantWrites := 1
+			if mode == "scale conflict" {
+				wantWrites = 2
+				if nestedMap(patch, "metadata")["resourceVersion"] != "43" {
+					t.Fatal("retry lost refreshed resource version")
+				}
+			}
+			if mode == "already scaled" || mode == "policy drift" {
+				wantWrites = 0
+			}
+			if (err == nil) != wantSuccess || writes != wantWrites || wantSuccess && (probes != 1 || !transport.clean()) || !wantSuccess && probes != 0 || ctx.Err() != nil {
+				t.Fatalf("reads=%d writes=%d probes=%d err=%v", reads, writes, probes, err)
+			}
+			if mode == "status EOF" && (reads != 3 || !sourceJSONEqual(patch, map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": "42"}, "spec": map[string]any{"instances": 3}})) {
+				t.Fatal("lost guarded scale or repeated static work", reads, patch)
 			}
 		})
 	}
@@ -866,7 +1003,7 @@ func TestAdmissionCNPGReadInterruption(t *testing.T) {
 					return admissionReplicationFixture(policy != nil), nil
 				},
 			}
-			err := runner.expandSingleCNPGForAdmission(ctx)
+			err := runner.expandCNPGForAdmission(ctx, false)
 			if tc.name == "shared budget exhausted" && !strings.Contains(diagnostic, "check=admission_cnpg_required_quorum reason=cluster_status_http_503 reobservations=5") {
 				t.Fatalf("budget or phase lost: %s", diagnostic)
 			}
