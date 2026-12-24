@@ -39,6 +39,20 @@ type clusterSSHPreparationAuthority struct {
 	payload        string
 }
 
+// cloneForEvidence owns the nested wire data for comparison with subsequent
+// authority reads. Owner-backed readers also supply the private approval and
+// SQL identity. Keep those immutable values local, never in the wire format.
+func (a clusterSSHPreparationAuthority) cloneForEvidence() (clusterSSHPreparationAuthority, error) {
+	raw, err := json.Marshal(a)
+	var owned clusterSSHPreparationAuthority
+	if err != nil || json.Unmarshal(raw, &owned) != nil {
+		return clusterSSHPreparationAuthority{}, clusterbootstrap.ErrPreparationConfig
+	}
+	owned.payload, owned.Queue = a.payload, a.Queue
+	owned.Cohort.ObservedAt = 0
+	return owned, nil
+}
+
 type clusterSSHPreparationAuthorityRead func(context.Context) (clusterSSHPreparationAuthority, error)
 type clusterSSHSourceNetworkRead func(context.Context, clusterSSHSourceMember) (clusterbootstrap.SourceNetwork, error)
 

@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func sshPrejoinWorkerCapacityFixture() clusterSSHPreparedImageCapacity {
@@ -21,12 +22,12 @@ func sshPrejoinWorkerCapacityFixture() clusterSSHPreparedImageCapacity {
 
 func sshPrejoinWorkerStorageFixture(t *testing.T) (*sshNetworkTargetsFixture, clusterSSHPrejoinSource, string) {
 	t.Helper()
-	return sshWorkerPlanFixture(t, false)
+	return sshWorkerPlanFixture(t, false, false)
 }
-func sshWorkerPlanFixture(t *testing.T, pair bool) (*sshNetworkTargetsFixture, clusterSSHPrejoinSource, string) {
-	f := newSSHNetworkTargetsFixture(t, false, "filesystem")
+func sshWorkerPlanFixture(t *testing.T, pair, replacement bool) (*sshNetworkTargetsFixture, clusterSSHPrejoinSource, string) {
+	f := newSSHNetworkTargetsFixture(t, replacement, "filesystem")
 	_, process, _ := existingIdentitySourceFixture(t)
-	m := f.a.Source.Members[0]
+	m := f.a.Source.Members[len(f.a.Source.Members)-1] // Match sshPreparationConfirmationFixture.
 	process.NodeName = m.Name
 	source := clusterSSHPrejoinSource{Binding: engineidentity.Binding{ClusterID: f.a.Source.ClusterID, SourceID: m.NodeID, SourceUID: m.NodeUID}, Process: process}
 	f.a.IdentitySource = &source.Binding
@@ -98,12 +99,24 @@ func sshPrejoinWorkerStorageWire(t *testing.T, raw []byte, available uint64, pac
 // Runs the production worker input composition and claimed SSH filesystem
 // reader. Only acquisition/native mutation and external SSH are test doubles.
 func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
-	for _, mode := range []string{"approved pair", "approved pair revoked", "first target", "second target", "missing capacity", "missing storage", "missing check", "shortage", "smaller capacity", "zero available", "profile drift", "stale native", "wrong cohort", "wrong selected", "CPU drift", "scope cleanup", "expiry", "source drift", "native writes", "source cleanup"} {
+	for _, mode := range []string{"owned replacement", "replacement payload drift", "replacement database drift", "replacement configuration drift", "replacement shortage", "approved pair", "approved pair revoked", "first target", "second target", "missing capacity", "missing storage", "missing check", "shortage", "smaller capacity", "zero available", "profile drift", "stale native", "wrong cohort", "wrong selected", "CPU drift", "scope cleanup", "expiry", "source drift", "native writes", "source cleanup"} {
 		t.Run(mode, func(t *testing.T) {
 			pair := strings.HasPrefix(mode, "approved pair")
-			f, source, confirmation := sshWorkerPlanFixture(t, pair)
+			replacement := strings.Contains(mode, "replacement")
+			f, source, confirmation := sshWorkerPlanFixture(t, pair, replacement)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
+			diagnostic := &clusterSSHPrejoinDiagnostic{started: time.Now(), operation: f.a.Cohort.OperationID}
+			if replacement {
+				if len(f.claims) != 1 || len(f.a.Source.Members) != 2 {
+					t.Fatal("expected one target and two survivors")
+				}
+				ctx = context.WithValue(ctx, clusterSSHPrejoinDiagnosticKey{}, diagnostic)
+				ctx = context.WithValue(ctx, clusterSSHPrejoinLeaseKey{}, f.claims[0].Lease)
+				until := time.Now().Add(time.Minute)
+				ctx = clusterbootstrap.WithPreparationDeadline(ctx, func() time.Time { return until })
+				ctx = context.WithValue(ctx, clusterSSHPairOwnerKey{}, func(ctx context.Context) error { return ctx.Err() })
+			}
 			selected := 0
 			if mode == "second target" {
 				selected = 1
@@ -131,7 +144,7 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 						available = 0
 					}
 				}
-				if mode == "shortage" && i == selected || mode == "native writes" && nativeCalled {
+				if (mode == "shortage" || mode == "replacement shortage") && i == selected || mode == "native writes" && nativeCalled {
 					available = 1
 				}
 				wire := sshPrejoinWorkerStorageWire(t, raw, available, i == selected)
@@ -144,6 +157,25 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 				func(ctx context.Context, consume func(context.Context, clusterSSHNetworkTargetReaders) error) error {
 					defer func() { storageClosed = true }()
 					err := runClusterSSHNetworkTargets(ctx, f.a.Baseline, f.claims, f.deps, func(ctx context.Context, readers clusterSSHNetworkTargetReaders) error {
+						if replacement {
+							original := readers.Authority
+							n := 0
+							readers.Authority = func(ctx context.Context) (clusterSSHPreparationAuthority, error) {
+								a, err := original(ctx)
+								n++
+								if n > 2 {
+									switch mode {
+									case "replacement payload drift":
+										a.payload += " "
+									case "replacement database drift":
+										a.Queue.databaseSystemID = "other database"
+									case "replacement configuration drift":
+										a.Queue.stableConfigJSON = "different configuration"
+									}
+								}
+								return a, err
+							}
+						}
 						if mode == "stale native" {
 							replayFilesystemFixture(t, ctx, &readers, f.a.Cohort.Targets[0], snapshot.Requirements.Policy, capacity.Target, expected.TargetPackages != nil && len(expected.TargetPackages.Missing) > 0)
 
@@ -214,10 +246,19 @@ func TestClusterSSHPrejoinWorkerStorageBeforeNative(t *testing.T) {
 					}
 					return ctx.Err()
 				})
+			if replacement && strings.HasSuffix(mode, "drift") {
+				rejection := diagnostic.first.Load()
+				if rejection == nil || rejection.Check != "filesystem authority changed" || reads[0] != 0 {
+					t.Fatal("private authority drift must stop before filesystem access and retain the safe diagnostic")
+				}
+			}
+			if replacement && !strings.HasSuffix(mode, "drift") && reads[0] != 1 {
+				t.Fatalf("replacement filesystem reads %v", reads)
+			}
 			if pair && (storageClosed || reads != [2]int{}) {
 				t.Fatalf("approved worker requalified storage: %v", reads)
 			}
-			success := mode == "approved pair" || mode == "smaller capacity" || mode == "first target" || mode == "second target" || mode == "native writes"
+			success := mode == "owned replacement" || mode == "approved pair" || mode == "smaller capacity" || mode == "first target" || mode == "second target" || mode == "native writes"
 			if (err == nil) != success || nativeCalled != (success || mode == "source cleanup") {
 				t.Fatalf("incorrect native/storage boundary: error=%v native=%v", err, nativeCalled)
 			}

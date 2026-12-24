@@ -5,7 +5,6 @@ import (
 	"borealis/api-backend/internal/clusterremote"
 	"bytes"
 	"context"
-	"encoding/json"
 	"reflect"
 	"slices"
 	"time"
@@ -32,13 +31,10 @@ func withClusterSSHTargetHostEvidence(parent context.Context, readers clusterSSH
 		if err != nil || validateClusterSSHInspectionCohort(frozen.Cohort, frozen.Source) != nil {
 			return clusterbootstrap.ErrPreparationConfig
 		}
-		raw, err := json.Marshal(frozen)
-		var owned clusterSSHPreparationAuthority
-		if err != nil || json.Unmarshal(raw, &owned) != nil {
-			return clusterbootstrap.ErrPreparationConfig
+		frozen, err = frozen.cloneForEvidence()
+		if err != nil {
+			return err
 		}
-		frozen = owned
-		frozen.Cohort.ObservedAt = 0
 		current := func() error {
 			if readers.Refresh(ctx) != nil {
 				return clusterbootstrap.ErrPreparationConfig

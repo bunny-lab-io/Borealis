@@ -5,7 +5,6 @@ import (
 	"borealis/api-backend/internal/clusterremote"
 	"bytes"
 	"context"
-	"encoding/json"
 	"reflect"
 	"slices"
 	"time"
@@ -47,13 +46,10 @@ func withClusterSSHTargetFilesystemEvidence(parent context.Context, readers clus
 		// allocation boundary. Independent custody continues through SSH.
 		_, pairOwned := ctx.Value(clusterSSHPairOwnerKey{}).(func(context.Context) error)
 		pair := pairOwned && len(selection) == 2
-		raw, err := json.Marshal(frozen)
-		var owned clusterSSHPreparationAuthority
-		if err != nil || json.Unmarshal(raw, &owned) != nil {
-			return clusterbootstrap.ErrPreparationConfig
+		frozen, err = frozen.cloneForEvidence()
+		if err != nil {
+			return err
 		}
-		frozen = owned
-		frozen.Cohort.ObservedAt = 0
 		for i, item := range frozen.Cohort.Targets {
 			request := clusterremote.FilesystemRequest{RecoveryDiskPath: selection[i].RecoveryDiskPath, OSVersion: item.Report.OSVersion, MachineID: item.Report.MachineID, BootID: item.Report.BootID, Paths: selection[i].Paths, RequirePersistent: selection[i].RequirePersistent, RequirePackageCopies: selection[i].RequirePackageCopies}
 			if selection[i].TargetID != item.Binding.TargetID || request.Validate() != nil {
@@ -69,7 +65,12 @@ func withClusterSSHTargetFilesystemEvidence(parent context.Context, readers clus
 			}
 			a, err := readers.Authority(ctx)
 			a.Cohort.ObservedAt = 0
-			if err != nil || !reflect.DeepEqual(a, frozen) || ctx.Err() != nil {
+			if err != nil || ctx.Err() != nil {
+				reportClusterSSHPrejoinCheck(ctx, "filesystem authority unavailable")
+				return clusterbootstrap.ErrPreparationConfig
+			}
+			if !reflect.DeepEqual(a, frozen) {
+				reportClusterSSHPrejoinCheck(ctx, "filesystem authority changed")
 				return clusterbootstrap.ErrPreparationConfig
 			}
 			return nil

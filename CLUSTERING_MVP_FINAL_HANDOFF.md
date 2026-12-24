@@ -1,4 +1,8 @@
-# Borealis clustering MVP — final execution handoff
+# Borealis clustering — production readiness and release qualification
+
+**Current disposition, December 24 UTC.** [Tracker #530](https://github.com/bunny-lab-io/Borealis/issues/530) owns the [137 frozen requirements](https://github.com/bunny-lab-io/Borealis/issues/530#issuecomment-8004231552). [PR #522](https://github.com/bunny-lab-io/Borealis/pull/522) is the sole integration path. PRs #494, #520, #529 and #540 closed without merge. Keep the linked design report, approvals and incorporation evidence below. PR #482 has an empty patch. Preserve #480 for final qualification. PR #499 retains divergent history and the #466 live recovery condition. Both PR dispositions await review.
+
+The December 9 inventory and recommendations below describe the historical RC8 review. Use #530 for current status and next actions.
 
 **Operator direction, December 9, 2026.** RC8 passed the human-operated Local deployment. Automatic service failover, automatic return of a healthy member, and redistribution when workload pressure warrants it are MVP requirements. New and replacement Engines must be clean Ubuntu hosts. The [qualification matrix](#proposed-final-qualification-matrix) retains its row IDs. The running cohort, outage windows, destructive tests, merge and publication remain under operator control.
 
