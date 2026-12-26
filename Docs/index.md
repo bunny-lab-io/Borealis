@@ -78,7 +78,9 @@ Deploy the Borealis Engine to a Linux host with [Deploying the Engine](Engine/de
     - Document UI and backend components together when both change.
     - Follow `Docs/Engine/deploying-the-engine.md` for page shape: short opening explanation, clear requirements, normal path first, optional paths collapsed, and Codex detail hidden.
     - Do not add visible `Purpose`, `API Endpoints`, `Related Documentation`, source map, or implementation-note sections. Put that material inside final `??? example "Detailed Codex Breakdown"` sections.
-    - Keep screenshots on [Screenshots](screenshots.md) by default. Use one high-signal screenshot per topic page when it helps orient operators.
+    - Use tabs for mutually exclusive choices and sizing tables. Provide one complete command path with short comments before alternatives. Put the WebUI first where available.
+    - Indent admonition contents by four spaces per level. Use `!!! tip` for suggestions, `!!! warning` for risk, `!!! danger` for irreversible or wider effects, `!!! info` for context, `!!! success` for expected results, `!!! question` for decisions, `!!! bug` with a mitigation and `!!! example` with safe placeholders. Collapse optional commands and recovery variants with `??? note`. Use descriptive subheadings inside the final breakdown.
+    - Keep screenshots on [Screenshots](screenshots.md) by default. A landing page can use one helpful orientation image. Place an image on a topic page only by explicit operator choice.
     - Put Codex-only guidance at the end of each page in `??? example "Detailed Codex Breakdown"`.
     - Use GitHub issues labeled `Technical Debt` for workarounds, non-standard build steps, or dev/prod drift.
 

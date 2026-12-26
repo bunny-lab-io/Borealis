@@ -321,6 +321,10 @@ Legacy admission preparation recovery is covered by `PYTHONDONTWRITEBYTECODE=1 p
 
     ### Validation selection
 
+    - Register new retained Python tests in the Engine domain manifest. Use the [API route inventory](Data%20and%20Schema/api-route-inventory.md) for public route regeneration and add a focused test and API documentation.
+    - Reconcile changed container inputs with `Data/Engine/Containers/build-manifest.json`. Use the existing affected-service selector and container lane. Do not duplicate selection logic in workflow files.
+    - For direct dependency changes update the manifest or lockfile and [SBOM](SBOM.md). Run `Tests/policy/check_sbom.py`. Use the documented Go toolchain, check module tidy and the resolved graph, and run the relevant tests. Validate WebUI changes in an isolated copy with the committed lockfile and `npm ci`.
+
     - Recovery settlement regression: run `go -C Data/Engine/Containers/api-backend test ./cmd/api-backend -run '^TestClusterSSHIdentityRecoverySettlementPostgres' -count=1` against the disposable PostgreSQL fixture with `BOREALIS_TEST_DATABASE_URL` configured. Coverage includes repeated success/failure acknowledgements, single-event persistence, opposite-outcome rejection, and authority drift before and after settlement. An unset database URL skips these tests and provides no database evidence.
 
     - Whole-cohort preparation completion regression: run `go -C Data/Engine/Containers/api-backend test -race ./cmd/api-backend -run '^(TestClusterSSHPreparationCompletionPostgres|TestClusterSSHIdentityRecoveryReservationPostgres)$' -count=1` against the disposable PostgreSQL fixture. Coverage includes expansion and replacement receipts, exact-result retry, source/controller/credential/lease/qualification drift, partial rollback, receipt parsing, exact prepared generation and handoff into controller reservation. This validates durable settlement only; no preparation claim, remote dispatcher, restart or admission runs.

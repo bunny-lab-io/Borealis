@@ -1,0 +1,8 @@
+# Preserve knowledge at its source
+
+Use the [documentation map and authoring rules](../../Docs/index.md). Put durable technical knowledge in the closest canonical domain. Link equivalent guidance instead of duplicating it. Keep operating instructions visible and implementation details in the final Detailed Codex Breakdown. Update related UI and backend documentation together. Validate references and rendering. Avoid competing scratch documents.
+
+- Operator procedures follow [Deploying the Engine](../../Docs/Engine/deploying-the-engine.md). Explain requirements, normal path, expected results and troubleshooting in plain language. When both exist, present WebUI first and CLI separately, with complete copyable examples. Keep advanced variants collapsed.
+- Record unresolved work and decisions in the responsible issue or PR. Document resolved investigations there or on the applicable technical page. Keep temporary evidence and workstation details private.
+- Create or update a GitHub issue labelled `Technical Debt` for workarounds, unusual build steps, development/production divergence, temporary compatibility shims, known flakiness, incomplete migrations or manual recovery that should be automated. Include context, reason, risk, affected paths, proper fix and removal condition.
+- For third-party additions, removals, downloads, vendoring or version changes, update the [SBOM](../../Docs/Reference/SBOM.md). Check bootstrap and runtime scripts, download commands, vendored assets and both component manifests. Record software, license identifier or name, governing license link and correct Engine or Agent section. Run inventory policy.

@@ -101,6 +101,8 @@ Traefik dynamic routes keep same ClusterIP target. No Traefik reload or route-fi
 
     ### Runtime behavior
 
+    On an authorized remote installation, the standalone production redeploy entry point is `bash /opt/Borealis/Engine.sh deploy prod` with the documented network settings. For a direct Agent Go rebuild the entry point is `bash /opt/Borealis/Data/Agent/build-agent.sh`. Distinguish a binary rebuild from publication. Clustered Engines require the managed update procedure. See [Engine deployment](deploying-the-engine.md) and [Engine updates](updating-the-engine.md).
+
     - Service-scoped commands go through `Engine.sh` so K3s reconciliation, retired Compose manifest state, env loading, and service role detection remain consistent.
     - `borealis-node-manager bootstrap-session` belongs to the internal [fixed SSH bootstrap session](managing-engine-clusters.md#fixed-ssh-bootstrap-session). The existing Engine streams the verified helper and owns its bounded protocol. Additional-node operators do not invoke this command or install scripts locally.
     - `api-backend restart` is enough for most backend-only config and code reload checks after a container image already exists.

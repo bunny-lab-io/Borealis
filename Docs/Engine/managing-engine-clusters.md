@@ -1186,7 +1186,13 @@ Before upgrading from a release without this ownership protocol, let active work
     - **Worker pressure** logs each new eligible sample with its source, destination, estimated relief, sample count and elapsed span. Check the reason for a fresh window and the stage where a window closed. A committed retirement still requires replacement, Agent reconnection and measured relief. External utilization samples alone cannot prove the scheduler saw an eligible move.
 
 
-    For development qualification, follow the reusable laboratory procedure in `AGENTS.md`. Verify actual placement and baseline custody first. Use private builds before release qualification. Keep addresses in examples separate from live inventory.
+    For private qualification, apply the authorization rules in `AGENTS.md` and read the control host's private inventory. Verify placement, identity, baseline custody and outstanding operations. Use private builds before immutable release qualification. Keep unrestricted clustered HMR disabled. Follow [Publishing Engine Releases](publishing-engine-releases.md) for supported development entry and exit.
+
+    ### Execution diagnostics
+
+    Correlate entry, completion, rejection and elapsed time by operation, target, attempt and claim generation across the controller, worker, SSH, native manager and systemd wrapper. Preserve the failed check, expectation, sanitized observation and classification. Distinguish timeout, cancellation, authority or credential expiry, watchdog, process exit, capacity rejection and cleanup failure. Keep bounded allowlisted subprocess evidence and exit status. Suppress repetitive successful heartbeats.
+
+    Keep the last completed checkpoint and any uncertain effects in durable operation history across settlement, restart and cleanup. Diagnostics never grant execution authority. Test success, rejection, retention and secret redaction. Maintain the recovery matrix below with separate records of original approval, recovery interventions, elapsed time and independent verification. Record live outcomes in the tracker.
 
     ### Expansion recovery coverage
 

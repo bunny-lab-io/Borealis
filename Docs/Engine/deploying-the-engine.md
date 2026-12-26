@@ -194,7 +194,7 @@ HTTPS passes through to the built-in Traefik with SNI and ALPN intact for certif
 
 ??? example "Detailed Codex Breakdown"
 
-    For development qualification, follow the reusable laboratory procedure in `AGENTS.md`. Verify actual placement and baseline custody first. Use private builds before release qualification. Keep addresses in examples separate from live inventory.
+    For development qualification, follow the control host and authorization checks in `AGENTS.md` and the [cluster qualification guidance](managing-engine-clusters.md). Use verified inventory rather than example addresses.
 
     ### API endpoints
 

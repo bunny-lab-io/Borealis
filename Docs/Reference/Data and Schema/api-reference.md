@@ -6,6 +6,10 @@ Public `/api/*` routes validate path/query/body input before domain work where s
 
 ??? example "Detailed Codex Breakdown"
 
+    ### Validation boundary
+
+    Validate path, query and body on the server before domain work for every new public Engine route. Use the shared Go helpers unless a narrower protocol parser is required. Document any separate internal HMAC worker or operator contract and restrict its callers. Every new text field needs a field class, maximum size, server validation, matching WebUI validation where applicable and tests. Preserve meaningful syntax as described in [UI and notifications](../ui-and-notifications.md). Regenerate the [route inventory](api-route-inventory.md) after route changes.
+
     ### API endpoints
 
     - `POST /api/server/cluster/onboarding/operations` (Admin) - queue a complete approved SSH inspection cohort using a public request UUID and one-time Linux credentials. Does not authorize preparation or joining.
