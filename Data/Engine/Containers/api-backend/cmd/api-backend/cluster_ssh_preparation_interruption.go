@@ -17,9 +17,10 @@ const (
 	sshPreparationReturned      = "ssh_preparation_read_only_returned"
 	sshPreparationReadOnlyClaim = "ssh_preparation_read_only_claimed"
 	sshPreparationAllocated     = "ssh_preparation_allocation_started"
-	sshPreparationStopped       = "Source inventory stopped before installation. Temporary access was released. Inspect both hosts and confirm a fresh operation."
+	sshPreparationStopped       = "Source inventory stopped before installation. Temporary access was released. Inspect the requested hosts and confirm a fresh operation."
 	sshPreparationInspect       = "Preparation interrupted after work may have started. Verify original worker exit, both target journals and owned scratch before reconciling this operation."
-	sshPreparationAccess        = "Preparation access expired. Verify the original worker and both host journals with fresh authorized access before reconciling. The old operation cannot reuse expired credentials."
+	sshReplacementInspect       = "Replacement preparation stopped. The new Engine may already have joined Kubernetes. Keep both survivors online and preserve the replacement in its current state. Do not restart K3s or submit another invitation. Contact support with the operation ID and Cluster Events."
+	sshPreparationAccess        = "Preparation access expired. Verify the original worker and each target journal with fresh authorized access before reconciling. The old operation cannot reuse expired credentials."
 	sshPreparationOwner         = "Preparation owner changed. Reconciliation requires the original Engine node and verified worker custody."
 )
 
@@ -371,6 +372,9 @@ func (c *clusterController) settleInterruptedSSHInventory(ctx context.Context, o
 			return err
 		}
 	} else if reason == "" {
+		if len(original.Approval.Targets) == 1 && block == sshPreparationInspect {
+			block = sshReplacementInspect
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET error_text=$2,updated_at=$3 WHERE id=$1`, op.ID, block, now); err != nil {
 			return err
 		}

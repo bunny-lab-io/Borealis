@@ -14,12 +14,14 @@ import (
 // Exercise the production poller, claim and controller. Only worker execution
 // is replaced to deterministically interrupt either side of its allocation gate.
 func testSSHInventoryInterruption(t *testing.T) {
-	for _, mode := range []string{"inventory failed", "credentials expired", "controller restarted", "wrong node", "partial effects", "returned before native", "legacy expired"} {
+	for _, mode := range []string{"inventory failed", "credentials expired", "controller restarted", "wrong node", "partial effects", "replacement interrupted", "returned before native", "legacy expired"} {
 		t.Run(mode, func(t *testing.T) {
-			f, _ := newSSHPreparationClaimFixture(t, false)
+			replacement := mode == "replacement interrupted"
+			f, _ := newSSHPreparationClaimFixture(t, replacement)
 			store := f.c.store
 			var sourceNode string
-			if err := store.db.QueryRowContext(f.ctx, `SELECT node_name FROM engine.cluster_nodes WHERE membership_state='Active'`).Scan(&sourceNode); err != nil {
+			if err := store.db.QueryRowContext(f.ctx, `SELECT node_name FROM engine.cluster_nodes WHERE membership_state='Active'
+ AND id=(SELECT payload_json::jsonb#>>'{ssh_preparation_confirmation,identity_source,source_node_id}' FROM engine.cluster_operations WHERE id=$1)`, f.op.ID).Scan(&sourceNode); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("BOREALIS_ENGINE_NODE_NAME", sourceNode)
@@ -35,7 +37,7 @@ func testSSHInventoryInterruption(t *testing.T) {
 			interrupted := errors.New("simulated inventory interruption")
 			runtime.execute = func(ctx context.Context, work clusterSSHPreparationWork) error {
 				claimed = work
-				if mode == "partial effects" || mode == "returned before native" {
+				if mode == "partial effects" || replacement || mode == "returned before native" {
 					if err := store.openSSHPreparationAllocation(ctx, work.Claims); err != nil {
 						t.Fatal(err)
 					}
@@ -43,7 +45,7 @@ func testSSHInventoryInterruption(t *testing.T) {
 						t.Fatal("repeated allocation")
 					}
 				}
-				if mode == "partial effects" {
+				if mode == "partial effects" || replacement {
 					l := work.Claims[0].Lease
 					if err := store.recordSSHPreparationCheckpoint(ctx, l, "SSH native preparation phase=wrapper_exit status=failed exit_code=1"); err != nil {
 						t.Fatal(err)
@@ -98,8 +100,8 @@ func testSSHInventoryInterruption(t *testing.T) {
 					return interrupted
 				}
 			}
-			if err := runtime.runOnce(f.ctx); !errors.Is(err, interrupted) || len(claimed.Claims) != 2 {
-				t.Fatal("paired dispatch", err)
+			if err := runtime.runOnce(f.ctx); !errors.Is(err, interrupted) || len(claimed.Claims) != len(f.targets) {
+				t.Fatal("preparation dispatch", err)
 			}
 			if _, selected, err := f.c.claimOperation(f.ctx); err != nil || selected {
 				t.Fatal("selected live workers", err)
@@ -144,7 +146,16 @@ func testSSHInventoryInterruption(t *testing.T) {
 			if events != 1 {
 				t.Fatal("missing or duplicate outcome", events)
 			}
-			if mode == "partial effects" || mode == "wrong node" || mode == "legacy expired" {
+			if replacement {
+				if credentials != 1 || strings.Contains(reason, "both target journals") || !strings.Contains(reason, "may already have joined") || !strings.Contains(reason, "Do not restart") {
+					t.Fatalf("missing replacement safety instructions: %q", reason)
+				}
+				var matched bool
+				if err := store.db.QueryRowContext(f.ctx, `SELECT count(*)=1 FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_preparation_reconciliation_blocked' AND message=$2`, f.op.ID, reason).Scan(&matched); err != nil || !matched {
+					t.Fatal("inconsistent replacement event", err)
+				}
+			}
+			if mode == "partial effects" || replacement || mode == "wrong node" || mode == "legacy expired" {
 				if state != "running" || active != f.op.ID || targets != 0 || reason == "" {
 					t.Fatal("lost uncertain operation", state, step)
 				}

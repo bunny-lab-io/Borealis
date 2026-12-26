@@ -534,6 +534,9 @@ Wait for removal to finish before reusing a hostname. Borealis stops the removed
 4. In **Cluster Management**, select **Inspect Engine Hosts**. Verify the replacement host key against its console and follow the single-host admission prompts. Use only one invitation.
 5. Verify a new Kubernetes Node UID and a new etcd voter ID, even if the hostname is unchanged. Confirm **Healthy 3/3**, three voters with no learners, synchronous PostgreSQL replication and ready workloads.
 
+!!! warning "Replacement stopped during preparation"
+    The new Engine may have joined Kubernetes before Borealis received confirmation. Keep both surviving Engines online. Preserve the replacement in its current state. Do not restart K3s or send another invitation. Give support the operation ID and the last entry in **Cluster Events**.
+
 Normal cluster-changing operations remain blocked until supported three-node membership is restored.
 
 ### Remove Two Nodes Safely
