@@ -651,6 +651,31 @@ describe("Cluster Management", () => {
     expect(buildClusterOperationDetails({ ...operation, superseded_by: "next" }).recovery).not.toContain("Waiting");
   });
 
+  it.each([
+    ["original_repair_readback_required", "Startup state is unknown. Keep this Engine fenced and inspect it."],
+    ["original_repair_requires_attention", "Use Copy details to identify the failed repair step."],
+  ])("shows operator guidance only for the affected automatic repair (%s)", async (step, guidance) => {
+    const operation = {
+      id: "op-03", kind: "node_maintenance", target_node_id: "engine-3",
+      state: "waiting", current_step: step, updated_at: 1798046323,
+      payload: { action: "enter", automatic_recovery: {
+        version: 2, origin: "automatic", operation_id: "op-03", node_id: "engine-3",
+        detected_at: 1798046022, recovery_deadline: 1798046322,
+      } },
+    };
+    state.operations = [operation];
+    renderClusterManagement("/cluster-management?tab=operations");
+    const notice = await screen.findByText(/Operator action required/);
+    expect(notice).toHaveTextContent(guidance);
+    expect(notice).toHaveTextContent(/Initial recovery deadline/);
+    for (const patch of [
+      { state: "succeeded" }, { superseded_by: "next" }, { id: "other" },
+      { target_node_id: "other" }, { payload: { action: "enter" } },
+    ]) {
+      expect(buildClusterOperationDetails({ ...operation, ...patch }).recovery).not.toContain("Operator action");
+    }
+  });
+
   it("formats operator-facing node and operation labels", () => {
     expect(clusterNodeStatusLabel({ membership_state: "Active", application_state: "drained" })).toBe("Drained");
     expect(clusterNodeStatusLabel({ membership_state: "Active", application_state: "active", cordoned: true })).toBe("Active / Cordoned");

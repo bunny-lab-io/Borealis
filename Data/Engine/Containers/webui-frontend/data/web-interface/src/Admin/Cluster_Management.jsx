@@ -640,7 +640,12 @@ function automaticRecoverySummary(operation) {
   }
   if (operation.state === "waiting" && !operation.superseded_by) {
     if (operation.current_step === "await_original_engine") parts.push("Waiting for the original Engine");
-    if (operation.current_step === "original_repair_requires_attention") parts.push("Operator action required. Review the failed repair step.");
+    if (operation.current_step === "original_repair_readback_required") {
+      parts.push("Operator action required. Startup state is unknown. Keep this Engine fenced and inspect it.");
+    }
+    if (operation.current_step === "original_repair_requires_attention") {
+      parts.push("Operator action required. Use Copy details to identify the failed repair step.");
+    }
   }
   return parts.join(" · ");
 }
