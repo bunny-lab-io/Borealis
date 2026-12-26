@@ -124,3 +124,32 @@ def test_runtime_config_loads_public_edge_settings(tmp_path: Path, monkeypatch) 
     assert settings.guacd_host == "127.0.0.1"
     assert settings.guacd_port == 4822
     assert settings.guacamole_vnc_ws_path == "/remote-desktop/vnc/guacamole"
+
+
+def test_worker_configuration_never_loads_or_creates_login_key(tmp_path, monkeypatch):
+    from Data.Engine.security import session_secret
+    from Data.Engine.services.job_scheduler.security import internal_token, matches_internal_token, read_worker_internal_token
+    import pytest
+
+    config = _base_config(tmp_path)
+    def unexpected_login_read(*args):
+        pytest.fail("Site Worker attempted to load the Engine login key")
+    monkeypatch.setattr(session_secret, "load_or_create_engine_secret", unexpected_login_read)
+    assert load_runtime_config(config, load_session_key=False).secret_key == ""
+
+    credential = tmp_path / "worker-internal.token"
+    with pytest.raises(FileNotFoundError):
+        read_worker_internal_token(str(tmp_path))
+    expected = internal_token("original fixture Engine secret")
+    credential.write_text(expected)
+    credential.chmod(0o600)
+    assert matches_internal_token(read_worker_internal_token(str(tmp_path)), expected)
+    assert not matches_internal_token(expected, "wrong")
+    assert not matches_internal_token(expected, "é")
+    credential.write_text(expected + "0")
+    with pytest.raises(RuntimeError):
+        read_worker_internal_token(str(tmp_path))
+    credential.write_text(expected)
+    credential.chmod(0o644)
+    with pytest.raises(RuntimeError):
+        read_worker_internal_token(str(tmp_path))

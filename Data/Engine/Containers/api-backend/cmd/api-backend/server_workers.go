@@ -821,6 +821,10 @@ func mergeK3sSiteWorkerMetadata(row map[string]any, worker map[string]any) {
 			row[key] = value
 		}
 	}
+	if cleanText(worker["deletion_timestamp"]) != "" {
+		row["ready"] = false
+		row["docker_state"] = "Terminating"
+	}
 	if name := firstText(cleanText(worker["container_name"]), cleanText(worker["name"])); name != "" {
 		row["container_name"] = name
 		row["container_id"] = name

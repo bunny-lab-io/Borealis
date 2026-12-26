@@ -6,7 +6,14 @@ import {
   getSoftwareInstallDateSortValue,
 } from "@/Devices/Tabs/Installed_Software.jsx";
 
+import { sourceFilterCategory } from "@/Software/Software_List.jsx";
+
 describe("Installed Software helpers", () => {
+  it("keeps pacman packages selectable in Software Audit", () => {
+    expect(sourceFilterCategory("pacman")).toBe("pacman");
+    expect(sourceFilterCategory("registry")).toBe("locally_installed");
+  });
+
   it("formats Windows registry InstallDate values", () => {
     expect(formatSoftwareInstallDate({ metadata: { install_date: "20240115" } })).toBe("01/15/2024");
     expect(formatSoftwareInstallDate({ metadata: { install_date: "2024-01-15" } })).toBe("01/15/2024");

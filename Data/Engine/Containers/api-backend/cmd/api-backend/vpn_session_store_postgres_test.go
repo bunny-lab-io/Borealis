@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"sync"
 	"testing"
@@ -27,6 +30,16 @@ func (durableSessionTestWireGuard) checkListenerHealth(int) map[string]any {
 }
 func (durableSessionTestWireGuard) checkPeerHealth(string) map[string]any {
 	return map[string]any{"healthy": true, "peer_present": true}
+}
+
+type recordingVPNPeerSet struct {
+	durableSessionTestWireGuard
+	peers []map[string]any
+}
+
+func (r *recordingVPNPeerSet) reconcilePeers(peers []map[string]any) error {
+	r.peers = peers
+	return nil
 }
 
 func postgresVPNSessionTestService(db *sql.DB) *vpnTunnelService {
@@ -95,6 +108,18 @@ func TestVPNSessionStorePostgresReplicaConvergence(t *testing.T) {
 	}
 
 	tunnelID := cleanText(left.payload["tunnel_id"])
+	t.Run("shared API prepares shell without confirming the worker path", func(t *testing.T) {
+		t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "192.168.3.10")
+		connector := goRemoteShellTunnelConnector{service: second}
+		payload, status, failure := connector.connectTunnel(ctx, httptest.NewRequest(http.MethodPost, "https://engine.example.test/api/shell/establish", nil), agentID, "ci-admin")
+		if status != http.StatusOK || failure != nil || cleanText(payload["tunnel_id"]) != tunnelID {
+			t.Fatalf("shared API failed to prepare existing tunnel, status=%d", status)
+		}
+		session, err := first.loadPersistentSession(ctx, agentID)
+		if err != nil || session == nil || !session.LastTransportConfirmedAt.IsZero() {
+			t.Fatal("preparing the shell incorrectly confirmed the worker to Agent path")
+		}
+	})
 	ready := second.recordAgentReady(ctx, agentID, tunnelID, []int{22, 5900}, "ci_ready", "running", cleanText(left.payload["virtual_ip"]))
 	if ready == nil {
 		t.Fatal("second replica could not record readiness")
@@ -124,7 +149,41 @@ func TestVPNSessionStorePostgresReplicaConvergence(t *testing.T) {
 		t.Fatalf("stale replica update did not conflict: %v", err)
 	}
 
-	if err := first.confirmPersistentPeerHealth(ctx, []string{agentID}); err != nil {
+	observed := vpnPeerLease{agentID: agentID, virtualIP: leftCopy.VirtualIP, publicKey: leftCopy.ClientPublicKey, tunnelID: leftCopy.TunnelID}
+	staleProof := observed
+	staleProof.tunnelID = "old-" + leftCopy.TunnelID
+	rotatedKey := observed
+	rotatedKey.publicKey = "previous-key"
+	if err := confirmPersistentPeerHealth(ctx, db, []vpnPeerLease{staleProof, rotatedKey}); err != nil {
+		t.Fatal(err)
+	}
+	stale, err := second.loadPersistentSession(ctx, agentID)
+	if err != nil || !stale.LastTransportConfirmedAt.IsZero() {
+		t.Fatal("stale tunnel marked current session healthy", err)
+	}
+	capture := &recordingVPNPeerSet{}
+	first.wg = capture
+	if _, err := db.ExecContext(ctx, `UPDATE engine.device_vpn_ip_leases SET virtual_ip=$2 WHERE agent_id=$1`, agentID, "192.0.2.99/32"); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.reconcilePersistentPeers(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range capture.peers {
+		if peer["agent_id"] == agentID {
+			t.Fatal("published a peer with a mismatched address lease")
+		}
+	}
+	if err := confirmPersistentPeerHealth(ctx, db, []vpnPeerLease{observed}); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := second.loadPersistentSession(ctx, agentID); err != nil || !current.LastTransportConfirmedAt.IsZero() {
+		t.Fatal("confirmed an obsolete address lease", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE engine.device_vpn_ip_leases SET virtual_ip=$2 WHERE agent_id=$1`, agentID, observed.virtualIP); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.reconcilePersistentPeers(ctx, db); err != nil {
 		t.Fatal(err)
 	}
 	confirmed, err := second.loadPersistentSession(ctx, agentID)
@@ -133,5 +192,73 @@ func TestVPNSessionStorePostgresReplicaConvergence(t *testing.T) {
 	}
 	if confirmed.LastTransportConfirmedAt.IsZero() {
 		t.Fatal("edge-owner confirmation did not converge")
+	}
+}
+
+type observedVPNPeerSet struct {
+	durableSessionTestWireGuard
+	applied chan struct{}
+}
+
+func (w observedVPNPeerSet) reconcilePeers([]map[string]any) error {
+	select {
+	case w.applied <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func TestVPNPeerReconciliationPostgresAfterPrimaryLoss(t *testing.T) {
+	dsn := os.Getenv("BOREALIS_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("BOREALIS_TEST_DATABASE_URL not configured")
+	}
+	endpoint, err := url.Parse(dsn)
+	if err != nil || endpoint.Host == "" {
+		t.Fatal("expected PostgreSQL TCP URL")
+	}
+	proxy := newPostgresBlackholeProxy(t, endpoint.Host)
+	endpoint.Host = proxy.listener.Addr().String()
+	cfg := gatewayConfig{DatabaseURL: endpoint.String(), DBConnectTimeout: time.Second, DBMaxOpenConns: 1, DBMaxIdleConns: 1}
+	db, err := openPostgresPool(cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Tear down sockets before waiting for an unhealthy driver's pool to close.
+	defer db.Close()
+	defer func() {
+		proxy.mu.Lock()
+		defer proxy.mu.Unlock()
+		for _, conn := range proxy.sockets {
+			_ = conn.Close()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	s := postgresVPNSessionTestService(db)
+	s.loadLeases(ctx)
+	w := observedVPNPeerSet{applied: make(chan struct{}, 1)}
+	s.wg = w
+	t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "192.168.3.10")
+	if err := s.startClusterPeerReconciler(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-w.applied:
+	case <-ctx.Done():
+		t.Fatal("initial peer inventory missing")
+	}
+	proxy.blocked.Store(true)
+	select {
+	case <-proxy.firstDrop:
+	case <-ctx.Done():
+		t.Fatal("no outstanding database request")
+	}
+	proxy.blocked.Store(false)
+	// The lost request will never receive a reply. Subsequent connections work.
+	select {
+	case <-w.applied:
+	case <-ctx.Done():
+		t.Fatal("peer reconciliation never resumed after losing the writer connection")
 	}
 }

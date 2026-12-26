@@ -15,6 +15,12 @@ Borealis has two main runtime sides: the Engine server and the Agent clients. Th
 !!! info "Operator mental model"
     Treat the Engine as the control plane and Agents as workers. Operators use the web UI; Agents phone home, report state, and execute approved work.
 
+## Automatic recovery
+
+After an interruption, Borealis should check what actually happened, recover exclusive control and continue the original approved operation where safe. It should verify the result and record the outcome. A missing response leaves the outcome unknown until an independent check resolves it.
+
+The default is up to five consecutive failed recovery attempts for the same incident. Wait separately for dependencies within a deadline and increase the delay between attempts. Preserve the count across restarts and leadership changes. Stop immediately if authority expires, ownership conflicts or identity, quorum or data integrity is uncertain. Ask an administrator for help when safe recovery is exhausted or requires a new decision.
+
 ## Core Components
 - Engine API backend: Go HTTP and realtime runtime that owns public APIs, scheduling contracts, VPN orchestration, and VNC proxying; isolated retained Python workers own approved automation paths.
 - WebUI frontend: React single page app served by the WebUI container (Vite in dev, static build in prod).
@@ -34,6 +40,16 @@ Borealis has two main runtime sides: the Engine server and the Agent clients. Th
 - Remote shell: UI uses Socket.IO `vpn_shell_*` events, Engine bridges to agent TCP shell over WireGuard.
 - VNC: operator calls `/api/vnc/establish`, Engine creates or joins a collaboration session, waits for agent listener readiness, then proxies Apache Guacamole WebSocket traffic through local `guacd` to the agent VNC server.
 - Notifications: operator or services call `/api/notifications/notify`, WebUI receives `borealis_notification` events.
+
+## Deployment and recovery
+
+Borealis qualifies the environment once and records the approved installation plan. It checks who may execute each action and verifies the outcome. After an interruption it reconciles uncertain work and continues from verified progress while approval remains valid. Continuous health monitoring guides recovery without turning normal changes in resource use into a new installation decision.
+
+The goal is a healthy cluster after the administrator approves the plan and walks away. Protect data and exclusive ownership first. Favor reliable completion and recovery with minimal operator effort over a faster installation.
+
+Borealis should wait for a starting dependency, reuse verified work and investigate uncertain results before retrying. When it needs help, it should explain what failed, what still works, what it tried, why it stopped, what the administrator must correct and how work will continue. With valid authority, it should resume automatically when the obstacle clears.
+
+See [Managing Engine Clusters](../Engine/managing-engine-clusters.md) for paired onboarding.
 
 ??? example "Detailed Codex Breakdown"
 

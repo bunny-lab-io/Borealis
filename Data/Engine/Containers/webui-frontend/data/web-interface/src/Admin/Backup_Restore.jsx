@@ -67,6 +67,9 @@ function restoreSuccessMessage(payload) {
   const logCount = Number(payload?.logs_cleared || 0);
   const refreshScheduled = payload?.runtime_refresh?.scheduled === true;
   const restartRequired = payload?.restart_required === true || payload?.runtime_refresh?.manual_restart_required === true;
+  if (payload?.runtime_refresh?.operator_result?.cluster_operation_id) {
+    return `Restored ${tableCount} tables, ${rowCount} rows and ${fileCount} files. After sign-in, check Backup Restore Runtime Refresh in Cluster Management before reconnecting Agents.`;
+  }
   if (refreshScheduled) {
     return `Restored ${tableCount} tables, ${rowCount} rows, ${fileCount} files, and cleared ${logCount} log entries. Engine services are refreshing automatically; sign back in and unlock Aegis after the refresh finishes.`;
   }
@@ -128,8 +131,8 @@ async function waitForRestoreRuntimeReady(payload, setRestoreRefresh) {
       });
       if (consecutiveReady >= 2) {
         setRestoreRefresh({
-          title: "Engine Runtime Refresh Complete",
-          message: "Borealis is ready for Aegis unlock and operator login.",
+          title: "Engine API Available",
+          message: "Sign in and unlock Aegis if requested. On a cluster, check refresh progress in Cluster Management.",
           severity: "success",
         });
         return true;

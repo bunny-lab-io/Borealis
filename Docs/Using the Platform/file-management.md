@@ -17,6 +17,9 @@ File Management lets operators browse and change a device filesystem without ope
 
 The current working directory is URL-synced so refreshes and shared links can reopen the same folder.
 
+!!! warning "Agent online but tracked operations unavailable"
+    Check the Agent version and log. If the log reports a worker operation journal error, preserve the journal and follow the [Agent recovery guidance](../Reference/Core%20Runtimes/agent-runtime.md). Check the outcome of any earlier request before trying again.
+
 ## Transfer Files
 
 - `Upload` sends selected browser files to the current folder.
@@ -25,6 +28,10 @@ The current working directory is URL-synced so refreshes and shared links can re
 - `Cancel` asks the Agent to stop an active upload or download.
 
 Duplicate uploads show a replace-or-skip decision before transfer begins.
+
+After the Engine prepares a download, the browser tries to retrieve it. Keep the prepared transfer visible until you have saved the file. Use `Retry download` if retrieval was blocked by busy workers, then `Dismiss` to clear the row. A prepared transfer does not confirm browser delivery. Retry state belongs to the current page. If the staged file was already consumed or expired, select the file again to request a new download.
+
+Image previews keep `Retry preview` available when retrieval fails. Once an image loads, `Download` saves that loaded image without requesting the staged file again.
 
 ## Edit And Organize
 
@@ -44,7 +51,7 @@ Duplicate uploads show a replace-or-skip decision before transfer begins.
     - `GET /api/device/files/<hostname>/roots` - roots view.
     - `GET /api/device/files/<hostname>/children?path=<absolute-path>` - list directory.
     - `POST /api/device/files/<hostname>/upload/conflicts` - duplicate preflight.
-    - `GET /api/device/files/<hostname>/text?path=<absolute-path>` - read text file.
+    - `GET /api/device/files/<hostname>/text?path=<absolute-path>` - return decoded text including indentation, trailing whitespace and final line endings. Missing or non-string content fails with `invalid_worker_response`. A valid empty string represents an empty file.
     - `POST /api/device/files/<hostname>/text` - save text file.
     - `POST /api/device/files/<hostname>/mkdir` - create directory.
     - `POST /api/device/files/<hostname>/rename` - rename item.
@@ -78,4 +85,6 @@ Duplicate uploads show a replace-or-skip decision before transfer begins.
     - Large transfers use site-worker temp-file staging behind Go API proxy routes plus device-authenticated pull/push endpoints.
     - Folder uploads use a manifest so nested paths do not need to fit in one socket payload.
     - Transfer progress doubles as a cancellation checkpoint.
+    - Completed download status means the original Agent/Engine terminal receipt committed. Browser artifact retrieval still acquires its own active-worker reference and can fail when capacity is full. The UI retains the original prepared transfer for explicit retry; it does not submit another Agent download or reserve capacity for an idle browser.
+    - Native browser downloads use the existing content URL without buffering whole files in JavaScript. Their prepared rows remain dismissible because an anchor click cannot prove browser delivery. Preview retries reuse the original transfer; saving a successful preview uses its existing object URL after server artifact cleanup.
     - Inline text editing uses `@uiw/react-codemirror` plus Borealis-owned CodeMirror extensions. Vite dedupes `@codemirror/*` packages and npm overrides `@codemirror/state` so extension `instanceof` checks do not fail when editor setup and app extensions load through different dependency paths.

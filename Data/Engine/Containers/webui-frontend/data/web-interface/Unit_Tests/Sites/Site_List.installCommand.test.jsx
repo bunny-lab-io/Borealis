@@ -1,3 +1,7 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   buildInstallCommand,
@@ -26,13 +30,13 @@ describe("site install command builder", () => {
     );
 
     expect(command).toContain("/api/agent/install/download/linux-amd64");
-    expect(command).toContain("curl -fsSL");
-    expect(command).toContain("-o /tmp/Borealis-Agent");
-    expect(command).toContain("chmod 700 /tmp/Borealis-Agent");
-    expect(command).toContain("sudo /tmp/Borealis-Agent");
+    expect(command).toContain("curl -q -fsSL");
+    expect(command).toContain('-o "$agent"');
+    expect(command).toContain('chmod 700 "$agent"');
+    expect(command).toContain('sudo "$agent"');
     expect(command).not.toContain("| sudo bash");
-    expect(command).not.toContain("mktemp");
-    expect(command).not.toContain("trap ");
+    expect(command).toContain("mktemp -d");
+    expect(command).toContain("trap cleanup EXIT");
     expect(command).not.toContain("sudo install");
     expect(command).not.toContain("wget");
     expect(command).toContain("--server-url");
@@ -43,6 +47,68 @@ describe("site install command builder", () => {
     expect(command).toContain("E925-448B-626D-D595-5A0F-FB24-B4D6-6983");
     expect(command).toContain("--install-service");
     expect(command).not.toContain("Agent.exe");
+  });
+
+  it.each(["linux", "windows"])("uses the supplied Engine CA for the first %s download", (os) => {
+    const build = (url, ca) => buildInstallCommand(os, "https://engine.test:8443", "SITE", ca, "192.168.1.2",
+      { downloads: { [os]: { url } } });
+    const url = "https://engine.test:8443/api/agent/install/download/" + os + "-amd64";
+    const ca = { required: true, pem_b64: "cGVt" };
+    const command = build(url, ca);
+    expect(command).toContain("--cacert");
+    expect(command).toContain("--resolve");
+    expect(command).toContain("engine.test:8443:192.168.1.2");
+    expect(command).toContain("--trusted-engine-ca-b64");
+    expect(command.match(/cGVt/g)).toHaveLength(1);
+    expect(command).not.toMatch(/--insecure|SkipCertificateCheck|--ssl-no-revoke/);
+    expect(command).toContain(os === "linux" ? 'exit "$rc"' : "if ($LASTEXITCODE -ne 0) { throw");
+    expect(build(url, { required: true })).toBe("");
+    expect(build("http://engine.test:8443/binary", ca)).toBe("");
+    expect(build("https://other.test/binary", ca)).toBe("");
+  });
+
+  it.skipIf(process.platform === "win32")("retries only DNS failure and never launches a partial Linux download", () => {
+    const root = mkdtempSync(join(tmpdir(), "borealis-installer-test-"));
+    const scratch = join(root, "downloads");
+    mkdirSync(scratch);
+    const command = buildInstallCommand("linux", "https://engine.test", "SITE",
+      { required: true, pem_b64: "cGVt" }, "192.168.1.2",
+      { downloads: { linux: { path: "/api/agent/install/download/linux-amd64" } } });
+    try {
+      writeFileSync(join(root, "curl"), `#!/bin/sh
+set -eu
+retry=no
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --cacert) [ "$(cat "$2")" = pem ]; shift ;;
+    --resolve) [ "$2" = engine.test:443:192.168.1.2 ]; retry=yes; shift ;;
+    -o) out=$2; shift ;;
+  esac
+  shift
+done
+echo "$retry" >> "$RESULT/calls"
+echo partial > "$out"
+if [ "$retry" = no ]; then exit "$FIRST_STATUS"; fi
+echo complete > "$out"
+`, { mode: 0o700 });
+      writeFileSync(join(root, "sudo"), `#!/bin/sh
+set -eu
+[ "$(cat "$1")" = complete ] && touch "$RESULT/launched"
+`, { mode: 0o700 });
+      for (const status of [60, 18, 6]) {
+        const result = mkdtempSync(join(root, "case-"));
+        const run = spawnSync("sh", ["-c", command], { env: {
+          ...process.env, PATH: root + ":" + process.env.PATH, TMPDIR: scratch,
+          RESULT: result, FIRST_STATUS: String(status),
+        } });
+        expect(run.status).toBe(status === 6 ? 0 : status);
+        expect(readFileSync(join(result, "calls"), "utf8").trim().split("\n")).toEqual(status === 6 ? ["no", "yes"] : ["no"]);
+        expect(existsSync(join(result, "launched"))).toBe(status === 6);
+        expect(readdirSync(scratch)).toEqual([]);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("does not generate commands without a signed Engine download", () => {
@@ -217,7 +283,7 @@ describe("site install command builder", () => {
     expect(command).toContain('$borealisAgent = Join-Path $env:TEMP "Borealis-Agent.exe"');
     expect(command).toContain("-OutFile $borealisAgent");
     expect(command).toContain("& $borealisAgent");
-    expect(command).toContain("Invoke-WebRequest -UseBasicParsing");
+    expect(command).toContain("Invoke-WebRequest -ErrorAction Stop -UseBasicParsing");
     expect(command).toContain('--server-url "https://borealis.example.com"');
     expect(command).not.toContain("--repo-ref");
     expect(command).not.toContain("--release-channel");

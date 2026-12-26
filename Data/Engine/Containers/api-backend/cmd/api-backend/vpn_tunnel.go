@@ -32,7 +32,6 @@ const (
 	defaultWireGuardEngineIP    = "10.255.0.1/32"
 	defaultWireGuardPeerCIDR    = "10.255.0.0/16"
 	defaultWireGuardInterface   = "borealis-wg"
-	defaultWireGuardConfigName  = "borealis-wg"
 	wireGuardInputChain         = "BOREALIS-WG-INPUT"
 	wireGuardForwardChain       = "BOREALIS-WG-FWD"
 	defaultVPNTokenTTL          = 300 * time.Second
@@ -138,18 +137,30 @@ func newVPNTunnelService(auth *authService) *vpnTunnelService {
 	return service
 }
 
-func (s *vpnTunnelService) startClusterPeerReconciler(ctx context.Context) {
+func clusterWireGuardEnabled() bool {
+	return strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")) != ""
+}
+
+func (s *vpnTunnelService) startClusterPeerReconciler(ctx context.Context, cfg gatewayConfig) error {
 	edgeVIP := net.ParseIP(cleanText(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")))
 	if s == nil || !s.persistent || vpnDB(s.auth) == nil || edgeVIP == nil || edgeVIP.To4() == nil || !edgeVIP.IsPrivate() {
-		return
+		return nil
+	}
+	// A powered-off primary can leave a TCP connection half-open indefinitely.
+	// This single observer reuses the same deadline-bound transport as the scheduler.
+	cfg.DBMaxOpenConns, cfg.DBMaxIdleConns = 1, 1
+	db, err := openPostgresPool(cfg, true)
+	if err != nil {
+		return err
 	}
 	go func() {
+		defer db.Close()
 		ticker := time.NewTicker(3 * time.Second)
 		defer ticker.Stop()
 		lastFailure := ""
 		for {
 			reconcileCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			err := s.reconcilePersistentPeers(reconcileCtx)
+			err := s.reconcilePersistentPeers(reconcileCtx, db)
 			cancel()
 			if err != nil {
 				message := err.Error()
@@ -168,30 +179,30 @@ func (s *vpnTunnelService) startClusterPeerReconciler(ctx context.Context) {
 			}
 		}
 	}()
+	return nil
 }
 
-func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
+// The session, address lease and public key together identify a live peer.
+type vpnPeerLease struct {
+	agentID, virtualIP, publicKey, tunnelID string
+}
+
+func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context, db *sql.DB) error {
 	if s == nil || s.wg == nil {
 		return errors.New("wireguard_unavailable")
 	}
-	s.loadLeases(ctx)
-	db := vpnDB(s.auth)
 	if db == nil {
 		return errors.New("wireguard peer store unavailable")
-	}
-	type peerLease struct {
-		agentID   string
-		virtualIP string
-		publicKey string
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
 	}
 	rows, err := conn.QueryContext(ctx, `
-		SELECT s.agent_id,s.virtual_ip,k.client_public_key
+		SELECT s.agent_id,s.virtual_ip,k.client_public_key,s.tunnel_id
 		  FROM engine.device_vpn_sessions s
 		  JOIN engine.device_vpn_key_leases k ON k.agent_id=s.agent_id
+		  JOIN engine.device_vpn_ip_leases ip ON ip.agent_id=s.agent_id AND ip.virtual_ip=s.virtual_ip
 		 WHERE s.state='active'
 		 ORDER BY s.agent_id
 	`)
@@ -199,15 +210,17 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 		conn.Close()
 		return err
 	}
-	records := make([]peerLease, 0)
+	records := make([]vpnPeerLease, 0)
 	for rows.Next() {
-		var record peerLease
-		if err := rows.Scan(&record.agentID, &record.virtualIP, &record.publicKey); err != nil {
+		var record vpnPeerLease
+		if err := rows.Scan(&record.agentID, &record.virtualIP, &record.publicKey, &record.tunnelID); err != nil {
 			rows.Close()
 			conn.Close()
 			return err
 		}
-		records = append(records, record)
+		if s.usablePeerVirtualIP(record.virtualIP) && cleanText(record.agentID) != "" && cleanText(record.publicKey) != "" {
+			records = append(records, record)
+		}
 	}
 	rowsErr := rows.Err()
 	rows.Close()
@@ -217,9 +230,6 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 	}
 	peers := make([]map[string]any, 0, len(records))
 	for _, record := range records {
-		if !s.usablePeerVirtualIP(record.virtualIP) || cleanText(record.agentID) == "" || cleanText(record.publicKey) == "" {
-			continue
-		}
 		peer := s.wg.buildPeerProfile(record.agentID, record.virtualIP, s.allowPorts)
 		peer["public_key"] = cleanText(record.publicKey)
 		peers = append(peers, peer)
@@ -231,13 +241,13 @@ func (s *vpnTunnelService) reconcilePersistentPeers(ctx context.Context) error {
 	if !boolFromAny(listenerHealth["healthy"]) {
 		return nil
 	}
-	confirmedAgents := make([]string, 0, len(records))
+	confirmedPeers := make([]vpnPeerLease, 0, len(records))
 	for _, record := range records {
 		if boolFromAny(s.wg.checkPeerHealth(record.publicKey)["healthy"]) {
-			confirmedAgents = append(confirmedAgents, record.agentID)
+			confirmedPeers = append(confirmedPeers, record)
 		}
 	}
-	return s.confirmPersistentPeerHealth(ctx, confirmedAgents)
+	return confirmPersistentPeerHealth(ctx, db, confirmedPeers)
 }
 
 func parsePrefixEnv(name string, fallback string) netip.Prefix {
@@ -460,6 +470,12 @@ func (s *vpnTunnelService) connect(ctx context.Context, request vpnConnectReques
 	if agentID == "" {
 		return nil, errors.New("agent_id_required")
 	}
+	if clusterWireGuardEnabled() {
+		vip := net.ParseIP(cleanText(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")))
+		if vip == nil || vip.To4() == nil || !vip.IsPrivate() || !s.persistent || vpnDB(s.auth) == nil {
+			return nil, errors.New("cluster WireGuard requires a private IPv4 VIP and persistent session store")
+		}
+	}
 	request.EndpointHost = normalizeVPNEndpointHost(request.EndpointHost)
 	s.loadLeases(ctx)
 	if s.persistent && vpnDB(s.auth) != nil {
@@ -641,7 +657,9 @@ func (s *vpnTunnelService) requestAgentStart(ctx context.Context, agentID string
 		if cleanText(reason) != "" {
 			payload["restart_reason"] = cleanText(reason)
 		}
-		_ = s.upsertListenerPeer(session)
+		if !clusterWireGuardEnabled() {
+			_ = s.upsertListenerPeer(session)
+		}
 		s.emitStart(ctx, payload, true)
 		return payload
 	}
@@ -894,7 +912,9 @@ func (s *vpnTunnelService) disconnect(ctx context.Context, agentID string, reaso
 		if !force {
 			return true
 		}
-		_ = s.wg.removePeer(session.AgentID, session.ClientPublicKey)
+		if !clusterWireGuardEnabled() {
+			_ = s.wg.removePeer(session.AgentID, session.ClientPublicKey)
+		}
 		s.emitStop(ctx, session, reason)
 		return true
 	}
@@ -1659,13 +1679,15 @@ func (w *wireGuardRuntime) upsertPeer(peer map[string]any) error {
 	}
 	peer = copyMap(peer)
 	peer["allowed_ips"] = normalizedIPs
-	if err := w.ensureListenerLocked(); err != nil {
+	if ready, err := w.peerListenerReadyLocked(); err != nil || !ready {
 		return err
 	}
 	if previous := w.managedPeers[agentID]; previous != nil {
 		previousKey := cleanText(previous["public_key"])
 		if previousKey != "" && previousKey != publicKey {
-			_ = w.removePeerLocked(agentID, previousKey)
+			if err := w.removePeerLocked(agentID, previousKey); err != nil {
+				return err
+			}
 		}
 	}
 	args := []string{w.bin("wg"), "set", w.interfaceName, "peer", publicKey, "allowed-ips", strings.Join(normalizedIPs, ",")}
@@ -1690,7 +1712,6 @@ func (w *wireGuardRuntime) removePeerLocked(agentID string, publicKey string) er
 			publicKey = cleanText(peer["public_key"])
 		}
 	}
-	delete(w.managedPeers, agentID)
 	if publicKey == "" {
 		return nil
 	}
@@ -1698,6 +1719,7 @@ func (w *wireGuardRuntime) removePeerLocked(agentID string, publicKey string) er
 	if code != 0 {
 		return fmt.Errorf("wireguard_peer_remove_failed: %s", firstText(errOut, out, "unknown"))
 	}
+	delete(w.managedPeers, agentID)
 	return nil
 }
 
@@ -1722,23 +1744,29 @@ func (w *wireGuardRuntime) reconcilePeers(peers []map[string]any) error {
 		desired[agentID] = normalized
 		desiredKeys[publicKey] = struct{}{}
 	}
-	if err := w.ensureListenerLocked(); err != nil {
+	if ready, err := w.peerListenerReadyLocked(); err != nil || !ready {
 		return err
 	}
-	for _, current := range w.currentPeersLocked() {
+	currentPeers, err := w.currentPeersLocked()
+	if err != nil {
+		return err
+	}
+	for _, current := range currentPeers {
 		if _, ok := desiredKeys[current]; !ok {
-			_ = w.removePeerLocked("", current)
+			if err := w.removePeerLocked("", current); err != nil {
+				return err
+			}
 		}
 	}
-	for agentID, peer := range desired {
+	for _, peer := range desired {
 		publicKey := cleanText(peer["public_key"])
 		allowedIPs := normalizeStringSlice(peer["allowed_ips"])
 		code, out, errOut := w.runCommand([]string{w.bin("wg"), "set", w.interfaceName, "peer", publicKey, "allowed-ips", strings.Join(allowedIPs, ",")})
 		if code != 0 {
 			return fmt.Errorf("wireguard_peer_reconcile_failed: %s", firstText(errOut, out, "unknown"))
 		}
-		w.managedPeers[agentID] = copyMap(peer)
 	}
+	w.managedPeers = desired
 	return nil
 }
 
@@ -1748,7 +1776,10 @@ func (w *wireGuardRuntime) checkListenerHealth(expectedPeerCount int) map[string
 	if !w.interfaceExistsLocked() {
 		return map[string]any{"healthy": false, "reason": "interface_down", "peer_count": 0}
 	}
-	peers := w.currentPeersLocked()
+	peers, err := w.currentPeersLocked()
+	if err != nil {
+		return map[string]any{"healthy": false, "reason": "peer_inventory_unavailable"}
+	}
 	healthy := len(peers) > 0 || expectedPeerCount == 0
 	reason := "listener_running"
 	if !healthy {
@@ -1768,7 +1799,10 @@ func (w *wireGuardRuntime) checkPeerHealth(publicKey string) map[string]any {
 	if publicKey == "" || !w.interfaceExistsLocked() {
 		return map[string]any{"healthy": false, "reason": "peer_missing", "peer_present": false}
 	}
-	peers := w.currentPeersLocked()
+	peers, err := w.currentPeersLocked()
+	if err != nil {
+		return map[string]any{"healthy": false, "reason": "peer_inventory_unavailable"}
+	}
 	present := false
 	for _, peer := range peers {
 		if peer == publicKey {
@@ -1795,6 +1829,33 @@ func (w *wireGuardRuntime) checkPeerHealth(publicKey string) map[string]any {
 	return map[string]any{"healthy": true, "reason": "peer_ready", "peer_present": true, "last_handshake_at": last, "last_handshake_at_iso": time.Unix(int64(last), 0).UTC().Format(time.RFC3339), "handshake_age_seconds": age}
 }
 
+// In a cluster the control daemon owns the listener and its private configuration.
+// A standby has no interface. Its peer set will be replayed from SQL after takeover.
+func (w *wireGuardRuntime) peerListenerReadyLocked() (bool, error) {
+	if !clusterWireGuardEnabled() {
+		return true, w.ensureListenerLocked()
+	}
+	socket := strings.TrimSpace(os.Getenv("BOREALIS_WIREGUARD_CONTROL_SOCKET"))
+	if socket == "" {
+		return false, errors.New("cluster WireGuard control socket missing")
+	}
+	code, out, _, err := runWireGuardControlSocketCommand(context.Background(), socket, "status", 3*time.Second)
+	if err != nil {
+		return false, err
+	}
+	if code != 0 {
+		return false, fmt.Errorf("cluster WireGuard listener status exited %d", code)
+	}
+	if out == "standby" {
+		return false, nil
+	}
+	line, _, _ := strings.Cut(out, "\n")
+	if strings.TrimSpace(line) != "interface: "+w.interfaceName {
+		return false, errors.New("cluster WireGuard listener status unrecognized")
+	}
+	return true, nil
+}
+
 func (w *wireGuardRuntime) ensureListenerLocked() error {
 	if err := os.MkdirAll(w.configRoot, 0o770); err != nil {
 		return err
@@ -1809,7 +1870,7 @@ func (w *wireGuardRuntime) ensureListenerLocked() error {
 		}
 		return w.ensureLinuxRuntimeLocked()
 	}
-	configPath := filepath.Join(w.configRoot, defaultWireGuardConfigName+".conf")
+	configPath := filepath.Join(w.configRoot, w.interfaceName+".conf")
 	if err := os.WriteFile(configPath, []byte(w.renderBaseConfig()), 0o640); err != nil {
 		return err
 	}
@@ -1986,10 +2047,10 @@ func (w *wireGuardRuntime) interfaceExistsLocked() bool {
 	return code == 0
 }
 
-func (w *wireGuardRuntime) currentPeersLocked() []string {
+func (w *wireGuardRuntime) currentPeersLocked() ([]string, error) {
 	code, out, _ := w.runCommand([]string{w.bin("wg"), "show", w.interfaceName, "peers"})
 	if code != 0 {
-		return []string{}
+		return nil, fmt.Errorf("wireguard peer inventory exited %d", code)
 	}
 	peers := []string{}
 	for _, line := range strings.Split(out, "\n") {
@@ -1997,7 +2058,7 @@ func (w *wireGuardRuntime) currentPeersLocked() []string {
 			peers = append(peers, cleanText(line))
 		}
 	}
-	return peers
+	return peers, nil
 }
 
 func (w *wireGuardRuntime) latestHandshakesLocked() map[string]int {
@@ -2132,7 +2193,7 @@ func (w *wireGuardRuntime) wireGuardCommandShapeAllowed(commandName string, args
 			return err == nil && port > 0 && port <= 65535 && filepath.Clean(args[5]) == filepath.Clean(w.privateKeyPath)
 		}
 	case "wg-quick":
-		return len(args) == 2 && args[0] == "up" && filepath.Clean(args[1]) == filepath.Clean(filepath.Join(w.configRoot, defaultWireGuardConfigName+".conf"))
+		return len(args) == 2 && args[0] == "up" && filepath.Clean(args[1]) == filepath.Clean(filepath.Join(w.configRoot, w.interfaceName+".conf"))
 	case "ip":
 		if len(args) == 5 && args[0] == "address" && args[1] == "replace" && args[3] == "dev" && args[4] == iface {
 			return args[2] == w.enginePrefix.String()

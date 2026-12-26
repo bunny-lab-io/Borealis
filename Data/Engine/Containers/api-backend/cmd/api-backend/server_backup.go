@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
@@ -83,6 +87,7 @@ type engineBackupAnalysisRow struct {
 }
 
 type engineBackupRestoreResult struct {
+	refreshID      string
 	TablesRestored int `json:"tables_restored"`
 	RowsRestored   int `json:"rows_restored"`
 	FilesRestored  int `json:"files_restored"`
@@ -254,7 +259,7 @@ func engineBackupRestoreHandler(auth *authService, bootstrapOnly bool) http.Hand
 		if nextState, err := currentBootstrapState(ctx, auth); err == nil {
 			bootstrapPayload = publicBootstrapState(nextState)
 		}
-		runtimeRefresh := scheduleEngineBackupPostRestoreRefresh()
+		runtimeRefresh := scheduleEngineBackupPostRestoreRefresh(result.refreshID)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"status":           "ok",
 			"restart_required": boolFromAny(runtimeRefresh["manual_restart_required"]),
@@ -270,7 +275,7 @@ func engineBackupRestoreHandler(auth *authService, bootstrapOnly bool) http.Hand
 	}
 }
 
-func scheduleEngineBackupPostRestoreRefresh() map[string]any {
+func scheduleEngineBackupPostRestoreRefresh(refreshID string) map[string]any {
 	result := map[string]any{
 		"scheduled":               false,
 		"manual_restart_required": true,
@@ -288,7 +293,7 @@ func scheduleEngineBackupPostRestoreRefresh() map[string]any {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	payload, err := client.startPostRestoreRefresh(ctx)
+	payload, err := client.startPostRestoreRefresh(ctx, refreshID != "")
 	if err != nil {
 		result["reason"] = "borealis_operator_request_failed"
 		result["message"] = err.Error()
@@ -297,6 +302,9 @@ func scheduleEngineBackupPostRestoreRefresh() map[string]any {
 	operatorResult := schedulerAnyMap(payload["result"])
 	if len(operatorResult) == 0 {
 		operatorResult = payload
+	}
+	if refreshID != "" {
+		operatorResult["cluster_operation_id"] = refreshID
 	}
 	return map[string]any{
 		"scheduled":               true,
@@ -891,10 +899,16 @@ func (s *postgresOperatorStore) restoreEngineBackupPayload(ctx context.Context, 
 			_ = tx.Rollback()
 		}
 	}()
+	result := engineBackupRestoreResult{}
+	if clusterWireGuardEnabled() {
+		result.refreshID, err = reserveRestoreRefresh(ctx, tx)
+		if err != nil {
+			return engineBackupRestoreResult{}, err
+		}
+	}
 	if err := deleteEngineBackupTargetState(ctx, tx); err != nil {
 		return engineBackupRestoreResult{}, err
 	}
-	result := engineBackupRestoreResult{}
 	for _, spec := range engineBackupTableSpecs() {
 		if !spec.Restore {
 			continue
@@ -921,6 +935,11 @@ func (s *postgresOperatorStore) restoreEngineBackupPayload(ctx context.Context, 
 	committedFiles = true
 	result.FilesRestored = filesRestored
 	result.LogsCleared = clearEngineBackupRuntimeLogs()
+	if result.refreshID != "" {
+		if err := s.publishRestoreRefresh(ctx, result.refreshID); err != nil {
+			return engineBackupRestoreResult{}, err
+		}
+	}
 	return result, nil
 }
 
@@ -1046,6 +1065,48 @@ func engineBackupDBValue(value any) any {
 	}
 }
 
+func backupIdentityUnavailable() error {
+	return backupUserError(http.StatusServiceUnavailable, "backup_identity_unavailable", "The original Engine must be online with the cluster's current HTTPS certificates and keys to export a backup.")
+}
+
+// Check the exact bytes being archived. A joined Engine may have a valid
+// local pair of its own, unrelated to the certificates served by the VIP.
+func verifyBackupServingIdentity(files map[string]engineBackupFile) error {
+	dir := os.Getenv("BOREALIS_CLUSTER_LOCAL_TRUST_DIR")
+	if dir == "" {
+		return nil
+	}
+	unavailable := backupIdentityUnavailable()
+	pair := func(kind, name string) (*x509.Certificate, error) {
+		cert, err := base64.StdEncoding.DecodeString(files["traefik_local_"+kind+"_cert"].ContentB64)
+		if err != nil {
+			return nil, unavailable
+		}
+		served, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil || !bytes.Equal(bytes.TrimSpace(cert), bytes.TrimSpace(served)) {
+			return nil, unavailable
+		}
+		key, err := base64.StdEncoding.DecodeString(files["traefik_local_"+kind+"_key"].ContentB64)
+		if err != nil {
+			return nil, unavailable
+		}
+		identity, err := tls.X509KeyPair(cert, key)
+		if err != nil {
+			return nil, unavailable
+		}
+		return x509.ParseCertificate(identity.Certificate[0])
+	}
+	issuer, err := pair("ca", "ca.crt")
+	if err != nil {
+		return unavailable
+	}
+	leaf, err := pair("tls", "tls.crt")
+	if err != nil || leaf.CheckSignatureFrom(issuer) != nil {
+		return unavailable
+	}
+	return nil
+}
+
 func exportEngineBackupFiles() (map[string]engineBackupFile, error) {
 	files := map[string]engineBackupFile{}
 	for _, spec := range engineBackupFileSpecs() {
@@ -1061,6 +1122,9 @@ func exportEngineBackupFiles() (map[string]engineBackupFile, error) {
 			continue
 		}
 		if err != nil {
+			if strings.HasPrefix(spec.ID, "traefik_local_") && os.Getenv("BOREALIS_CLUSTER_LOCAL_TRUST_DIR") != "" {
+				return nil, backupIdentityUnavailable()
+			}
 			return nil, err
 		}
 		mode := int(spec.Mode)
@@ -1071,6 +1135,9 @@ func exportEngineBackupFiles() (map[string]engineBackupFile, error) {
 			ContentB64: base64.StdEncoding.EncodeToString(content),
 			Mode:       mode,
 		}
+	}
+	if err := verifyBackupServingIdentity(files); err != nil {
+		return nil, err
 	}
 	return files, nil
 }
@@ -1088,10 +1155,39 @@ type engineBackupStagedFile struct {
 	Mode    fs.FileMode
 }
 
+// The cluster owns the WireGuard key pair through a read-only Secret.
+// A matched restore can retain it. Never stage a local shadow copy or
+// accept an incomplete backup that would remove a key after SQL commit.
+func verifyProjectedWireGuardKeys(files map[string]engineBackupFile, specs map[string]engineBackupFileSpec) error {
+	for _, id := range []string{"wireguard_server_private_key", "wireguard_server_public_key"} {
+		path, err := specs[id].Path()
+		if err != nil {
+			return err
+		}
+		current, readErr := os.ReadFile(path)
+		content, decodeErr := base64.StdEncoding.DecodeString(strings.TrimSpace(files[id].ContentB64))
+		if readErr != nil || decodeErr != nil || len(content) == 0 || subtle.ConstantTimeCompare(current, content) != 1 {
+			return backupUserError(http.StatusConflict, "backup_wireguard_identity_mismatch", "Restore stopped before import. Verify the cluster WireGuard keys are available and select a backup with the same WireGuard identity.")
+		}
+	}
+	return nil
+}
+
 func stageEngineBackupFiles(files map[string]engineBackupFile) ([]engineBackupStagedFile, error) {
 	specs := engineBackupFileSpecMap()
+	projected := clusterWireGuardEnabled()
+	if projected {
+		if err := verifyProjectedWireGuardKeys(files, specs); err != nil {
+			return nil, err
+		}
+	}
 	staged := []engineBackupStagedFile{}
+	// A later staging failure must not leave temporary copies of earlier secrets.
+	defer func() { cleanupEngineBackupStagedFiles(staged) }()
 	for id, file := range files {
+		if projected && (id == "wireguard_server_private_key" || id == "wireguard_server_public_key") {
+			continue
+		}
 		spec, ok := specs[id]
 		if !ok {
 			return nil, backupUserError(http.StatusBadRequest, "unknown_file_id", "Backup contains unsupported file "+id+".")
@@ -1132,7 +1228,9 @@ func stageEngineBackupFiles(files map[string]engineBackupFile) ([]engineBackupSt
 		}
 		staged = append(staged, engineBackupStagedFile{ID: id, Path: path, TmpPath: tmpPath, Mode: mode})
 	}
-	return staged, nil
+	result := staged
+	staged = nil
+	return result, nil
 }
 
 func commitEngineBackupFiles(staged []engineBackupStagedFile, files map[string]engineBackupFile) (int, error) {

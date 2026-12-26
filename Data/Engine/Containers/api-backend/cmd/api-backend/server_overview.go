@@ -471,7 +471,7 @@ func collectOverviewPublicEdgePayload() map[string]any {
 		certificateMode = "local_ca"
 		certificates = []any{}
 		certificateReadError = ""
-		if row, errText := collectOverviewPEMCertificate(overviewLocalTLSCertPath(), "traefik_local_ca", "local-ca", fqdn); row != nil {
+		if row, errText := collectOverviewPEMCertificate(overviewServingPublicPath("tls.crt", overviewLocalTLSCertPath), "traefik_local_ca", "local-ca", fqdn); row != nil {
 			certificates = append(certificates, row)
 		} else if errText != "" {
 			certificateReadError = errText
@@ -618,9 +618,18 @@ func overviewLocalTLSKeyPath() string {
 	return filepath.Join(projectRoot(), "Engine", "Services", "traefik-edge", "state", "local-certs", "traefik-local-leaf.key")
 }
 
+// Enrollment and status must report the identity served by the VIP. Backup
+// and restore continue to use the installation paths paired with their keys.
+func overviewServingPublicPath(name string, standalone func() string) string {
+	if dir := os.Getenv("BOREALIS_CLUSTER_LOCAL_TRUST_DIR"); dir != "" {
+		return filepath.Join(dir, name)
+	}
+	return standalone()
+}
+
 func collectOverviewLocalCAPayload() map[string]any {
 	enabled := overviewLocalCAEnabled()
-	path := overviewLocalCACertPath()
+	path := overviewServingPublicPath("ca.crt", overviewLocalCACertPath)
 	payload := map[string]any{
 		"enabled":     enabled,
 		"cert_path":   path,

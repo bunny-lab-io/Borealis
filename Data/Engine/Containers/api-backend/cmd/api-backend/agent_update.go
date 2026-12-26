@@ -451,7 +451,11 @@ func currentAgentInstallArtifactTarget() (map[string]any, string, bool) {
 	cacheReady := artifactPath != ""
 	if cacheReady {
 		if info, err := os.Stat(artifactPath); err == nil && !info.IsDir() {
-			cacheReady = validateAgentArtifact(artifactPath) == nil
+			if os.Getenv("BOREALIS_CLUSTER_AGENT_ARTIFACT_PATH") != "" {
+				cacheReady = info.Size() == coerceInt64(target["artifact_size"]) &&
+					sha256File(artifactPath) == cleanText(target["artifact_sha256"])
+			}
+			cacheReady = cacheReady && validateAgentArtifact(artifactPath) == nil
 			if cacheReady && coerceInt64(target["compiled_at"]) == 0 {
 				target["compiled_at"] = agentArtifactCompiledAt(artifactPath, info)
 			}

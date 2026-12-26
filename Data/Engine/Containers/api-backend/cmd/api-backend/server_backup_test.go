@@ -699,3 +699,46 @@ func TestEngineBackupPatchPolicyTablesExportDurableStateOnly(t *testing.T) {
 		}
 	}
 }
+
+func TestEngineBackupProjectedWireGuard(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("BOREALIS_WIREGUARD_KEY_ROOT", root)
+	t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "192.0.2.30")
+	for _, key := range []string{"private", "public"} {
+		if err := os.WriteFile(filepath.Join(root, "server_"+key+".key"), []byte(key), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, variant := range []string{"matched", "missing", "different", "empty", "malformed", "standalone"} {
+		t.Run(variant, func(t *testing.T) {
+			files := map[string]engineBackupFile{"wireguard_server_private_key": {ContentB64: "cHJpdmF0ZQ=="}, "wireguard_server_public_key": {ContentB64: "cHVibGlj"}}
+			switch variant {
+			case "missing":
+				delete(files, "wireguard_server_public_key")
+			case "different":
+				files["wireguard_server_private_key"] = engineBackupFile{ContentB64: "bmV3"}
+			case "empty":
+				files["wireguard_server_public_key"] = engineBackupFile{}
+			case "malformed":
+				files["wireguard_server_private_key"] = engineBackupFile{ContentB64: "!"}
+			case "standalone":
+				t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "")
+			}
+			staged, err := stageEngineBackupFiles(files)
+			defer cleanupEngineBackupStagedFiles(staged)
+			if variant == "standalone" {
+				if err != nil || len(staged) != 2 {
+					t.Fatalf("standalone restore staging changed: %v", err)
+				}
+				return
+			}
+			if (err == nil) != (variant == "matched") || len(staged) != 0 {
+				t.Fatalf("projected keys staged=%d err=%v", len(staged), err)
+			}
+			entries, e := os.ReadDir(root)
+			if e != nil || len(entries) != 2 {
+				t.Fatalf("unexpected staging residue %v", e)
+			}
+		})
+	}
+}

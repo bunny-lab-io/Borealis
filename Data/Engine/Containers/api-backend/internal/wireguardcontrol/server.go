@@ -457,7 +457,7 @@ func writeBaseConfig(cfg Config, privateKey string) (string, error) {
 	if err := ensurePrivateDirectory(configRoot); err != nil {
 		return "", err
 	}
-	configPath := filepath.Join(configRoot, "borealis-wg.conf")
+	configPath := filepath.Join(configRoot, cfg.Interface+".conf")
 	handle, err := os.CreateTemp(configRoot, ".borealis-wg.*")
 	if err != nil {
 		return "", err
@@ -548,7 +548,7 @@ func configuredPeerNetwork(cfg Config) string {
 }
 
 func withdraw(ctx context.Context, cfg Config) Result {
-	configPath := filepath.Join(cfg.ServiceRoot, "config", "borealis-wg.conf")
+	configPath := filepath.Join(cfg.ServiceRoot, "config", firstText(cfg.Interface, "borealis-wg")+".conf")
 	if _, err := os.Stat(configPath); errors.Is(err, os.ErrNotExist) {
 		return Result{}
 	} else if err != nil {
@@ -733,27 +733,28 @@ func edgeVIPOwned(cfg Config) bool {
 	if cfg.OwnsEdgeVIP != nil {
 		return cfg.OwnsEdgeVIP(cfg.EdgeVIP)
 	}
-	target := net.ParseIP(cfg.EdgeVIP)
+	owned, err := LocalEdgeVIP(cfg.EdgeVIP)
+	return err == nil && owned
+}
+
+// LocalEdgeVIP reads the addresses in the host network namespace. The route
+// daemon and the tunnel controller must agree even while the interface lingers
+// on a member that has already lost the VIP.
+func LocalEdgeVIP(vip string) (bool, error) {
+	target := net.ParseIP(vip)
 	if target == nil {
-		return false
+		return false, errors.New("invalid edge VIP")
 	}
-	interfaces, err := net.Interfaces()
+	addresses, err := net.InterfaceAddrs()
 	if err != nil {
-		return false
+		return false, err
 	}
-	for _, iface := range interfaces {
-		addresses, addressErr := iface.Addrs()
-		if addressErr != nil {
-			continue
-		}
-		for _, raw := range addresses {
-			ip, _, parseErr := net.ParseCIDR(raw.String())
-			if parseErr == nil && ip.Equal(target) {
-				return true
-			}
+	for _, addr := range addresses {
+		if network, ok := addr.(*net.IPNet); ok && network.IP.Equal(target) {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func reconcileEdgeOwnership(ctx context.Context, cfg Config) {
@@ -764,7 +765,8 @@ func reconcileEdgeOwnership(ctx context.Context, cfg Config) {
 	defer ticker.Stop()
 	lastFailure := ""
 	for {
-		if err := reconcileRuntime(ctx, cfg, false); err != nil {
+		// A failed takeover can leave the interface present before its route or firewall is ready.
+		if err := reconcileRuntime(ctx, cfg, lastFailure != ""); err != nil {
 			message := err.Error()
 			if message != lastFailure {
 				logMessage(cfg, "WireGuard ownership reconciliation pending: "+message)

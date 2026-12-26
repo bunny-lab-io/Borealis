@@ -1,9 +1,10 @@
 package main
 
 import (
+	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"database/sql"
-	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -13,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"regexp"
 	"sort"
 	"strconv"
@@ -132,6 +134,9 @@ type clusterControllerStepRunner interface {
 }
 
 type clusterController struct {
+	sourceStage                *clusterSSHSourceStage
+	leaseTransport             leaseExecutor
+	leaseConfirmedAt           atomic.Pointer[time.Time]
 	store                      *postgresOperatorStore
 	runner                     clusterControllerStepRunner
 	holder                     string
@@ -144,6 +149,12 @@ type clusterController struct {
 	lastRuntimeRoleObservation string
 	lastCustomResourceError    string
 	lastSharedArtifactError    string
+	lastDNSCheck               time.Time
+	lastDNSError               string
+	lastIsolationError         string
+	returnSoak                 automaticReturnSoak
+	lastDeferredAgentCheck     time.Time
+	lastDeferredAgentError     string
 }
 
 type clusterControllerLeaseGuard struct {
@@ -160,6 +171,10 @@ func startClusterControllerLeaseGuard(parent context.Context, interval time.Dura
 }
 
 func startClusterControllerLeaseGuardWithGrace(parent context.Context, interval, renewalGrace time.Duration, renew func(context.Context) (bool, error)) *clusterControllerLeaseGuard {
+	return startOwnershipLeaseGuard(parent, interval, renewalGrace, time.Now(), errClusterControllerLeaseLost, renew)
+}
+
+func startOwnershipLeaseGuard(parent context.Context, interval, renewalGrace time.Duration, confirmedAt time.Time, lost error, renew func(context.Context) (bool, error)) *clusterControllerLeaseGuard {
 	if interval <= 0 {
 		interval = clusterControllerLeaseRenewInterval
 	}
@@ -167,39 +182,71 @@ func startClusterControllerLeaseGuardWithGrace(parent context.Context, interval,
 		renewalGrace = clusterControllerLeaseRenewalGrace
 	}
 	guardCtx, cancel := context.WithCancelCause(parent)
-	heartbeatCtx, heartbeatCancel := context.WithCancel(parent)
+	heartbeatCtx, heartbeatCancel := context.WithCancel(guardCtx)
 	guard := &clusterControllerLeaseGuard{
-		ctx:             guardCtx,
-		cancel:          cancel,
-		heartbeatCancel: heartbeatCancel,
-		done:            make(chan struct{}),
+		ctx: guardCtx, cancel: cancel, heartbeatCancel: heartbeatCancel, done: make(chan struct{}),
 	}
+	type renewal struct {
+		started time.Time
+		owned   bool
+		err     error
+	}
+	results := make(chan renewal)
+	// Only this goroutine calls the transport. The watchdog below never waits
+	// for renewal to return, including during shutdown or an unresponsive driver.
 	go func() {
-		defer close(guard.done)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		lastRenewed := time.Now()
 		for {
 			select {
 			case <-heartbeatCtx.Done():
 				return
 			case <-ticker.C:
-				owned, err := renew(heartbeatCtx)
 				if heartbeatCtx.Err() != nil {
 					return
 				}
-				if err != nil {
-					if time.Since(lastRenewed) >= renewalGrace {
-						guard.fail(fmt.Errorf("%w: renewal failed throughout grace period: %v", errClusterControllerLeaseLost, err))
-						return
-					}
-					continue
-				}
-				if !owned {
-					guard.fail(errClusterControllerLeaseLost)
+				started := time.Now()
+				owned, err := renew(heartbeatCtx)
+				select {
+				case results <- renewal{started: started, owned: owned, err: err}:
+				case <-heartbeatCtx.Done():
 					return
 				}
-				lastRenewed = time.Now()
+			}
+		}
+	}()
+	go func() {
+		defer close(guard.done)
+		defer heartbeatCancel()
+		deadline := confirmedAt.Add(renewalGrace)
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		for {
+			select {
+			case <-guardCtx.Done():
+				return
+			case <-timer.C:
+				guard.fail(fmt.Errorf("%w: renewal deadline exceeded", lost))
+				return
+			case result := <-results:
+				// A delayed result must not revive ownership after the watchdog's
+				// deadline, even when the result and timer become ready together.
+				if !time.Now().Before(deadline) || (result.err == nil && !result.owned) {
+					guard.fail(lost)
+					return
+				}
+				if result.err != nil {
+					continue
+				}
+				// Lease expiry is based on query start, not response arrival.
+				deadline = result.started.Add(renewalGrace)
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(time.Until(deadline))
 			}
 		}
 	}()
@@ -226,13 +273,14 @@ func (g *clusterControllerLeaseGuard) Err() error {
 }
 
 func (g *clusterControllerLeaseGuard) Close() {
+	g.cancel(context.Canceled)
 	g.heartbeatCancel()
 	<-g.done
-	g.cancel(context.Canceled)
 }
 
 type kubernetesClusterStepRunner struct {
 	kube                          *kubernetesAPIClient
+	controllerHolder              string
 	db                            *sql.DB
 	namespace                     string
 	actionImage                   string
@@ -240,7 +288,12 @@ type kubernetesClusterStepRunner struct {
 	jobPollInterval               time.Duration
 	clusterInitAuthorizationGrace time.Duration
 	postgresReplicationProbe      func(context.Context, string, int64) (bool, error)
+	admissionReplicationRead      clusterAutomaticRecoveryDatabaseRead
 	persistRemovalFence           func(context.Context, clusterControllerOperation, clusterRemovalFence) error
+	recordOperationSoak           clusterOperationSoakRecorder
+
+	// Set only on the private runner copy for one broker read.
+	sourceObservationRejected func(string)
 }
 
 func clusterControllerMode() bool {
@@ -251,7 +304,7 @@ func clusterControllerMode() bool {
 }
 
 func runClusterController(ctx context.Context, cfg gatewayConfig) error {
-	operatorStore, closeStore, err := openOperatorStore(cfg)
+	operatorStore, closeStore, err := openPairControllerStore(cfg)
 	if err != nil {
 		return err
 	}
@@ -267,15 +320,19 @@ func runClusterController(ctx context.Context, cfg gatewayConfig) error {
 	hostname, _ := os.Hostname()
 	holder := firstText(strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_CONTROLLER_ID")), strings.TrimSpace(hostname)+"-"+newClusterUUID())
 	runner := &kubernetesClusterStepRunner{
-		kube:        kube,
-		db:          store.db,
-		namespace:   borealisOperatorNamespace(),
-		actionImage: strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_ACTION_IMAGE")),
-		soak:        envDurationSeconds("BOREALIS_CLUSTER_MIN_READY_SOAK_SECONDS", 30*time.Second),
+		controllerHolder: holder,
+		kube:             kube,
+		db:               store.db,
+		namespace:        borealisOperatorNamespace(),
+		actionImage:      strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_ACTION_IMAGE")),
+		soak:             envDurationSeconds("BOREALIS_CLUSTER_MIN_READY_SOAK_SECONDS", 30*time.Second),
 	}
-	controller := &clusterController{store: store, runner: runner, holder: holder, now: time.Now, maxIdleConnections: cfg.DBMaxIdleConns}
+	controller := &clusterController{store: store, runner: runner, holder: holder, now: time.Now, maxIdleConnections: cfg.DBMaxIdleConns, leaseTransport: &postgresLeaseTransport{dsn: normalizePostgresDriverURL(cfg)}}
+	defer controller.discardSourceStage()
 	runner.persistRemovalFence = controller.persistRemovalFence
+	runner.recordOperationSoak = controller.recordOperationSoak
 	healthServer := controller.healthServer()
+	healthServer.BaseContext = func(net.Listener) context.Context { return ctx }
 	healthExited := make(chan error, 1)
 	go func() {
 		err := healthServer.ListenAndServe()
@@ -298,10 +355,23 @@ func runClusterController(ctx context.Context, cfg gatewayConfig) error {
 			return err
 		}
 	}
+	if err := initializeSSHSourceScratch(); err != nil {
+		return err
+	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	log.Printf("borealis-cluster-controller started holder=%s", holder)
+	nextSSHCleanup := time.Time{}
 	for {
+		if !time.Now().Before(nextSSHCleanup) {
+			cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 5*time.Second)
+			cleanupErr := store.cleanupClusterSSHCredentials(cleanupCtx)
+			cleanupCancel()
+			if cleanupErr != nil {
+				log.Printf("cluster SSH credential cleanup unavailable")
+			}
+			nextSSHCleanup = time.Now().Add(30 * time.Second)
+		}
 		if err := controller.runOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("cluster controller reconcile failed: %v", err)
 		}
@@ -321,6 +391,21 @@ func clusterControllerEligible() bool {
 
 func (c *clusterController) healthServer() *http.Server {
 	mux := http.NewServeMux()
+	runner, _ := c.runner.(*kubernetesClusterStepRunner)
+	sourceBroker := newClusterSSHSourceBroker(c.store, runner, c.holder, strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET")))
+	mux.HandleFunc("POST "+clusterSSHSourceBrokerPath, sourceBroker.handle)
+	joinBroker := newClusterSSHJoinBroker(c.store, runner, c.holder, strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET")))
+	mux.HandleFunc("POST "+clusterSSHJoinBrokerPath, joinBroker.handle)
+	mux.HandleFunc("POST /internal/cluster/k3s-join-result", joinBroker.deliveries.handle)
+	identityBroker := newClusterExistingIdentityBroker(c, runner, strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET")))
+	mux.HandleFunc("POST "+clusterExistingIdentityBrokerPath, identityBroker.handle)
+	custodyBroker := newClusterExistingIdentityCustodyBroker(c, runner, strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET")))
+	mux.HandleFunc("POST "+clusterExistingIdentityCustodyPath, custodyBroker.handle)
+	prejoinCustodyBroker := newClusterSSHPrejoinCustodyBroker(c.store, runner, c.holder, strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET")))
+	mux.HandleFunc("POST "+clusterSSHPrejoinCustodyPath, prejoinCustodyBroker.handle)
+	vipBroker := newClusterSSHVIPBroker(c.store, runner, c.holder, strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET")))
+	mux.HandleFunc("POST "+clusterSSHVIPStartPath, vipBroker.start)
+	mux.HandleFunc("POST "+clusterSSHVIPCheckPath, vipBroker.check)
 	mux.HandleFunc("GET /startup", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
@@ -336,17 +421,39 @@ func (c *clusterController) healthServer() *http.Server {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
-	return &http.Server{Addr: net.JoinHostPort("0.0.0.0", envDefault("BOREALIS_CLUSTER_CONTROLLER_PORT", "8090")), Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	return &http.Server{Addr: net.JoinHostPort("0.0.0.0", envDefault("BOREALIS_CLUSTER_CONTROLLER_PORT", "8090")), Handler: mux,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 }
 
-func (c *clusterController) runOnce(ctx context.Context) error {
+func (c *clusterController) runOnce(ctx context.Context) (result error) {
+	defer func() {
+		if result != nil {
+			c.returnSoak = automaticReturnSoak{}
+		}
+	}()
 	owned, err := c.acquireLease(ctx)
 	if err != nil || !owned {
-		return err
+		c.returnSoak = automaticReturnSoak{}
+		controllerErr := c.discardSourceStage()
+		return errors.Join(err, controllerErr)
 	}
-	leaseGuard := startClusterControllerLeaseGuard(ctx, c.leaseRenewInterval, c.acquireLease)
+	confirmedAt := time.Now()
+	if confirmed := c.leaseConfirmedAt.Load(); confirmed != nil {
+		confirmedAt = *confirmed
+	}
+	leaseGuard := startOwnershipLeaseGuard(ctx, c.leaseRenewInterval, clusterControllerLeaseRenewalGrace, confirmedAt, errClusterControllerLeaseLost, c.acquireLease)
+	// Standbys may still hold idle operation-store sockets to the former
+	// primary. Discard those before beginning work under newly acquired lease.
+	c.store.db.SetMaxIdleConns(0)
+	c.store.db.SetMaxIdleConns(c.maxIdleConnections)
 	defer leaseGuard.Close()
 	runCtx := leaseGuard.Context()
+	if clusterbootstrap.IsPairExecutor() {
+		return c.runReservedPair(runCtx)
+	}
+	if err := c.pruneSourceStage(runCtx); err != nil {
+		return err
+	}
 	if err := c.reconcileAdmissions(runCtx); err != nil {
 		return err
 	}
@@ -362,14 +469,49 @@ func (c *clusterController) runOnce(ctx context.Context) error {
 	if runner, ok := c.runner.(*kubernetesClusterStepRunner); ok {
 		c.observeRuntimeRoles(runCtx, runner)
 		c.observeCustomResources(runCtx, runner)
-		c.observeSharedArtifactStorage(runCtx, runner)
+		suspect, incident := c.observeMemberInfrastructure(runCtx, runner)
+		var maintenanceErr error
+		switch {
+		case incident != "":
+			maintenanceErr = c.reconcileAutomaticNodeIsolation(runCtx, runner, incident)
+		default:
+			c.returnSoak = automaticReturnSoak{}
+			maintenanceErr = c.reconcileAutomaticIsolation(runCtx, runner, suspect)
+		}
+		if maintenanceErr != nil {
+			c.returnSoak = automaticReturnSoak{}
+			if message := maintenanceErr.Error(); message != c.lastIsolationError {
+				log.Printf("automatic Engine maintenance pending: %s", message)
+				c.lastIsolationError = message
+			}
+		} else {
+			c.lastIsolationError = ""
+		}
+		if incident == "" && suspect == "" && c.now().Sub(c.lastDeferredAgentCheck) >= 30*time.Second {
+			c.lastDeferredAgentCheck = c.now()
+			err := c.confirmDeferredAgentPaths(runCtx, runner)
+			if err != nil && err.Error() != c.lastDeferredAgentError {
+				c.lastDeferredAgentError = err.Error()
+				log.Printf("post-return Agent confirmation pending: %v", err)
+			} else if err == nil {
+				c.lastDeferredAgentError = ""
+			}
+		}
 		if recovered, recoveryErr := c.reconcileLostHMRNode(runCtx, runner); recoveryErr != nil || recovered {
 			return recoveryErr
+		}
+		if runner.kube != nil {
+			if handled, err := c.reconcileClusterExistingIdentityMutation(runCtx, runner.kube.getJSON); handled || err != nil {
+				return err
+			}
 		}
 	}
 	operation, ok, err := c.claimOperation(runCtx)
 	if err != nil || !ok {
 		return err
+	}
+	if operation.Kind == "node_maintenance" && operation.CurrentStep == maintenanceRestoreWithdrawal {
+		return c.withdrawFailedMaintenanceRestore(runCtx, operation)
 	}
 	// Old queued or interrupted entry may predate the API/store gate. Fail it
 	// through normal recovery state before creating intent or running any step.
@@ -384,6 +526,25 @@ func (c *clusterController) runOnce(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	if operation.Kind == "ssh_onboarding" {
+		if operation.CurrentStep == clusterActivateMemberBoot {
+			return c.activateAdmittedMemberBoot(runCtx, operation)
+		}
+		if textInSet(operation.CurrentStep, "apply_membership", "verify_quorum") {
+			return c.runSSHPreparedAdmissionParent(runCtx, operation)
+		}
+		var observe func(context.Context, string, any) error
+		if runner, ok := c.runner.(*kubernetesClusterStepRunner); ok && runner.kube != nil {
+			observe = runner.kube.getJSON
+		}
+		if textInSet(operation.CurrentStep, "preflight", clusterSSHInspectionOperationStep) {
+			return c.runSSHInspectionParent(runCtx, operation, observe)
+		}
+		if operation.CurrentStep == clusterSSHIdentityRecoveryOperationStep {
+			return c.runSSHIdentityRecoveryParent(runCtx, operation, observe)
+		}
+		return c.runSSHPreparationParent(runCtx, operation, observe)
 	}
 	nodes, err := c.activeNodes(runCtx)
 	if err != nil {
@@ -488,9 +649,29 @@ func (c *clusterController) observeCustomResources(ctx context.Context, runner *
 	}
 }
 
-func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, runner *kubernetesClusterStepRunner) {
+func (c *clusterController) observeMemberInfrastructure(ctx context.Context, runner *kubernetesClusterStepRunner) (suspect, incident string) {
 	nodes, err := c.activeNodes(ctx)
 	if err == nil && len(nodes) == int(clusterSharedArtifactReplicaCount) {
+		// Keep cluster DNS available even when the Engine hosting its first Pod
+		// disappears. Native Deployment reconciliation continues without SQL.
+		now := c.now()
+		if now.Sub(c.lastDNSCheck) >= time.Minute {
+			c.lastDNSCheck = now
+			dnsErr := runner.ensureClusterDNSReplicas(ctx)
+			if dnsErr != nil && dnsErr.Error() != c.lastDNSError {
+				c.lastDNSError = dnsErr.Error()
+				log.Printf("cluster DNS replication pending: %v", dnsErr)
+			} else if dnsErr == nil && c.lastDNSError != "" {
+				c.lastDNSError = ""
+				log.Print("cluster DNS replication recovered")
+			}
+		}
+
+		for _, node := range nodes {
+			if id, ok := strings.CutPrefix(node.DrainReason, "automatic_recovery:"); ok && vipScopeUUID(id) && node.ApplicationState == "drained" {
+				incident = id
+			}
+		}
 		for _, node := range nodes {
 			ready, readyErr := runner.nodeReady(ctx, node.Name)
 			if readyErr != nil {
@@ -498,6 +679,7 @@ func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, ru
 				break
 			}
 			if !ready {
+				suspect = node.ID
 				err = fmt.Errorf("full shared artifact replica reconciliation paused while %s is unavailable", node.Name)
 				break
 			}
@@ -511,28 +693,29 @@ func (c *clusterController) observeSharedArtifactStorage(ctx context.Context, ru
 			log.Printf("cluster shared artifact storage reconciliation recovered")
 			c.lastSharedArtifactError = ""
 		}
-		return
+		return suspect, incident
 	}
 	message := err.Error()
 	if message != c.lastSharedArtifactError {
 		log.Printf("cluster shared artifact storage reconciliation pending: %v", err)
 		c.lastSharedArtifactError = message
 	}
+	return suspect, incident
+}
+
+// xmin distinguishes an operator operation that started and finished during the
+// native reads even if the visible cluster state returned to its prior values.
+type clusterRuntimeRoleSnapshot struct {
+	revision, status, config, activeOperation, hmrState string
+	enabled                                             int
 }
 
 func (c *clusterController) reconcileRuntimeRoles(ctx context.Context, runner *kubernetesClusterStepRunner) error {
-	conn, err := c.store.db.Conn(ctx)
-	if err != nil {
+	var s clusterRuntimeRoleSnapshot
+	if err := c.store.db.QueryRowContext(ctx, `SELECT xmin::text,enabled,status,config_json,COALESCE(active_operation_id,''),hmr_state FROM engine.cluster_state WHERE id=1`).Scan(&s.revision, &s.enabled, &s.status, &s.config, &s.activeOperation, &s.hmrState); err != nil {
 		return err
 	}
-	var enabled int
-	var clusterStatus, configJSON, activeOperationID, hmrState string
-	if err := conn.QueryRowContext(ctx, `SELECT enabled,status,config_json,COALESCE(active_operation_id,''),hmr_state FROM engine.cluster_state WHERE id=1`).Scan(&enabled, &clusterStatus, &configJSON, &activeOperationID, &hmrState); err != nil {
-		conn.Close()
-		return err
-	}
-	conn.Close()
-	if enabled != 1 {
+	if s.enabled != 1 {
 		return nil
 	}
 	owners, err := runner.runtimeRoleOwners(ctx, c.store.db, c.now().UTC().Unix())
@@ -555,19 +738,58 @@ func (c *clusterController) reconcileRuntimeRoles(ctx context.Context, runner *k
 	if err != nil {
 		return err
 	}
-	conn, err = c.store.db.Conn(ctx)
+	if err := c.persistRuntimeRoles(ctx, s, nodes, kubernetesNodes, owners, databaseRuntime); err != nil {
+		return err
+	}
+	for _, node := range nodes {
+		if err := runner.reconcileNodeRuntime(ctx, node, kubernetesNodes[node.Name], c.now().UTC().Unix()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *clusterController) persistRuntimeRoles(ctx context.Context, s clusterRuntimeRoleSnapshot, nodes []clusterControllerNode, kubernetesNodes map[string]map[string]any, owners map[string]string, databaseRuntime map[string]any) error {
+	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
+	}
+	defer tx.Rollback()
+	if err := c.requireLeaseOwnership(ctx, tx); err != nil {
+		return err
+	}
+	if err := checkClusterAutomaticRecoveryLease(ctx, tx, c.holder); err != nil {
+		return err
+	}
+	var revision string
+	if err := tx.QueryRowContext(ctx, `SELECT xmin::text FROM engine.cluster_state WHERE id=1 FOR UPDATE`).Scan(&revision); err != nil {
+		return err
+	}
+	if revision != s.revision {
+		return fmt.Errorf("%w: cluster operation state changed during runtime observation", errClusterConflict)
+	}
+	currentNodes, err := readClusterActiveNodes(ctx, tx, true)
+	if err != nil {
+		return err
+	}
+	if !reflect.DeepEqual(currentNodes, nodes) {
+		return fmt.Errorf("%w: members changed during runtime observation", errClusterConflict)
 	}
 	runtimeDrainObserved := false
 	for index, node := range nodes {
 		if node.ApplicationState == "drained" && node.DrainReason == "k3s_restart_label_drift" {
 			runtimeDrainObserved = true
 		}
-		if updated, changed := clusterObservedDrainTransition(node, kubernetesNodes[node.Name], activeOperationID == "" && hmrState == "inactive"); changed {
-			if _, err := conn.ExecContext(ctx, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason=$1,updated_at=$2 WHERE id=$3 AND membership_state='Active' AND application_state='active'`, updated.DrainReason, c.now().UTC().Unix(), node.ID); err != nil {
-				conn.Close()
+		if updated, changed := clusterObservedDrainTransition(node, kubernetesNodes[node.Name], s.activeOperation == "" && s.hmrState == "inactive"); changed {
+			result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET application_state='drained',drain_reason=$1,updated_at=$2
+				WHERE id=$3 AND node_name=$4 AND membership_state='Active' AND application_state='active' AND COALESCE(drain_reason,'')=''`,
+				updated.DrainReason, c.now().UTC().Unix(), node.ID, node.Name)
+			if err != nil {
 				return err
+			}
+			count, err := result.RowsAffected()
+			if err != nil || count != 1 {
+				return fmt.Errorf("%w: member changed during drain observation", errClusterConflict)
 			}
 			node = updated
 			runtimeDrainObserved = true
@@ -581,34 +803,27 @@ func (c *clusterController) reconcileRuntimeRoles(ctx context.Context, runner *k
 		}
 		after := marshalClusterJSON(node.Roles)
 		if before != after {
-			if _, err := conn.ExecContext(ctx, `UPDATE engine.cluster_nodes SET roles_json=$1,updated_at=$2 WHERE id=$3`, after, c.now().UTC().Unix(), node.ID); err != nil {
-				conn.Close()
+			if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET roles_json=$1,updated_at=$2 WHERE id=$3`, after, c.now().UTC().Unix(), node.ID); err != nil {
 				return err
 			}
 		}
 		nodes[index] = node
 	}
-	config := parseClusterJSON(configJSON)
+	config := parseClusterJSON(s.config)
 	beforeDatabaseRuntime := marshalClusterJSON(mapStringAny(config["database_runtime"]))
-	nextStatus := clusterRuntimeDatabaseStatus(clusterStatus, databaseRuntime)
-	if runtimeDrainObserved {
+	nextStatus := clusterRuntimeDatabaseStatus(s.status, databaseRuntime)
+	if runtimeDrainObserved && s.activeOperation == "" && s.hmrState == "inactive" {
 		nextStatus = "Degraded Quorum"
 	}
-	if beforeDatabaseRuntime != marshalClusterJSON(databaseRuntime) || nextStatus != clusterStatus {
-		if _, err := conn.ExecContext(ctx, `UPDATE engine.cluster_state SET status=$1,config_json=jsonb_set(COALESCE(NULLIF(config_json,''),'{}')::jsonb,'{database_runtime}',$2::jsonb,true)::text,updated_at=$3 WHERE id=1`, nextStatus, marshalClusterJSON(databaseRuntime), c.now().UTC().Unix()); err != nil {
-			conn.Close()
+	if beforeDatabaseRuntime != marshalClusterJSON(databaseRuntime) || nextStatus != s.status {
+		if _, err := tx.ExecContext(ctx, clusterRuntimeDatabaseUpdateSQL, nextStatus, marshalClusterJSON(databaseRuntime), c.now().UTC().Unix()); err != nil {
 			return err
 		}
 	}
-	if err := conn.Close(); err != nil {
+	if err := checkClusterAutomaticRecoveryLease(ctx, tx, c.holder); err != nil {
 		return err
 	}
-	for _, node := range nodes {
-		if err := runner.reconcileNodeRuntime(ctx, node, kubernetesNodes[node.Name], c.now().UTC().Unix()); err != nil {
-			return err
-		}
-	}
-	return nil
+	return tx.Commit()
 }
 
 func clusterObservedDrainTransition(node clusterControllerNode, kubernetesNode map[string]any, steadyState bool) (clusterControllerNode, bool) {
@@ -627,7 +842,59 @@ func (r *kubernetesClusterStepRunner) runtimeDatabaseState(ctx context.Context, 
 	if err := r.kube.getJSON(ctx, path, &cluster); err != nil {
 		return nil, err
 	}
-	return clusterDatabaseRuntimeState(cluster, activeSize), nil
+	state := clusterDatabaseRuntimeState(cluster, activeSize)
+	// CNPG expands before the two joining Engines are admitted. During
+	// that interval the admission workflow owns the stronger WAL barrier.
+	// Do not feed a second sender observation into preparation authority.
+	if activeSize == 3 && state["configured_instances"] == int64(3) {
+		// One bounded primary observation per role refresh. A Ready Pod can be
+		// stuck on an old timeline even while CNPG reports a healthy cluster.
+		rows, err := readClusterAutomaticRecoveryDatabaseSQL(ctx, r.db)
+		if err != nil {
+			rows = nil
+		}
+		observeRuntimeReplication(state, nestedMap(cluster, "status"), rows)
+	}
+	return state, nil
+}
+
+// Runtime display tracks streaming membership and synchronous coverage. Unlike
+// the admission barrier it does not require every flush to match a moving WAL tip.
+func observeRuntimeReplication(state, status map[string]any, rows []clusterAutomaticRecoveryDatabaseRow) {
+	primary := cleanText(status["currentPrimary"])
+	members := nestedMap(status, "instancesReportedState")
+	writer := cleanText(nestedMap(members, primary)["ip"])
+	peers := make(map[string]string)
+	for name, value := range members {
+		if name != primary && clusterSSHStorageInstanceRE.MatchString(name) {
+			peers[name] = cleanText(mapStringAny(value)["ip"])
+		}
+	}
+	streaming, synchronous := 0, false
+	if len(members) == 3 && len(peers) == 2 && clusterSSHStorageInstanceRE.MatchString(primary) && recoveryApplicationIP(writer) {
+		names := make([]string, 0, 2)
+		for name := range peers {
+			names = append(names, name)
+		}
+		seen := map[string]bool{writer: true}
+		for _, row := range rows {
+			if row.Recovery || !row.Server.Valid || row.Server.String != writer || !row.Commit.Valid || row.Commit.String != "on" ||
+				!row.Standbys.Valid || !recoveryDatabaseStandbyPolicy(row.Standbys.String, primary, names[0], names[1]) ||
+				!row.Application.Valid || !row.Client.Valid || !recoveryApplicationIP(row.Client.String) ||
+				peers[row.Application.String] != row.Client.String || seen[row.Client.String] ||
+				!row.State.Valid || row.State.String != "streaming" || !row.Sync.Valid || !textInSet(row.Sync.String, "quorum", "async") || !row.Flush.Valid {
+				continue
+			}
+			seen[row.Client.String] = true
+			streaming++
+			synchronous = synchronous || row.Sync.String == "quorum"
+		}
+	}
+	state["durability_quorum"] = state["durability_quorum"] == true && synchronous
+	state["fully_ready"] = state["fully_ready"] == true && synchronous && streaming == 2 && len(rows) == 2
+	if state["fully_ready"] == false && state["phase"] == "Cluster in healthy state" {
+		state["phase"] = "Waiting for two verified streaming standbys and synchronous replication"
+	}
 }
 
 func clusterDatabaseRuntimeState(cluster map[string]any, activeSize int64) map[string]any {
@@ -658,6 +925,8 @@ func clusterDatabaseRuntimeState(cluster map[string]any, activeSize int64) map[s
 		"primary_pod":                   cleanText(status["currentPrimary"]),
 	}
 }
+
+const clusterRuntimeDatabaseUpdateSQL = `UPDATE engine.cluster_state SET status=$1,config_json=jsonb_set(COALESCE(NULLIF(config_json,''),'{}')::jsonb,'{database_runtime}',$2::jsonb,true)::text,updated_at=$3 WHERE id=1`
 
 func clusterRuntimeDatabaseStatus(current string, database map[string]any) string {
 	if current != "Healthy" && current != "Degraded Database" {
@@ -871,6 +1140,7 @@ func (c *clusterController) reconcileLostHMRNode(ctx context.Context, runner *ku
 		return true, err
 	}
 	recovery := clusterControllerOperation{ID: newClusterUUID(), Kind: "hmr_recover", TargetNodeID: roleNode.ID}
+	var restoredOwners []string
 	for _, node := range standby {
 		if err := runner.patchNodeLabels(ctx, node.Name, map[string]string{
 			"borealis.io/application-state": "drained",
@@ -900,6 +1170,7 @@ func (c *clusterController) reconcileLostHMRNode(ctx context.Context, runner *ku
 		if err := runner.nodeActionJob(ctx, recovery, clusterControllerStep{Name: step.Name + ":activate", NodeID: node.ID}, node, "ExitApplicationDrain"); err != nil {
 			return true, err
 		}
+		restoredOwners = append(restoredOwners, node.Name)
 	}
 	target := clusterNodeByID(nodes, targetID)
 	if target.ID == "" {
@@ -926,7 +1197,7 @@ func (c *clusterController) reconcileLostHMRNode(ctx context.Context, runner *ku
 			return true, err
 		}
 	}
-	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, targetName); err != nil {
+	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, targetName, restoredOwners); err != nil {
 		return true, err
 	}
 	now := c.now().UTC().Unix()
@@ -976,6 +1247,10 @@ func clusterControllerStepTimeout(step string) time.Duration {
 func clusterOperationSteps(operation clusterControllerOperation, nodes []clusterControllerNode) ([]clusterControllerStep, error) {
 	base := []clusterControllerStep{{Name: "preflight"}}
 	switch operation.Kind {
+	case restoreRefreshKind:
+		return restoreSteps(operation, nodes)
+	case "ssh_onboarding":
+		return append(base, clusterControllerStep{Name: clusterSSHInspectionOperationStep}, clusterControllerStep{Name: clusterSSHQualificationStep}), nil
 	case "engine_update":
 		ordered, err := clusterUpdateNodes(operation, nodes)
 		if err != nil {
@@ -1175,8 +1450,9 @@ func clusterUpdateNodes(operation clusterControllerOperation, nodes []clusterCon
 }
 
 func clusterRemovalNodes(operation clusterControllerOperation, nodes []clusterControllerNode) ([]clusterControllerNode, error) {
-	ids := anySlice(operation.Payload["removal_node_ids"])
-	if len(ids) == 0 {
+	rawIDs, pinned := operation.Payload["removal_node_ids"]
+	ids := anySlice(rawIDs)
+	if !pinned {
 		for _, id := range clusterRemovalNodeIDs(operation.TargetNodeID, operation.Payload) {
 			ids = append(ids, id)
 		}
@@ -1203,14 +1479,9 @@ func clusterRemovalNodes(operation clusterControllerOperation, nodes []clusterCo
 		}
 		selected = append(selected, node)
 	}
-	sort.SliceStable(selected, func(i, j int) bool {
-		left := clusterNodeLeadershipWeight(selected[i])
-		right := clusterNodeLeadershipWeight(selected[j])
-		if left == right {
-			return selected[i].Name < selected[j].Name
-		}
-		return left < right
-	})
+	// Role ownership changes during removal. Re-sorting would move the current
+	// checkpoint across its sibling and could skip or replay that sibling's steps.
+	// Both the pinned cohort and legacy target fields already have stable order.
 	return selected, nil
 }
 
@@ -1257,14 +1528,14 @@ func (c *clusterController) acquireLease(ctx context.Context) (bool, error) {
 	}
 	acquireCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	started := time.Now()
 	now := c.now().UTC().Unix()
 	expires := now + int64(clusterControllerLeaseTTL/time.Second)
-	conn, err := c.store.db.Conn(acquireCtx)
-	if err != nil {
-		return false, err
+	executor := c.leaseTransport
+	if executor == nil {
+		executor = c.store.db
 	}
-	defer conn.Close()
-	result, err := conn.ExecContext(acquireCtx, `
+	result, err := executor.ExecContext(acquireCtx, `
 		INSERT INTO engine.cluster_application_leases(name, holder, expires_at, updated_at)
 		VALUES($1,$2,$3,$4)
 		ON CONFLICT(name) DO UPDATE
@@ -1273,20 +1544,12 @@ func (c *clusterController) acquireLease(ctx context.Context) (bool, error) {
 		   OR engine.cluster_application_leases.expires_at < EXCLUDED.updated_at
 	`, clusterControllerLeaseName, c.holder, expires, now)
 	if err != nil {
-		if acquireCtx.Err() != nil {
-			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
-			// A primary transition can leave several old Service connections
-			// idle in this controller-only pool. Retiring only the connection
-			// selected above would spend one acquisition timeout per stale
-			// socket before a standby can acquire the controller lease.
-			c.store.db.SetMaxIdleConns(0)
-			if c.maxIdleConnections > 0 {
-				c.store.db.SetMaxIdleConns(c.maxIdleConnections)
-			}
-		}
 		return false, err
 	}
 	rows, err := result.RowsAffected()
+	if rows == 1 && err == nil {
+		c.leaseConfirmedAt.Store(&started)
+	}
 	return rows == 1, err
 }
 
@@ -1328,14 +1591,51 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 	}
 	var operation clusterControllerOperation
 	var targetNodeID, targetRelease, targetSHA, payloadJSON string
-	err = tx.QueryRowContext(ctx, `
+	query := `
 		SELECT o.id, o.kind, o.state, o.current_step,
 		       COALESCE(o.target_node_id,''), COALESCE(o.target_release,''), COALESCE(o.target_sha,''), o.payload_json, o.attempt
 		  FROM engine.cluster_operations o
 		  JOIN engine.cluster_state c ON c.active_operation_id=o.id
 		 WHERE o.state IN ('queued','running','waiting')
-		 FOR UPDATE OF o SKIP LOCKED
-	`).Scan(&operation.ID, &operation.Kind, &operation.State, &operation.CurrentStep, &targetNodeID, &targetRelease, &targetSHA, &payloadJSON, &operation.Attempt)
+		   AND o.kind<>'ssh_identity_recovery'
+           AND (o.kind<>'restore_refresh' OR o.payload_json::jsonb->'files_ready'='true'::jsonb
+                OR o.created_at+300<=extract(epoch FROM statement_timestamp()))
+		   AND NOT(o.kind='node_maintenance' AND o.payload_json::jsonb ? 'automatic_recovery')
+		   AND (o.kind<>'ssh_onboarding' OR o.current_step<>'prepare_ssh_targets'
+		     OR o.payload_json::jsonb->'ssh_preparation'->>'version' IN ('1','2')
+		     OR (o.state='running' AND NOT (o.payload_json::jsonb ? 'ssh_preparation')
+		       AND o.payload_json::jsonb ? 'ssh_preparation_authorization'
+		       AND EXISTS (
+		         SELECT 1 FROM engine.cluster_onboarding_targets t
+		         WHERE t.operation_id=o.id GROUP BY t.operation_id
+		         HAVING bool_and(t.state='queued' AND t.current_step IN ('qualification_complete','pair_reconcile')
+                     AND o.payload_json::jsonb#>>'{ssh_qualification,installation,restart_sha256}' IS NOT NULL AND COALESCE(o.error_text,'')=''
+                     AND (t.credential_state='required'
+                        OR COALESCE(o.payload_json::jsonb#>>'{ssh_pair_auto,controller}',o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}')<>$3
+                        OR COALESCE(o.payload_json::jsonb#>>'{ssh_pair_auto,after}',o.payload_json::jsonb#>>'{ssh_preparation_confirmation,confirmed_at}')::bigint+$4::bigint<=extract(epoch FROM statement_timestamp())))
+                    OR bool_and(t.state='running' AND t.current_step='stage_source'
+		           AND ((t.lease_holder<>'' AND t.lease_expires_at>0
+		             AND t.lease_expires_at<=extract(epoch FROM statement_timestamp()))
+		             OR (t.credential_state='required' AND t.lease_holder='' AND t.lease_expires_at=0))))))
+		   AND NOT (o.kind='ssh_onboarding' AND o.state='waiting' AND o.current_step='qualify_ssh_targets'
+             AND COALESCE(o.payload_json::jsonb->>'target_count','')='2'
+             AND COALESCE(o.payload_json::jsonb->>'ssh_source_staging_required','')='false'
+             AND NOT(o.payload_json::jsonb ? 'ssh_preparation_request'))
+           AND NOT (o.kind='ssh_onboarding' AND o.current_step='recover_ssh_preparation')
+		   AND NOT (o.kind='ssh_onboarding' AND COALESCE(o.error_text,'') IN ($1,$2))
+		 `
+	args := []any{clusterSSHPreparedAdmissionRunning, clusterSSHPreparedAdmissionBlocked, c.holder, int64(pairReadinessWindow / time.Second)}
+	if clusterbootstrap.IsPairExecutor() {
+		pin, err := clusterbootstrap.RecoveryPair()
+		if err != nil {
+			return operation, false, err
+		}
+		query += ` AND o.id=$5 AND o.kind='ssh_onboarding' AND o.state='running' AND c.hmr_state='inactive'
+ AND o.current_step IN ('prepare_ssh_targets','apply_membership','verify_quorum','activate_member_boot') AND (o.current_step='activate_member_boot' OR coalesce(o.error_text,'')='')
+ AND o.payload_json::jsonb#>>'{ssh_pair_resume,plan_sha256}'=$6 AND o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}'=$7`
+		args = append(args, pin.Operation, pin.Plan, c.holder)
+	}
+	err = tx.QueryRowContext(ctx, query+" FOR UPDATE OF o SKIP LOCKED", args...).Scan(&operation.ID, &operation.Kind, &operation.State, &operation.CurrentStep, &targetNodeID, &targetRelease, &targetSHA, &payloadJSON, &operation.Attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return clusterControllerOperation{}, false, nil
 	}
@@ -1346,6 +1646,14 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 	operation.TargetRelease = targetRelease
 	operation.TargetSHA = targetSHA
 	operation.Payload = parseClusterJSON(payloadJSON)
+	// Waiting SSH proposals retain their exact confirmed payload and phase.
+	// Reading them never starts preparation or replaces original ownership.
+	if operation.Kind == "ssh_onboarding" && (operation.State == "waiting" || operation.CurrentStep == clusterActivateMemberBoot || clusterSSHPreparedAuthorityPhase(operation.CurrentStep)) {
+		if err := tx.Commit(); err != nil {
+			return clusterControllerOperation{}, false, err
+		}
+		return operation, true, nil
+	}
 	if runner, ok := c.runner.(*kubernetesClusterStepRunner); ok {
 		actionImage := clusterOperationActionImage(operation, runner.actionImage)
 		if !borealisOperatorImmutableImageRefPattern.MatchString(actionImage) {
@@ -1379,15 +1687,17 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 }
 
 func (c *clusterController) activeNodes(ctx context.Context) ([]clusterControllerNode, error) {
-	conn, err := c.store.db.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer conn.Close()
-	rows, err := conn.QueryContext(ctx, `
+	return readClusterActiveNodes(ctx, c.store.db, false)
+}
+
+func readClusterActiveNodes(ctx context.Context, db clusterAutomaticRecoveryReader, lock bool) ([]clusterControllerNode, error) {
+	query := `
 		SELECT id, node_name, application_state, COALESCE(release_tag,''), COALESCE(release_sha,''), COALESCE(drain_reason,''), roles_json, probe_health_json
-		  FROM engine.cluster_nodes WHERE membership_state='Active' ORDER BY node_name
-	`)
+		  FROM engine.cluster_nodes WHERE membership_state='Active' ORDER BY node_name`
+	if lock {
+		query += " FOR UPDATE"
+	}
+	rows, err := db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -1422,8 +1732,15 @@ func (c *clusterController) advanceOperation(ctx context.Context, operation clus
 		return err
 	}
 	now := c.now().UTC().Unix()
-	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step=$1, updated_at=$2 WHERE id=$3 AND state='running'`, nextStep, now, operation.ID); err != nil {
+	result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step=$1, updated_at=$2
+		WHERE id=$3 AND state='running' AND attempt=$4 AND current_step=$5
+		AND EXISTS(SELECT 1 FROM engine.cluster_state WHERE id=1 AND active_operation_id=$3)`,
+		nextStep, now, operation.ID, operation.Attempt, operation.CurrentStep)
+	if err != nil {
 		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return errors.Join(errClusterConflict, err)
 	}
 	if nodeID, state, reason, ok := clusterOperationNodeStateTransition(operation); ok {
 		if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET application_state=$1,drain_reason=$2,updated_at=$3 WHERE id=$4 AND membership_state='Active'`, state, nullClusterString(reason), now, nodeID); err != nil {
@@ -1448,7 +1765,16 @@ func (c *clusterController) advanceOperation(ctx context.Context, operation clus
 	return tx.Commit()
 }
 
+// A native topology change can invalidate the original member roster even when
+// the affected durable Node row and hostname survive. Other operations retain it.
+func changesClusterMembership(kind string) bool {
+	return textInSet(kind, "cluster_enable", "membership_scale", "membership_admit", "node_remove")
+}
+
 func (c *clusterController) failOperation(ctx context.Context, operation clusterControllerOperation, cause error) error {
+	if maintenanceRestoreTrial(operation) {
+		return c.queueMaintenanceRestoreWithdrawal(ctx, operation, cause)
+	}
 	conn, err := c.store.db.Conn(ctx)
 	if err != nil {
 		return errors.Join(cause, err)
@@ -1479,10 +1805,16 @@ func (c *clusterController) failOperation(ctx context.Context, operation cluster
 		}
 	}
 	isHMR := operation.Kind == "hmr_start" || operation.Kind == "hmr_exit"
-	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET status='Degraded Quorum',hmr_state=CASE WHEN $3 THEN 'restore_failed' ELSE hmr_state END,active_operation_id=NULL,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, operation.ID, isHMR); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET status=CASE WHEN $5 THEN status ELSE 'Degraded Quorum' END,hmr_state=CASE WHEN $3 THEN 'restore_failed' ELSE hmr_state END,
+ config_json=CASE WHEN $4 AND (config_json::jsonb ?| array['current_admission_operation_id','current_recovery_artifact_admission_id']) THEN (config_json::jsonb-'current_admission_operation_id'-'current_recovery_artifact_admission_id')::text ELSE config_json END,
+ active_operation_id=NULL,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, operation.ID, isHMR, changesClusterMembership(operation.Kind), operation.Kind == restoreRefreshKind); err != nil {
 		return errors.Join(cause, err)
 	}
-	if err := insertClusterEvent(ctx, tx, operation.ID, "", "", "operation_failed", "failed", "Operation halted; affected node remains drained. Retry or recover explicitly.", map[string]any{"step": operation.CurrentStep, "error": message}, now); err != nil {
+	notice := "Operation halted. Check node drain state and review the failed step before retrying or recovering."
+	if operation.Kind == "engine_update" && operation.CurrentStep == "preflight" {
+		notice = "Engine update stopped at preflight. Review the failed check, correct the cause and retry this operation."
+	}
+	if err := insertClusterEvent(ctx, tx, operation.ID, "", "", "operation_failed", "failed", notice, map[string]any{"step": operation.CurrentStep, "error": message}, now); err != nil {
 		return errors.Join(cause, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -1492,6 +1824,22 @@ func (c *clusterController) failOperation(ctx context.Context, operation cluster
 }
 
 func (c *clusterController) completeOperation(ctx context.Context, operation clusterControllerOperation, nodes []clusterControllerNode) error {
+	var artifactOrigin *clusterRecoveryArtifactReference
+	var artifactWait string
+	if required, present := operation.Payload[requireConversionRecoveryArtifact]; operation.Kind == "cluster_enable" && present {
+		if required != true || operation.CurrentStep != "verify_cluster" {
+			return errClusterConflict
+		}
+		artifactOrigin, artifactWait = c.conversionRecoveryArtifact(ctx)
+	}
+	var removal clusterRemovalCompletion
+	if operation.Kind == "node_remove" {
+		var err error
+		removal, err = prepareClusterRemovalCompletion(operation, nodes)
+		if err != nil {
+			return err
+		}
+	}
 	conn, err := c.store.db.Conn(ctx)
 	if err != nil {
 		return err
@@ -1512,7 +1860,20 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 		return err
 	}
 	switch operation.Kind {
+	case restoreRefreshKind: // A rollout cannot declare quorum healthy.
 	case "cluster_enable":
+		if artifactOrigin != nil || artifactWait != "" {
+			var current bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM engine.cluster_operations o
+ JOIN engine.cluster_state c ON c.id=1 AND c.active_operation_id=o.id AND c.enabled=0
+ WHERE o.id=$1 AND o.attempt=$2 AND o.kind='cluster_enable' AND o.state='running' AND o.current_step='verify_cluster'
+ AND o.payload_json::jsonb=$3::jsonb)`, operation.ID, operation.Attempt, marshalClusterJSON(operation.Payload)).Scan(&current); err != nil || !current {
+				return errClusterConflict
+			}
+		}
+		if artifactWait != "" {
+			return c.recordConversionArtifactWait(ctx, tx, operation, artifactWait, now)
+		}
 		nodeName := cleanText(operation.Payload["node_name"])
 		managementIP := cleanText(operation.Payload["management_ip"])
 		architecture := cleanText(operation.Payload["architecture"])
@@ -1527,8 +1888,16 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 			baselineRelease := cleanText(operation.Payload["baseline_release"])
 			baselineSHA := cleanText(operation.Payload["baseline_sha"])
 			nextConfig := parseClusterJSON(configJSON)
+			if artifactOrigin != nil {
+				nextConfig[recoveryArtifactOriginKey] = artifactOrigin
+			}
 			nextConfig["k3s_version"] = cleanText(operation.Payload["k3s_version"])
 			nextConfig["release_channel"] = clusterReleaseChannel(baselineRelease)
+			if tag := cleanText(operation.Payload["development_ancestor_release"]); clusterDevelopmentReleaseRE.MatchString(baselineRelease) && clusterReleaseBase(tag) != "" {
+				nextConfig["development_ancestor_release"] = tag
+				nextConfig["development_ancestor_sha"] = cleanText(operation.Payload["development_ancestor_sha"])
+				nextConfig["development_version_floor"] = clusterReleaseBase(tag)
+			}
 			if clusterReleaseChannel(baselineRelease) == "stable" {
 				nextConfig["last_stable_release"] = baselineRelease
 				nextConfig["last_stable_sha"] = baselineSHA
@@ -1565,6 +1934,9 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET application_state=$1,drain_reason=$2,updated_at=$3 WHERE id=$4`, state, nullClusterString(reason), now, operation.TargetNodeID)
 		if err == nil && state == "active" {
+			err = settleSupersededAutomaticIncident(ctx, tx, operation, operation.TargetNodeID, now)
+		}
+		if err == nil && state == "active" {
 			var drained int64
 			if err = tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM engine.cluster_nodes WHERE membership_state='Active' AND application_state<>'active'`).Scan(&drained); err == nil {
 				status := completedClusterRecoveryStatus(operation, clusterStatus, activeSize, desiredSize, drained == 0, parseClusterJSON(configJSON))
@@ -1575,8 +1947,19 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 		status := completedClusterRecoveryStatus(operation, clusterStatus, activeSize, desiredSize, true, parseClusterJSON(configJSON))
 		_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET status=$1,updated_at=$2 WHERE id=1`, status, now)
 	case "node_remove":
-		for _, rawID := range anySlice(operation.Payload["removal_node_ids"]) {
-			_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET membership_state='Removed',application_state='drained',drain_reason=$1,roles_json='{}',updated_at=$2 WHERE id=$3`, firstText(cleanText(operation.Payload["reason"]), "removed"), now, cleanText(rawID))
+		// Native absence/quorum observations authorize only this original
+		// operation and active census, not a replacement or resumed attempt.
+		if err := c.requireRemovalCompletion(ctx, tx, operation, removal, activeSize); err != nil {
+			return err
+		}
+		for _, node := range removal.targets {
+			if err := settleSupersededAutomaticIncident(ctx, tx, operation, node.ID, now); err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_nodes SET membership_state='Removed',application_state='drained',drain_reason=$1,roles_json='{}',updated_at=$2 WHERE id=$3`, firstText(cleanText(operation.Payload["reason"]), "removed"), now, node.ID)
+			if err == nil {
+				err = completeFencedSSHTarget(ctx, tx, operation, node, now)
+			}
 			if err != nil {
 				break
 			}
@@ -1644,14 +2027,22 @@ func (c *clusterController) completeOperation(ctx context.Context, operation clu
 	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state='succeeded',current_step='complete',finished_at=$1,updated_at=$1 WHERE id=$2`, now, operation.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state='succeeded',current_step='complete',finished_at=$1,updated_at=$1,
+ error_text=CASE WHEN kind='cluster_enable' THEN NULL ELSE error_text END WHERE id=$2`, now, operation.ID); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=NULL,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, operation.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=NULL,updated_at=$1,
+ config_json=CASE WHEN $3 AND (config_json::jsonb ?| array['current_admission_operation_id','current_recovery_artifact_admission_id']) THEN (config_json::jsonb-'current_admission_operation_id'-'current_recovery_artifact_admission_id')::text ELSE config_json END
+ WHERE id=1 AND active_operation_id=$2`, now, operation.ID, changesClusterMembership(operation.Kind)); err != nil {
 		return err
 	}
 	if err := insertClusterEvent(ctx, tx, operation.ID, "", "", "operation_succeeded", "succeeded", "Cluster operation completed.", map[string]any{"kind": operation.Kind}, now); err != nil {
 		return err
+	}
+	if operation.Kind == "node_remove" {
+		if err := c.requireLeaseOwnership(ctx, tx); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1683,11 +2074,18 @@ func completedEngineReleaseConfig(config map[string]any, operation clusterContro
 	nextConfig := copyMap(config)
 	releaseChannel := clusterReleaseChannel(operation.TargetRelease)
 	nextConfig["release_channel"] = releaseChannel
+	if releaseChannel == "development" {
+		nextConfig["development_version_floor"] = cleanText(operation.Payload["development_version_floor"])
+		nextConfig["development_validation_status"] = cleanText(operation.Payload["validation_status"])
+	} else {
+		delete(nextConfig, "development_version_floor")
+		delete(nextConfig, "development_validation_status")
+	}
 	compatibility := clusterCompatibilityMap(operation.Payload["compatibility"])
-	if releaseChannel == "qualification" && cleanText(compatibility["database_migration"]) == "expand-contract" {
+	if textInSet(releaseChannel, "qualification", "development") && cleanText(compatibility["database_migration"]) == "expand-contract" {
 		nextConfig["qualification_schema_finalize_pending"] = true
 	}
-	if releaseChannel == "qualification" && clusterReleaseChannel(cleanText(operation.Payload["source_release"])) == "stable" {
+	if textInSet(releaseChannel, "qualification", "development") && clusterReleaseChannel(cleanText(operation.Payload["source_release"])) == "stable" {
 		nextConfig["last_stable_release"] = cleanText(operation.Payload["source_release"])
 		nextConfig["last_stable_sha"] = cleanText(operation.Payload["source_sha"])
 	}
@@ -1727,11 +2125,15 @@ func truncateClusterError(value string, maximum int) string {
 }
 
 func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation clusterControllerOperation, step clusterControllerStep, nodes []clusterControllerNode) error {
+	ctx = r.soakContext(ctx, operation, step)
 	if operation.Kind == "hmr_start" {
 		return errClusterHMREntryDisabled
 	}
 	if r == nil || r.kube == nil {
 		return errors.New("Kubernetes cluster runner is unavailable")
+	}
+	if operation.Kind == restoreRefreshKind {
+		return r.refreshRestoredService(ctx, operation, step)
 	}
 	if step.Name == "preflight" {
 		if plannedClusterRemoval(operation) {
@@ -1832,9 +2234,14 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 		return r.preparePostgresRemoval(ctx, operation, nodes)
 	}
 	if step.Name == "scale_postgres_membership" {
-		return r.scaleCNPG(ctx, int(coerceInt64(operation.Payload["target_size"])))
+		return r.scaleCNPGMembership(ctx, int(coerceInt64(operation.Payload["target_size"])), operation, nodes)
 	}
 	if step.Name == "scale_shared_artifact_membership" {
+		if plannedClusterRemoval(operation) {
+			if err := r.requireRemovalCohortAbsent(ctx, operation, nodes); err != nil {
+				return err
+			}
+		}
 		survivors, err := clusterRemovalSurvivorNodes(operation, nodes)
 		if err != nil {
 			return err
@@ -1859,7 +2266,17 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 		phaseOperation.Payload["schema_phase"] = phase
 		return r.nodeActionJob(ctx, phaseOperation, step, node, "RunSchemaPhase")
 	}
+	if step.Name == "verify_cluster" && operation.Kind == "engine_update" && len(nodes) == 3 && clusterAllNodesAtRevision(nodes, operation.TargetSHA) {
+		if err := r.upgradeFailoverQuorum(ctx); err != nil {
+			return fmt.Errorf("verify managed PostgreSQL failover quorum: %w", err)
+		}
+	}
 	if step.Name == "verify_cluster" || step.Name == "verify_quorum" || step.Name == "verify_postgres" {
+		if step.Name == "verify_quorum" && plannedClusterRemoval(operation) {
+			if err := r.requireRemovalCohortAbsent(ctx, operation, nodes); err != nil {
+				return err
+			}
+		}
 		return r.verifyReadyEndpoints(ctx)
 	}
 	if step.Name == "apply_cluster_foundation" {
@@ -1926,9 +2343,14 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			return err
 		}
 		// PostgreSQL is deliberately pinned to the first restored standby, but
-		// kube-vip may elect either eligible non-target node for each VIP.
-		// HMR exit only needs production roles to leave the target safely.
-		return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name)
+		// kube-vip may elect any standby restored by the preceding steps.
+		var restoredOwners []string
+		for _, node := range nodes {
+			if node.ID != targetID {
+				restoredOwners = append(restoredOwners, node.Name)
+			}
+		}
+		return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name, restoredOwners)
 	}
 	if step.Name == "hmr_fence_target_roles" {
 		target := clusterNodeByID(nodes, step.NodeID)
@@ -2015,12 +2437,8 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			if err := r.nodeActionJob(ctx, restore, clusterControllerStep{Name: step.Name + ":start", NodeID: node.ID}, node, "InspectCandidateHealth"); err != nil {
 				return err
 			}
-			timer := time.NewTimer(r.soak)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
+			if err := r.waitOperationSoak(ctx, "candidate"); err != nil {
+				return err
 			}
 			return r.nodeActionJob(ctx, restore, clusterControllerStep{Name: step.Name + ":finish", NodeID: node.ID}, node, "InspectCandidateHealth")
 		}
@@ -2039,9 +2457,10 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 		}
 		action := strings.TrimPrefix(step.Name, "node:"+step.NodeID+":")
 		var removalFence clusterRemovalFence
+		var removalNode map[string]any
 		if plannedClusterRemoval(operation) {
 			var err error
-			removalFence, _, err = r.removalFenceStatus(ctx, operation, node)
+			removalFence, removalNode, err = r.removalFenceStatus(ctx, operation, node)
 			if err != nil {
 				return err
 			}
@@ -2059,7 +2478,7 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			if operation.Kind == "node_remove" {
 				return r.transferRemovalRolesAway(ctx, operation, node, nodes)
 			}
-			return r.transferRolesAway(ctx, node, nodes)
+			return r.transferRolesAway(ctx, node, nodes, operation.Kind == "node_maintenance")
 		case "enter_drain":
 			return r.nodeActionJob(ctx, operation, step, node, "EnterApplicationDrain")
 		case "wait_endpoint_withdrawal":
@@ -2070,6 +2489,14 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			}
 			return r.prepareRemovalFence(ctx, operation, node)
 		case "remove_etcd_membership":
+			// Keep kubelet available until the target workloads actually exit.
+			// K3s uses KillMode=process and surviving shims can outlive membership.
+			annotations := clusterStringMap(nestedMap(removalNode, "metadata")["annotations"])
+			if removalFence.AcknowledgedAt > 0 && removalNode != nil && annotations[clusterK3sEtcdRemoveAnnotation] != "true" && annotations[clusterK3sEtcdRemovedNameAnnotation] == "" {
+				if err := r.drainFencedWorkloads(ctx, node.Name); err != nil {
+					return err
+				}
+			}
 			return r.removeEtcdMembership(ctx, node.Name, removalFence)
 		case "wait_member_fenced":
 			return r.waitNodeNotReady(ctx, node.Name)
@@ -2077,8 +2504,19 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			if plannedClusterRemoval(operation) {
 				return r.deleteNodeResourceWithFence(ctx, node.Name, &removalFence)
 			}
+			if _, fenced := operation.Payload[poweredOffRepairKey]; fenced {
+				return r.checkPoweredOffRepairNode(ctx, operation, node, true)
+			}
 			return r.deleteNodeResource(ctx, node.Name)
 		case "verify_member_removed":
+			if plannedClusterRemoval(operation) {
+				if removalNode != nil {
+					return errors.New("removed Engine still registered; keep it fenced")
+				}
+				if err := r.awaitLocalRetirement(ctx, operation, removalFence); err != nil {
+					return err
+				}
+			}
 			return r.verifyMemberRemoved(ctx, operation, node.Name, nodes)
 		case "fetch_release":
 			return r.nodeActionJob(ctx, operation, step, node, "FetchRelease")
@@ -2101,12 +2539,8 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			if err := r.nodeActionJob(ctx, operation, clusterControllerStep{Name: step.Name + ":start", NodeID: node.ID}, node, "InspectCandidateHealth"); err != nil {
 				return err
 			}
-			timer := time.NewTimer(r.soak)
-			defer timer.Stop()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
+			if err := r.waitOperationSoak(ctx, "candidate"); err != nil {
+				return err
 			}
 			return r.nodeActionJob(ctx, operation, clusterControllerStep{Name: step.Name + ":finish", NodeID: node.ID}, node, "InspectCandidateHealth")
 		case "promote_candidate":
@@ -2115,10 +2549,20 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			return r.nodeActionJob(ctx, operation, step, node, "PrepareApplicationRestore")
 		case "inspect_health":
 			return r.nodeActionJob(ctx, operation, step, node, "InspectHealth")
-		case "minimum_ready_soak":
-			return r.minimumReadySoak(ctx, node.Name)
+		case "minimum_ready_soak", "minimum_role_soak":
+			if err := r.minimumReadySoak(ctx, node.Name); err != nil {
+				return err
+			}
+			return r.verifyMaintenanceArtifact(ctx, operation, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout))
 		case "restore_roles":
-			if err := r.setNodeRoleEligibility(ctx, node.Name, true); err != nil {
+			if operation.Kind == "node_maintenance" {
+				if err := r.maintenanceRoleLabels(ctx, operation, node, true); err != nil {
+					return err
+				}
+				if err := r.scaleNodeWorkloadWithReadiness(ctx, node.Name, "wireguard-tunnel", true, false); err != nil {
+					return err
+				}
+			} else if err := r.setNodeRoleEligibility(ctx, node.Name, true); err != nil {
 				return err
 			}
 			if len(nodes) == 1 {
@@ -2127,8 +2571,6 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			return nil
 		case "inspect_role_health":
 			return r.nodeActionJob(ctx, operation, step, node, "InspectHealth")
-		case "minimum_role_soak":
-			return r.minimumReadySoak(ctx, node.Name)
 		case "exit_drain":
 			if err := r.nodeActionJob(ctx, operation, step, node, "ExitApplicationDrain"); err != nil {
 				return err
@@ -2212,10 +2654,22 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 		}
 		pending = append(pending, node)
 	}
+	mutated := false
+	preparedContainment := clusterSSHPreparedAdmissionRuntimeFrom(ctx) != nil
+	contain := func(cause error) error {
+		if !mutated || !preparedContainment {
+			return cause
+		}
+		return errors.Join(cause, r.containClusterSSHPreparedAdmissionTargets(ctx, operation, pending))
+	}
 	newSize := len(activeNodes) + len(pending)
 	for _, node := range pending {
 		if err := r.waitNodeReady(ctx, node.Name); err != nil {
-			return err
+			return contain(err)
+		}
+		mutated = true
+		if bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx); bound != nil {
+			bound.mutated = true
 		}
 		if err := r.patchNodeLabels(ctx, node.Name, map[string]string{
 			"borealis.io/application-state":         "drained",
@@ -2225,7 +2679,7 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 			"borealis.io/postgres-primary-eligible": "false",
 			"borealis.io/hmr-target":                "false",
 		}); err != nil {
-			return err
+			return contain(err)
 		}
 	}
 	k3sVersion := cleanText(operation.Payload["k3s_version"])
@@ -2238,15 +2692,15 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 		conformance.TargetNodeID = node.ID
 		conformance.TargetRelease = action.targetRelease
 		if err := r.nodeActionJob(ctx, conformance, clusterControllerStep{Name: action.stepName, NodeID: node.ID}, node, action.verb); err != nil {
-			return err
+			return contain(err)
 		}
 	}
-	if err := r.scaleCNPG(ctx, newSize); err != nil {
-		return err
+	if err := r.expandCNPGForAdmission(ctx, len(activeNodes) == 2); err != nil {
+		return contain(err)
 	}
 	storageNodes := append(append(make([]clusterControllerNode, 0, newSize), activeNodes...), pending...)
-	if err := r.waitForSharedArtifactStorageHA(ctx, storageNodes); err != nil {
-		return fmt.Errorf("shared Agent artifact storage did not reach one healthy replica per Engine: %w", err)
+	if err := r.waitForAdmissionArtifacts(ctx, storageNodes); err != nil {
+		return contain(fmt.Errorf("shared Agent artifact storage did not reach one healthy replica per Engine: %w", err))
 	}
 	for _, node := range pending {
 		redeploy := operation
@@ -2259,39 +2713,31 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 				actionOperation.TargetRelease = action.targetRelease
 			}
 			if err := r.nodeActionJob(ctx, actionOperation, clusterControllerStep{Name: action.stepName, NodeID: node.ID}, node, action.verb); err != nil {
-				return err
+				return contain(err)
 			}
 			if action.soakAfter {
-				timer := time.NewTimer(r.soak)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return ctx.Err()
-				case <-timer.C:
+				if err := r.waitOperationSoak(ctx, action.stepName); err != nil {
+					return contain(err)
 				}
 				if err := r.nodeActionJob(ctx, actionOperation, clusterControllerStep{Name: action.stepName + ":soak", NodeID: node.ID}, node, action.verb); err != nil {
-					return err
+					return contain(err)
 				}
 			}
 		}
 		// Start and prove local WireGuard while all cluster roles remain fenced.
 		// Eligibility is enabled only after active workload soak completes.
 		if err := r.scaleNodeWorkload(ctx, node.Name, "wireguard-tunnel", true); err != nil {
-			return err
+			return contain(err)
 		}
 		healthStep := clusterControllerStep{Name: "admit:" + node.ID + ":active_health", NodeID: node.ID}
 		if err := r.nodeActionJob(ctx, redeploy, healthStep, node, "InspectHealth"); err != nil {
-			return err
+			return contain(err)
 		}
-		timer := time.NewTimer(r.soak)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
+		if err := r.waitOperationSoak(ctx, healthStep.Name); err != nil {
+			return contain(err)
 		}
 		if err := r.nodeActionJob(ctx, redeploy, clusterControllerStep{Name: healthStep.Name + ":soak", NodeID: node.ID}, node, "InspectHealth"); err != nil {
-			return err
+			return contain(err)
 		}
 		if err := r.patchNodeLabels(ctx, node.Name, map[string]string{
 			"borealis.io/control-plane-eligible":    "true",
@@ -2299,17 +2745,11 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 			"borealis.io/scheduler-eligible":        "true",
 			"borealis.io/postgres-primary-eligible": "true",
 		}); err != nil {
-			return err
+			return contain(err)
 		}
 		activationErr := r.nodeActionJob(ctx, redeploy, clusterControllerStep{Name: "admit:" + node.ID + ":role_health", NodeID: node.ID}, node, "InspectHealth")
 		if activationErr == nil {
-			timer = time.NewTimer(r.soak)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				activationErr = ctx.Err()
-			case <-timer.C:
-			}
+			activationErr = r.waitOperationSoak(ctx, "admit:"+node.ID+":role_health")
 		}
 		if activationErr == nil {
 			activationErr = r.nodeActionJob(ctx, redeploy, clusterControllerStep{Name: "admit:" + node.ID + ":role_health:soak", NodeID: node.ID}, node, "InspectHealth")
@@ -2318,24 +2758,56 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 			activationErr = r.nodeActionJob(ctx, redeploy, clusterControllerStep{Name: "admit:" + node.ID + ":exit_drain", NodeID: node.ID}, node, "ExitApplicationDrain")
 		}
 		if activationErr != nil {
-			_ = r.patchNodeLabels(ctx, node.Name, map[string]string{
-				"borealis.io/control-plane-eligible":    "false",
-				"borealis.io/edge-eligible":             "false",
-				"borealis.io/scheduler-eligible":        "false",
-				"borealis.io/postgres-primary-eligible": "false",
-			})
-			_ = r.scaleNodeWorkload(ctx, node.Name, "wireguard-tunnel", false)
-			return activationErr
+			if !preparedContainment {
+				_ = r.patchNodeLabels(ctx, node.Name, map[string]string{
+					"borealis.io/control-plane-eligible":    "false",
+					"borealis.io/edge-eligible":             "false",
+					"borealis.io/scheduler-eligible":        "false",
+					"borealis.io/postgres-primary-eligible": "false",
+				})
+				_ = r.scaleNodeWorkload(ctx, node.Name, "wireguard-tunnel", false)
+			}
+			return contain(activationErr)
 		}
 	}
-	return r.recordClusterIntent(ctx, operation, clusterControllerStep{Name: "apply_membership"})
+	if err := r.recordClusterIntent(ctx, operation, clusterControllerStep{Name: "apply_membership"}); err != nil {
+		return contain(err)
+	}
+	return nil
 }
 
 func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageHA(ctx context.Context, nodes []clusterControllerNode) error {
 	return r.waitForSharedArtifactStorageState(ctx, nodes, clusterSharedArtifactReplicaCount, true, false)
 }
 
+type admissionArtifactReadKey struct{}
+
+type artifactAdmissionFailure struct {
+	check string
+	cause error
+}
+
+func (e *artifactAdmissionFailure) Error() string {
+	return "shared artifact admission failed at " + e.check
+}
+func (e *artifactAdmissionFailure) Unwrap() error { return e.cause }
+
 func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageState(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool) error {
+	return r.waitForArtifactReplicas(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount, nil)
+}
+
+// Keep progress local to this admission, including a two-survivor replacement.
+// Once the desired count is established, observe convergence only. A different
+// binding or replica intent must never cause a second write.
+type admissionArtifactProgress struct {
+	volume string
+}
+
+func (r *kubernetesClusterStepRunner) waitForAdmissionArtifacts(ctx context.Context, nodes []clusterControllerNode) error {
+	return r.waitForArtifactReplicas(ctx, nodes, clusterSharedArtifactReplicaCount, true, false, &admissionArtifactProgress{})
+}
+
+func (r *kubernetesClusterStepRunner) waitForArtifactReplicas(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool, progress *admissionArtifactProgress) error {
 	pollInterval := r.jobPollInterval
 	if pollInterval <= 0 {
 		pollInterval = 2 * time.Second
@@ -2343,14 +2815,53 @@ func (r *kubernetesClusterStepRunner) waitForSharedArtifactStorageState(ctx cont
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	var lastErr error
+	bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
+	started := time.Now()
+	retries := 0
+	report := func(check, reason string) {
+		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
+			emit(fmt.Sprintf("check=admission_artifact_%s reason=%s reobservations=%d elapsed_ms=%d", check, reason, retries, time.Since(started).Milliseconds()))
+		}
+	}
 	for {
-		if err := r.reconcileSharedArtifactStorageState(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount); err == nil {
+		if err := r.observeArtifactReplicas(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount, progress); err == nil {
 			return nil
 		} else {
 			lastErr = err
 		}
+		// Only a failed observation can spend this budget. Never submit the
+		// replica PATCH again after losing its acknowledgement.
+		var failure *artifactAdmissionFailure
+		if errors.As(lastErr, &failure) {
+			reason, retry := admissionStatusFailure(ctx, failure.cause)
+			if failure.check == "volume_patch" {
+				report(failure.check, "outcome_unverified")
+				return lastErr
+			}
+			if bound == nil || !retry || retries >= pairRecoveryAttempts || r.kube == bound.cleanupKube {
+				report(failure.check, reason)
+				return lastErr
+			}
+			delay := (8 * min(pollInterval, time.Second)) << retries
+			log.Printf("SSH admission operation=%s attempt=%d check=admission_artifact_%s reason=%s reobservation=%d delay_ms=%d", bound.operation.ID, bound.operation.Attempt, failure.check, reason, retries+1, delay.Milliseconds())
+			select {
+			case <-ctx.Done():
+				report(failure.check, "context_ended")
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			if ctx.Err() != nil || bound.check == nil || bound.check(ctx) != nil || ctx.Err() != nil {
+				report(failure.check, "original_authority_or_response_custody_unavailable")
+				return errClusterConflict
+			}
+			retries++
+			continue
+		}
 		select {
 		case <-ctx.Done():
+			if bound != nil {
+				report("replica_convergence", "context_ended")
+			}
 			return errors.Join(lastErr, ctx.Err())
 		case <-ticker.C:
 		}
@@ -2362,6 +2873,10 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorage(ctx context
 }
 
 func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool) error {
+	return r.observeArtifactReplicas(ctx, nodes, replicaCount, requireHealthy, exactReplicaCount, nil)
+}
+
+func (r *kubernetesClusterStepRunner) observeArtifactReplicas(ctx context.Context, nodes []clusterControllerNode, replicaCount int64, requireHealthy, exactReplicaCount bool, progress *admissionArtifactProgress) error {
 	if r == nil || r.kube == nil {
 		return errors.New("Kubernetes cluster runner is unavailable")
 	}
@@ -2376,43 +2891,77 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 		wantedNodes[node.Name] = true
 	}
 
-	pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", r.namespace, clusterSharedArtifactPVCName)
-	var pvc map[string]any
-	if err := r.kube.getJSON(ctx, pvcPath, &pvc); err != nil {
-		return fmt.Errorf("read shared Agent artifact PVC: %w", err)
+	bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
+	read := func(check, path string, out any) error {
+		if progress == nil {
+			return r.kube.getJSON(ctx, path, out)
+		}
+		readCtx := ctx
+		if bound != nil {
+			readCtx = context.WithValue(ctx, admissionArtifactReadKey{}, path)
+		}
+		err := r.kube.getJSON(readCtx, path, out)
+		if err != nil {
+			return &artifactAdmissionFailure{check, err}
+		}
+		return nil
 	}
-	pvcSpec := nestedMap(pvc, "spec")
-	if cleanText(nestedMap(pvc, "status")["phase"]) != "Bound" {
-		return errors.New("shared Agent artifact PVC is not Bound")
-	}
-	if !anyTextSliceContains(pvcSpec["accessModes"], "ReadWriteMany") {
-		return errors.New("shared Agent artifact PVC is not ReadWriteMany")
-	}
-	volumeName := cleanText(pvcSpec["volumeName"])
-	if !clusterControllerNodeRegex.MatchString(volumeName) {
-		return errors.New("shared Agent artifact PVC has invalid bound volume identity")
-	}
+	binding := func() (string, error) {
+		pvcPath := fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", r.namespace, clusterSharedArtifactPVCName)
+		var pvc map[string]any
+		if err := read("pvc", pvcPath, &pvc); err != nil {
+			return "", fmt.Errorf("read shared Agent artifact PVC: %w", err)
+		}
+		pvcSpec := nestedMap(pvc, "spec")
+		if cleanText(nestedMap(pvc, "status")["phase"]) != "Bound" {
+			return "", errors.New("shared Agent artifact PVC is not Bound")
+		}
+		if !anyTextSliceContains(pvcSpec["accessModes"], "ReadWriteMany") {
+			return "", errors.New("shared Agent artifact PVC is not ReadWriteMany")
+		}
+		volumeName := cleanText(pvcSpec["volumeName"])
+		if !clusterControllerNodeRegex.MatchString(volumeName) {
+			return "", errors.New("shared Agent artifact PVC has invalid bound volume identity")
+		}
 
-	var pv map[string]any
-	if err := r.kube.getJSON(ctx, "/api/v1/persistentvolumes/"+volumeName, &pv); err != nil {
-		return fmt.Errorf("read shared Agent artifact PV: %w", err)
-	}
-	pvSpec := nestedMap(pv, "spec")
-	claimRef := nestedMap(pvSpec, "claimRef")
-	if cleanText(claimRef["namespace"]) != r.namespace || cleanText(claimRef["name"]) != clusterSharedArtifactPVCName {
-		return errors.New("shared Agent artifact PV claim ownership does not match fixed Borealis PVC")
-	}
-	if !anyTextSliceContains(pvSpec["accessModes"], "ReadWriteMany") {
-		return errors.New("shared Agent artifact PV is not ReadWriteMany")
-	}
-	csi := nestedMap(pvSpec, "csi")
-	if cleanText(csi["driver"]) != clusterLonghornCSIDriver || cleanText(csi["volumeHandle"]) != volumeName {
-		return errors.New("shared Agent artifact PV is not exact Longhorn volume")
-	}
+		var pv map[string]any
+		if err := read("pv", "/api/v1/persistentvolumes/"+volumeName, &pv); err != nil {
+			return "", fmt.Errorf("read shared Agent artifact PV: %w", err)
+		}
+		pvSpec := nestedMap(pv, "spec")
+		claimRef := nestedMap(pvSpec, "claimRef")
+		if cleanText(claimRef["namespace"]) != r.namespace || cleanText(claimRef["name"]) != clusterSharedArtifactPVCName {
+			return "", errors.New("shared Agent artifact PV claim ownership does not match fixed Borealis PVC")
+		}
+		if !anyTextSliceContains(pvSpec["accessModes"], "ReadWriteMany") {
+			return "", errors.New("shared Agent artifact PV is not ReadWriteMany")
+		}
+		csi := nestedMap(pvSpec, "csi")
+		if cleanText(csi["driver"]) != clusterLonghornCSIDriver || cleanText(csi["volumeHandle"]) != volumeName {
+			return "", errors.New("shared Agent artifact PV is not exact Longhorn volume")
+		}
 
+		return volumeName, nil
+	}
+	var volumeName string
+	if progress != nil {
+		volumeName = progress.volume
+	}
+	polling := volumeName != ""
+	if !polling {
+		var err error
+		volumeName, err = binding()
+		if err != nil {
+			var failure *artifactAdmissionFailure
+			if progress != nil && !errors.As(err, &failure) {
+				return &artifactAdmissionFailure{"binding", err}
+			}
+			return err
+		}
+	}
 	volumePath := fmt.Sprintf("/apis/longhorn.io/v1beta2/namespaces/%s/volumes/%s", clusterLonghornNamespace, volumeName)
 	var volume map[string]any
-	if err := r.kube.getJSON(ctx, volumePath, &volume); err != nil {
+	if err := read("volume", volumePath, &volume); err != nil {
 		return fmt.Errorf("read shared Agent artifact Longhorn volume: %w", err)
 	}
 	volumeSpec := nestedMap(volume, "spec")
@@ -2422,15 +2971,31 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 		cleanText(kubernetesStatus["namespace"]) != r.namespace ||
 		cleanText(kubernetesStatus["pvcName"]) != clusterSharedArtifactPVCName ||
 		cleanText(kubernetesStatus["pvName"]) != volumeName {
-		return errors.New("Longhorn volume ownership or RWX mode does not match fixed shared Agent artifact PVC")
+		err := errors.New("Longhorn volume ownership or RWX mode does not match fixed shared Agent artifact PVC")
+		if progress != nil {
+			return &artifactAdmissionFailure{"volume_ownership", err}
+		}
+		return err
 	}
 	if current := coerceInt64(volumeSpec["numberOfReplicas"]); current < replicaCount || (exactReplicaCount && current != replicaCount) {
+		if polling || (progress != nil && current < 1) {
+			return &artifactAdmissionFailure{"volume_replica_intent", errClusterConflict}
+		}
 		patch := map[string]any{"spec": map[string]any{"numberOfReplicas": replicaCount}}
 		var patched map[string]any
 		if err := r.kube.doJSON(ctx, http.MethodPatch, volumePath, patch, "application/merge-patch+json", &patched, 30*time.Second); err != nil {
+			if progress != nil {
+				return &artifactAdmissionFailure{"volume_patch", err}
+			}
 			return fmt.Errorf("reconcile shared Agent artifact Longhorn replicas: %w", err)
 		}
+		if progress != nil {
+			progress.volume = volumeName
+		}
 		return fmt.Errorf("Longhorn replica reconciliation started: %d of %d configured", current, replicaCount)
+	}
+	if progress != nil {
+		progress.volume = volumeName
 	}
 	robustness := cleanText(volumeStatus["robustness"])
 	if requireHealthy && robustness != "healthy" {
@@ -2442,7 +3007,7 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 
 	replicaPath := fmt.Sprintf("/apis/longhorn.io/v1beta2/namespaces/%s/replicas?labelSelector=%s", clusterLonghornNamespace, url.QueryEscape("longhornvolume="+volumeName))
 	var replicas map[string]any
-	if err := r.kube.getJSON(ctx, replicaPath, &replicas); err != nil {
+	if err := read("replicas", replicaPath, &replicas); err != nil {
 		return fmt.Errorf("read shared Agent artifact Longhorn replicas: %w", err)
 	}
 	healthyNodes := make(map[string]bool, len(wantedNodes))
@@ -2466,6 +3031,20 @@ func (r *kubernetesClusterStepRunner) reconcileSharedArtifactStorageState(ctx co
 	if len(missing) > 0 {
 		sort.Strings(missing)
 		return fmt.Errorf("Longhorn lacks healthy running replica on Engine node(s): %s", strings.Join(missing, ", "))
+	}
+	// Recheck the fixed claim before accepting asynchronously converged replicas.
+	if polling {
+		current, err := binding()
+		if err != nil {
+			var failure *artifactAdmissionFailure
+			if errors.As(err, &failure) {
+				return err
+			}
+			return &artifactAdmissionFailure{"binding", err}
+		}
+		if current != volumeName {
+			return &artifactAdmissionFailure{"binding_changed", errClusterConflict}
+		}
 	}
 	return nil
 }
@@ -2505,19 +3084,367 @@ func validateCNPGMembershipSize(size int) error {
 	return nil
 }
 
+func requiredCNPGSynchronousPolicy() map[string]any {
+	return map[string]any{"method": "any", "number": int64(1), "dataDurability": "required", "failoverQuorum": true}
+}
+
+// A legacy annotation takes precedence over the native field. Never silently
+// override an explicit operator policy or accept a filtered API response.
+func managedFailoverQuorum(cluster map[string]any) bool {
+	_, legacy := nestedMap(nestedMap(cluster, "metadata"), "annotations")["alpha.cnpg.io/failoverQuorum"]
+	return !legacy && sourceJSONEqual(nestedMap(nestedMap(cluster, "spec"), "postgresql")["synchronous"], requiredCNPGSynchronousPolicy())
+}
+
+// Application redeploy alone does not update the database instance managers.
+// Check the completed bootstrap images once at the policy adoption boundary.
+// CNPG 1.30.0 can lose a pending reload and publish unsafe failover evidence.
+func (r *kubernetesClusterStepRunner) verifyQuorumBootstrap(ctx context.Context, uid string, status map[string]any) error {
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=cnpg.io%%2Fcluster%%3Dborealis-postgres", r.namespace)
+	var raw json.RawMessage
+	if err := r.kube.getJSON(ctx, path, &raw); err != nil {
+		return err
+	}
+	list, err := decodeClusterSSHStorageObject(raw)
+	if err != nil || cleanText(nestedMap(list, "metadata")["continue"]) != "" {
+		return errors.New("incomplete CloudNativePG instance evidence for failover quorum")
+	}
+	owner := clusterSSHStorageIdentity{Name: "borealis-postgres", UID: uid}
+	remaining := nestedMap(status, "instancesReportedState")
+	if len(remaining) != 3 {
+		return errClusterConflict
+	}
+	seen := make(map[string]bool)
+	for _, item := range anySlice(list["items"]) {
+		pod, _ := item.(map[string]any)
+		meta := nestedMap(pod, "metadata")
+		name := cleanText(meta["name"])
+		if remaining[name] == nil || seen[name] || meta["deletionTimestamp"] != nil || !clusterSSHStorageOwner(pod, owner) {
+			return errors.New("unexpected or changing CloudNativePG instance during failover quorum verification")
+		}
+		if _, ok := observeClusterSSHPostgresBootstrap(clusterSSHStorageMap(pod, "spec"), clusterSSHStorageMap(pod, "status")); !ok {
+			return errors.New("failover quorum requires the pinned CloudNativePG instance manager on every database pod; verify the operator rollout before continuing")
+		}
+		seen[name] = true
+	}
+	if len(seen) != 3 {
+		return errors.New("missing CloudNativePG instances during failover quorum verification")
+	}
+	return nil
+}
+
+// Only a completed whole-cohort revision transition can adopt the old
+// Borealis ANY 1 policy. Conditional merge preserves every other setting.
+// Re-entry after a lost reply sees the desired state and does not patch again.
+func (r *kubernetesClusterStepRunner) upgradeFailoverQuorum(ctx context.Context) error {
+	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
+	var cluster map[string]any
+	if err := r.kube.getJSON(ctx, path, &cluster); err != nil {
+		return err
+	}
+	meta, spec, status := nestedMap(cluster, "metadata"), nestedMap(cluster, "spec"), nestedMap(cluster, "status")
+	uid, rv := cleanText(meta["uid"]), cleanText(meta["resourceVersion"])
+	postgres := nestedMap(spec, "postgresql")
+	_, override := nestedMap(meta, "annotations")["alpha.cnpg.io/failoverQuorum"]
+	if override || !clusterUUIDRE.MatchString(uid) || rv == "" || meta["deletionTimestamp"] != nil ||
+		nestedMap(meta, "labels")["app.kubernetes.io/part-of"] != "borealis" ||
+		!sourceJSONEqual(spec["instances"], 3) || nestedMap(postgres, "parameters")["synchronous_commit"] != "on" {
+		return errClusterConflict
+	}
+	if err := r.verifyQuorumBootstrap(ctx, uid, status); err != nil {
+		return err
+	}
+	if managedFailoverQuorum(cluster) {
+		return nil
+	}
+	previous := requiredCNPGSynchronousPolicy()
+	delete(previous, "failoverQuorum")
+	if !sourceJSONEqual(postgres["synchronous"], previous) || status["phase"] != "Cluster in healthy state" ||
+		status["currentPrimary"] != status["targetPrimary"] || !sourceJSONEqual(status["readyInstances"], 3) {
+		return errClusterConflict
+	}
+	rows, err := r.readAdmissionReplication(ctx)
+	if err != nil {
+		return err
+	}
+	if !admissionStandbysReady(status, rows, true) {
+		return errClusterConflict
+	}
+	patch := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": rv},
+		"spec": map[string]any{"postgresql": map[string]any{"synchronous": map[string]any{"failoverQuorum": true}}}}
+	var result map[string]any
+	if err := r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", &result, 30*time.Second); err != nil {
+		return err
+	}
+	if nestedMap(result, "metadata")["uid"] != uid || !managedFailoverQuorum(result) {
+		return errors.New("CloudNativePG did not retain the requested failover quorum policy")
+	}
+	return nil
+}
+
+type admissionCNPGStatusReadKey struct{}
+
+// Scaling a sole primary and requiring a synchronous standby in the same patch
+// blocks commits, including controller lease renewals, while the replica copies.
+func (r *kubernetesClusterStepRunner) expandCNPGForAdmission(ctx context.Context, replacement bool) (resultErr error) {
+	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
+	check := "admission_cnpg_scale_instances"
+	reason := "scale_request_failed"
+	reobservations := 0
+	started := time.Now()
+	defer func() {
+		if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok && resultErr != nil {
+			emit(fmt.Sprintf("check=%s reason=%s reobservations=%d elapsed_ms=%d", check, reason, reobservations, time.Since(started).Milliseconds()))
+		}
+	}()
+	var cluster map[string]any
+	var uid string
+	if !replacement {
+		if err := r.kube.doJSON(ctx, http.MethodPatch, path, map[string]any{"spec": map[string]any{"instances": 3}},
+			"application/merge-patch+json", &cluster, 30*time.Second); err != nil {
+			return err
+		}
+		uid = cleanText(nestedMap(cluster, "metadata")["uid"])
+		if !clusterUUIDRE.MatchString(uid) {
+			reason = "invalid_cluster_uid"
+			return errClusterConflict
+		}
+	}
+	policyRequested := replacement
+	scaleRequested := !replacement
+	interval := r.jobPollInterval
+	if interval <= 0 || interval > 3*time.Second {
+		interval = 3 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
+	readCtx := ctx
+	if bound != nil {
+		readCtx = context.WithValue(ctx, admissionCNPGStatusReadKey{}, path)
+	}
+	// A rejected resourceVersion consumes the same finite recovery window
+	// as an interrupted status read. A missing acknowledgement is terminal.
+	reobserve := func(cause error) error {
+		if ctx.Err() != nil {
+			reason = "admission_context_ended"
+			return ctx.Err()
+		}
+		if reobservations >= pairRecoveryAttempts || (bound != nil && r.kube == bound.cleanupKube) {
+			return cause
+		}
+		delay := (8 * min(interval, time.Second)) << reobservations
+		select {
+		case <-ctx.Done():
+			reason = "admission_context_ended"
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+		if bound != nil {
+			if ctx.Err() != nil || bound.check == nil || bound.check(ctx) != nil || ctx.Err() != nil {
+				reason = "original_authority_or_response_custody_unavailable"
+				return errClusterConflict
+			}
+			log.Printf("SSH admission operation=%s attempt=%d check=%s reason=%s reobservation=%d", bound.operation.ID, bound.operation.Attempt, check, reason, reobservations+1)
+		}
+		reobservations++
+		return nil
+	}
+	var rejectedVersion string
+	// Only a definitive 409 can authorize a new guarded write. The caller
+	// must re-read the object and re-establish the prerequisites first.
+	guardedPatch := func(version string, spec map[string]any) (bool, error) {
+		if version == "" || ctx.Err() != nil {
+			reason = "resource_version_or_context_unavailable"
+			return false, errClusterConflict
+		}
+		patch := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": version}, "spec": spec}
+		err := r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", nil, 30*time.Second)
+		if err == nil {
+			return true, nil
+		}
+		if !kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
+			reason = "patch_outcome_unverified"
+			return false, err
+		}
+		rejectedVersion = version
+		reason = "resource_conflict"
+		return false, reobserve(err)
+	}
+	for {
+		check = "admission_cnpg_streaming_standbys"
+		if policyRequested {
+			check = "admission_cnpg_required_quorum"
+		}
+		cluster = nil
+		if err := r.kube.getJSON(readCtx, path, &cluster); err != nil {
+			failure, retry := admissionStatusFailure(ctx, err)
+			reason = "cluster_status_" + failure
+			if ctx.Err() != nil {
+				reason = "admission_context_ended"
+				return ctx.Err()
+			}
+			if !retry || bound == nil {
+				return err
+			}
+			if err := reobserve(err); err != nil {
+				return err
+			}
+			continue
+		}
+		metadata, spec, status := nestedMap(cluster, "metadata"), nestedMap(cluster, "spec"), nestedMap(cluster, "status")
+		present := nestedMap(spec, "postgresql")["synchronous"]
+		required := managedFailoverQuorum(cluster)
+		if uid == "" {
+			uid = cleanText(metadata["uid"])
+			if !clusterUUIDRE.MatchString(uid) {
+				reason = "invalid_cluster_uid"
+				return errClusterConflict
+			}
+		}
+		switch {
+		case metadata["uid"] != uid:
+			reason = "cluster_uid_changed"
+			return errClusterConflict
+		case (present != nil || policyRequested) && !required:
+			reason = "synchronous_policy_changed"
+			return errClusterConflict
+		}
+		// A replacement already has mandatory quorum. Never rewrite that policy
+		// or issue another scale after a successful or unacknowledged request.
+		needsScale := !scaleRequested && sourceJSONEqual(spec["instances"], 2)
+		if !needsScale && !sourceJSONEqual(spec["instances"], 3) {
+			reason = "desired_instance_count_changed"
+			return errClusterConflict
+		}
+		version := cleanText(metadata["resourceVersion"])
+		if rejectedVersion != "" && version == rejectedVersion && (needsScale || !required) {
+			reason = "version_still_conflicted"
+			if err := reobserve(errClusterConflict); err != nil {
+				return err
+			}
+			continue
+		}
+		if needsScale {
+			check = "admission_cnpg_scale_instances"
+			accepted, err := guardedPatch(version, map[string]any{"instances": 3})
+			if err != nil {
+				return err
+			}
+			scaleRequested = accepted
+			continue
+		}
+		scaleRequested = true
+		if coerceInt64(status["instances"]) == 3 && coerceInt64(status["readyInstances"]) == 3 {
+			rows, err := r.readAdmissionReplication(ctx)
+			if err != nil {
+				reason = "primary_replication_read_failed"
+				return err
+			}
+			if admissionStandbysReady(status, rows, required) {
+				if required {
+					return nil
+				}
+				check = "admission_cnpg_set_required_quorum"
+				policyRequested, err = guardedPatch(version, map[string]any{"postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}})
+				if err != nil {
+					return err
+				}
+				if !policyRequested {
+					continue
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			reason = "admission_context_ended"
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+func (r *kubernetesClusterStepRunner) readAdmissionReplication(ctx context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+	if r.admissionReplicationRead != nil {
+		return r.admissionReplicationRead(ctx)
+	}
+	return readClusterAutomaticRecoveryDatabaseSQL(ctx, r.db)
+}
+
+// Final settlement consumes a fresh CNPG and primary SQL observation. The
+// cached database_runtime display is never evidence for application admission.
+func (r *kubernetesClusterStepRunner) verifyAdmissionDatabase(ctx context.Context) error {
+	var pg map[string]any
+	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
+	if err := r.kube.getJSON(ctx, path, &pg); err != nil {
+		return err
+	}
+	return r.verifyThreeMemberReplication(ctx, pg)
+}
+
+func (r *kubernetesClusterStepRunner) verifyThreeMemberReplication(ctx context.Context, pg map[string]any) error {
+	spec, status := nestedMap(pg, "spec"), nestedMap(pg, "status")
+	if !sourceJSONEqual(spec["instances"], 3) || !sourceJSONEqual(status["instances"], 3) || !sourceJSONEqual(status["readyInstances"], 3) ||
+		!managedFailoverQuorum(pg) {
+		return errClusterConflict
+	}
+	rows, err := r.readAdmissionReplication(ctx)
+	if err != nil {
+		return err
+	}
+	if !admissionStandbysReady(status, rows, true) {
+		return errClusterConflict
+	}
+	return nil
+}
+
+func admissionStandbysReady(status map[string]any, rows []clusterAutomaticRecoveryDatabaseRow, required bool) bool {
+	members := nestedMap(status, "instancesReportedState")
+	primary := cleanText(status["currentPrimary"])
+	if len(members) != 3 || len(rows) != 2 || !clusterSSHStorageInstanceRE.MatchString(primary) || nestedMap(members, primary)["isPrimary"] != true {
+		return false
+	}
+	quorum := false
+	for i, row := range rows {
+		name := row.Application.String
+		if !clusterSSHStorageInstanceRE.MatchString(name) || name == primary || nestedMap(members, name)["isPrimary"] != false ||
+			i > 0 && rows[0].Application.String == name || row.Recovery || row.State.String != "streaming" || !row.Flush.Valid {
+			return false
+		}
+		if required {
+			if !row.Commit.Valid || row.Commit.String != "on" || !row.Standbys.Valid || row.Standbys != rows[0].Standbys ||
+				!textInSet(row.Sync.String, "quorum", "async") {
+				return false
+			}
+			quorum = quorum || row.Sync.String == "quorum"
+		}
+	}
+	return !required || (quorum && recoveryDatabaseStandbyPolicy(rows[0].Standbys.String, primary, rows[0].Application.String, rows[1].Application.String))
+}
+
 func (r *kubernetesClusterStepRunner) scaleCNPG(ctx context.Context, size int) error {
+	return r.scaleCNPGMembership(ctx, size, clusterControllerOperation{}, nil)
+}
+
+func (r *kubernetesClusterStepRunner) scaleCNPGMembership(ctx context.Context, size int, op clusterControllerOperation, nodes []clusterControllerNode) error {
+	cleaned := false
 	if err := validateCNPGMembershipSize(size); err != nil {
 		return err
 	}
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
-	var synchronous any
-	if size > 1 {
-		synchronous = map[string]any{"method": "any", "number": int64(1), "dataDurability": "required"}
-	}
-	patch := map[string]any{"spec": map[string]any{"instances": size, "postgresql": map[string]any{"synchronous": synchronous}}}
-	var result map[string]any
-	if err := r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", &result, 30*time.Second); err != nil {
-		return err
+	// An unconstrained decrease lets CNPG choose a healthy survivor while
+	// the failed Engine's Pod is still cached as Ready. Wait for positive
+	// inactivity evidence and retain the exact claim before reducing size.
+	emergency := size == 2 && op.Kind == "node_remove" && op.Payload["emergency"] == true
+	if !emergency {
+		var synchronous any
+		if size > 1 {
+			synchronous = requiredCNPGSynchronousPolicy()
+		}
+		patch := map[string]any{"spec": map[string]any{"instances": size, "postgresql": map[string]any{"synchronous": synchronous}}}
+		var result map[string]any
+		if err := r.kube.doJSON(ctx, http.MethodPatch, path, patch, "application/merge-patch+json", &result, 30*time.Second); err != nil {
+			return err
+		}
 	}
 	ticker := time.NewTicker(3 * time.Second)
 	defer ticker.Stop()
@@ -2527,12 +3454,44 @@ func (r *kubernetesClusterStepRunner) scaleCNPG(ctx context.Context, size int) e
 			return err
 		}
 		status := nestedMap(cluster, "status")
-		if coerceInt64(status["instances"]) == int64(size) && coerceInt64(status["readyInstances"]) == int64(size) {
+		if size > 1 && !managedFailoverQuorum(cluster) {
+			return errors.New("CloudNativePG synchronous failover quorum policy unavailable")
+		}
+		// CNPG may count only the two surviving claims while the failed Pod
+		// still needs UID-bound cleanup, including after a controller restart.
+		failedInstances := nestedMap(status, "instancesStatus")["failed"]
+		settled := !emergency || (sourceJSONEqual(nestedMap(cluster, "spec")["instances"], 2) && clusterSSHStorageEmptyList(failedInstances))
+		if settled && coerceInt64(status["instances"]) == int64(size) && coerceInt64(status["readyInstances"]) == int64(size) {
+			if emergency {
+				owner, ok := clusterSSHStorageMetadata(cluster, "postgresql.cnpg.io/v1", "Cluster", "borealis")
+				target := clusterNodeByID(nodes, op.TargetNodeID)
+				if !ok || owner.Name != "borealis-postgres" || target.Name == "" || r.db == nil {
+					return errors.New("cannot verify final removed Engine database topology")
+				}
+				return r.verifyReplicaSurvivors(ctx, op, nodes, cluster, target.Name, owner)
+			}
 			return nil
+		}
+		if !cleaned && emergency && sourceJSONEqual(status["readyInstances"], 2) && (sourceJSONEqual(status["instances"], 3) || sourceJSONEqual(status["instances"], 2)) {
+			failed := anySlice(failedInstances)
+			if len(failed) == 1 && removableInstance(cleanText(failed[0])) {
+				if err := r.retireInactiveReplica(ctx, op, nodes, cleanText(failed[0])); err != nil {
+					return fmt.Errorf("preserve removed Engine database claim: %w", err)
+				}
+				cleaned = true
+			}
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("CloudNativePG did not reach %d ready instances: %w", size, ctx.Err())
+			// Report the last poll without another API call or untrusted phase text.
+			failed := "unknown"
+			for _, value := range anySlice(nestedMap(status, "instancesStatus")["failed"]) {
+				if name, ok := value.(string); ok && clusterSSHStorageInstanceRE.MatchString(name) {
+					failed = name
+					break
+				}
+			}
+			return fmt.Errorf("CloudNativePG membership pending: desired=%d observed=%d ready=%d failed=%s. Check replica scheduling and storage before retrying: %w", size, coerceInt64(status["instances"]), coerceInt64(status["readyInstances"]), failed, ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -2571,19 +3530,42 @@ func (r *kubernetesClusterStepRunner) preparePostgresRemoval(ctx context.Context
 	for _, node := range selected {
 		targetNames[node.Name] = true
 	}
-	occupied, err := r.cnpgPodsOnNodes(ctx, targetNames)
-	if err != nil {
-		return err
+	// Ready instance counts can settle before the removed Pods disappear.
+	// Even terminating or completed Pods block fencing until their deletion.
+	pollInterval := r.jobPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 2 * time.Second
 	}
-	if len(occupied) == 0 {
-		return nil
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	occupied := make([]string, 0, len(targetNames))
+	for nodeName := range targetNames {
+		occupied = append(occupied, nodeName)
 	}
-	restoreErr := r.scaleCNPG(ctx, len(nodes))
-	message := fmt.Errorf("CloudNativePG retained instances on removal targets %s; select nodes hosting scale-down instances", strings.Join(occupied, ", "))
-	if restoreErr != nil {
-		return errors.Join(message, fmt.Errorf("restore PostgreSQL membership: %w", restoreErr))
+	sort.Strings(occupied)
+	for {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("CloudNativePG did not vacate removal targets %s: %w", strings.Join(occupied, ", "), err)
+		}
+		observed, err := r.cnpgPodsOnNodes(ctx, targetNames)
+		if err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("CloudNativePG did not vacate removal targets %s: %w", strings.Join(occupied, ", "), ctx.Err())
+			}
+			return err
+		}
+		occupied = observed
+		if len(occupied) == 0 {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			// The step deadline or lost controller lease ends mutation authority;
+			// never restore membership with a fresh context after cancellation.
+			return fmt.Errorf("CloudNativePG did not vacate removal targets %s: %w", strings.Join(occupied, ", "), ctx.Err())
+		case <-ticker.C:
+		}
 	}
-	return message
 }
 
 func (r *kubernetesClusterStepRunner) cnpgPodsOnNodes(ctx context.Context, nodeNames map[string]bool) ([]string, error) {
@@ -2592,11 +3574,34 @@ func (r *kubernetesClusterStepRunner) cnpgPodsOnNodes(ctx context.Context, nodeN
 	if err := r.kube.getJSON(ctx, path, &payload); err != nil {
 		return nil, err
 	}
+	items, ok := payload["items"].([]any)
+	if !ok || cleanText(nestedMap(payload, "metadata")["continue"]) != "" {
+		return nil, errors.New("CloudNativePG Pod observation is not a complete list")
+	}
 	occupied := make([]string, 0, len(nodeNames))
 	seen := map[string]bool{}
-	for _, raw := range anySlice(payload["items"]) {
-		pod, _ := raw.(map[string]any)
-		nodeName := cleanText(nestedMap(pod, "spec")["nodeName"])
+	for _, raw := range items {
+		pod, ok := raw.(map[string]any)
+		if !ok || pod == nil {
+			return nil, errors.New("CloudNativePG Pod observation contains an invalid Pod")
+		}
+		rawNodeName := nestedMap(pod, "spec")["nodeName"]
+		nodeName, validNodeName := rawNodeName.(string)
+		if rawNodeName != nil && !validNodeName {
+			return nil, errors.New("CloudNativePG Pod observation contains an invalid node name")
+		}
+		nodeName = strings.TrimSpace(nodeName)
+		if nodeName == "" {
+			// A Pending Pod may not have a node yet. Unknown placement cannot
+			// prove either removal target is clear; wait for a later census.
+			for target := range nodeNames {
+				if !seen[target] {
+					seen[target] = true
+					occupied = append(occupied, target)
+				}
+			}
+			continue
+		}
 		if nodeNames[nodeName] && !seen[nodeName] {
 			seen[nodeName] = true
 			occupied = append(occupied, nodeName)
@@ -2606,66 +3611,91 @@ func (r *kubernetesClusterStepRunner) cnpgPodsOnNodes(ctx context.Context, nodeN
 	return occupied, nil
 }
 
-func (r *kubernetesClusterStepRunner) transferRolesAway(ctx context.Context, target clusterControllerNode, nodes []clusterControllerNode) error {
-	var replacement clusterControllerNode
+func activeRoleTransferOwners(nodes []clusterControllerNode, excluded map[string]bool) []string {
+	var owners []string
 	for _, node := range nodes {
-		if node.ID != target.ID && node.ApplicationState == "active" {
-			replacement = node
-			break
+		if !excluded[node.ID] && node.ApplicationState == "active" {
+			owners = append(owners, node.Name)
 		}
 	}
-	if replacement.ID == "" {
-		// One-node maintenance/update has an acknowledged outage and no transfer target.
+	return owners
+}
+
+func (r *kubernetesClusterStepRunner) transferRolesAway(ctx context.Context, target clusterControllerNode, nodes []clusterControllerNode, keepHealthyPrimary bool) error {
+	if len(nodes) == 1 && nodes[0].ID == target.ID {
+		// One-node maintenance/update has an acknowledged outage.
 		return r.setNodeRoleEligibility(ctx, target.Name, false)
 	}
-	if err := r.ensurePostgresPrimaryOnNode(ctx, replacement.Name); err != nil {
+	owners := activeRoleTransferOwners(nodes, map[string]bool{target.ID: true})
+	if len(owners) == 0 {
+		return errors.New("role transfer has no active surviving member")
+	}
+	if keepHealthyPrimary {
+		if err := r.maintainPostgresPrimaryAwayFrom(ctx, target.Name, owners[0], nodes); err != nil {
+			return err
+		}
+	} else if err := r.ensurePostgresPrimaryOnNode(ctx, owners[0]); err != nil {
 		return err
 	}
-	if err := r.setNodeRoleEligibility(ctx, replacement.Name, true); err != nil {
+	if err := r.setNodeRoleEligibility(ctx, owners[0], true); err != nil {
 		return err
 	}
 	if err := r.setNodeRoleEligibility(ctx, target.Name, false); err != nil {
 		return err
 	}
-	return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name)
+	return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name, owners)
 }
 
 func (r *kubernetesClusterStepRunner) transferRemovalRolesAway(ctx context.Context, operation clusterControllerOperation, target clusterControllerNode, nodes []clusterControllerNode) error {
-	removing := map[string]bool{}
-	for _, rawID := range anySlice(operation.Payload["removal_node_ids"]) {
-		removing[cleanText(rawID)] = true
+	targets, err := clusterRemovalNodes(operation, nodes)
+	if err != nil {
+		return err
 	}
-	var replacement clusterControllerNode
-	for _, node := range nodes {
-		if !removing[node.ID] && node.ApplicationState == "active" {
-			replacement = node
-			break
-		}
+	removing := make(map[string]bool, len(targets))
+	for _, member := range targets {
+		removing[member.ID] = true
 	}
-	if replacement.ID == "" {
+	if !removing[target.ID] {
+		return errors.New("role transfer target is outside the removal operation")
+	}
+	owners := activeRoleTransferOwners(nodes, removing)
+	if len(owners) == 0 {
 		return errors.New("paired removal has no active surviving role target")
 	}
-	if err := r.ensurePostgresPrimaryOnNode(ctx, replacement.Name); err != nil {
+	if err := r.ensurePostgresPrimaryOnNode(ctx, owners[0]); err != nil {
 		return err
 	}
-	if err := r.setNodeRoleEligibility(ctx, replacement.Name, true); err != nil {
+	if err := r.setNodeRoleEligibility(ctx, owners[0], true); err != nil {
 		return err
+	}
+	// The VIP must move to a survivor before the first drain. The other
+	// departing member can already hold the lease or win the election.
+	// Withdraw only its VIP eligibility now. Never revisit a removed node
+	// during the second transfer.
+	if len(targets) == 2 && target.ID == targets[0].ID {
+		peer := targets[1]
+		if err := r.patchNodeLabels(ctx, peer.Name, map[string]string{"borealis.io/edge-eligible": "false"}); err != nil {
+			return fmt.Errorf("withdraw VIP eligibility from paired removal target %s: %w", peer.Name, err)
+		}
 	}
 	if err := r.setNodeRoleEligibility(ctx, target.Name, false); err != nil {
 		return err
 	}
-	return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name)
+	return r.waitVIPAndWireGuardOwnersAwayFrom(ctx, target.Name, owners)
 }
 
-func (r *kubernetesClusterStepRunner) setNodeRoleEligibility(ctx context.Context, nodeName string, eligible bool) error {
+func clusterRoleLabels(eligible bool) map[string]string {
 	value := strconv.FormatBool(eligible)
-	labels := map[string]string{
+	return map[string]string{
 		"borealis.io/control-plane-eligible":    value,
 		"borealis.io/edge-eligible":             value,
 		"borealis.io/scheduler-eligible":        value,
 		"borealis.io/postgres-primary-eligible": value,
 	}
-	if err := r.patchNodeLabels(ctx, nodeName, labels); err != nil {
+}
+
+func (r *kubernetesClusterStepRunner) setNodeRoleEligibility(ctx context.Context, nodeName string, eligible bool) error {
+	if err := r.patchNodeLabels(ctx, nodeName, clusterRoleLabels(eligible)); err != nil {
 		return err
 	}
 	// WireGuard controller remains available on every active node. Its
@@ -2693,41 +3723,88 @@ func (r *kubernetesClusterStepRunner) waitVIPAndWireGuardOwner(ctx context.Conte
 	if !clusterControllerNodeRegex.MatchString(nodeName) {
 		return errors.New("invalid VIP owner node")
 	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		clusterOwner, ownerErr := r.kubernetesLeaseOwner(ctx, "borealis-cluster-vip")
-		if ownerErr == nil && clusterOwner == nodeName {
-			return r.scaleNodeWorkload(ctx, nodeName, "wireguard-tunnel", true)
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("Cluster Virtual IP and WireGuard ownership did not move to %s: %w", nodeName, ctx.Err())
-		case <-ticker.C:
-		}
-	}
+	_, err := r.waitForVIPRoleTransfer(ctx, []string{nodeName}, true, r.nodeWorkloadReady)
+	return err
 }
 
-func (r *kubernetesClusterStepRunner) waitVIPAndWireGuardOwnersAwayFrom(ctx context.Context, targetNodeName string) error {
-	if !clusterControllerNodeRegex.MatchString(targetNodeName) {
-		return errors.New("invalid former VIP owner node")
+func (r *kubernetesClusterStepRunner) waitVIPAndWireGuardOwnersAwayFrom(ctx context.Context, target string, owners []string) error {
+	if !clusterControllerNodeRegex.MatchString(target) || len(owners) == 0 || textInSet(target, owners...) {
+		return errors.New("role transfer requires eligible surviving members distinct from the former owner")
+	}
+	_, err := r.waitForVIPRoleTransfer(ctx, owners, false, r.nodeWorkloadReady)
+	return err
+}
+
+func (r *kubernetesClusterStepRunner) waitForVIPRoleTransfer(ctx context.Context, owners []string, activate bool, checkReady func(context.Context, string, string) (bool, error)) (string, error) {
+	for _, owner := range owners {
+		if !clusterControllerNodeRegex.MatchString(owner) {
+			return "", errors.New("invalid surviving VIP owner")
+		}
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	var progress clusterbootstrap.VIPLeaseProgress
+	// Only a renewal witnessed on this controller's clock establishes a live
+	// holder. A new election or failed read starts a fresh observation.
+	var readErr error
+	observe := func() (owner, pending string) {
+		started := time.Now()
+		lease, err := r.kube.readClusterVIPLeaseStatus(ctx)
+		readErr = err
+		if err != nil {
+			progress = clusterbootstrap.VIPLeaseProgress{}
+			return "", "VIP lease unreadable or invalid"
+		}
+		if !textInSet(lease.Holder, owners...) {
+			progress = clusterbootstrap.VIPLeaseProgress{}
+			return "", "VIP lease holder outside eligible members"
+		}
+		renewed, _, err := progress.Observe(lease, started, time.Now())
+		if err != nil {
+			progress = clusterbootstrap.VIPLeaseProgress{}
+		}
+		if !renewed {
+			return "", "awaiting renewal by an eligible VIP holder"
+		}
+		return lease.Holder, ""
+	}
 	for {
-		clusterOwner, ownerErr := r.kubernetesLeaseOwner(ctx, "borealis-cluster-vip")
-		if ownerErr == nil && clusterOwner != targetNodeName && clusterControllerNodeRegex.MatchString(clusterOwner) {
-			ready, readyErr := r.nodeWorkloadReady(ctx, clusterOwner, "wireguard-tunnel")
-			if readyErr != nil {
-				return readyErr
+		owner, lastCheck := observe()
+		if owner != "" {
+			if activate {
+				// Directed transfer enables the selected owner's workload once.
+				if err := r.scaleNodeWorkloadWithReadiness(ctx, owner, "wireguard-tunnel", true, false); err != nil {
+					return "", err
+				}
+				activate = false
 			}
+			ready, err := checkReady(ctx, owner, "wireguard-tunnel")
+			if err != nil {
+				var apiErr *kubernetesAPIError
+				if errors.As(err, &apiErr) {
+					return "", fmt.Errorf("%w: %w", originalRepairCheck("WireGuard Deployment read on the VIP holder"), recoveryProbeHTTPStatus(apiErr.StatusCode))
+				}
+				return "", fmt.Errorf("%w: %w", originalRepairCheck("WireGuard Deployment read on the VIP holder"), err)
+			}
+			lastCheck = "WireGuard workload unavailable on the VIP holder"
 			if ready {
-				return nil
+				// The workload read may span an election or expire our observation.
+				if after, _ := observe(); after == owner && ctx.Err() == nil {
+					return owner, nil
+				}
+				lastCheck = "VIP lease changed or expired during WireGuard readiness check"
 			}
+		}
+		var status recoveryProbeHTTPStatus
+		if errors.As(readErr, &status) && status >= 300 && status < 500 {
+			return "", fmt.Errorf("%w: %w", originalRepairCheck("VIP lease read"), status)
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("Cluster Virtual IP and WireGuard ownership did not move away from %s: %w", targetNodeName, ctx.Err())
+			if errors.As(readErr, &status) {
+				return "", fmt.Errorf("%w: %w: %w", originalRepairCheck("VIP lease read"), status, ctx.Err())
+			}
+			return "", fmt.Errorf("VIP and WireGuard transfer to %s pending: %w: %w", strings.Join(owners, ", "), originalRepairCheck(lastCheck), ctx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -2765,7 +3842,7 @@ func (r *kubernetesClusterStepRunner) runtimeRoleOwners(ctx context.Context, db 
 			return nil, queryErr
 		}
 		if queryErr == nil {
-			schedulerOwner, err = r.kubernetesPodNode(ctx, r.namespace, holder)
+			schedulerOwner, err = r.kubernetesPodNode(ctx, r.namespace, schedulerLeadershipPod(holder))
 			if err != nil {
 				return nil, err
 			}
@@ -3261,6 +4338,46 @@ func (r *kubernetesClusterStepRunner) ensurePostgresPrimaryOnNode(ctx context.Co
 	if err := r.kube.getJSON(ctx, clusterPath, &cluster); err != nil {
 		return err
 	}
+	return r.transferPostgresPrimaryToNode(ctx, nodeName, clusterPath, cluster, "")
+}
+
+// Ordinary maintenance specifies only the node to drain. Keep a synchronized
+// incumbent on an eligible peer; a concurrent CNPG election invalidates a
+// planned switchover before it can disturb a newly elected primary.
+func (r *kubernetesClusterStepRunner) maintainPostgresPrimaryAwayFrom(ctx context.Context, affected, replacement string, nodes []clusterControllerNode) error {
+	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
+	for range 3 {
+		var cluster map[string]any
+		if err := r.kube.getJSON(ctx, path, &cluster); err != nil {
+			return err
+		}
+		version := cleanText(nestedMap(cluster, "metadata")["resourceVersion"])
+		status := nestedMap(cluster, "status")
+		current := cleanText(status["currentPrimary"])
+		if version == "" || current == "" || cleanText(status["targetPrimary"]) != current {
+			return errors.New("CloudNativePG primary placement is unknown or a transition is in progress")
+		}
+		owner, err := r.kubernetesPodNode(ctx, r.namespace, current)
+		if err != nil {
+			return err
+		}
+		if owner != affected {
+			for _, peer := range nodes {
+				if peer.Name == owner && peer.ApplicationState == "active" {
+					return r.waitPostgresClusterSynchronized(ctx, current)
+				}
+			}
+			return errors.New("current CloudNativePG primary is outside the active maintenance peers")
+		}
+		err = r.transferPostgresPrimaryToNode(ctx, replacement, path, cluster, version)
+		if !kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
+			return err
+		}
+	}
+	return errors.New("CloudNativePG placement changed during three conditional maintenance switchover attempts")
+}
+
+func (r *kubernetesClusterStepRunner) transferPostgresPrimaryToNode(ctx context.Context, nodeName, clusterPath string, cluster map[string]any, version string) error {
 	status := nestedMap(cluster, "status")
 	current := cleanText(status["currentPrimary"])
 	podsPath := fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=cnpg.io%%2Fcluster%%3Dborealis-postgres&fieldSelector=spec.nodeName%%3D%s", r.namespace, nodeName)
@@ -3277,6 +4394,9 @@ func (r *kubernetesClusterStepRunner) ensurePostgresPrimaryOnNode(ctx context.Co
 			continue
 		}
 		if candidate == current {
+			if version != "" {
+				return r.waitPostgresClusterSynchronized(ctx, current)
+			}
 			return nil
 		}
 		target = candidate
@@ -3295,6 +4415,9 @@ func (r *kubernetesClusterStepRunner) ensurePostgresPrimaryOnNode(ctx context.Co
 		"phaseReason":            "Borealis cluster-aware role transfer to " + target,
 	}}
 	var output map[string]any
+	if version != "" {
+		patch["metadata"] = map[string]string{"resourceVersion": version}
+	}
 	if err := r.kube.doJSON(ctx, http.MethodPatch, clusterPath+"/status", patch, "application/merge-patch+json", &output, 30*time.Second); err != nil {
 		return err
 	}
@@ -3485,11 +4608,48 @@ func (r *kubernetesClusterStepRunner) patchNodeLabelValues(ctx context.Context, 
 	if !clusterControllerNodeRegex.MatchString(nodeName) {
 		return errors.New("invalid Kubernetes node name")
 	}
+	metadata, err := r.preparedAdmissionNodeMetadata(ctx, nodeName)
+	if err != nil {
+		return err
+	}
+	metadata["labels"] = labels
 	var output map[string]any
-	return r.kube.doJSON(ctx, http.MethodPatch, "/api/v1/nodes/"+nodeName, map[string]any{"metadata": map[string]any{"labels": labels}}, "application/strategic-merge-patch+json", &output, 30*time.Second)
+	return r.kube.doJSON(ctx, http.MethodPatch, "/api/v1/nodes/"+nodeName, map[string]any{"metadata": metadata}, "application/strategic-merge-patch+json", &output, 30*time.Second)
 }
 
 func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operation clusterControllerOperation, step clusterControllerStep, node clusterControllerNode, verb string) error {
+	// Only a fully contained, read-only health window can request another
+	// observation. Rebuild its request from current SQL authority every time.
+	for observation := 1; ; observation++ {
+		current := step
+		if observation > 1 {
+			current.Name = fmt.Sprintf("%s:observation:%d", step.Name, observation)
+		}
+		err := r.nodeActionJobOnce(ctx, operation, current, node, verb)
+		if err != errAdmissionHealthWindow || verb != "InspectHealth" || clusterSSHPreparedAdmissionRuntimeFrom(ctx) == nil {
+			return err
+		}
+		if observation == pairRecoveryAttempts {
+			if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
+				emit(fmt.Sprintf("check=admission_health_window_closed target=%s observations=%d", node.ID, observation))
+			}
+			return err
+		}
+		delay := r.jobPollInterval
+		if delay <= 0 || delay > time.Second {
+			delay = time.Second
+		}
+		delay <<= observation - 1
+		log.Printf("SSH admission operation=%s attempt=%d target=%s check=admission_health_window_closed observation=%d delay_ms=%d", operation.ID, operation.Attempt, node.ID, observation, delay.Milliseconds())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (r *kubernetesClusterStepRunner) nodeActionJobOnce(ctx context.Context, operation clusterControllerOperation, step clusterControllerStep, node clusterControllerNode, verb string) error {
 	actionImage := clusterOperationActionImage(operation, r.actionImage)
 	if !borealisOperatorImmutableImageRefPattern.MatchString(actionImage) {
 		return errors.New("BOREALIS_CLUSTER_ACTION_IMAGE must be immutable")
@@ -3500,6 +4660,24 @@ func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operati
 	jobName := clusterActionJobName(operation.ID, fmt.Sprintf("attempt:%d:%s", operation.Attempt, step.Name))
 	path := fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", r.namespace, jobName)
 	args := clusterNodeActionArgs(operation, verb)
+	var preparedRequest *clusterbootstrap.PreparedAdmissionRequest
+	if bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx); bound != nil {
+		if operation.Kind != "ssh_onboarding" || operation.ID != bound.operation.ID || operation.Attempt != bound.operation.Attempt {
+			return errClusterConflict
+		}
+		request, err := bound.request(ctx, node, verb)
+		if err != nil {
+			return err
+		}
+		encoded, err := clusterbootstrap.EncodePreparedAdmissionRequest(request)
+		if err != nil {
+			return err
+		}
+		preparedRequest = &request
+		args = []string{"client", "--verb", clusterbootstrap.PreparedAdmissionVerb, "--prepared-admission", encoded}
+	} else if operation.Kind == "ssh_onboarding" {
+		return errClusterConflict // A name-only action cannot consume SSH preparation.
+	}
 	if verb == "PrepareMemberRemoval" {
 		fence, exists, err := removalFenceRecord(operation, node)
 		if err != nil {
@@ -3511,8 +4689,25 @@ func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operati
 		args = append(args, removalFenceArgs(fence)...)
 	}
 	manifest := clusterActionJobManifest(jobName, r.namespace, node.Name, actionImage, args, operation.ID, step.Name)
-	var existing map[string]any
-	if err := r.kube.getJSON(ctx, path, &existing); err != nil {
+	retryHealthStartup := operation.Kind == "engine_update" && verb == "InspectCandidateHealth"
+	if retryHealthStartup {
+		// During helper replacement runc can exit 128 before the client starts
+		// when its socket mount disappears. A proven pre-dispatch socket
+		// dial failure uses the same startup code. Remount once in a fresh Pod.
+		// A rejected health check still exits 1 and fails immediately.
+		spec := manifest["spec"].(map[string]any)
+		spec["backoffLimit"] = 1
+		spec["podFailurePolicy"] = map[string]any{"rules": []any{map[string]any{
+			"action": "FailJob", "onExitCodes": map[string]any{
+				"containerName": "action", "operator": "NotIn", "values": []int{128},
+			},
+		}}}
+	}
+	if preparedRequest != nil {
+		return r.runClusterSSHPreparedAdmissionJob(ctx, operation, step, node, manifest, *preparedRequest)
+	}
+	existing, err := r.readActionJob(ctx, path)
+	if err != nil {
 		if !kubernetesAPIErrorHasStatus(err, http.StatusNotFound) {
 			return err
 		}
@@ -3520,7 +4715,8 @@ func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operati
 			if !kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
 				return err
 			}
-			if err := r.kube.getJSON(ctx, path, &existing); err != nil {
+			existing, err = r.readActionJob(ctx, path)
+			if err != nil {
 				return fmt.Errorf("node action Job %s collision could not be inspected: %w", jobName, err)
 			}
 		}
@@ -3531,7 +4727,7 @@ func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operati
 	if verb == "EnrollCluster" {
 		return r.waitClusterInitJob(ctx, jobName)
 	}
-	return r.waitJob(ctx, jobName)
+	return r.waitNodeActionJob(ctx, jobName, false, retryHealthStartup)
 }
 
 func clusterOperationActionImage(operation clusterControllerOperation, fallback string) string {
@@ -3549,6 +4745,9 @@ func clusterNodeActionArgs(operation clusterControllerOperation, verb string) []
 	if verb == "StageRevisionImages" || verb == "RedeployRevision" || verb == "RedeployStagedRevision" || verb == "PromoteCandidate" {
 		args = append(args, "--target-sha", operation.TargetSHA)
 	}
+	if (verb == "StageRevisionImages" && operation.TargetRelease != "") || (clusterSnapshotReleaseRE.MatchString(operation.TargetRelease) && textInSet(verb, "RedeployRevision", "RunSchemaPhase", "PromoteCandidate")) {
+		args = append(args, "--release-tag", operation.TargetRelease)
+	}
 	if verb == "RunSchemaPhase" {
 		args = append(args, "--schema-phase", cleanText(operation.Payload["schema_phase"]), "--target-sha", operation.TargetSHA)
 	}
@@ -3560,9 +4759,13 @@ func clusterNodeActionArgs(operation clusterControllerOperation, verb string) []
 	}
 	if verb == "EnrollCluster" {
 		args = append(args,
+			"--release-tag", cleanText(operation.Payload["baseline_release"]),
 			"--cluster-vip", cleanText(operation.Payload["cluster_vip"]),
 			"--target-sha", cleanText(operation.Payload["baseline_sha"]),
 		)
+		if operation.Payload[requireConversionRecoveryArtifact] == true {
+			args = append(args, "--require-recovery-artifact")
+		}
 	}
 	return args
 }
@@ -3573,8 +4776,15 @@ func (r *kubernetesClusterStepRunner) applyK3sUpgrade(ctx context.Context, opera
 	if !clusterK3sRE.MatchString(version) || !borealisOperatorImmutableImageRefPattern.MatchString(imageRef) {
 		return errors.New("K3s Plan requires stable version and immutable upgrade image")
 	}
+	attemptKey := clusterOperationAttemptKey(operation)
+	planName := clusterK3sPlanName(attemptKey, node.Name)
 	var currentNode map[string]any
 	if err := r.kube.getJSON(ctx, "/api/v1/nodes/"+node.Name, &currentNode); err == nil && k3sNodeReadyAtVersion(currentNode, version) {
+		// A restarted controller can observe the new kubelet before the
+		// upgrade Job has committed its Node update. Let the Plan finish.
+		if cleanText(nestedMap(nestedMap(currentNode, "metadata"), "labels")["borealis.io/k3s-upgrade-operation"]) == attemptKey {
+			return r.waitK3sUpgradePlan(ctx, planName, node.Name, version)
+		}
 		if err := r.setNodeUnschedulable(ctx, node.Name, false); err != nil {
 			return err
 		}
@@ -3582,8 +4792,6 @@ func (r *kubernetesClusterStepRunner) applyK3sUpgrade(ctx context.Context, opera
 	} else if err != nil && !transientKubernetesAPIError(err) {
 		return err
 	}
-	attemptKey := clusterOperationAttemptKey(operation)
-	planName := clusterK3sPlanName(attemptKey, node.Name)
 	planPath := fmt.Sprintf("/apis/upgrade.cattle.io/v1/namespaces/%s/plans/%s", clusterUpgradeNamespace, planName)
 	manifest := map[string]any{
 		"apiVersion": "upgrade.cattle.io/v1",
@@ -3606,8 +4814,7 @@ func (r *kubernetesClusterStepRunner) applyK3sUpgrade(ctx context.Context, opera
 			"nodeSelector": map[string]any{"matchExpressions": []any{map[string]any{
 				"key": "borealis.io/k3s-upgrade-operation", "operator": "In", "values": []string{attemptKey},
 			}}},
-			"postCompleteLabels": map[string]string{"borealis.io/k3s-version": version},
-			"upgrade":            map[string]any{"image": imageRef},
+			"upgrade": map[string]any{"image": imageRef},
 		},
 	}
 	var existing map[string]any
@@ -3655,6 +4862,7 @@ func (r *kubernetesClusterStepRunner) waitK3sUpgradePlan(ctx context.Context, pl
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	var lastTransientErr error
+	var pending string
 	for {
 		var plan map[string]any
 		if err := r.kube.getJSON(ctx, planPath, &plan); err != nil {
@@ -3674,14 +4882,26 @@ func (r *kubernetesClusterStepRunner) waitK3sUpgradePlan(ctx context.Context, pl
 						return fmt.Errorf("K3s upgrade Plan validation failed: %s", firstText(cleanText(condition["message"]), cleanText(condition["reason"])))
 					}
 					if conditionType == "Complete" && conditionStatus == "True" {
-						if err := r.setNodeUnschedulable(ctx, nodeName, false); err != nil {
+						// A Plan can be Complete before its selector matches a Node.
+						// The upgrade controller writes this hash and clears its
+						// cordon in one Node update after the Job succeeds.
+						var node map[string]any
+						if err := r.kube.getJSON(ctx, "/api/v1/nodes/"+nodeName, &node); err != nil {
 							if !transientKubernetesAPIError(err) {
 								return err
 							}
 							lastTransientErr = err
 							break
 						}
-						return r.verifyK3sNodeVersion(ctx, nodeName, version)
+						hash := cleanText(status["latestHash"])
+						labels := nestedMap(nestedMap(node, "metadata"), "labels")
+						applied := hash != "" && cleanText(labels["plan.upgrade.cattle.io/"+planName]) == hash
+						cordoned := nestedMap(node, "spec")["unschedulable"] == true
+						ready := k3sNodeReadyAtVersion(node, version)
+						if applied && ready && !cordoned {
+							return nil
+						}
+						pending = fmt.Sprintf("node %s requires completed Plan hash, Ready voter at %s and released cordon (hash matched=%t, ready voter at target=%t, cordoned=%t)", nodeName, version, applied, ready, cordoned)
 					}
 				}
 			}
@@ -3692,7 +4912,6 @@ func (r *kubernetesClusterStepRunner) waitK3sUpgradePlan(ctx context.Context, pl
 				}
 				lastTransientErr = err
 			} else {
-				lastTransientErr = nil
 				for _, raw := range anySlice(jobs["items"]) {
 					job, _ := raw.(map[string]any)
 					if resourceConditionTrue(job, "Failed") {
@@ -3704,6 +4923,9 @@ func (r *kubernetesClusterStepRunner) waitK3sUpgradePlan(ctx context.Context, pl
 		select {
 		case <-ctx.Done():
 			message := fmt.Errorf("K3s upgrade Plan %s did not complete: %w", planName, ctx.Err())
+			if pending != "" {
+				message = fmt.Errorf("%w: %s", message, pending)
+			}
 			if lastTransientErr != nil {
 				return errors.Join(message, lastTransientErr)
 			}
@@ -3899,8 +5121,17 @@ func validateClusterActionJobIdentityForOperation(actual, expected map[string]an
 		return errors.New("operation step annotation mismatch")
 	}
 
-	actualTemplate := nestedMap(nestedMap(actual, "spec"), "template")
-	expectedTemplate := nestedMap(nestedMap(expected, "spec"), "template")
+	actualSpec, expectedSpec := nestedMap(actual, "spec"), nestedMap(expected, "spec")
+	// A Job created by the previous controller can retain its stricter
+	// zero-retry policy. Never adopt a broader retry budget or failure policy.
+	if coerceInt64(actualSpec["backoffLimit"]) != 0 || actualSpec["podFailurePolicy"] != nil {
+		if coerceInt64(actualSpec["backoffLimit"]) != coerceInt64(expectedSpec["backoffLimit"]) ||
+			canonicalJSON(actualSpec["podFailurePolicy"]) != canonicalJSON(expectedSpec["podFailurePolicy"]) {
+			return errors.New("action Job retry policy mismatch")
+		}
+	}
+	actualTemplate := nestedMap(actualSpec, "template")
+	expectedTemplate := nestedMap(expectedSpec, "template")
 	actualStepLabels := clusterStringMap(nestedMap(actualTemplate, "metadata")["labels"])
 	expectedStepLabels := clusterStringMap(nestedMap(expectedTemplate, "metadata")["labels"])
 	if actualStepLabels["borealis.io/operation-step"] != expectedStepLabels["borealis.io/operation-step"] {
@@ -3986,15 +5217,46 @@ func clusterStringSlicesEqual(left, right []string) bool {
 	return true
 }
 
+// A successor may need to attach to an already running Job while the
+// API is restarting. Retry only its GET, under the current operation lease.
+// Only a definitive initial 404 permits creation. Never replay a POST here.
+func (r *kubernetesClusterStepRunner) readActionJob(ctx context.Context, path string) (map[string]any, error) {
+	interval := r.jobPollInterval
+	if interval <= 0 {
+		interval = 5 * time.Second
+	}
+	delay := interval
+	start := time.Now()
+	for attempt := 1; ; attempt++ {
+		var job map[string]any
+		err := r.kube.getJSON(ctx, path, &job)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if !transientKubernetesAPIError(err) {
+			return job, err
+		}
+		if attempt == 5 {
+			return nil, fmt.Errorf("action Job observation unavailable after %d reads in %s: %w", attempt, time.Since(start).Round(time.Millisecond), err)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(delay):
+		}
+		delay = min(2*delay+interval, 65*time.Second)
+	}
+}
+
 func (r *kubernetesClusterStepRunner) waitJob(ctx context.Context, name string) error {
-	return r.waitJobWithAuthorizationTransition(ctx, name, false)
+	return r.waitNodeActionJob(ctx, name, false, false)
 }
 
 func (r *kubernetesClusterStepRunner) waitClusterInitJob(ctx context.Context, name string) error {
-	return r.waitJobWithAuthorizationTransition(ctx, name, true)
+	return r.waitNodeActionJob(ctx, name, true, false)
 }
 
-func (r *kubernetesClusterStepRunner) waitJobWithAuthorizationTransition(ctx context.Context, name string, allowClusterInitAuthorizationTransition bool) error {
+func (r *kubernetesClusterStepRunner) waitNodeActionJob(ctx context.Context, name string, allowClusterInitAuthorizationTransition, retryHealthStartup bool) error {
 	path := fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", r.namespace, name)
 	pollInterval := r.jobPollInterval
 	if pollInterval <= 0 {
@@ -4029,7 +5291,10 @@ func (r *kubernetesClusterStepRunner) waitJobWithAuthorizationTransition(ctx con
 			if coerceInt64(status["succeeded"]) > 0 {
 				return nil
 			}
-			if coerceInt64(status["failed"]) > 0 {
+			// A failed Pod is terminal for zero-retry Jobs. For a Job with a
+			// retry budget, Kubernetes decides when the failure is terminal.
+			waitingForRetry := retryHealthStartup && coerceInt64(nestedMap(job, "spec")["backoffLimit"]) == 1
+			if resourceConditionTrue(job, "Failed") || (coerceInt64(status["failed"]) > 0 && !waitingForRetry) {
 				return fmt.Errorf("node action Job %s failed", name)
 			}
 		}
@@ -4348,12 +5613,13 @@ func (r *kubernetesClusterStepRunner) verifyMemberRemoved(ctx context.Context, o
 	if err := r.retireMemberWorkloads(ctx, targetName); err != nil {
 		return err
 	}
-	timer := time.NewTimer(r.soak)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
+	// A Pod waiting on hostname affinity has no spec.nodeName yet. Do
+	// not release the hostname while it could still land on a replacement.
+	if err := r.waitRemovedWorkloadExit(ctx, targetName, "labelSelector="+url.QueryEscape(removedWorkloadSelector(targetName))); err != nil {
+		return err
+	}
+	if err := r.waitOperationSoak(ctx, "member_removal"); err != nil {
+		return err
 	}
 	healthy, err := r.memberRemovalStateHealthy(ctx, operation, targetName, nodes)
 	if err != nil {
@@ -4371,6 +5637,15 @@ func (r *kubernetesClusterStepRunner) memberRemovalStateHealthy(ctx context.Cont
 		removedIDs[cleanText(rawID)] = true
 	}
 	for _, node := range nodes {
+		if _, fenced := operation.Payload[poweredOffRepairKey]; fenced && node.Name == targetName {
+			if err := r.checkPoweredOffRepairNode(ctx, operation, node, false); err != nil {
+				if errors.Is(err, errOriginalRepairNodeStillPresent) {
+					return false, nil
+				}
+				return false, err
+			}
+			continue
+		}
 		var payload map[string]any
 		err := r.kube.getJSON(ctx, "/api/v1/nodes/"+node.Name, &payload)
 		missing := err != nil && strings.Contains(err.Error(), "returned HTTP 404")
@@ -4396,10 +5671,110 @@ func (r *kubernetesClusterStepRunner) memberRemovalStateHealthy(ctx context.Cont
 	return true, nil
 }
 
+func (r *kubernetesClusterStepRunner) drainFencedWorkloads(ctx context.Context, node string) error {
+	if err := r.retireMemberWorkloads(ctx, node); err != nil {
+		return err
+	}
+	return r.waitRemovedWorkloadExit(ctx, node, "fieldSelector="+url.QueryEscape("spec.nodeName="+node)+"&labelSelector="+url.QueryEscape("borealis.io/node-workload=true"))
+}
+
+func (r *kubernetesClusterStepRunner) waitRemovedWorkloadExit(ctx context.Context, node, query string) error {
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?%s", r.namespace, query)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		var pods struct {
+			Items    []map[string]any `json:"items"`
+			Metadata struct {
+				Continue string `json:"continue"`
+			} `json:"metadata"`
+		}
+		if err := r.kube.getJSON(ctx, path, &pods); err != nil {
+			return fmt.Errorf("verify workload exit on %s: %w", node, err)
+		}
+		if pods.Items == nil || pods.Metadata.Continue != "" {
+			return fmt.Errorf("incomplete workload observation for %s", node)
+		}
+		pending := 0
+		for _, pod := range pods.Items {
+			if !textInSet(cleanText(nestedMap(pod, "status")["phase"]), "Succeeded", "Failed") {
+				pending++
+			}
+		}
+		if pending == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for %d node workloads to exit for removed Engine %s: %w", pending, node, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func removedWorkloadSelector(node string) string {
+	return "borealis.io/engine-node=" + node + ",borealis.io/node-workload=true"
+}
+
+// Retire the complete installed set, including application roles normally
+// withdrawn by a local drain. A powered-off member cannot run that drain.
+// Reuse the admission role list and fence each scale to the object observed.
 func (r *kubernetesClusterStepRunner) retireMemberWorkloads(ctx context.Context, nodeName string) error {
-	for _, appName := range []string{"borealis-operator", "wireguard-tunnel"} {
-		if err := r.scaleNodeWorkload(ctx, nodeName, appName, false); err != nil {
-			return fmt.Errorf("retire %s workload on removed node %s: %w", appName, nodeName, err)
+	if r.namespace != "borealis" || !clusterControllerNodeRegex.MatchString(nodeName) {
+		return errClusterConflict
+	}
+	var list struct {
+		APIVersion, Kind string
+		Metadata         struct {
+			Continue           string
+			RemainingItemCount int
+		}
+		Items []struct {
+			Metadata struct {
+				Name, Namespace, UID, ResourceVersion string
+				Labels                                map[string]string
+				DeletionTimestamp                     *string
+			}
+			Spec struct {
+				Replicas *int
+				Template struct {
+					Metadata struct{ Labels map[string]string }
+				}
+			}
+		}
+	}
+	path := strings.TrimSuffix(clusterSSHApplicationDeploymentPrefix, "/") + "?labelSelector=" + url.QueryEscape(removedWorkloadSelector(nodeName))
+	if err := r.kube.getJSON(ctx, path, &list); err != nil {
+		return fmt.Errorf("read removed Engine workloads on %s: %w", nodeName, err)
+	}
+	if list.APIVersion != "apps/v1" || list.Kind != "DeploymentList" || list.Metadata.Continue != "" || list.Metadata.RemainingItemCount != 0 || len(list.Items) != len(clusterSSHApplicationDeployments) {
+		return fmt.Errorf("incomplete workload inventory on removed Engine %s", nodeName)
+	}
+	expected := make(map[string]string, len(list.Items))
+	for _, app := range clusterSSHApplicationDeployments {
+		expected[nodeWorkloadDeploymentName(app, nodeName)] = app
+	}
+	for _, item := range list.Items {
+		m := item.Metadata
+		app, ok := expected[m.Name]
+		if !ok || m.Namespace != r.namespace || !clusterUUIDRE.MatchString(m.UID) || m.ResourceVersion == "" || m.DeletionTimestamp != nil || item.Spec.Replicas == nil || *item.Spec.Replicas < 0 {
+			return fmt.Errorf("ambiguous Deployment identity on removed Engine %s", nodeName)
+		}
+		for _, labels := range []map[string]string{m.Labels, item.Spec.Template.Metadata.Labels} {
+			if labels["borealis.io/engine-node"] != nodeName || labels["borealis.io/node-workload"] != "true" || labels["app.kubernetes.io/name"] != app || labels["app.kubernetes.io/part-of"] != "borealis" || labels["borealis.io/update-candidate"] != "false" {
+				return fmt.Errorf("unexpected workload owner for %s", m.Name)
+			}
+		}
+		delete(expected, m.Name)
+	}
+	for _, item := range list.Items {
+		if *item.Spec.Replicas == 0 {
+			continue
+		}
+		m := item.Metadata
+		patch := map[string]any{"metadata": map[string]string{"uid": m.UID, "resourceVersion": m.ResourceVersion}, "spec": map[string]int{"replicas": 0}}
+		if err := r.kube.doJSON(ctx, http.MethodPatch, clusterSSHApplicationDeploymentPrefix+m.Name, patch, "application/merge-patch+json", nil, 30*time.Second); err != nil {
+			return fmt.Errorf("retire %s on removed Engine %s: %w", m.Name, nodeName, err)
 		}
 	}
 	return nil
@@ -4420,17 +5795,8 @@ func resourceConditionTrue(resource map[string]any, conditionType string) bool {
 }
 
 func (r *kubernetesClusterStepRunner) minimumReadySoak(ctx context.Context, nodeName string) error {
-	if err := r.verifyReadyEndpointsForNode(ctx, nodeName); err != nil {
-		return err
-	}
-	timer := time.NewTimer(r.soak)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-	}
-	return r.verifyReadyEndpointsForNode(ctx, nodeName)
+	check := func(ctx context.Context) error { return r.verifyReadyEndpointsForNode(ctx, nodeName) }
+	return waitClusterOperationSoak(ctx, "ready:"+nodeName, r.soak, time.Now, nil, nil, check)
 }
 
 func (r *kubernetesClusterStepRunner) verifyReadyEndpoints(ctx context.Context) error {
@@ -4449,7 +5815,15 @@ func (r *kubernetesClusterStepRunner) verifyReadyEndpointsForNode(ctx context.Co
 		for _, endpointRaw := range anySlice(slice["endpoints"]) {
 			endpoint, _ := endpointRaw.(map[string]any)
 			conditions := mapStringAny(endpoint["conditions"])
-			if conditions["ready"] != false && (nodeName == "" || cleanText(endpoint["nodeName"]) == nodeName) {
+			if nodeName != "" {
+				// A returning member needs affirmative readiness from a serving endpoint.
+				if cleanText(endpoint["nodeName"]) != nodeName || conditions["ready"] != true ||
+					(conditions["terminating"] != nil && conditions["terminating"] != false) ||
+					(conditions["serving"] != nil && conditions["serving"] != true) {
+					continue
+				}
+			}
+			if conditions["ready"] != false {
 				ready++
 			}
 		}
@@ -4555,4 +5929,27 @@ func (r *kubernetesClusterStepRunner) recordClusterIntent(ctx context.Context, o
 		operation.State = "running"
 	}
 	return r.reconcileOperationResource(ctx, clusterControllerOperationResource{Operation: operation}, time.Now().UTC().Unix())
+}
+
+// The patched, same-UID controller Pod still acquires its usual lease. Run
+// only the reserved operation and keep the original serving deployment intact.
+func (c *clusterController) runReservedPair(ctx context.Context) error {
+	op, ok, err := c.claimOperation(ctx)
+	if err != nil || !ok {
+		return err
+	}
+	runner, ok := c.runner.(*kubernetesClusterStepRunner)
+	if !ok || runner.kube == nil {
+		return errClusterUnavailable
+	}
+	switch op.CurrentStep {
+	case clusterSSHPreparationOperationStep:
+		return c.runSSHPreparationParent(ctx, op, runner.kube.getJSON)
+	case clusterActivateMemberBoot:
+		return c.activateAdmittedMemberBoot(ctx, op)
+	case "apply_membership", "verify_quorum":
+		return c.runSSHPreparedAdmissionParent(ctx, op)
+	default:
+		return errClusterConflict
+	}
 }

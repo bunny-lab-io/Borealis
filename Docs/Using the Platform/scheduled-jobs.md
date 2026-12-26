@@ -26,20 +26,24 @@ Patch policies also create scheduled jobs, but operators configure them from `Au
 
 Common schedule types include immediate, once, every 5/10/15/30 minutes, hourly, daily, weekly, monthly, and yearly.
 
+The scheduler checks for due jobs at the start of each minute. For example, a job saved at 6:01 PM for 6:03 PM first becomes eligible at 6:03 PM. If its device or Site Worker is unavailable, a pending script is checked again on subsequent minute ticks until its configured expiration. After a clustered Site Worker moves, the scheduler waits for the target Agent to register with that worker. A recent device heartbeat alone does not make the script eligible. Actual start time depends on connectivity and queue capacity.
+
 Scheduled wall-clock times use the Engine host timezone. If the Engine host is configured for `America/Denver`, a daily job set for `12:00 AM` runs at midnight in that timezone even when an operator browser or API client is in another timezone.
 
 ## Read Results
 
 - Current Run shows live or latest run state.
-- Historical Runs groups past occurrences.
+- Historical Runs groups past occurrences. Automatic history cleanup keeps a run while it is active or waiting for an outstanding worker receipt.
 - Current Run and selected dated-run tabs place `Not Started` and `Started` Filter Sliders above the device grid. Counts update with live device status, only one status can be selected across both sliders, and selecting the active status again returns to all devices.
 - `Not Started` contains Pending, Expired, and Skipped. `Started` contains Running, Failed, Warning, and Success. Connection probes count as Running, while timeouts count as Failed.
-- Device rows show target status, output, errors, and skipped reasons.
+- Device rows show target status, output, errors, and skipped reasons. After a script finishes, the Job Scheduler updates its run on the next scheduling tick, normally within a minute. A worker restart after the result is saved does not lose it.
 - SSH and WinRM playbook rows show `Establishing Connection (ns)` while Engine checks WireGuard and target-port readiness. Countdown survives page navigation because probe deadline lives with run history.
 - Ansible playbooks store per-target or shared recap output depending on execution mode.
 - Patch install jobs store per-device install result, timeout or failure state, WUA result codes, reboot-required flags, and available Windows Update stdout/stderr detail.
 
 The job list opens on the `Normal` filter so operator-created automation and onboarding jobs stay separate from internal maintenance and patch-install noise. Use `Maintenance` to audit internal Agent or Engine maintenance jobs, and use `Patch Management` to review Windows patch-install jobs created from Patch Management. `Immediate`, `Scheduled`, `Recurring`, and `Completed` narrow normal jobs only.
+
+If a run reports `execution outcome unknown`, inspect the existing activity, workflow, or Agent result before using rerun. A lost dispatch response does not prove the remote job stopped. See [Scheduler Recovery](../Engine/managing-engine-clusters.md#scheduler-recovery) for failover and upgrade handling.
 
 ## Onboarding Jobs
 
@@ -79,12 +83,21 @@ Sites can launch local-network onboarding jobs that appear in Scheduled Jobs. Th
 
     - API: `Data/Engine/Containers/api-backend/cmd/api-backend/scheduled_jobs*.go`
     - Scheduler queue and tick manager: `Data/Engine/Containers/api-backend/cmd/api-backend/scheduler_manager.go`
+    - Scheduler ownership and execution ledger: `Data/Engine/Containers/api-backend/cmd/api-backend/scheduler_ownership.go` and `scheduler_execution_ownership.go`.
     - Scheduled script/Ansible dispatch: `Data/Engine/Containers/api-backend/cmd/api-backend/scheduler_execution.go`
     - Site worker runtime: `Data/Engine/Containers/site-worker/data/services/job_scheduler/worker.py`
     - UI: `Data/Engine/Containers/webui-frontend/data/web-interface/src/Scheduling/`
 
     ### Runtime behavior
 
+    The scheduler links script and Ansible activities to their run before dispatch. The Ansible worker records output, finish time and play recap in one transaction. Failed and timed-out playbooks retain their error when the scheduler settles the run. Its reconciliation pass reads those links, checks terminal receipts for tracked activities, and waits for all linked activities and pending dispatches before recording the run result. Socket event payloads cannot select a run to update. The worker checks the current socket registration, route generation and device assignment under lock before acknowledging tracked progress or merging activity metadata. For a tracked script, the scheduler recomputes the receipt digest from the job ID, operation token, status, stdout and stderr before settling the run. The Agent retains unacknowledged terminal results and can confirm other results on the same connection while it retries.
+
+    - In a cluster, a Site Worker reports a quick-job result to the scheduler through the VIP. A pending report keeps its Agent outbox entry. The elected scheduler stores the final output and acknowledges it once. After a worker or scheduler change, the Agent retries the result of the same execution.
+
+    - The private routes for starting workflows, queueing work, dispatching host-service events and preparing VPN sessions require an Engine proof bound to the method, request URI, exact request body and a 30-second expiry. A worker’s shared credential alone cannot submit these commands.
+    - The API publishes the existing internal request credential in a mode-0600 worker file under the shared identity lock. The Operator mounts this file read-only over the login key in each updated worker. Startup verifies that both paths name the same file and skips Engine login key initialization. During a rolling update only the verified, already selected legacy image retains its prior mount until the cluster promotes the target worker image. Identity replacement and rollback invalidate the derived file before changing the Engine key.
+    - Only the elected scheduler can copy a finished run status to its remaining activities or remove expired history. History cleanup retains active runs and unresolved worker receipts. One retained receipt does not prevent cleanup of other finished runs.
+    - Scheduler startup and readiness probes check PostgreSQL access to the queue, worker, route and service snapshot tables using a read-only query. Missing tables keep the scheduler unready until schema setup completes.
     - `job-scheduler` owns scheduled ticks, queue leases, service-action queueing, and K3s site-worker reconciliation. K3s workload/site-worker lifecycle goes through `borealis-operator`; WireGuard reconcile goes through the mounted tunnel control socket. Docker/Compose helper execution is retired after Stage 11.
     - Quick Job creation stores Assembly `domain` and `domainLabel` beside Assembly GUID in scheduled component JSON. Scheduled Job source badges use current catalog provenance first, saved component provenance second, and `Unknown` only when neither source exists; missing provenance must never imply `User-Created`.
     - `job_kind=patch_install` stores a single `patch_install` component, uses system execution context, and bypasses assembly credential selection.
@@ -95,6 +108,7 @@ Sites can launch local-network onboarding jobs that appear in Scheduled Jobs. Th
     - Daily, weekly, monthly, and yearly recurrence preserves Engine-local wall-clock time across daylight saving changes.
     - Site workers execute site-scoped pressure work outside `api-backend`.
     - Each due occurrence resolves targets once and freezes membership in run target rows.
+    - Clustered script dispatch disables the Site Worker's in-memory pending queue. When there is no route before sending, or the worker explicitly reports both `emitted=false` and `queued=false`, the scheduler locks the existing claim and activity, verifies there is no execution grant, and returns the same work item to the next minute. A timeout, malformed reply or existing grant retains the original execution identity for settlement.
     - Filter targets preserve allowed site scope from creation/edit time.
     - Remote SSH/WinRM Ansible requires active WireGuard peer IP and selected credential or service account path.
     - SSH/WinRM admission uses 60-second readiness window. Scheduler persists `Establishing Connection` on run and `establishing_connection` on target rows before probe. `updated_at` anchors API `connection_probe_deadline_ts`; `Create_Job.jsx` derives one-second countdown after reload or tab navigation.

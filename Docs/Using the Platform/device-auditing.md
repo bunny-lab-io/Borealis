@@ -50,6 +50,10 @@ Device Summary collects the last-known inventory and action tabs for one endpoin
 - Software, patch, service, or process data stale: use the tab refresh action or wait for the next agent poll.
 - Current-user automation unavailable: hover `Execution Context: Current User` under Agent Health and check session inventory.
 
+!!! info "Activity needed by running work"
+
+    Clearing activity history, deleting related scheduled history, or purging a device stops if a tracked site-worker operation still lacks its committed completion receipt. The whole deletion rolls back. Wait for completion and retry; a timeout or a displayed success status alone does not release this protection. Do not remove database rows to clear an uncertain operation.
+
 ## Update Agent
 
 1. Open `Backend Tools > Agent Updates` from Device Summary.
@@ -105,11 +109,13 @@ Operator-requested updates perform install-equivalent repair even when installed
 
     ### Runtime behavior
 
+    - `worker_operation_activity_deletion.go` locks the exact targeted activity IDs before validating private execution custody. Device history clearing, scheduled activity deletion and device purge share this guard; unresolved or malformed bindings roll back the caller transaction. Valid committed receipt tombstones may be deleted. A lost Agent commit acknowledgement followed by explicit terminal-history deletion can leave its local receipt pending because missing history cannot prove the original digest; it never authorizes re-execution. `parseActivityMetadata` excludes private worker correlation from public activity payloads.
+
     - Device List status is derived from `devices.last_seen` plus the site-worker Agent socket registry exposed through `/api/devices` as `agent_socket`.
     - Bulk `Update Agent` posts selected Agent GUIDs to `/api/devices/agent-maintenance` with `action=update_now`, which creates `agent_maintenance` scheduled-job history and site-worker work items.
     - Canonical Agent Updates URL is `?tab=remote_ops&view=agent_updates`; `operation_id` deep-links one operation and is removed when operator leaves that workspace.
     - Agent update progress emits `agent_update_progress_changed` through Go SSE. UI refetches on matching device events and retains active/idle polling fallback.
-    - `GET /api/devices` enriches device rows by fetching each visible site worker's `/agents` snapshot once, then matching system sockets by hostname, Agent ID, or GUID.
+    - `GET /api/devices` enriches device rows by fetching each visible site worker's `/agents` snapshot once with an Engine-signed, ten-second inventory token for that site and worker. Clustered requests also name the published Pod UID. The Engine checks the returned site and worker before matching system sockets by hostname, Agent ID, or GUID.
     - Site List drilldowns use `/devices?site=<site_id>&status=<connected|disconnected|offline>`; Device List normalizes those status tokens to `Connected`, `Disconnected`, or `Offline`.
     - Heartbeat-only online state without a confirmed Agent socket renders as `Disconnected`, not `Connected`.
     - Device Summary Agent Health merges the Agent-reported Engine Socket role into `API Websocket Connection` and the Agent-reported WireGuard role into `Secure Tunnel`; those two signals do not repeat under `Roles`.

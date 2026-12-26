@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 func registerInternalSchedulerRoutes(mux *http.ServeMux, auth *authService, vpnRuntime *vpnTunnelService, fallback http.Handler) {
@@ -28,6 +31,7 @@ func registerInternalSchedulerRoutes(mux *http.ServeMux, auth *authService, vpnR
 	mux.HandleFunc("/api/internal/job-scheduler/vpn-prepare", internalSchedulerVPNPrepareHandler(auth, vpnRuntime))
 	mux.HandleFunc("/api/internal/job-scheduler/work-items", internalSchedulerWorkItemsHandler(auth))
 	mux.HandleFunc("/api/internal/job-scheduler/workflow/start", internalWorkflowStartHandler(auth))
+	mux.HandleFunc("/api/internal/job-scheduler/agent-result", schedulerAgentResultHandler(auth))
 }
 
 var errSchedulerCredentialResetRequired = errors.New("Stored credential secret material was reset. Edit and save the credential before enabling jobs that use it.")
@@ -58,7 +62,7 @@ func internalSchedulerCredentialHandler(auth *authService) http.HandlerFunc {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -106,7 +110,7 @@ func internalSchedulerServiceAccountHandler(auth *authService) http.HandlerFunc 
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -286,7 +290,7 @@ func internalSchedulerWorkItemsHandler(auth *authService) http.HandlerFunc {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -327,6 +331,78 @@ func internalSchedulerWorkItemErrorStatus(err error) int {
 	return http.StatusInternalServerError
 }
 
+const schedulerCredentialHeader = "X-Borealis-Scheduler-Credential-Proof"
+const schedulerCredentialLifetime = 30 * time.Second
+
+// Keep the GET wire format for mixed-version credential readers. Commands
+// use a separate signature domain and cover the exact serialized body.
+func schedulerEngineProof(r *http.Request, expires string, body []byte) string {
+	key := strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET"))
+	if key == "" {
+		return ""
+	}
+	domain := "borealis/scheduler/credential-read/v1"
+	if r.Method == http.MethodPost {
+		domain = "borealis/scheduler/command/v1"
+	}
+	mac := hmac.New(sha256.New, []byte(key))
+	mac.Write([]byte(domain + "\x00" + expires + "\x00" + r.Method + "\x00" + r.URL.RequestURI()))
+	if r.Method == http.MethodPost {
+		sum := sha256.Sum256(body)
+		mac.Write([]byte{0})
+		mac.Write(sum[:])
+	}
+	return expires + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// Both the workflow executor and the elected scheduler use this private API.
+func schedulerEngineClient(req *http.Request, body []byte, client *http.Client) (*http.Client, error) {
+	switch req.URL.Path {
+	case "/api/internal/job-scheduler/work-items", "/api/internal/job-scheduler/workflow/start",
+		"/api/internal/job-scheduler/host-service-event", "/api/internal/job-scheduler/vpn-prepare":
+	default:
+		if !strings.HasPrefix(req.URL.Path, "/api/internal/job-scheduler/credential/") &&
+			!strings.HasPrefix(req.URL.Path, "/api/internal/job-scheduler/service-account/") {
+			return client, nil
+		}
+	}
+	proof := schedulerEngineProof(req, strconv.FormatInt(time.Now().Add(schedulerCredentialLifetime).Unix(), 10), body)
+	if proof == "" {
+		return nil, errors.New("scheduler Engine authorization unavailable")
+	}
+	req.Header.Set(schedulerCredentialHeader, proof)
+	restricted := *client
+	restricted.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &restricted, nil
+}
+
+func validSchedulerEngineProof(r *http.Request, now time.Time) bool {
+	proof := r.Header.Get(schedulerCredentialHeader)
+	if len(proof) > 80 {
+		return false
+	}
+	expires, _, ok := strings.Cut(proof, ".")
+	at, err := strconv.ParseInt(expires, 10, 64)
+	if !ok || err != nil || at <= now.Unix() || at > now.Add(schedulerCredentialLifetime).Unix() {
+		return false
+	}
+	var body []byte
+	if r.Method == http.MethodPost {
+		const limit = 2 << 20
+		if r.Body == nil || r.ContentLength > limit {
+			return false
+		}
+		body, err = io.ReadAll(io.LimitReader(r.Body, limit+1))
+		_ = r.Body.Close()
+		if err != nil || len(body) > limit {
+			return false
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
+	}
+	expected := schedulerEngineProof(r, expires, body)
+	return expected != "" && hmac.Equal([]byte(expected), []byte(proof))
+}
+
 func validInternalSchedulerRequest(auth *authService, r *http.Request) bool {
 	if auth == nil || auth.verifier == nil || len(auth.verifier.secret) == 0 {
 		return false
@@ -354,7 +430,7 @@ func internalSchedulerHostServiceEventHandler(auth *authService) http.HandlerFun
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -430,7 +506,7 @@ func internalSchedulerVPNPrepareHandler(auth *authService, vpnRuntime *vpnTunnel
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 			return
 		}
-		if !validInternalSchedulerRequest(auth, r) {
+		if !validInternalSchedulerRequest(auth, r) || !validSchedulerEngineProof(r, time.Now()) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
@@ -583,13 +659,24 @@ func emitWorkerHostServiceEvent(ctx context.Context, auth *authService, route *a
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
-	resp, err := http.DefaultClient.Do(req)
+	// A redirect cannot prove that the original worker did not admit this POST.
+	// Retain the caller's transport/settings without replaying to another route.
+	client := *http.DefaultClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, map[string]any{"error": "site_worker_unavailable", "message": "The site-worker route did not answer."}
 	}
 	defer resp.Body.Close()
-	var payloadMap map[string]any
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payloadMap); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
+	if err != nil || len(raw) > 1<<20 || !utf8.Valid(raw) {
+		return nil, http.StatusBadGateway, map[string]any{"error": "invalid_worker_response", "message": "The site-worker returned an invalid response."}
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	value, decodeErr := clusterSSHPrivateJSONValue(decoder, 0)
+	payloadMap, object := value.(map[string]any)
+	_, trailingErr := decoder.Token()
+	if decodeErr != nil || !object || payloadMap == nil || trailingErr != io.EOF {
 		return nil, http.StatusBadGateway, map[string]any{"error": "invalid_worker_response", "message": "The site-worker returned an invalid response."}
 	}
 	if resp.StatusCode >= 400 {
@@ -599,5 +686,5 @@ func emitWorkerHostServiceEvent(ctx context.Context, auth *authService, route *a
 		}
 		return nil, status, payloadMap
 	}
-	return payloadMap, http.StatusOK, nil
+	return payloadMap, resp.StatusCode, nil
 }

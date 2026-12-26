@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,65 +23,6 @@ type blockingClusterControllerRunner struct {
 	started chan struct{}
 	release chan struct{}
 	once    sync.Once
-}
-
-type blockingClusterLeaseDriver struct{}
-
-type blockingClusterLeaseConnection struct{}
-
-type recoveringClusterLeaseDriver struct {
-	opens               atomic.Int64
-	closes              atomic.Int64
-	blockingConnections int64
-}
-
-type recoveringClusterLeaseConnection struct {
-	driver   *recoveringClusterLeaseDriver
-	blocking bool
-}
-
-func (blockingClusterLeaseDriver) Open(string) (driver.Conn, error) {
-	return blockingClusterLeaseConnection{}, nil
-}
-
-func (blockingClusterLeaseConnection) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("prepare is unsupported")
-}
-
-func (blockingClusterLeaseConnection) Close() error { return nil }
-
-func (blockingClusterLeaseConnection) Begin() (driver.Tx, error) {
-	return nil, errors.New("transaction is unsupported")
-}
-
-func (blockingClusterLeaseConnection) ExecContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
-}
-
-func (d *recoveringClusterLeaseDriver) Open(string) (driver.Conn, error) {
-	return &recoveringClusterLeaseConnection{driver: d, blocking: d.opens.Add(1) <= d.blockingConnections}, nil
-}
-
-func (*recoveringClusterLeaseConnection) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("prepare is unsupported")
-}
-
-func (c *recoveringClusterLeaseConnection) Close() error {
-	c.driver.closes.Add(1)
-	return nil
-}
-
-func (*recoveringClusterLeaseConnection) Begin() (driver.Tx, error) {
-	return nil, errors.New("transaction is unsupported")
-}
-
-func (c *recoveringClusterLeaseConnection) ExecContext(ctx context.Context, _ string, _ []driver.NamedValue) (driver.Result, error) {
-	if !c.blocking {
-		return driver.RowsAffected(1), nil
-	}
-	<-ctx.Done()
-	return nil, ctx.Err()
 }
 
 func (r *blockingClusterControllerRunner) Run(ctx context.Context, _ clusterControllerOperation, _ clusterControllerStep, _ []clusterControllerNode) error {
@@ -259,6 +199,99 @@ func TestSharedArtifactStorageExpandsAndVerifiesReplicaPerEngine(t *testing.T) {
 	if patches != 1 {
 		t.Fatalf("replica expansion patches=%d", patches)
 	}
+	// Replay the admission transport, including its sticky response custody.
+	// The original volume expansion is already complete. A missed status
+	// response must not poison the session or resubmit the replica patch.
+	for _, mode := range []string{"timeout", "eof", "unavailable", "expired", "forbidden", "exhausted", "lost patch", "stale after patch", "owner drift", "delayed replicas", "binding drift"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			var reads, checks, writes, bindings int
+			var diagnostic string
+			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(s string) { diagnostic = s })
+			bound := &clusterSSHPreparedAdmissionRuntime{check: func(context.Context) error {
+				checks++
+				if mode == "expired" {
+					return errClusterConflict
+				}
+				return nil
+			}}
+			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
+			transport := &clusterSSHMembershipHTTP{transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if strings.Contains(req.URL.Path, "/persistentvolume") {
+					bindings++
+					if mode == "binding drift" && bindings == 4 {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"claimRef":{"namespace":"other"}}}`))}, nil
+					}
+				}
+				if req.Method == http.MethodPatch {
+					writes++
+					if mode == "stale after patch" {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"numberOfReplicas":3}}`))}, nil
+					}
+					return nil, io.EOF
+				}
+				if strings.HasSuffix(req.URL.Path, "/volumes/"+volumeName) {
+					reads++
+					if mode == "delayed replicas" || mode == "binding drift" {
+						if reads < 5 {
+							return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"accessMode":"rwx","numberOfReplicas":3},"status":{"robustness":"degraded","kubernetesStatus":{"namespace":"borealis","pvcName":"borealis-agent-artifacts","pvName":"` + volumeName + `"}}}`))}, nil
+						}
+						return server.Client().Transport.RoundTrip(req)
+					}
+					if mode == "owner drift" {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"accessMode":"rwx"},"status":{"kubernetesStatus":{"namespace":"unrelated"}}}`))}, nil
+					}
+					if mode == "lost patch" || mode == "stale after patch" {
+						return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"spec":{"accessMode":"rwx","numberOfReplicas":1},"status":{"kubernetesStatus":{"namespace":"borealis","pvcName":"borealis-agent-artifacts","pvName":"` + volumeName + `"}}}`))}, nil
+					}
+					if reads == 1 || mode == "exhausted" {
+						switch mode {
+						case "eof":
+							return nil, io.EOF
+						case "unavailable", "forbidden":
+							code := 503
+							if mode == "forbidden" {
+								code = 403
+							}
+							return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("private text"))}, nil
+						default:
+							return nil, context.DeadlineExceeded
+						}
+					}
+				}
+				return server.Client().Transport.RoundTrip(req)
+			})}
+			r := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: &http.Client{Transport: transport}}, namespace: "borealis", jobPollInterval: time.Millisecond}
+			err := r.waitForAdmissionArtifacts(ctx, nodes)
+			if mode == "delayed replicas" || mode == "binding drift" {
+				if (err == nil) != (mode == "delayed replicas") || bindings != 4 || reads != 5 || writes != 0 || checks != 0 || ctx.Err() != nil {
+					t.Fatalf("binding verification err=%v reads=%d bindings=%d writes=%d", err, reads, bindings, writes)
+				}
+				return
+			}
+			if mode == "timeout" || mode == "eof" || mode == "unavailable" {
+				if err != nil || reads != 2 || checks != 1 || writes != 0 || !transport.clean() {
+					t.Fatalf("read recovery err=%v reads=%d checks=%d writes=%d clean=%v", err, reads, checks, writes, transport.clean())
+				}
+				return
+			}
+			wantReads, wantWrites := 1, 0
+			if mode == "exhausted" {
+				wantReads += pairRecoveryAttempts
+			}
+			if mode == "stale after patch" {
+				wantReads, wantWrites = 2, 1
+			}
+			if mode == "lost patch" {
+				wantWrites = 1
+			}
+			if err == nil || ctx.Err() != nil || reads != wantReads || writes != wantWrites || (mode == "stale after patch" && bindings != 2) || !strings.Contains(diagnostic, "check=admission_artifact_volume") || strings.Contains(diagnostic, "private text") {
+				t.Fatalf("unsafe continuation or missing diagnosis reads=%d writes=%d diagnostic=%q", reads, writes, diagnostic)
+			}
+		})
+	}
+
 }
 
 func TestSharedArtifactStorageRetryProtectsSurvivorThenDownscalesExactly(t *testing.T) {
@@ -456,55 +489,39 @@ func TestClusterControllerLeaseGuardCancelsStepOnOwnershipLoss(t *testing.T) {
 	}
 }
 
-func TestClusterControllerLeaseAcquireTimesOutStalePrimaryConnection(t *testing.T) {
-	leaseDriver := &recoveringClusterLeaseDriver{blockingConnections: 4}
-	driverName := fmt.Sprintf("recovering-cluster-lease-%d", time.Now().UnixNano())
-	sql.Register(driverName, leaseDriver)
-	db, err := sql.Open(driverName, "")
-	if err != nil {
-		t.Fatal(err)
+func TestClusterControllerLeaseGuardBoundsBlockedRenewalAndClose(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	returned := make(chan struct{})
+	guard := startClusterControllerLeaseGuardWithGrace(context.Background(), time.Millisecond, 250*time.Millisecond, func(context.Context) (bool, error) {
+		close(entered)
+		<-release // Deliberately ignore cancellation like the recorded driver failure.
+		defer close(returned)
+		return true, nil
+	})
+	defer func() {
+		guard.Close()
+		close(release)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("renewal did not start before expiry")
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(4)
-	staleConnections := make([]*sql.Conn, 0, 4)
-	for range 4 {
-		conn, connErr := db.Conn(context.Background())
-		if connErr != nil {
-			t.Fatal(connErr)
-		}
-		staleConnections = append(staleConnections, conn)
+	select {
+	case <-guard.Context().Done():
+	case <-time.After(time.Second):
+		t.Fatal("blocked renewal disabled independent expiry watchdog")
 	}
-	for _, conn := range staleConnections {
-		if closeErr := conn.Close(); closeErr != nil {
-			t.Fatal(closeErr)
-		}
+	closed := make(chan struct{})
+	go func() { guard.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("guard shutdown waited for blocked renewal")
 	}
-	if leaseDriver.opens.Load() != 4 {
-		t.Fatalf("stale pool connections=%d want 4", leaseDriver.opens.Load())
-	}
-
-	controller := &clusterController{
-		store:               &postgresOperatorStore{db: db},
-		holder:              "standby-controller",
-		now:                 time.Now,
-		leaseAcquireTimeout: 20 * time.Millisecond,
-		maxIdleConnections:  4,
-	}
-	started := time.Now()
-	owned, err := controller.acquireLease(context.Background())
-	if owned || !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("stale lease connection owned=%v err=%v", owned, err)
-	}
-	if elapsed := time.Since(started); elapsed > time.Second {
-		t.Fatalf("stale lease acquisition took %s", elapsed)
-	}
-	owned, err = controller.acquireLease(context.Background())
-	if err != nil || !owned {
-		t.Fatalf("replacement lease connection owned=%v err=%v", owned, err)
-	}
-	if leaseDriver.opens.Load() != 5 || leaseDriver.closes.Load() < 4 {
-		t.Fatalf("stale connection pool was not retired: opens=%d closes=%d", leaseDriver.opens.Load(), leaseDriver.closes.Load())
+	if !errors.Is(guard.Err(), errClusterControllerLeaseLost) {
+		t.Fatalf("expiry cause=%v", guard.Err())
 	}
 }
 
@@ -613,6 +630,393 @@ func TestPostgresPrimaryTransferWaitsForSynchronizedCluster(t *testing.T) {
 	}
 }
 
+func admissionCNPGFixture(uid string, policy any) map[string]any {
+	spec := map[string]any{"instances": 3}
+	if policy != nil {
+		spec["postgresql"] = map[string]any{"synchronous": policy}
+	}
+	return map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": "42"}, "spec": spec,
+		"status": map[string]any{"phase": "Cluster in healthy state", "instances": 3, "readyInstances": 3, "currentPrimary": "borealis-postgres-1",
+			"instancesReportedState": map[string]any{"borealis-postgres-1": map[string]any{"isPrimary": true},
+				"borealis-postgres-2": map[string]any{"isPrimary": false}, "borealis-postgres-3": map[string]any{"isPrimary": false}}}}
+}
+
+func admissionReplicationFixture(required bool) []clusterAutomaticRecoveryDatabaseRow {
+	value := func(s string) sql.NullString { return sql.NullString{String: s, Valid: true} }
+	rows := make([]clusterAutomaticRecoveryDatabaseRow, 2)
+	for i := range rows {
+		rows[i] = clusterAutomaticRecoveryDatabaseRow{Application: value(fmt.Sprintf("borealis-postgres-%d", i+2)),
+			State: value("streaming"), Flush: value("0/1000"), Commit: value("on"), Sync: value("async")}
+		if required {
+			rows[i].Standbys = value(`ANY 1 ("borealis-postgres-2","borealis-postgres-3","borealis-postgres-1")`)
+			rows[i].Sync = value("quorum")
+		}
+	}
+	return rows
+}
+
+func TestAdmissionCNPGRequiresBothStandbysInEffectivePolicy(t *testing.T) {
+	status := nestedMap(admissionCNPGFixture(newClusterUUID(), requiredCNPGSynchronousPolicy()), "status")
+	for _, tc := range []struct {
+		policy string
+		want   bool
+	}{
+		{`ANY 1 ("borealis-postgres-3","borealis-postgres-2","borealis-postgres-1")`, true},
+		{`ANY 1 (borealis-postgres-2,borealis-postgres-3)`, true},
+		{`ANY 1 (borealis-postgres-2)`, false},
+		{`ANY 1 (borealis-postgres-2,borealis-postgres-4)`, false},
+		{`ANY 1 (*)`, false},
+	} {
+		rows := admissionReplicationFixture(true)
+		for i := range rows {
+			rows[i].Standbys.String = tc.policy
+		}
+		// A single quorum sender suffices, but both original streaming
+		// standbys must be eligible if that sender goes away.
+		rows[1].Sync.String = "async"
+		if got := admissionStandbysReady(status, rows, true); got != tc.want {
+			t.Errorf("policy %q ready=%v, want %v", tc.policy, got, tc.want)
+		}
+	}
+}
+
+func TestAdmissionCNPGStagedDurability(t *testing.T) {
+	for _, mode := range []string{"delayed standbys and reload", "existing required policy", "stronger existing policy", "cancel before streaming", "replication read fails", "no effective quorum", "resource version conflict", "persistent conflict", "unchanged conflict", "lost policy acknowledgement"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			uid := newClusterUUID()
+			var policy any
+			switch mode {
+			case "existing required policy":
+				policy = requiredCNPGSynchronousPolicy()
+			case "stronger existing policy":
+				policy = map[string]any{"method": "any", "number": 2, "dataDurability": "required"}
+			}
+			version := "42"
+			patches, reads, beforeQuorum, afterQuorum := 0, 0, 0, 0
+			runner := &kubernetesClusterStepRunner{namespace: "borealis", jobPollInterval: time.Millisecond}
+			// The production call and this transport are synchronous, so the
+			// policy patch cannot race ahead of the corresponding SQL observation.
+			runner.kube = &kubernetesAPIClient{baseURL: "https://kubernetes.fixture", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != clusterSSHStoragePostgresPath {
+					t.Fatal("unexpected cluster path", req.URL.Path)
+				}
+				if req.Method == http.MethodPatch {
+					patches++
+					var patch map[string]any
+					if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
+						t.Fatal(err)
+					}
+					if patches == 1 {
+						if !sourceJSONEqual(patch, map[string]any{"spec": map[string]any{"instances": 3}}) {
+							t.Fatal("initial scale changed database policy", patch)
+						}
+					} else {
+						wanted := map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": version}, "spec": map[string]any{"postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}}}
+						if beforeQuorum == 0 || !sourceJSONEqual(patch, wanted) {
+							t.Fatal("policy patch preceded both streaming standbys or lost CR custody", patch)
+						}
+						if mode == "lost policy acknowledgement" {
+							return nil, io.EOF
+						}
+						if mode == "unchanged conflict" || mode == "persistent conflict" || mode == "resource version conflict" && patches == 2 {
+							if mode != "unchanged conflict" {
+								version = fmt.Sprint(41 + patches)
+							}
+							return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+						}
+						policy = requiredCNPGSynchronousPolicy()
+					}
+				} else {
+					reads++
+				}
+				cluster := admissionCNPGFixture(uid, policy)
+				clusterSSHStorageMap(cluster, "metadata")["resourceVersion"] = version
+				if mode == "delayed standbys and reload" && reads == 1 {
+					clusterSSHStorageMap(cluster, "status")["readyInstances"] = 1
+				}
+				raw, _ := json.Marshal(cluster)
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+			})}}
+			runner.admissionReplicationRead = func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+				if mode == "replication read fails" {
+					return nil, errors.New("replication unavailable")
+				}
+				if policy == nil {
+					beforeQuorum++
+					if mode == "cancel before streaming" || mode == "delayed standbys and reload" && beforeQuorum == 1 {
+						if mode == "cancel before streaming" {
+							cancel()
+						}
+						return admissionReplicationFixture(false)[:1], nil
+					}
+				} else {
+					afterQuorum++
+					if mode == "no effective quorum" || mode == "delayed standbys and reload" && afterQuorum == 1 {
+						if mode == "no effective quorum" {
+							cancel()
+						}
+						return admissionReplicationFixture(false), nil
+					}
+				}
+				return admissionReplicationFixture(policy != nil), nil
+			}
+			err := runner.expandCNPGForAdmission(ctx, false)
+			switch mode {
+			case "delayed standbys and reload":
+				if err != nil || patches != 2 || beforeQuorum != 2 || afterQuorum != 2 || reads != 5 {
+					t.Fatal("failed to wait for both native stages", err, patches, beforeQuorum, afterQuorum, reads)
+				}
+			case "existing required policy":
+				if err != nil || patches != 1 || afterQuorum != 1 {
+					t.Fatal("existing required policy was overwritten or unverified", err, patches)
+				}
+			case "unchanged conflict":
+				if err == nil || ctx.Err() != nil || patches != 2 || reads != 1+pairRecoveryAttempts || beforeQuorum != 1 {
+					t.Fatal("repeated unchanged policy write or SQL probe", err, patches, reads, beforeQuorum)
+				}
+			case "persistent conflict":
+				if err == nil || ctx.Err() != nil || patches != 2+pairRecoveryAttempts || reads != 1+pairRecoveryAttempts {
+					t.Fatal("unbounded policy conflict", err, patches, reads)
+				}
+			case "lost policy acknowledgement":
+				if err == nil || patches != 2 || reads != 1 {
+					t.Fatal("replayed policy", err, patches, reads)
+				}
+			case "resource version conflict":
+				if err != nil || patches != 3 || beforeQuorum != 2 || afterQuorum != 1 {
+					t.Fatal("resourceVersion conflict did not reobserve both standbys", err, patches)
+				}
+			case "no effective quorum":
+				if err == nil || patches != 2 || afterQuorum != 1 {
+					t.Fatal("accepted requested policy without an effective quorum", err, patches)
+				}
+			default:
+				if err == nil || patches != 1 {
+					t.Fatal("failed or canceled observation changed existing policy", err, patches)
+				}
+			}
+		})
+	}
+}
+
+func TestAdmissionCNPGReplacement(t *testing.T) {
+	for _, mode := range []string{"status EOF", "lost scale acknowledgement", "policy drift", "already scaled", "swapped UID", "scale conflict", "stale after scale", "authority lost"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			uid := newClusterUUID()
+			reads, writes, probes := 0, 0, 0
+			var policy any = requiredCNPGSynchronousPolicy()
+			var patch map[string]any
+			transport := &clusterSSHMembershipHTTP{transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != clusterSSHStoragePostgresPath {
+					t.Fatal("unexpected path", req.URL.Path)
+				}
+				switch req.Method {
+				case http.MethodPatch:
+					writes++
+					if err := json.NewDecoder(req.Body).Decode(&patch); err != nil {
+						t.Fatal(err)
+					}
+					if mode == "scale conflict" && writes == 1 {
+						return &http.Response{StatusCode: http.StatusConflict, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+					}
+					if mode == "lost scale acknowledgement" {
+						return nil, io.EOF
+					}
+				case http.MethodGet:
+					reads++
+					if (mode == "status EOF" || mode == "authority lost") && writes == 1 && reads <= 2 {
+						return nil, io.EOF
+					}
+					if mode == "policy drift" {
+						policy = nil
+					}
+					if mode == "swapped UID" && writes > 0 {
+						uid = newClusterUUID()
+					}
+				default:
+					t.Fatal(req.Method)
+				}
+				obj := admissionCNPGFixture(uid, policy)
+				members := clusterSSHStorageMap(clusterSSHStorageMap(obj, "status"), "instancesReportedState")
+				members["borealis-postgres-4"] = members["borealis-postgres-3"]
+				delete(members, "borealis-postgres-3")
+				if mode == "scale conflict" && writes > 0 {
+					clusterSSHStorageMap(obj, "metadata")["resourceVersion"] = "43"
+				}
+				if (writes == 0 && mode != "already scaled") || (mode == "scale conflict" && writes == 1) || mode == "stale after scale" {
+					clusterSSHStorageMap(obj, "spec")["instances"] = 2
+				}
+				data, _ := json.Marshal(obj)
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(data)))}, nil
+			})}
+			bound := &clusterSSHPreparedAdmissionRuntime{check: func(context.Context) error {
+				if mode == "authority lost" {
+					return errClusterConflict
+				}
+				return nil
+			}}
+			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
+			runner := &kubernetesClusterStepRunner{namespace: "borealis", jobPollInterval: time.Millisecond, kube: &kubernetesAPIClient{baseURL: "https://kubernetes.fixture", httpClient: &http.Client{Transport: transport}}, admissionReplicationRead: func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+				probes++
+				rows := admissionReplicationFixture(true)
+				rows[1].Application.String = "borealis-postgres-4"
+				for i := range rows {
+					rows[i].Standbys.String = strings.ReplaceAll(rows[i].Standbys.String, "postgres-3", "postgres-4")
+				}
+				return rows, nil
+			}}
+			err := runner.expandCNPGForAdmission(ctx, true)
+			wantSuccess := mode == "scale conflict" || mode == "status EOF" || mode == "already scaled"
+			wantWrites := 1
+			if mode == "scale conflict" {
+				wantWrites = 2
+				if nestedMap(patch, "metadata")["resourceVersion"] != "43" {
+					t.Fatal("retry lost refreshed resource version")
+				}
+			}
+			if mode == "already scaled" || mode == "policy drift" {
+				wantWrites = 0
+			}
+			if (err == nil) != wantSuccess || writes != wantWrites || wantSuccess && (probes != 1 || !transport.clean()) || !wantSuccess && probes != 0 || ctx.Err() != nil {
+				t.Fatalf("reads=%d writes=%d probes=%d err=%v", reads, writes, probes, err)
+			}
+			if mode == "status EOF" && (reads != 3 || !sourceJSONEqual(patch, map[string]any{"metadata": map[string]any{"uid": uid, "resourceVersion": "42"}, "spec": map[string]any{"instances": 3}})) {
+				t.Fatal("lost guarded scale or repeated static work", reads, patch)
+			}
+		})
+	}
+}
+
+func TestAdmissionCNPGReadInterruption(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		wantReads, wantPatches int
+		success                bool
+	}{
+		{"read timeout then recovery", 3, 2, true},
+		{"gateway timeout then recovery", 3, 2, true},
+		{"response cleanup failed", 1, 1, false},
+		{"persistent timeout", 6, 1, false},
+		{"restart during streaming", 7, 2, true},
+		{"restart after policy", 3, 2, true},
+		{"shared budget exhausted", 7, 2, false},
+		{"unknown transport", 1, 1, false},
+		{"authority lost", 1, 1, false},
+		{"parent canceled", 1, 1, false},
+		{"forbidden", 1, 1, false},
+		{"changed cluster", 2, 1, false},
+		{"policy write timeout", 1, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			reads, patches := 0, 0
+			uid := newClusterUUID()
+			var policy any
+			scope := &clusterSSHMembershipHTTP{transport: clusterSSHPreparationConfigurationHTTP{bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Path != clusterSSHStoragePostgresPath {
+					t.Fatal("unexpected path", req.URL.Path)
+				}
+				code := http.StatusOK
+				switch req.Method {
+				case http.MethodGet:
+					reads++
+					switch {
+					case tc.name == "restart after policy":
+						if patches == 2 && reads == 2 {
+							return nil, io.EOF
+						}
+					case tc.name == "shared budget exhausted":
+						// Four errors, one good observation and a successful policy
+						// write leave just one reobservation for quorum confirmation.
+						if reads != 5 {
+							code = http.StatusServiceUnavailable
+						}
+					case tc.name == "restart during streaming" && reads <= 5:
+						switch reads {
+						case 1:
+							return nil, context.DeadlineExceeded
+						case 2:
+							return nil, io.EOF
+						case 3:
+							code = http.StatusServiceUnavailable
+						case 4:
+							code = http.StatusTooManyRequests
+						case 5:
+							code = http.StatusBadGateway
+						}
+					case tc.name == "unknown transport":
+						return nil, errors.New("unclassified failure")
+					case tc.name == "forbidden":
+						code = http.StatusForbidden
+					case tc.name == "parent canceled":
+						cancel()
+						return nil, context.DeadlineExceeded
+					case tc.name == "read timeout then recovery" && reads == 1:
+						// Let the HTTP client deadline cancel an in-flight status GET.
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					case tc.name == "response cleanup failed":
+						body := &cohortMembershipBody{
+							ReadCloser: io.NopCloser(strings.NewReader("{}")),
+							close:      func() error { return errors.New("fixture close failed") },
+						}
+						return &http.Response{StatusCode: http.StatusGatewayTimeout, Body: body}, nil
+					case tc.name == "gateway timeout then recovery" && reads == 1:
+						code = http.StatusGatewayTimeout
+					case tc.name == "persistent timeout" || reads == 1 && tc.name != "policy write timeout":
+						return nil, context.DeadlineExceeded
+					case tc.name == "changed cluster":
+						uid = newClusterUUID()
+					}
+				case http.MethodPatch:
+					patches++
+					if patches == 2 {
+						if tc.name == "policy write timeout" {
+							return nil, context.DeadlineExceeded
+						}
+						policy = requiredCNPGSynchronousPolicy()
+					}
+				default:
+					t.Fatal("unexpected method", req.Method)
+				}
+				raw, _ := json.Marshal(admissionCNPGFixture(uid, policy))
+				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(string(raw)))}, nil
+			})}}
+			bound := &clusterSSHPreparedAdmissionRuntime{check: func(context.Context) error {
+				if !scope.clean() || tc.name == "authority lost" && reads > 0 {
+					return errClusterConflict
+				}
+				return nil
+			}}
+			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
+			var diagnostic string
+			ctx = context.WithValue(ctx, clusterSSHPreparationObserverKey{}, func(s string) { diagnostic = s })
+			runner := &kubernetesClusterStepRunner{
+				namespace: "borealis", jobPollInterval: time.Millisecond,
+				kube: &kubernetesAPIClient{baseURL: "https://kubernetes.fixture", httpClient: &http.Client{Transport: scope, Timeout: 100 * time.Millisecond}},
+				admissionReplicationRead: func(context.Context) ([]clusterAutomaticRecoveryDatabaseRow, error) {
+					return admissionReplicationFixture(policy != nil), nil
+				},
+			}
+			err := runner.expandCNPGForAdmission(ctx, false)
+			if tc.name == "shared budget exhausted" && !strings.Contains(diagnostic, "check=admission_cnpg_required_quorum reason=cluster_status_http_503 reobservations=5") {
+				t.Fatalf("budget or phase lost: %s", diagnostic)
+			}
+			if tc.name == "persistent timeout" && !strings.Contains(diagnostic, "reason=cluster_status_read_timeout reobservations=5") {
+				t.Fatalf("missing bounded read failure evidence: %s", diagnostic)
+			}
+			if (err == nil) != tc.success || reads != tc.wantReads || patches != tc.wantPatches || tc.success && !scope.clean() {
+				t.Fatalf("reads=%d patches=%d clean=%v error=%v", reads, patches, scope.clean(), err)
+			}
+		})
+	}
+}
+
 func TestSafeRemovalMovesPostgresPrimaryToSurvivorBeforeScaleDown(t *testing.T) {
 	nodes := []clusterControllerNode{
 		{ID: "11111111-1111-4111-8111-111111111111", Name: "borealis-engine-01", ApplicationState: "active"},
@@ -624,14 +1028,12 @@ func TestSafeRemovalMovesPostgresPrimaryToSurvivorBeforeScaleDown(t *testing.T) 
 	}}
 	primary := "borealis-postgres-3"
 	scaleRequested := false
+	instances := int64(3)
+	targetPodReads := 0
 	actions := make([]string, 0, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch {
 		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/clusters/borealis-postgres"):
-			instances := int64(3)
-			if scaleRequested {
-				instances = 1
-			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"spec": map[string]any{"instances": instances},
 				"status": map[string]any{
@@ -660,12 +1062,30 @@ func TestSafeRemovalMovesPostgresPrimaryToSurvivorBeforeScaleDown(t *testing.T) 
 			}
 			actions = append(actions, "scale")
 			scaleRequested = true
-			_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"instances": int64(1)}})
+			var patch map[string]any
+			if err := json.NewDecoder(request.Body).Decode(&patch); err != nil {
+				t.Error(err)
+			}
+			instances = coerceInt64(nestedMap(patch, "spec")["instances"])
+			_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"instances": instances}})
 		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/pods"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
+			targetPodReads++
+			pods := []any{map[string]any{
 				"metadata": map[string]any{"name": "borealis-postgres-1"},
 				"spec":     map[string]any{"nodeName": "borealis-engine-01"},
-			}}})
+			}}
+			if targetPodReads < 3 {
+				phase := "Running"
+				if targetPodReads == 2 {
+					phase = "Succeeded"
+				}
+				pods = append(pods, map[string]any{
+					"metadata": map[string]any{"name": "borealis-postgres-2", "deletionTimestamp": "2026-11-13T14:44:00Z"},
+					"spec":     map[string]any{"nodeName": "borealis-engine-02"},
+					"status":   map[string]any{"phase": phase},
+				})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": pods})
 		default:
 			t.Fatalf("unexpected Kubernetes request %s %s", request.Method, request.URL.String())
 		}
@@ -684,6 +1104,134 @@ func TestSafeRemovalMovesPostgresPrimaryToSurvivorBeforeScaleDown(t *testing.T) 
 	}
 	if strings.Join(actions, ",") != "switchover,scale" {
 		t.Fatalf("unsafe PostgreSQL removal order: %v", actions)
+	}
+	if targetPodReads != 3 {
+		t.Fatalf("PostgreSQL target Pod reads=%d want 3; every Pod must depart before removal", targetPodReads)
+	}
+}
+
+func TestSafeRemovalPostgresPodObservationRequiresUsableEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		payload      map[string]any
+		wantOccupied string
+	}{
+		{name: "missing_items", payload: map[string]any{}},
+		{name: "null_items", payload: map[string]any{"items": nil}},
+		{name: "non_list_items", payload: map[string]any{"items": map[string]any{}}},
+		{name: "invalid_pod", payload: map[string]any{"items": []any{"invalid"}}},
+		{name: "null_pod", payload: map[string]any{"items": []any{nil}}},
+		{name: "truncated_list", payload: map[string]any{"items": []any{}, "metadata": map[string]any{"continue": "next-page"}}},
+		{name: "invalid_node_name", payload: map[string]any{"items": []any{map[string]any{"spec": map[string]any{"nodeName": 3}}}}},
+		{name: "pending_unknown_placement", payload: map[string]any{"items": []any{map[string]any{"status": map[string]any{"phase": "Pending"}}}}, wantOccupied: "borealis-engine-02,borealis-engine-03"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				_ = json.NewEncoder(w).Encode(test.payload)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{
+				kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis",
+			}
+			occupied, err := runner.cnpgPodsOnNodes(context.Background(), map[string]bool{"borealis-engine-02": true, "borealis-engine-03": true})
+			if test.wantOccupied != "" {
+				if err != nil || strings.Join(occupied, ",") != test.wantOccupied {
+					t.Fatalf("unknown placement must keep both targets blocked: occupied=%v err=%v", occupied, err)
+				}
+			} else if err == nil {
+				t.Fatal("incomplete Pod observation proved target absence")
+			}
+		})
+	}
+}
+
+func TestSafeRemovalPostgresDepartureFailureStopsBeforeFencing(t *testing.T) {
+	for _, failure := range []string{"occupied_deadline", "lease_cancelled", "observation_failed"} {
+		t.Run(failure, func(t *testing.T) {
+			nodes := []clusterControllerNode{
+				{ID: "11111111-1111-4111-8111-111111111111", Name: "borealis-engine-01", ApplicationState: "active"},
+				{ID: "22222222-2222-4222-8222-222222222222", Name: "borealis-engine-02", ApplicationState: "active"},
+				{ID: "33333333-3333-4333-8333-333333333333", Name: "borealis-engine-03", ApplicationState: "active"},
+			}
+			operation := clusterControllerOperation{Kind: "node_remove", TargetNodeID: nodes[1].ID, Payload: map[string]any{
+				"emergency": false, "removal_node_ids": []any{nodes[1].ID, nodes[2].ID}, "target_size": int64(1),
+			}}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			ctx, loseLease := context.WithCancelCause(ctx)
+			defer loseLease(context.Canceled)
+			var patches, observations atomic.Int64
+			var instances atomic.Int64
+			instances.Store(3)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+				switch {
+				case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/clusters/borealis-postgres"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"spec": map[string]any{"instances": instances.Load()},
+						"status": map[string]any{
+							"currentPrimary": "borealis-postgres-1", "targetPrimary": "borealis-postgres-1",
+							"instances": instances.Load(), "readyInstances": instances.Load(), "phase": "Cluster in healthy state",
+						},
+					})
+				case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/pods") && request.URL.Query().Get("fieldSelector") != "":
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
+						"metadata": map[string]any{"name": "borealis-postgres-1"},
+						"status":   map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}},
+					}}})
+				case request.Method == http.MethodPatch && strings.HasSuffix(request.URL.Path, "/clusters/borealis-postgres"):
+					patches.Add(1)
+					var patch map[string]any
+					if err := json.NewDecoder(request.Body).Decode(&patch); err != nil {
+						t.Error(err)
+					}
+					instances.Store(coerceInt64(nestedMap(patch, "spec")["instances"]))
+					_ = json.NewEncoder(w).Encode(map[string]any{})
+				case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/pods"):
+					reads := observations.Add(1)
+					if failure == "observation_failed" && reads == 2 {
+						http.Error(w, "cannot observe remaining PostgreSQL Pods", http.StatusServiceUnavailable)
+						return
+					}
+					if failure == "lease_cancelled" && reads == 2 {
+						loseLease(errClusterControllerLeaseLost)
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
+						"metadata": map[string]any{"name": "borealis-postgres-2"},
+						"spec":     map[string]any{"nodeName": "borealis-engine-02"},
+						"status":   map[string]any{"phase": "Running"},
+					}}})
+				default:
+					t.Errorf("unexpected Kubernetes mutation/request %s %s", request.Method, request.URL.String())
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+				}
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{
+				kube:      &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()},
+				namespace: "borealis", jobPollInterval: time.Millisecond,
+			}
+			err := runner.Run(ctx, operation, clusterControllerStep{Name: "prepare_postgres_removal"}, nodes)
+			if err == nil {
+				t.Fatal("unproven PostgreSQL departure allowed removal to advance")
+			}
+			switch failure {
+			case "occupied_deadline":
+				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "borealis-engine-02") {
+					t.Fatalf("missing occupied-target deadline diagnostic: %v", err)
+				}
+			case "lease_cancelled":
+				if !errors.Is(err, context.Canceled) || !errors.Is(context.Cause(ctx), errClusterControllerLeaseLost) || !strings.Contains(err.Error(), "borealis-engine-02") {
+					t.Fatalf("missing occupied-target cancellation diagnostic: %v", err)
+				}
+			case "observation_failed":
+				if !strings.Contains(err.Error(), "503") || ctx.Err() != nil {
+					t.Fatalf("failed observation must stop while authority remains valid: %v", err)
+				}
+			}
+			if patches.Load() != 1 || instances.Load() != 1 || observations.Load() < 2 {
+				t.Fatalf("departure failure changed membership or failed to poll: patches=%d instances=%d observations=%d", patches.Load(), instances.Load(), observations.Load())
+			}
+		})
 	}
 }
 
@@ -1889,6 +2437,12 @@ func TestClusterActionJobIdentityRejectsImmutableMismatch(t *testing.T) {
 		{name: "operation label", mutate: func(job map[string]any) {
 			nestedMap(job, "metadata")["labels"].(map[string]any)["borealis.io/operation-id"] = "different-operation"
 		}},
+		{name: "unexpected retry budget", mutate: func(job map[string]any) {
+			job["spec"].(map[string]any)["backoffLimit"] = 2
+		}},
+		{name: "unexpected Pod failure policy", mutate: func(job map[string]any) {
+			job["spec"].(map[string]any)["podFailurePolicy"] = map[string]any{"rules": []any{}}
+		}},
 		{name: "step annotation", mutate: func(job map[string]any) {
 			nestedMap(job, "metadata")["annotations"].(map[string]any)["borealis.io/operation-step"] = "different-step"
 		}},
@@ -1922,6 +2476,132 @@ func TestClusterActionJobIdentityRejectsImmutableMismatch(t *testing.T) {
 			test.mutate(actual)
 			if err := validateClusterActionJobIdentity(actual, expected); err == nil {
 				t.Fatal("mismatched Kubernetes Job accepted")
+			}
+		})
+	}
+}
+
+func TestCandidateHealthJobDuringManagerReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind, verb string
+		retry, succeeds  bool
+	}{
+		{"fresh observation succeeds", "engine_update", "InspectCandidateHealth", true, true},
+		{"health failure is terminal", "engine_update", "InspectCandidateHealth", true, false},
+		{"promotion cannot replay", "engine_update", "PromoteCandidate", false, false},
+		{"other workflows retain zero retries", "hmr_exit", "InspectCandidateHealth", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var job map[string]any
+			polls := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method == http.MethodPost {
+					if err := json.NewDecoder(req.Body).Decode(&job); err != nil {
+						t.Error(err)
+					}
+					spec := nestedMap(job, "spec")
+					policy, _ := json.Marshal(spec["podFailurePolicy"])
+					if tc.retry {
+						want := `{"rules":[{"action":"FailJob","onExitCodes":{"containerName":"action","operator":"NotIn","values":[128]}}]}`
+						if coerceInt64(spec["backoffLimit"]) != 1 || string(policy) != want {
+							t.Errorf("unexpected startup retry policy: %s", policy)
+						}
+					} else if coerceInt64(spec["backoffLimit"]) != 0 || string(policy) != "null" {
+						t.Error("retry applied outside candidate health")
+					}
+				} else if job == nil {
+					http.NotFound(w, req)
+					return
+				} else {
+					polls++
+					status := map[string]any{"failed": 1}
+					if tc.retry && !tc.succeeds {
+						status["conditions"] = []any{map[string]any{"type": "Failed", "status": "True"}}
+					} else if polls > 1 {
+						status["succeeded"] = 1
+					}
+					job["status"] = status
+				}
+				_ = json.NewEncoder(w).Encode(job)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{
+				kube:      &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()},
+				namespace: "borealis", actionImage: "registry.example/borealis@sha256:" + strings.Repeat("a", 64),
+				jobPollInterval: time.Millisecond,
+			}
+			op := clusterControllerOperation{ID: "11111111-1111-4111-8111-111111111111", Kind: tc.kind, Attempt: 1}
+			node := clusterControllerNode{ID: "22222222-2222-4222-8222-222222222222", Name: "engine-2"}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := runner.nodeActionJob(ctx, op, clusterControllerStep{Name: "candidate_health", NodeID: node.ID}, node, tc.verb)
+			wantPolls := 1
+			if tc.succeeds {
+				wantPolls = 2
+			}
+			if (err == nil) != tc.succeeds || polls != wantPolls {
+				t.Fatalf("polls=%d err=%v", polls, err)
+			}
+		})
+	}
+}
+
+func TestActionJobObservationHonorsLostLease(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reads++
+		cancel()
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	runner := &kubernetesClusterStepRunner{
+		kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()},
+	}
+	_, err := runner.readActionJob(ctx, "/jobs/previous")
+	server.Close()
+	if err != context.Canceled || reads != 1 {
+		t.Fatalf("lost authority during lookup: reads %d err %v", reads, err)
+	}
+}
+
+func TestConversionSuccessorObservesExistingJobAfterOutage(t *testing.T) {
+	op := clusterControllerOperation{ID: "11111111-1111-4111-8111-111111111111", Kind: "cluster_enable", Attempt: 2}
+	step := clusterControllerStep{Name: "apply_cluster_foundation"}
+	node := clusterControllerNode{ID: op.ID, Name: "engine-1"}
+	image := "registry.example/borealis@sha256:" + strings.Repeat("a", 64)
+	name := clusterActionJobName(op.ID, "attempt:2:"+step.Name)
+	job := clusterActionJobManifest(name, "borealis", node.Name, image, clusterNodeActionArgs(op, "EnrollCluster"), op.ID, step.Name)
+	job["status"] = map[string]any{"succeeded": 1}
+	for _, tc := range []struct {
+		name                    string
+		status, failures, reads int
+		want                    string
+	}{
+		{"restored", 503, 4, 6, ""}, {"exhausted", 503, 5, 5, "after 5 reads"}, {"denied", 403, 1, 1, "403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/apis/batch/v1/namespaces/borealis/jobs/"+name {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(400)
+					return
+				}
+				reads++
+				if reads <= tc.failures {
+					w.WriteHeader(tc.status)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(job)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis", actionImage: image, jobPollInterval: time.Millisecond}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := runner.nodeActionJob(ctx, op, step, node, "EnrollCluster")
+			if reads != tc.reads || (tc.want == "" && err != nil) || (tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want))) {
+				t.Fatalf("reads %d err %v", reads, err)
 			}
 		})
 	}
@@ -2178,27 +2858,20 @@ func TestK3sPlanNameIsStableDNSLabel(t *testing.T) {
 }
 
 func TestK3sPlanVersionAcceptsSystemUpgradeNormalization(t *testing.T) {
-	uncordons := 0
+	reads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/plans/"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{
+				"latestHash":    "plan-hash",
 				"latestVersion": "v1.36.4-k3s1",
 				"conditions":    []any{map[string]any{"type": "Complete", "status": "True"}},
 			}})
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-1":
-			var patch map[string]any
-			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
-				t.Fatal(err)
-			}
-			if nestedMap(patch, "spec")["unschedulable"] != false {
-				t.Fatalf("K3s Plan completion did not uncordon node: %#v", patch)
-			}
-			uncordons++
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "engine-1"}})
-		case r.URL.Path == "/api/v1/nodes/engine-1":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/engine-1":
+			reads++
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"spec": map[string]any{},
+				"metadata": map[string]any{"labels": map[string]any{"plan.upgrade.cattle.io/plan-1": "plan-hash"}},
+				"spec":     map[string]any{},
 				"status": map[string]any{
 					"nodeInfo": map[string]any{"kubeletVersion": "v1.36.4+k3s1"},
 					"conditions": []any{
@@ -2219,14 +2892,14 @@ func TestK3sPlanVersionAcceptsSystemUpgradeNormalization(t *testing.T) {
 	if err := runner.waitK3sUpgradePlan(context.Background(), "plan-1", "engine-1", "v1.36.4+k3s1"); err != nil {
 		t.Fatal(err)
 	}
-	if uncordons != 1 {
-		t.Fatalf("K3s Plan uncordons=%d want 1", uncordons)
+	if reads != 1 {
+		t.Fatalf("K3s Plan reads=%d want 1", reads)
 	}
 }
 
 func TestK3sPlanWaitToleratesTemporaryKubernetesAPIOutage(t *testing.T) {
 	planRequests := 0
-	uncordons := 0
+	reads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/plans/"):
@@ -2236,15 +2909,15 @@ func TestK3sPlanWaitToleratesTemporaryKubernetesAPIOutage(t *testing.T) {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{
+				"latestHash":    "plan-hash",
 				"latestVersion": "v1.36.4+k3s1",
 				"conditions":    []any{map[string]any{"type": "Complete", "status": "True"}},
 			}})
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-1":
-			uncordons++
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "engine-1"}})
-		case r.URL.Path == "/api/v1/nodes/engine-1":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/engine-1":
+			reads++
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"spec": map[string]any{},
+				"metadata": map[string]any{"labels": map[string]any{"plan.upgrade.cattle.io/plan-1": "plan-hash"}},
+				"spec":     map[string]any{},
 				"status": map[string]any{
 					"nodeInfo": map[string]any{"kubeletVersion": "v1.36.4+k3s1"},
 					"conditions": []any{
@@ -2270,15 +2943,15 @@ func TestK3sPlanWaitToleratesTemporaryKubernetesAPIOutage(t *testing.T) {
 	if planRequests != 2 {
 		t.Fatalf("K3s Plan polls=%d want 2", planRequests)
 	}
-	if uncordons != 1 {
-		t.Fatalf("K3s Plan uncordons=%d want 1", uncordons)
+	if reads != 1 {
+		t.Fatalf("K3s Plan reads=%d want 1", reads)
 	}
 }
 
 func TestK3sPlanWaitAllowsRetryableFailedPodCount(t *testing.T) {
 	planRequests := 0
 	jobRequests := 0
-	uncordons := 0
+	reads := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "/plans/"):
@@ -2288,6 +2961,7 @@ func TestK3sPlanWaitAllowsRetryableFailedPodCount(t *testing.T) {
 				conditions = append(conditions, map[string]any{"type": "Complete", "status": "True"})
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{
+				"latestHash":    "plan-hash",
 				"latestVersion": "v1.36.4+k3s1",
 				"conditions":    conditions,
 			}})
@@ -2296,12 +2970,11 @@ func TestK3sPlanWaitAllowsRetryableFailedPodCount(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
 				"status": map[string]any{"failed": 1},
 			}}})
-		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-1":
-			uncordons++
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "engine-1"}})
-		case r.URL.Path == "/api/v1/nodes/engine-1":
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/engine-1":
+			reads++
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"spec": map[string]any{},
+				"metadata": map[string]any{"labels": map[string]any{"plan.upgrade.cattle.io/plan-1": "plan-hash"}},
+				"spec":     map[string]any{},
 				"status": map[string]any{
 					"nodeInfo": map[string]any{"kubeletVersion": "v1.36.4+k3s1"},
 					"conditions": []any{
@@ -2324,8 +2997,8 @@ func TestK3sPlanWaitAllowsRetryableFailedPodCount(t *testing.T) {
 	if err := runner.waitK3sUpgradePlan(ctx, "plan-1", "engine-1", "v1.36.4+k3s1"); err != nil {
 		t.Fatal(err)
 	}
-	if planRequests != 2 || jobRequests != 1 || uncordons != 1 {
-		t.Fatalf("K3s retryable Job polling plans=%d jobs=%d uncordons=%d", planRequests, jobRequests, uncordons)
+	if planRequests != 2 || jobRequests != 1 || reads != 1 {
+		t.Fatalf("K3s retryable Job polling plans=%d jobs=%d reads=%d", planRequests, jobRequests, reads)
 	}
 }
 
@@ -2662,8 +3335,26 @@ func TestMemberRemovalHealthRequiresReadyEtcdVoters(t *testing.T) {
 	}
 }
 
+// An emergency removal used to leave five hostname-pinned Deployments at
+// one replica. Their Pending Pods could start on a fresh same-name Node
+// before the runtime account and identity handoff had completed.
+func removalDeploymentList(node string) map[string]any {
+	var items []any
+	for i, app := range []string{"api-backend", "borealis-cluster-controller", "borealis-operator", "job-scheduler", "remote-desktop-guacd", "traefik-edge", "webui-frontend", "wireguard-tunnel"} {
+		labels := map[string]any{"borealis.io/engine-node": node, "borealis.io/node-workload": "true", "app.kubernetes.io/name": app, "app.kubernetes.io/part-of": "borealis", "borealis.io/update-candidate": "false"}
+		items = append(items, map[string]any{
+			"metadata": map[string]any{"name": nodeWorkloadDeploymentName(app, node), "namespace": "borealis", "uid": newClusterUUID(), "resourceVersion": fmt.Sprint(71 + i), "labels": labels},
+			"spec":     map[string]any{"replicas": 1, "template": map[string]any{"metadata": map[string]any{"labels": labels}}},
+		})
+	}
+	return map[string]any{"apiVersion": "apps/v1", "kind": "DeploymentList", "metadata": map[string]any{"resourceVersion": "95"}, "items": items}
+}
+
 func TestMemberRemovalVerificationRetiresResidentWorkloads(t *testing.T) {
+	list := removalDeploymentList("engine-1")
+	items := anySlice(list["items"])
 	scaled := map[string]int{}
+	var reads int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/v1/nodes/engine-1":
@@ -2674,32 +3365,41 @@ func TestMemberRemovalVerificationRetiresResidentWorkloads(t *testing.T) {
 				map[string]any{"type": "EtcdIsVoter", "status": "True"},
 			}}})
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/borealis/deployments":
-			selector := r.URL.Query().Get("labelSelector")
-			appName := ""
-			for _, candidate := range []string{"borealis-operator", "wireguard-tunnel"} {
-				if strings.Contains(selector, "app.kubernetes.io/name="+candidate) {
-					appName = candidate
-					break
-				}
+			reads++
+			if r.URL.Query().Get("labelSelector") != "borealis.io/engine-node=engine-1,borealis.io/node-workload=true" {
+				t.Error("wrong scope")
 			}
-			if appName == "" || !strings.Contains(selector, "borealis.io/engine-node=engine-1") {
-				t.Fatalf("unexpected removed-node workload selector %q", selector)
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{
-				map[string]any{"metadata": map[string]any{"name": appName + "-engine-1"}},
-			}})
+			_ = json.NewEncoder(w).Encode(list)
 		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/apis/apps/v1/namespaces/borealis/deployments/"):
 			name := strings.TrimPrefix(r.URL.Path, "/apis/apps/v1/namespaces/borealis/deployments/")
 			var patch map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 				t.Fatal(err)
 			}
-			replicas, present := nestedMap(patch, "spec")["replicas"]
+			replicas, present := clusterSSHStorageMap(patch, "spec")["replicas"]
 			if !present || coerceInt64(replicas) != 0 {
 				t.Fatalf("removed-node workload %s was not retired: %#v", name, patch)
 			}
-			scaled[name]++
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": name}})
+
+			for _, item := range items {
+				m := clusterSSHStorageMap(item.(map[string]any), "metadata")
+				if m["name"] == name {
+					meta := clusterSSHStorageMap(patch, "metadata")
+					if meta["uid"] != m["uid"] || meta["resourceVersion"] != m["resourceVersion"] {
+						t.Error("unfenced patch")
+					}
+					scaled[name]++
+					clusterSSHStorageMap(item.(map[string]any), "spec")["replicas"] = 0
+					_ = json.NewEncoder(w).Encode(item)
+					return
+				}
+			}
+			t.Error("unexpected patch", name)
+		case r.URL.Path == "/api/v1/namespaces/borealis/pods":
+			if r.URL.Query().Get("labelSelector") != "borealis.io/engine-node=engine-1,borealis.io/node-workload=true" || r.URL.Query().Get("fieldSelector") != "" {
+				t.Error("unbound Pods must be included")
+			}
+			_, _ = w.Write([]byte(`{"items":[]}`))
 		default:
 			t.Fatalf("unexpected member-removal verification request %s %s", r.Method, r.URL.String())
 		}
@@ -2715,10 +3415,98 @@ func TestMemberRemovalVerificationRetiresResidentWorkloads(t *testing.T) {
 	if err := runner.verifyMemberRemoved(context.Background(), operation, "engine-1", nodes); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"borealis-operator-engine-1", "wireguard-tunnel-engine-1"} {
+	// Reconciliation after a lost result must not repeat a completed scale.
+	if err := runner.retireMemberWorkloads(context.Background(), "engine-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(scaled) != 8 || reads != 2 {
+		t.Fatalf("scaled %v in %d lists", scaled, reads)
+	}
+	for _, item := range items {
+		name := cleanText(clusterSSHStorageMap(item.(map[string]any), "metadata")["name"])
 		if scaled[name] != 1 {
-			t.Fatalf("removed-node workload %s scaled %d times", name, scaled[name])
+			t.Errorf("retirement count for %s: %d", name, scaled[name])
 		}
+	}
+}
+
+func TestRemovalReconcilesLostScaleResponse(t *testing.T) {
+	list := removalDeploymentList("engine-3")
+	items := anySlice(list["items"])
+	// Three residents already withdrawn. The API applies the next scale
+	// but the caller receives an error. Only four writes should remain.
+	for _, i := range []int{1, 2, 7} {
+		clusterSSHStorageMap(items[i].(map[string]any), "spec")["replicas"] = 0
+	}
+	writes := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(list)
+			return
+		}
+		for _, value := range items {
+			obj := value.(map[string]any)
+			if r.URL.Path != clusterSSHApplicationDeploymentPrefix+clusterSSHStorageMap(obj, "metadata")["name"].(string) {
+				continue
+			}
+			spec := clusterSSHStorageMap(obj, "spec")
+			if spec["replicas"] != 1 {
+				t.Error("repeated completed scale")
+			}
+			spec["replicas"] = 0
+			writes++
+			if writes == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(obj)
+			return
+		}
+		t.Error("wrong Engine")
+	}))
+	defer server.Close()
+	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
+	if err := runner.retireMemberWorkloads(context.Background(), "engine-3"); err == nil || writes != 1 {
+		t.Fatalf("failed to stop at uncertain write: %v, writes=%d", err, writes)
+	}
+	if err := runner.retireMemberWorkloads(context.Background(), "engine-3"); err != nil || writes != 5 {
+		t.Fatalf("reconcile: %v, writes=%d", err, writes)
+	}
+}
+
+func TestRemovalRejectsAmbiguousWorkloadBeforeScaling(t *testing.T) {
+	for _, mode := range []string{"foreign", "candidate", "duplicated", "incomplete", "paged", "recreated"} {
+		t.Run(mode, func(t *testing.T) {
+			list := removalDeploymentList("engine-1")
+			items := anySlice(list["items"])
+			last := items[7].(map[string]any)
+			m := clusterSSHStorageMap(last, "metadata")
+			switch mode {
+			case "foreign":
+				clusterSSHStorageMap(m, "labels")["borealis.io/engine-node"] = "engine-2"
+			case "candidate":
+				clusterSSHStorageMap(m, "labels")["borealis.io/update-candidate"] = "true"
+			case "duplicated":
+				items[7] = items[1]
+			case "incomplete":
+				list["items"] = items[:7]
+			case "paged":
+				clusterSSHStorageMap(list, "metadata")["continue"] = "more"
+			case "recreated":
+				m["name"] = "other"
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" {
+					t.Error("mutation with ambiguous workload ownership")
+				}
+				_ = json.NewEncoder(w).Encode(list)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
+			if runner.retireMemberWorkloads(context.Background(), "engine-1") == nil {
+				t.Fatal("accepted unsafe inventory")
+			}
+		})
 	}
 }
 
@@ -2962,7 +3750,12 @@ func TestHMRNodeHealthRequiresReadyNodeScopedEndpoint(t *testing.T) {
 		case "/api/v1/nodes/engine-1":
 			_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{"conditions": []any{map[string]any{"type": "Ready", "status": "True"}}}})
 		case "/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"endpoints": []any{map[string]any{"nodeName": "engine-1", "conditions": map[string]any{"ready": true}}}}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"endpoints": []any{
+				map[string]any{"nodeName": "engine-1", "conditions": map[string]any{"ready": true}},
+				map[string]any{"nodeName": "engine-2", "conditions": map[string]any{"ready": true, "terminating": true}},
+				map[string]any{"nodeName": "engine-2", "conditions": map[string]any{"ready": true, "serving": false}},
+				map[string]any{"nodeName": "engine-2", "conditions": map[string]any{}},
+			}}}})
 		default:
 			http.NotFound(w, r)
 		}
@@ -3026,17 +3819,26 @@ func TestWaitNodeEndpointsWithdrawnIgnoresResidentInfrastructureEndpoints(t *tes
 	}
 }
 
+func writeRoleTransferLease(w http.ResponseWriter, holder string, version int64, renewed time.Time) {
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+		"metadata": map[string]any{"namespace": "kube-system", "name": "borealis-cluster-vip", "uid": "e055f61a-4f92-48d6-b2e5-0e1fdaf21354", "resourceVersion": fmt.Sprint(version)},
+		"spec":     map[string]any{"holderIdentity": holder, "leaseDurationSeconds": 10, "acquireTime": "2000-01-01T00:00:00Z", "renewTime": renewed.Format(time.RFC3339Nano), "leaseTransitions": 1},
+	})
+}
+
 func TestVIPRoleTransferWaitsForClusterLeaseAndWireGuardReadiness(t *testing.T) {
 	clusterOwner := "engine-1"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var sequence atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
-			_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"holderIdentity": clusterOwner}})
+			writeRoleTransferLease(w, clusterOwner, sequence.Add(1), time.Now().UTC())
 		case "/apis/apps/v1/namespaces/borealis/deployments":
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": "wireguard-tunnel-engine-2"}}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": "wireguard-tunnel-engine-2", "generation": 1}, "spec": map[string]any{"replicas": 1}, "status": map[string]any{"observedGeneration": 1, "availableReplicas": 1, "readyReplicas": 1, "updatedReplicas": 1}}}})
 		case "/apis/apps/v1/namespaces/borealis/deployments/wireguard-tunnel-engine-2":
 			if r.Method == http.MethodPatch {
-				_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "wireguard-tunnel-engine-2"}})
+				_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": "wireguard-tunnel-engine-2", "generation": 1}, "spec": map[string]any{"replicas": 1}, "status": map[string]any{"observedGeneration": 1, "availableReplicas": 1, "readyReplicas": 1, "updatedReplicas": 1}})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -3059,7 +3861,7 @@ func TestVIPRoleTransferWaitsForClusterLeaseAndWireGuardReadiness(t *testing.T) 
 		t.Fatal("VIP role transfer accepted stale Cluster Virtual IP owner")
 	}
 	clusterOwner = "engine-2"
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	if err := runner.waitVIPAndWireGuardOwner(ctx, "engine-2"); err != nil {
 		t.Fatalf("Cluster Virtual IP and WireGuard ownership did not converge: %v", err)
@@ -3068,10 +3870,11 @@ func TestVIPRoleTransferWaitsForClusterLeaseAndWireGuardReadiness(t *testing.T) 
 
 func TestHMRExitRoleTransferAwayAcceptsHealthyEligibleOwner(t *testing.T) {
 	readyReplicas := int64(1)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	var sequence atomic.Int64
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
-			_ = json.NewEncoder(w).Encode(map[string]any{"spec": map[string]any{"holderIdentity": "engine-3"}})
+			writeRoleTransferLease(w, "engine-3", sequence.Add(1), time.Now().UTC())
 		case "/apis/apps/v1/namespaces/borealis/deployments":
 			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{
 				"metadata": map[string]any{"name": "wireguard-tunnel-engine-3", "generation": int64(2)},
@@ -3087,16 +3890,143 @@ func TestHMRExitRoleTransferAwayAcceptsHealthyEligibleOwner(t *testing.T) {
 	}))
 	defer server.Close()
 	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, "engine-1"); err != nil {
+	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, "engine-1", []string{"engine-2", "engine-3"}); err != nil {
 		t.Fatalf("HMR exit rejected healthy non-target VIP/WireGuard owners: %v", err)
 	}
 	readyReplicas = 0
-	unreadyCtx, unreadyCancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	unreadyCtx, unreadyCancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer unreadyCancel()
-	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(unreadyCtx, "engine-1"); err == nil {
+	if err := runner.waitVIPAndWireGuardOwnersAwayFrom(unreadyCtx, "engine-1", []string{"engine-2", "engine-3"}); err == nil {
 		t.Fatal("HMR exit accepted unready non-target VIP/WireGuard owners")
+	}
+}
+
+func TestRoleTransferRequiresRenewalAcrossWireGuardReadiness(t *testing.T) {
+	for _, mode := range []string{"frozen", "metadata-only", "other-owner-during-readiness"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			var reads, workloadChecks atomic.Int64
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/apis/coordination.k8s.io/v1/namespaces/kube-system/leases/borealis-cluster-vip":
+					n := reads.Add(1)
+					holder := "engine-2"
+					renewed := time.Date(2000, 1, 1, 0, 0, 2, 0, time.UTC)
+					switch mode {
+					case "frozen":
+						n = 1
+					case "other-owner-during-readiness":
+						renewed = renewed.Add(time.Duration(n) * time.Second)
+						if workloadChecks.Load() > 0 {
+							holder = "engine-3"
+						}
+					}
+					writeRoleTransferLease(w, holder, n, renewed)
+				case "/apis/apps/v1/namespaces/borealis/deployments":
+					workloadChecks.Add(1)
+					fmt.Fprint(w, `{"items":[{"metadata":{"generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"availableReplicas":1,"readyReplicas":1,"updatedReplicas":1}}]}`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
+			ctx, cancel := context.WithTimeout(context.Background(), 1800*time.Millisecond)
+			defer cancel()
+			err := runner.waitVIPAndWireGuardOwnersAwayFrom(ctx, "engine-1", []string{"engine-2", "engine-3"})
+			if !errors.Is(err, context.DeadlineExceeded) || reads.Load() < 2 {
+				t.Fatalf("did not wait for renewed ownership: %v, lease reads %d", err, reads.Load())
+			}
+			if (workloadChecks.Load() > 0) != (mode == "other-owner-during-readiness") {
+				t.Fatalf("unexpected WireGuard readiness checks: %d", workloadChecks.Load())
+			}
+		})
+	}
+}
+
+func TestPairedRemovalCannotHandVIPToOtherDepartingMember(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		legacy, releases, second bool
+	}{
+		{name: "stuck sibling"},
+		{name: "legacy stuck sibling", legacy: true},
+		{name: "sibling owns VIP", releases: true},
+		{name: "legacy sibling owns VIP", legacy: true, releases: true},
+		{name: "second transfer after first removal", second: true, releases: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			nodes := []clusterControllerNode{
+				{ID: "a", Name: "engine-a", ApplicationState: "active"},
+				{ID: "b", Name: "engine-b", ApplicationState: "active"},
+				{ID: "c", Name: "engine-c", ApplicationState: "active"},
+			}
+			op := clusterControllerOperation{Kind: "node_remove", TargetNodeID: "a", Payload: map[string]any{"removal_node_ids": []any{"a", "b"}}}
+			if tc.legacy {
+				op.Payload = map[string]any{"paired_node_id": "b"}
+			}
+			var leaseReads atomic.Int64
+			var withdrawn atomic.Bool
+			target := nodes[0]
+			if tc.second {
+				target = nodes[1]
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/clusters/borealis-postgres"):
+					fmt.Fprint(w, `{"status":{"currentPrimary":"postgres-1"}}`)
+				case strings.HasSuffix(r.URL.Path, "/pods"):
+					if r.URL.Query().Get("fieldSelector") != "spec.nodeName=engine-c" {
+						t.Error("selected a departing member for PostgreSQL")
+					}
+					fmt.Fprint(w, `{"items":[{"metadata":{"name":"postgres-1"},"status":{"conditions":[{"type":"Ready","status":"True"}]}}]}`)
+				case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-a" && tc.second:
+					t.Error("revisited removed first target")
+					http.NotFound(w, r)
+				case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/nodes/engine-b":
+					var patch struct {
+						Metadata struct{ Labels map[string]string }
+					}
+					if err := json.NewDecoder(r.Body).Decode(&patch); err != nil || patch.Metadata.Labels["borealis.io/edge-eligible"] != "false" {
+						t.Errorf("missing VIP withdrawal: %v", err)
+					}
+					if !tc.second && len(patch.Metadata.Labels) != 1 {
+						t.Error("premature sibling role changes")
+					}
+					withdrawn.Store(true)
+					fmt.Fprint(w, "{}")
+				case r.Method == http.MethodPatch:
+					fmt.Fprint(w, "{}")
+				case strings.HasSuffix(r.URL.Path, "/deployments"):
+					fmt.Fprint(w, `{"items":[{"metadata":{"name":"wireguard-tunnel","generation":1},"spec":{"replicas":1},"status":{"observedGeneration":1,"availableReplicas":1,"readyReplicas":1,"updatedReplicas":1}}]}`)
+				case strings.HasSuffix(r.URL.Path, "/leases/borealis-cluster-vip"):
+					holder := "engine-b"
+					if tc.releases && withdrawn.Load() {
+						holder = "engine-c"
+					}
+					writeRoleTransferLease(w, holder, leaseReads.Add(1), time.Now().UTC())
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
+			ctx, cancel := context.WithTimeout(context.Background(), 1600*time.Millisecond)
+			defer cancel()
+			err := runner.transferRemovalRolesAway(ctx, op, target, nodes)
+			if tc.releases {
+				if err != nil || leaseReads.Load() < 2 || !withdrawn.Load() {
+					t.Fatalf("incumbent was not transferred: reads=%d err=%v", leaseReads.Load(), err)
+				}
+				return
+			}
+			if !errors.Is(err, context.DeadlineExceeded) || leaseReads.Load() < 2 || !strings.Contains(err.Error(), "outside eligible members") {
+				t.Fatalf("other departing member held the VIP: reads=%d err=%v", leaseReads.Load(), err)
+			}
+		})
 	}
 }
 
@@ -3165,5 +4095,161 @@ func TestEtcdLeaderOwnerRequiresExactlyOneReportedNode(t *testing.T) {
 	items[1] = map[string]any{"metadata": map[string]any{"name": "engine-3"}, "status": map[string]any{"conditions": ready}}
 	if _, err := runner.etcdLeaderOwner(context.Background()); err == nil {
 		t.Fatal("multiple ready etcd leader reports accepted")
+	}
+}
+
+func TestK3sUpgradePlanDoesNotPublishVersionAsNodeLabel(t *testing.T) {
+	const version = "v1.36.8+k3s1"
+	image := "docker.io/rancher/k3s-upgrade@sha256:" + strings.Repeat("a", 64)
+	op := clusterControllerOperation{ID: "11111111-1111-4111-8111-111111111111", Attempt: 1, TargetRelease: version, Payload: map[string]any{"upgrade_image": image}}
+	var submitted atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/nodes/engine-2":
+			fmt.Fprint(w, `{"status":{"nodeInfo":{"kubeletVersion":"v1.36.3+k3s1"}}}`)
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/plans/"):
+			http.NotFound(w, r)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/plans"):
+			var plan map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&plan); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			spec := nestedMap(plan, "spec")
+			if spec["version"] != version || nestedMap(spec, "upgrade")["image"] != image || spec["cordon"] != true || spec["exclusive"] != true || spec["concurrency"] != float64(1) {
+				t.Error("upgrade lost pinned version, image or serial drain")
+			}
+			// The upstream controller writes these labels in the same Node
+			// update as its completion hash and uncordon.
+			if _, ok := nestedMap(spec, "postCompleteLabels")["borealis.io/k3s-version"]; ok {
+				t.Error("unused version label blocks the Node update on +k3s builds")
+			}
+			submitted.Store(true)
+			// Stop before selecting an actual target.
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}}
+	err := runner.applyK3sUpgrade(context.Background(), op, clusterControllerNode{Name: "engine-2"})
+	if !submitted.Load() || err == nil || !strings.Contains(err.Error(), "HTTP 403") {
+		t.Fatalf("expected rejected Plan submission, got %v", err)
+	}
+}
+
+func TestK3sUpgradeRestartWaitsForAppliedNodeReceipt(t *testing.T) {
+	const version = "v1.36.8+k3s1"
+	op := clusterControllerOperation{ID: "11111111-1111-4111-8111-111111111111", Attempt: 1, TargetRelease: version, Payload: map[string]any{"upgrade_image": "docker.io/rancher/k3s-upgrade@sha256:" + strings.Repeat("a", 64)}}
+	attempt := clusterOperationAttemptKey(op)
+	plan := clusterK3sPlanName(attempt, "engine-2")
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected mutation: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(403)
+			return
+		}
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/plans/"+plan):
+			fmt.Fprint(w, `{"status":{"latestVersion":"v1.36.8-k3s1","latestHash":"new","conditions":[{"type":"Complete","status":"True"}]}}`)
+		case strings.HasSuffix(r.URL.Path, "/jobs"):
+			fmt.Fprint(w, `{"items":[{"status":{"failed":1,"succeeded":1,"conditions":[{"type":"Complete","status":"True"}]}}]}`)
+		case r.URL.Path == "/api/v1/nodes/engine-2":
+			n := reads.Add(1)
+			labels := map[string]string{"borealis.io/k3s-upgrade-operation": attempt}
+			if n == 3 {
+				labels["plan.upgrade.cattle.io/"+plan] = "old"
+			}
+			if n >= 4 {
+				labels["plan.upgrade.cattle.io/"+plan] = "new"
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"metadata": map[string]any{"labels": labels},
+				"spec":     map[string]any{"unschedulable": n == 1 || n == 4},
+				"status":   map[string]any{"nodeInfo": map[string]string{"kubeletVersion": version}, "conditions": []map[string]string{{"type": "Ready", "status": "True"}, {"type": "EtcdIsVoter", "status": "True"}}},
+			})
+		default:
+			t.Errorf("unexpected request: %s", r.URL.Path)
+			w.WriteHeader(400)
+		}
+	}))
+	defer server.Close()
+	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, jobPollInterval: time.Millisecond}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := runner.applyK3sUpgrade(ctx, op, clusterControllerNode{Name: "engine-2"}); err != nil || reads.Load() != 5 {
+		t.Fatalf("node reads=%d err=%v", reads.Load(), err)
+	}
+}
+
+func TestPlannedRemovalWaitsForFencedWorkloads(t *testing.T) {
+	for _, tc := range []struct {
+		label, body string
+		allow       bool
+	}{
+		{"empty", `{"items":[]}`, true},
+		{"terminal", `{"items":[{"status":{"phase":"Succeeded"}}]}`, true},
+		{"incomplete", `{}`, false},
+		{"paginated", `{"metadata":{"continue":"more"},"items":[]}`, false},
+		{"terminating", `{"items":[{"metadata":{"deletionTimestamp":"2026-12-21T23:00:00Z"},"status":{"phase":"Running"}}]}`, false},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			calls := make(chan bool, 9)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/apis/apps/v1/namespaces/borealis/deployments" && r.Method == "GET":
+					_ = json.NewEncoder(w).Encode(removalDeploymentList("engine-2"))
+				case strings.HasPrefix(r.URL.Path, "/apis/apps/v1/namespaces/borealis/deployments/") && r.Method == "PATCH" && strings.HasSuffix(r.URL.Path, "-engine-2"):
+					calls <- true
+					w.Write([]byte("{}"))
+				case r.URL.Path == "/api/v1/namespaces/borealis/pods" && r.Method == "GET":
+					if len(calls) != 8 || r.URL.Query().Get("fieldSelector") != "spec.nodeName=engine-2" || r.URL.Query().Get("labelSelector") != "borealis.io/node-workload=true" {
+						t.Error("wrong fence scope or ordering")
+					}
+					calls <- true
+					w.Write([]byte(tc.body))
+				default:
+					t.Errorf("unexpected %s %s", r.Method, r.URL)
+					http.Error(w, "unexpected", 400)
+				}
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := runner.drainFencedWorkloads(ctx, "engine-2"); (err == nil) != tc.allow || len(calls) != 9 {
+				t.Fatalf("calls=%d err=%v", len(calls), err)
+			}
+		})
+	}
+}
+
+func TestCNPGScaleDeadlineReportsOnlyValidatedFailedInstance(t *testing.T) {
+	var writes, reads atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/apis/postgresql.cnpg.io/v1/namespaces/borealis/clusters/borealis-postgres" {
+			t.Errorf("unexpected observation %s", req.URL.Path)
+		}
+		switch req.Method {
+		case http.MethodPatch:
+			writes.Add(1)
+		case http.MethodGet:
+			reads.Add(1)
+		default:
+			t.Errorf("unexpected mutation %s", req.Method)
+		}
+		fmt.Fprint(w, `{"spec":{"instances":2,"postgresql":{"synchronous":{"method":"any","number":1,"dataDurability":"required","failoverQuorum":true}}},"status":{"instances":3,"readyInstances":2,"phaseReason":"confidential","instancesStatus":{"failed":["borealis-postgres-3","borealis-postgres-4 confidential"]}}}`)
+	}))
+	defer server.Close()
+	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err := runner.scaleCNPG(ctx, 2)
+	if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "desired=2 observed=3 ready=2 failed=borealis-postgres-3") || strings.Contains(err.Error(), "confidential") || writes.Load() != 1 || reads.Load() != 1 {
+		t.Fatalf("writes=%d reads=%d error=%v", writes.Load(), reads.Load(), err)
 	}
 }
