@@ -700,8 +700,8 @@ func TestClusterSSHTargetApplicationSizing(t *testing.T) {
 			if (err == nil) != ok || consumed != (ok || mode == "instance after" || mode == "instance CPU policy after" || (strings.HasPrefix(mode, "plugin ") && strings.HasSuffix(mode, " after")) || mode == "snapshotter after" || mode == "snapshotter replicas after" || mode == "snapshotter observed after" || mode == "resizer after" || mode == "resizer replicas after" || mode == "resizer observed after" || mode == "provisioner after" || mode == "provisioner replicas after" || mode == "provisioner observed after" || mode == "attacher after" || mode == "attacher replicas after" || mode == "attacher observed after" || mode == "driver after" || mode == "driver wait after" || mode == "driver replicas after" || mode == "driver observed after" || mode == "ui after" || mode == "ui replicas after" || mode == "ui observed after" || mode == "prepull after" || mode == "manager after" || mode == "kube-vip after" || mode == "cainjector after" || mode == "webhook after" || mode == "cert-manager after" || mode == "snapshot after" || mode == "upgrade after" || mode == "operator after" || mode == "census after" || mode == "policy after" || mode == "drift after" || mode == "postgres after" || mode == "workers after" || mode == "cancel") {
 				t.Fatal("unsafe application sizing boundary", err, consumed)
 			}
-			if ok && reads < 5 {
-				t.Fatal("source not rechecked")
+			if ok && reads != 3 {
+				t.Fatalf("got %d application sizing reads, want 3", reads)
 			}
 			f.assertClosed(t)
 		})

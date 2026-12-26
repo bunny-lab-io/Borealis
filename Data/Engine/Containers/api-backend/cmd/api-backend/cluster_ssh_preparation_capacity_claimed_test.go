@@ -362,3 +362,31 @@ func TestClusterSSHPreparationCapacityClientBindingAndCleanup(t *testing.T) {
 		t.Run(mode, func(t *testing.T) { synctest.Test(t, check) })
 	}
 }
+
+func TestClusterSSHReplacementCapacityAfterApproval(t *testing.T) {
+	ctx := context.Background()
+	f, a, value, receipt := sshClaimedCapacityFixture(t, true, "override")
+	node := f.storage.objects[clusterSSHInstanceNodePrefix+a.Cohort.Targets[0].Report.Hostname]
+	clusterSSHStorageMap(node, "metadata")["resourceVersion"] = "9128"
+	clusterSSHStorageMap(f.storage.objects[clusterSSHStoragePostgresPath], "metadata")["resourceVersion"] = "9129"
+	storage, err := observeClusterSSHStorage(ctx, a.Source, f.get)
+	if err != nil || storage.Requirements.observation == value.Storage.Observation {
+		t.Fatal("expected a distinct validated inventory", err)
+	}
+	value.Storage.Observation = storage.Requirements.observation
+	storage.Requirements.observation = ""
+	value.Storage.Requirements = storage.Requirements
+	digest, current, err := recheckClusterSSHPreparationCapacity(ctx, a, value, false, f.get)
+	if err != nil || digest != receipt.Checks[2].SHA256 || !clusterSSHPreparationCapacityCurrentValid(*receipt.Capacity, current, false) {
+		t.Fatal("controller reconciliation invalidated approved replacement", err)
+	}
+	clusterSSHStorageMap(node, "spec")["instanceManagerCPURequest"] = 950
+	if _, _, err := recheckClusterSSHPreparationCapacity(ctx, a, value, false, f.get); err == nil {
+		t.Fatal("changed override accepted")
+	}
+	clusterSSHStorageMap(node, "spec")["instanceManagerCPURequest"] = 1000
+	value.Storage.Requirements.Volumes[0].ClaimUID = newClusterUUID()
+	if _, _, err := recheckClusterSSHPreparationCapacity(ctx, a, value, false, f.get); err == nil {
+		t.Fatal("changed claim accepted")
+	}
+}

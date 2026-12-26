@@ -45,9 +45,10 @@ func withClusterSSHTargetSizing(parent context.Context, readers clusterSSHNetwor
 			}
 			return nil
 		}
-		if current() != nil {
-			return clusterbootstrap.ErrPreparationConfig
-		}
+		// The initial source read already supplied the sizing decision.
+		// Host acquisition checks current authority at each SSH boundary.
+		// Reconcile the source before using those facts and after the
+		// final host read, not again on both sides of local computation.
 		if withClusterSSHTargetHostEvidence(ctx, readers, func(ctx context.Context, targets []clusterSSHTargetHostEvidence) error {
 			if current() != nil {
 				return clusterbootstrap.ErrPreparationConfig
@@ -57,10 +58,7 @@ func withClusterSSHTargetSizing(parent context.Context, readers clusterSSHNetwor
 					return clusterbootstrap.ErrPreparationConfig
 				}
 			}
-			if consume(ctx, targets) != nil {
-				return clusterbootstrap.ErrPreparationConfig
-			}
-			return current()
+			return consume(ctx, targets)
 		}) != nil {
 			return clusterbootstrap.ErrPreparationConfig
 		}

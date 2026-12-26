@@ -676,3 +676,53 @@ func TestClusterSSHQualificationNativeAuthorityOutlivesIndividualExchange(t *tes
 		})
 	}
 }
+
+// Reproduce the single replacement path. A qualified VIP challenge already
+// reads the original claim on both sides of the controller exchange. The
+// target supervisor and its heartbeat own renewal, even during a slow probe.
+func TestClusterSSHReplacementVIPChallenge(t *testing.T) {
+	type challenge struct{}
+	for _, revoked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("revoked=%t", revoked), func(t *testing.T) {
+			f := newSSHNetworkTargetsFixture(t, true, "boot")
+			f.claims[0].Lease.OperationStep = clusterSSHQualificationStep
+			f.claims[0].Lease.Step = "qualify"
+			f.a.Lease = f.claims[0].Lease
+			a := f.a
+			var reads, writes atomic.Int32
+			original, renew := f.deps.authority, f.deps.renew
+			f.deps.authority = func(claim clusterSSHNetworkTargetClaim) clusterSSHPreparationAuthorityRead {
+				read := original(claim)
+				return func(ctx context.Context) (clusterSSHPreparationAuthority, error) {
+					if ctx.Value(challenge{}) == true && reads.Add(1) == 2 && revoked {
+						f.lost.Store(1)
+					}
+					return read(ctx)
+				}
+			}
+			f.deps.renew = func(ctx context.Context, claim clusterSSHNetworkTargetClaim) error {
+				if ctx.Value(challenge{}) == true {
+					writes.Add(1)
+				}
+				return renew(ctx, claim)
+			}
+			broker := newClusterSSHVIPBroker(nil, nil, a.Lease.ControllerHolder, sshBrokerTestSecret)
+			broker.run = sshVIPBrokerRun(a, f.vipLease, new(atomic.Bool), new(atomic.Int64))
+			client := sshVIPBrokerClient(t, sshVIPBrokerServer(t, broker).URL)
+			source := func(context.Context) (clusterSSHPreparationSnapshot, error) {
+				expected, err := buildClusterSSHPreparationExpected(a.Cohort, a.Source, a.Lease, a.Baseline, a.K3sVersion, f.sources[0].PodCIDR, f.sources[0].ServiceCIDR)
+				return clusterSSHPreparationSnapshot{Expected: expected, Observation: strings.Repeat("a", 64), Sources: slices.Clone(f.sources), started: time.Now()}, err
+			}
+			err := runClusterSSHNetworkTargets(context.Background(), a.Baseline, f.claims, f.deps, func(ctx context.Context, readers clusterSSHNetworkTargetReaders) error {
+				_, err := client.observeNetworks(ctx, readers, source, a.Lease, a.Baseline, f.claims[0].Sealed, func(ctx context.Context, _ []clusterSSHManagementPeer, _ clusterSSHVIPOwner, checks clusterSSHPreparationChecks) error {
+					return checks.Authority(context.WithValue(ctx, challenge{}, true))
+				})
+				return err
+			})
+			if (err != nil) != revoked || reads.Load() != 2 || writes.Load() != 0 || f.renews[0].Load() == 0 {
+				t.Fatalf("replacement challenge reads=%d renewals=%d scope renewals=%d err=%v", reads.Load(), writes.Load(), f.renews[0].Load(), err)
+			}
+			f.assertClosed(t)
+		})
+	}
+}

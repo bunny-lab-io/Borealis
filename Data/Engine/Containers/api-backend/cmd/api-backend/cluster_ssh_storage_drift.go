@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -30,7 +29,7 @@ func storagePlanDifference(a, b clusterSSHStorageRequirements) string {
 			return fmt.Sprintf("Volumes[%d].EngineImage", i)
 		}
 	}
-	if !sameReplicaInputs(a.ReplicaImages, b.ReplicaImages) {
+	if !slices.Equal(replicaInputs(a.ReplicaImages), replicaInputs(b.ReplicaImages)) {
 		return "ReplicaImages"
 	}
 	x, y := a.Policy, b.Policy
@@ -69,15 +68,31 @@ func storagePlanDifference(a, b clusterSSHStorageRequirements) string {
 
 // The installer consumes image references per bound volume. A replacement
 // replica running the same approved image does not change that input.
-func sameReplicaInputs(a, b []clusterSSHStorageReplicaImage) bool {
-	inputs := func(values []clusterSSHStorageReplicaImage) map[[2]string]bool {
-		out := make(map[[2]string]bool, len(values))
-		for _, v := range values {
-			out[[2]string{v.VolumeUID, v.Image}] = true
-		}
-		return out
+func replicaInputs(values []clusterSSHStorageReplicaImage) [][2]string {
+	inputs := make([][2]string, 0, len(values))
+	for _, v := range values {
+		inputs = append(inputs, [2]string{v.VolumeUID, v.Image})
 	}
-	return maps.Equal(inputs(a), inputs(b))
+	slices.SortFunc(inputs, func(a, b [2]string) int { return slices.Compare(a[:], b[:]) })
+	return slices.Compact(inputs)
+}
+
+// Use only after validating the live inventory. Bind the same deployment
+// inputs as storagePlanDifference. Current serving health is checked on each
+// acquisition, not frozen into the replacement's capacity calculation.
+func replacementStoragePlanDigest(r clusterSSHStorageRequirements) (string, error) {
+	r.Volumes = slices.Clone(r.Volumes)
+	for i := range r.Volumes {
+		r.Volumes[i].State = ""
+		r.Volumes[i].Robustness = ""
+	}
+	images := replicaInputs(r.ReplicaImages)
+	r.ReplicaImages = nil
+	return clusterSSHPreparationDigest(struct {
+		Domain        string
+		Requirements  clusterSSHStorageRequirements
+		ReplicaImages [][2]string
+	}{"replacement-storage-plan-v1", r, images})
 }
 
 type storageTraceKey struct{}

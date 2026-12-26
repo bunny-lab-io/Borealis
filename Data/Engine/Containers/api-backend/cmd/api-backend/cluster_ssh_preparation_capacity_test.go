@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -24,6 +25,8 @@ type sshWaitingCapacityFixture struct {
 	lost                     bool
 	targetReads, censusReads int
 	networkReads             int
+	proposalChecks           atomic.Int32
+	afterGet                 func(string)
 	beforeTargets            func(int)
 	beforeCensus             func(int)
 }
@@ -101,6 +104,7 @@ func sshWaitingCapacityContainer(storage *sshStorageFixture, name string) map[st
 }
 
 func (f *sshWaitingCapacityFixture) check(ctx context.Context) error {
+	f.proposalChecks.Add(1)
 	if f.lost {
 		return errClusterConflict
 	}
@@ -115,7 +119,11 @@ func (f *sshWaitingCapacityFixture) get(ctx context.Context, path string, out an
 			}
 		}
 	}
-	return f.storage.get(ctx, path, out)
+	err := f.storage.get(ctx, path, out)
+	if f.afterGet != nil {
+		f.afterGet(path)
+	}
+	return err
 }
 
 func (f *sshWaitingCapacityFixture) readers() (func(context.Context, string) (string, error), clusterSSHPreparationTargetsRead) {
@@ -360,6 +368,64 @@ func TestClusterSSHPreparationCapacityWaitingProjectionLifetime(t *testing.T) {
 			f.lost = false
 			if _, err := approval(context.Background(), f.plan); err == nil {
 				t.Fatal("failed projection regained authority")
+			}
+		})
+	}
+}
+
+func TestClusterSSHReplacementCapacityProgress(t *testing.T) {
+	for _, mode := range []string{"database revision", "target revision", "target identity", "target override", "target missing", "database image", "cancel during inventory"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newSSHWaitingCapacityFixture(t, true, "default")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if mode == "cancel during inventory" {
+				f.afterGet = func(path string) {
+					if path == clusterSSHStoragePostgresPath {
+						cancel()
+					}
+				}
+			}
+			path := clusterSSHInstanceNodePrefix + f.snapshot.work.Proof.Cohort.Targets[0].Report.Hostname
+			f.beforeTargets = func(round int) {
+				// Database already observed for this round. The target read follows this callback.
+				if round == 1 {
+					db := f.storage.objects[clusterSSHStoragePostgresPath]
+					switch mode {
+					case "database revision":
+						clusterSSHStorageMap(db, "metadata")["resourceVersion"] = "47313"
+					case "database image":
+						clusterSSHStorageMap(db, "spec")["imageName"] = "unexpected:latest"
+					}
+				} else if round == 2 {
+					target := f.storage.objects[path]
+					switch mode {
+					case "target revision":
+						clusterSSHStorageMap(target, "metadata")["resourceVersion"] = "47314"
+					case "target identity":
+						clusterSSHStorageMap(target, "metadata")["uid"] = newClusterUUID()
+					case "target override":
+						clusterSSHStorageMap(target, "spec")["instanceManagerCPURequest"] = 1000
+					case "target missing":
+						delete(f.storage.objects, path)
+					}
+				}
+			}
+			gate, approval := f.readers()
+			_, err := gate(ctx, f.plan)
+			_, proofErr := approval(context.Background(), f.plan)
+			allowed := strings.HasSuffix(mode, " revision")
+			if allowed {
+				reads := 0
+				for _, n := range f.storage.calls {
+					reads += n
+				}
+				if checks := int(f.proposalChecks.Load()); checks >= reads || f.storage.calls[clusterSSHStoragePostgresPath] != 2 || f.censusReads != 2 {
+					t.Fatalf("replacement rounds: %d reads, %d checks, %d censuses", reads, checks, f.censusReads)
+				}
+			}
+			if (err == nil) != allowed || (proofErr == nil) != allowed {
+				t.Fatalf("replacement eligibility gate=%v projection=%v", err, proofErr)
 			}
 		})
 	}

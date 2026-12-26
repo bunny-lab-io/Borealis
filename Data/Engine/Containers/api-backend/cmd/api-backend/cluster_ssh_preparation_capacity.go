@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // Values from the existing waiting configuration read. No private settings,
@@ -132,6 +133,26 @@ func clusterSSHPreparationConfigurationProjectionReader(work clusterSSHPreparati
 	return read, projection
 }
 
+// A named Longhorn Node read must still prove absence or provide its
+// authenticated identity and effective CPU policy. Controller bookkeeping
+// on the same object is not a change in allocation.
+func bindReplacementCPU(host string, cpu *clusterSSHPreparationTargetInstanceCPU) error {
+	if !validClusterSSHPreparationDigest(cpu.ObservationSHA256) {
+		return clusterbootstrap.ErrPreparationConfig
+	}
+	if !cpu.Present {
+		return nil
+	} // existing named NotFound proof
+	digest, err := clusterSSHPreparationDigest(struct {
+		Domain, Host, NodeUID string
+		Override, Request     uint64
+	}{"replacement-instance-cpu-v1", host, cpu.NodeUID, cpu.OverrideMilli, cpu.RequestMilli})
+	if err == nil {
+		cpu.ObservationSHA256 = digest
+	}
+	return err
+}
+
 // Native waiting adapter. The controller keeps its original proposal checker;
 // clean target values come from its existing authenticated API executor reader.
 // Returned approval projection is valid only after this capacity gate ran.
@@ -205,6 +226,30 @@ func newClusterSSHPreparationCapacityStorageRead(snapshot clusterSSHPreparationA
 			}
 			return err
 		}
+		replacement := len(work.Proof.Cohort.Targets) == 1 && len(work.Proof.Source.Members) == 2
+		inventory := func() (clusterSSHStorageObservation, error) {
+			if !replacement {
+				return observeClusterSSHStorage(ctx, work.Proof.Source, get)
+			}
+			// The fixed inventory cannot publish a result until the proposal
+			// is checked again. Keep checking while it runs. The target Node,
+			// cohort and runtime Secret still go through the guarded reader.
+			var value clusterSSHStorageObservation
+			err := runClusterSSHPreparationScopeFor(ctx, time.Second, clusterSSHPreparationFreshness, check, func(live context.Context) error {
+				var err error
+				value, err = observeClusterSSHStorage(live, work.Proof.Source, func(c context.Context, path string, out any) error {
+					if clusterSSHStorageReadNeedsFence(path) {
+						return get(c, path, out)
+					}
+					if failed.Load() || c.Err() != nil {
+						return clusterbootstrap.ErrPreparationConfig
+					}
+					return getJSON(c, path, out)
+				})
+				return err
+			})
+			return value, err
+		}
 		var first clusterSSHPreparationCapacityProjection
 		var clean clusterSSHPreparationCleanObservation
 		var storageSnapshot clusterSSHStorageSnapshot
@@ -220,7 +265,7 @@ func newClusterSSHPreparationCapacityStorageRead(snapshot clusterSSHPreparationA
 			if err != nil || !reflect.DeepEqual(currentSource, work.Proof.Source) {
 				return fail("Original source cohort changed during capacity observation; inspect and retry the original proposal.")
 			}
-			storage, err := observeClusterSSHStorage(ctx, work.Proof.Source, get)
+			storage, err := inventory()
 			if err != nil || !clusterSSHPreparationProfileMatches(profile, storage.Requirements) ||
 				!storage.Requirements.KubeVIP.matchesNetworks(profile.Sources) || !storage.Requirements.csiSocketMatchesNetworks(profile.Sources) {
 				return fail("Source workload resources do not match the supported inherited release/profile; restore matching effective limits and retry preparation.")
@@ -235,11 +280,18 @@ func newClusterSSHPreparationCapacityStorageRead(snapshot clusterSSHPreparationA
 			}
 			value := clusterSSHPreparationCapacityProjection{Version: 1, CleanSHA256: clean.Digest, ConfigurationSHA256: profile.Digest,
 				SecretSHA256: profile.Secret, StorageSHA256: storage.Requirements.observation, InstancePolicy: storage.Requirements.LonghornInstanceManagerResources}
+
+			if replacement {
+				value.StorageSHA256, err = replacementStoragePlanDigest(storage.Requirements)
+				if err != nil {
+					return fail("Replacement storage plan could not be bound to the observed inventory.")
+				}
+			}
 			value.CensusSHA256, err = clusterSSHPreparationDigest(sites)
 			if err != nil {
 				return fail("Worker demand receipt is unavailable; retry preparation.")
 			}
-			storageReceipt := storage.Requirements.observation
+			storageReceipt := value.StorageSHA256
 			storage.Requirements.observation = ""
 			subtotal := clusterSSHPreparationSnapshot{Observation: profile.Secret, Storage: clusterSSHStorageSnapshot{storage.Requirements, storageReceipt}, DesiredWorkerSites: sites}
 			storageSnapshot = subtotal.Storage
@@ -260,7 +312,7 @@ func newClusterSSHPreparationCapacityStorageRead(snapshot clusterSSHPreparationA
 				if nodeReadFailed {
 					return fail("An original target's own Longhorn CPU override or proven absence is unavailable; restore its named authenticated Node observation and retry preparation.")
 				}
-				if err != nil || profile.Sizing.Fits(host.CPUCount, target.CPU.MemoryKiB) != nil {
+				if err != nil || replacement && bindReplacementCPU(host.Hostname, &capacity.LonghornCPU) != nil || profile.Sizing.Fits(host.CPUCount, target.CPU.MemoryKiB) != nil {
 					return fail("Capacity fit is unproven for an original target: verify its own Longhorn CPU policy and provide CPU/memory for the inherited profile, complete workload/overlap demand and existing 7.5 GB host allowance before retrying.")
 				}
 				value.Targets = append(value.Targets, clusterSSHPreparationCapacityTarget{target.TargetID, capacity})
@@ -419,8 +471,17 @@ func recheckClusterSSHPreparationCapacity(ctx context.Context, authority cluster
 	configuration, err := clusterSSHPreparationConfigurationReceiptFromSettings(authority.Baseline, proof, receipt.PlanSHA256, authority.K3sVersion, value.Settings, value.Observation, value.Sources)
 	census, censusErr := clusterSSHPreparationDigest(value.DesiredWorkerSites)
 	approved := receipt.Capacity
+	replacement := len(receipt.Targets) == 1
+	storageDigest := value.Storage.Observation
+	if replacement {
+		digest, digestErr := replacementStoragePlanDigest(value.Storage.Requirements)
+		if digestErr != nil {
+			return fail()
+		}
+		storageDigest = digest
+	}
 	if err != nil || censusErr != nil || approved.ConfigurationSHA256 != configuration || approved.SecretSHA256 != value.Observation ||
-		approved.StorageSHA256 != value.Storage.Observation || approved.CensusSHA256 != census || approved.InstancePolicy != value.Storage.Requirements.LonghornInstanceManagerResources {
+		approved.StorageSHA256 != storageDigest || approved.CensusSHA256 != census || approved.InstancePolicy != value.Storage.Requirements.LonghornInstanceManagerResources {
 		return fail()
 	}
 	selected := false
@@ -447,7 +508,7 @@ func recheckClusterSSHPreparationCapacity(ctx context.Context, authority cluster
 	var registered map[string]string
 	for i, target := range authority.Cohort.Targets {
 		capacity, err := calculateClusterSSHPreparationTargetCapacity(value, receipt.Targets[i].CPU, target.Report.Hostname, read)
-		if err != nil {
+		if err != nil || replacement && bindReplacementCPU(target.Report.Hostname, &capacity.LonghornCPU) != nil {
 			return fail()
 		}
 		prior := approved.Targets[i].Capacity

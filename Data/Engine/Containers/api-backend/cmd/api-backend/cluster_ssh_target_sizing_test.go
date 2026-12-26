@@ -10,7 +10,7 @@ import (
 )
 
 func TestClusterSSHTargetSizingOriginalNativeCohort(t *testing.T) {
-	for _, mode := range []string{"scheduled profile match", "scheduled profile mismatch", "scheduled profile drift", "expansion", "replacement", "smaller than source", "consumer copy", "CPU low", "sibling RAM low", "computed cap too large", "cap too large", "cap missing", "source error", "source binding", "source drift early", "source drift before consume", "source drift after consume", "source drift final", "source alias", "claim lost", "host drift", "cancel source", "cancel consumer", "consumer error", "ignored failure", "nil source", "nil consumer", "partial cohort"} {
+	for _, mode := range []string{"scheduled profile match", "scheduled profile mismatch", "scheduled profile drift", "expansion", "replacement", "smaller than source", "consumer copy", "CPU low", "sibling RAM low", "computed cap too large", "cap too large", "cap missing", "source error", "source binding", "source drift before consume", "source drift after consume", "source drift final", "source alias", "claim lost", "host drift", "cancel source", "cancel consumer", "consumer error", "ignored failure", "nil source", "nil consumer", "partial cohort"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newSSHNetworkTargetsFixture(t, mode == "replacement", "peer")
 			settings := sshPreparationRuntimeFixture()
@@ -75,14 +75,14 @@ func TestClusterSSHTargetSizingOriginalNativeCohort(t *testing.T) {
 				if mode == "source error" {
 					return e, nil, errors.New("private source error")
 				}
-				if (mode == "source drift early" || mode == "ignored failure" || mode == "source alias") && reads == 2 ||
-					mode == "source drift before consume" && reads == 3 || mode == "source drift after consume" && consumed ||
+				if (mode == "ignored failure" || mode == "source alias") && reads == 2 ||
+					mode == "source drift before consume" && reads == 2 || mode == "source drift after consume" && consumed ||
 					mode == "source drift final" && f.opens[1].Load() == 3 {
 					// Mutate the very map returned by the first callback. A reader
 					// retaining this alias instead of owned bytes would miss drift.
 					settings["BOREALIS_POSTGRES_DB_MEMORY_LIMIT"] = "5g"
 				}
-				if mode == "scheduled profile drift" && reads == 3 {
+				if mode == "scheduled profile drift" && reads == 2 {
 					settings["BOREALIS_SITE_WORKER_SCHEDULED_CONCURRENCY"] = "12"
 				}
 				if mode == "cancel source" {
@@ -147,8 +147,8 @@ func TestClusterSSHTargetSizingOriginalNativeCohort(t *testing.T) {
 			if consumed != afterConsumer {
 				t.Fatal("wrong consumer boundary")
 			}
-			if wantSuccess && reads < 5 {
-				t.Fatal("source not reobserved around host acquisition and consumer")
+			if wantSuccess && reads != 3 {
+				t.Fatalf("got %d source observations, want initial, before sizing and final", reads)
 			}
 			f.assertClosed(t)
 		})

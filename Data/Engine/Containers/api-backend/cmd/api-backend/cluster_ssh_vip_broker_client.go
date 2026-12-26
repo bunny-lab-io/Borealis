@@ -372,6 +372,16 @@ func (c *clusterSSHVIPBrokerClient) observeNetworks(parent context.Context, read
 							if scope.Err() != nil || bound.Err() != nil {
 								return fail()
 							}
+							// For a replacement inspection, control already reads the
+							// original claim before and after the authenticated exchange.
+							// The target supervisor owns renewal during the native probe.
+							// Keep full peer checks at input boundaries and for preparation.
+							if !full && lease.isNetworkQualification() && len(sources) == 2 {
+								if vipChecks.Authority(bound) != nil || scope.Err() != nil || bound.Err() != nil {
+									return fail()
+								}
+								return nil
+							}
 							if full {
 								if peerChecks.Inputs(bound) != nil || vipChecks.Inputs(bound) != nil {
 									return fail()

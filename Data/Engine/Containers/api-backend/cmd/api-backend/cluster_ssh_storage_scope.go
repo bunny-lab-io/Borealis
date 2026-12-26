@@ -23,6 +23,12 @@ func (r *kubernetesClusterStepRunner) withSSHSourceStorage(ctx context.Context, 
 	return withClusterSSHSourceStorage(ctx, authority, r.kube.getClusterSSHStorageJSON, consume)
 }
 
+// Membership and Secret reads have their own fences even inside a
+// supervised, read-only inventory that checks authority on both sides.
+func clusterSSHStorageReadNeedsFence(path string) bool {
+	return path == "/api/v1/nodes" || path == "/api/v1/namespaces/kube-system" || strings.Contains(path, "/secrets/")
+}
+
 func (a clusterSSHPreparationAuthority) replacementInspection() bool {
 	return a.Lease.isNetworkQualification() && len(a.Cohort.Targets) == 1 && len(a.Source.Members) == 2
 }
@@ -136,7 +142,7 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 		// cohort reads fence the batch before consumption. Keep the live
 		// heartbeat and individually fence membership and Secret reads.
 		get := func(ctx context.Context, path string, out any) error {
-			guarded := path == "/api/v1/nodes" || path == "/api/v1/namespaces/kube-system" || strings.Contains(path, "/secrets/")
+			guarded := clusterSSHStorageReadNeedsFence(path)
 			check := func() error { return checkAuthority(ctx) }
 			if ctx.Err() != nil || (guarded && timing.measure(path, "before GET", check) != nil) {
 				return clusterbootstrap.ErrPreparationConfig
