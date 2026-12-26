@@ -119,6 +119,29 @@ func (r *kubernetesClusterStepRunner) readSSHSourceK3sJoin(parent context.Contex
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	nextCheck := time.Now().Add(5 * time.Second)
+	// After a confirmed create, allow one transient rejection across both
+	// reads. Restart the observation at the same Job UID under fresh
+	// authority. Never reuse a partial observation or replay the POST.
+	startedPolling := time.Now()
+	retried := false
+	retryRead := func(resource string, status int) bool {
+		switch status {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			if !retried && ctx.Err() == nil {
+				retried = true
+				nextCheck = time.Time{}
+				log.Printf("K3s join material: %s %s read HTTP %d; rechecking authority before one more observation operation=%s target=%s attempt=%d generation=%d elapsed_ms=%d", name, resource, status, before.Lease.OperationID, before.Lease.TargetID, before.Lease.OperationAttempt, before.Lease.Generation, time.Since(startedPolling).Milliseconds())
+				select {
+				case <-ctx.Done():
+					return false
+				case <-ticker.C:
+					return true
+				}
+			}
+		}
+		log.Printf("K3s join material: %s %s read failed (HTTP %d, retried=%t); closing delivery", name, resource, status, retried)
+		return false
+	}
 	observedPod := ""
 	for {
 		if !time.Now().Before(nextCheck) {
@@ -128,7 +151,14 @@ func (r *kubernetesClusterStepRunner) readSSHSourceK3sJoin(parent context.Contex
 			nextCheck = time.Now().Add(5 * time.Second)
 		}
 		job = nil
-		if r.kube.doClusterSSHSourceJSON(ctx, http.MethodGet, path, nil, &job) != nil || !validClusterSSHSourceJob(job, manifest, uid) {
+		var code int
+		if r.kube.doClusterSSHSourceJSONStatus(ctx, http.MethodGet, path, nil, &job, &code) != nil {
+			if retryRead("Job", code) {
+				continue
+			}
+			return nil, fail
+		}
+		if !validClusterSSHSourceJob(job, manifest, uid) {
 			return nil, fail
 		}
 		status := nestedMap(job, "status")
@@ -136,7 +166,11 @@ func (r *kubernetesClusterStepRunner) readSSHSourceK3sJoin(parent context.Contex
 			return nil, fail
 		}
 		var pods clusterSSHJobPods
-		if r.kube.doClusterSSHSourceJSON(ctx, http.MethodGet, podsPath, nil, &pods) != nil {
+		code = 0
+		if r.kube.doClusterSSHSourceJSONStatus(ctx, http.MethodGet, podsPath, nil, &pods, &code) != nil {
+			if retryRead("PodList", code) {
+				continue
+			}
 			return nil, fail
 		}
 		if len(pods) == 1 {

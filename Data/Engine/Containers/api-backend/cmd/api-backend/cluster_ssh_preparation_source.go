@@ -614,6 +614,10 @@ func (c *kubernetesAPIClient) getClusterSSHPreparationJSON(ctx context.Context, 
 }
 
 func (c *kubernetesAPIClient) doClusterSSHSourceJSON(ctx context.Context, method, path string, body, out any) error {
+	return c.doClusterSSHSourceJSONStatus(ctx, method, path, body, out, nil)
+}
+
+func (c *kubernetesAPIClient) doClusterSSHSourceJSONStatus(ctx context.Context, method, path string, body, out any, status *int) error {
 	const jobs = "/apis/batch/v1/namespaces/borealis/jobs"
 	valid := method == http.MethodPost && path == jobs
 	if method == http.MethodGet {
@@ -630,7 +634,7 @@ func (c *kubernetesAPIClient) doClusterSSHSourceJSON(ctx context.Context, method
 	if !valid {
 		return clusterbootstrap.ErrPreparationConfig
 	}
-	return c.clusterSSHPrivateJSON(ctx, method, path, body, out)
+	return c.clusterSSHPrivateJSONStatus(ctx, method, path, body, out, status)
 }
 
 func (c *kubernetesAPIClient) clusterSSHPrivateJSON(ctx context.Context, method, path string, body, out any) error {

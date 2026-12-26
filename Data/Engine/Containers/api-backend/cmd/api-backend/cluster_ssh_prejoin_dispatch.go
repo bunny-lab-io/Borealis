@@ -617,7 +617,11 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 			return fail, fail
 		}
 		if check(checkCtx) != nil || checkCtx.Err() != nil {
-			boundary = "after exchange"
+			// A cancellation while obtaining join material can precede
+			// the remote call. Preserve the failed step in that case.
+			if err == nil {
+				boundary = "after exchange"
+			}
 			return fail, fail
 		}
 		return err, nil
@@ -873,11 +877,14 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		if boundaryErr != nil {
 			return fail
 		}
-		// Each successful native action proves its effect before recording
-		// applied. Only ambiguous delivery and the final admission receipt
-		// need a separate executor to reconcile on an approved pair.
+		// A successful native action proves its effect before recording
+		// applied. At a phase boundary even a single replacement must
+		// prove the retained journal again before the next write. Avoid
+		// doing that twice. Ambiguous delivery still needs immediate
+		// proof, and the final admission receipt is always required.
 		_, pair := parent.Value(clusterSSHPairManifestKey{}).(map[string]string)
-		if pair && actionErr == nil && index != 10 {
+		atBarrier := index+1 == end && (phase == prepareBeforeJoin || phase == joinDrainedServer)
+		if (pair || atBarrier) && actionErr == nil && index != 10 {
 			continue
 		}
 		if proveStep(index, false) != nil {

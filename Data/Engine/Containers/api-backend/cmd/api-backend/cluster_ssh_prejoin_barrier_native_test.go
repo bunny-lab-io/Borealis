@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
@@ -36,6 +37,11 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 		{"unknown configured proof", "configure_k3s", joinDrainedServer, false, false},
 		{"join before configured", "prepare_host", joinDrainedServer, false, false},
 		{"finish before membership", "configure_k3s", finishJoinedServer, false, false},
+		{"replacement configure", "install_k3s", prepareBeforeJoin, true, false},
+		{"replacement start", "configure_k3s", joinDrainedServer, true, true},
+		{"replacement lost reply", "configure_k3s", joinDrainedServer, true, true},
+		{"replacement source canceled", "start_k3s", finishJoinedServer, false, false},
+		{"replacement resumed", "start_k3s", finishJoinedServer, true, false},
 		{"finish after membership", "start_k3s", finishJoinedServer, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -78,7 +84,7 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 							name += " proof"
 						}
 						actions = append(actions, name)
-						if tc.name == "unknown configured proof" {
+						if tc.name == "unknown configured proof" || tc.name == "replacement lost reply" && name == "start" {
 							return clusterbootstrap.ErrMutationUnknown
 						}
 						return nil
@@ -92,7 +98,12 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 					},
 				}, nil
 			}
+			var cancel context.CancelFunc
 			acquire := func(ctx context.Context, binding engineidentity.Binding, consume clusterSSHJoinMaterialConsumer) error {
+				if tc.name == "replacement source canceled" {
+					cancel()
+					return context.Canceled
+				}
 				if binding != source {
 					t.Fatal("private source changed")
 				}
@@ -105,7 +116,13 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 			}
 			var receipt clusterbootstrap.PrejoinPreparationReceipt
 			ctx := context.WithValue(context.Background(), clusterSSHPairManifestKey{}, map[string]string{})
-			if tc.phase == prepareBeforeJoin {
+			replacement := strings.HasPrefix(tc.name, "replacement ")
+			if replacement {
+				ctx, cancel = context.WithCancel(context.Background())
+				defer cancel()
+				ctx = context.WithValue(ctx, clusterSSHPrejoinDiagnosticKey{}, &clusterSSHPrejoinDiagnostic{started: time.Now()})
+			}
+			if !replacement && tc.phase == prepareBeforeJoin {
 				ctx = context.WithValue(ctx, clusterSSHRecoveryCapacityKey{}, func(_ context.Context, packagesDone, joined bool) error {
 					// RC11 Noble hosts have a statd-owned /var/lib/nfs/sm after
 					// installation. The fresh package-directory check rejects it.
@@ -128,7 +145,24 @@ func TestClusterSSHPrejoinNativeBarrierPhases(t *testing.T) {
 			if (err == nil) != tc.success || opened != closed || cursors != 1 || slices.Contains(actions, "start") != tc.starts {
 				t.Fatal("incorrect phase or repeated join", err, actions)
 			}
-			if tc.phase == prepareBeforeJoin {
+			if replacement {
+				want := map[string]string{
+					"replacement configure":       "k3s proof,configuration",
+					"replacement start":           "configuration proof,start",
+					"replacement lost reply":      "configuration proof,start,start proof",
+					"replacement source canceled": "",
+					"replacement resumed":         "start proof,images,images proof,activation,activation proof",
+				}
+				if strings.Join(actions, ",") != want[tc.name] {
+					t.Fatal("unexpected replacement actions", actions)
+				}
+				if tc.name == "replacement source canceled" {
+					rejection := clusterSSHPrejoinRejectionFor(ctx)
+					if rejection == nil || rejection.Check != "start_k3s proof join material" || rejection.Observation != "caller_canceled" {
+						t.Fatalf("lost failure location: %+v", rejection)
+					}
+				}
+			} else if tc.phase == prepareBeforeJoin {
 				want := map[string]string{
 					"unavailable archives":     "capacity,keys proof,host",
 					"pending packages":         "capacity,keys proof,host,artifacts,k3s,configuration",

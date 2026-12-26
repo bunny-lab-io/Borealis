@@ -1354,7 +1354,9 @@ Before upgrading from a release without this ownership protocol, let active work
 
     WireGuard overlay overrides must stay private IPv4. The Engine virtual IP must be a `/32`, and the peer network must be `/16` through `/30` with the Engine address inside it.
 
-    During paired preparation, the original controller allows up to 15 seconds for the Kubernetes API to acknowledge creation of a join-material Job within the existing 70-second observation. Each creation is submitted once. A missing acknowledgement closes delivery.
+    During paired preparation or replacement, the original controller submits each join-material Job once. The Kubernetes API has up to 15 seconds to acknowledge creation within the existing 70-second observation. A missing acknowledgement closes delivery. After acknowledgement, a Job or Pod list read returning HTTP 429, 502, 503 or 504 permits one more observation across both reads. The controller checks current authority and the original Job UID again. A changed Job or Pod identity, failed receipt, expired authority or second read failure closes delivery.
+
+    A replacement that completes K3s configuration or start proves the recorded result on entry to the next phase before any further write. An uncertain reply still requires immediate proof. A retained start requires actual membership proof before image verification and identity activation. This continuation needs a valid claim. A three-voter observation alone cannot authorize a new worker or complete application admission.
 
     On the automatic recovery pass, a target whose native start has been proved can already have a Longhorn default disk. The controller checks the registered target and the named Longhorn disk. The worker checks the disk UUID on the pinned host, the originally qualified filesystem, actual disk reservation, and free space reported by both Linux and Longhorn. This path supports a single schedulable disk with no scheduled replicas or backing images. Clean-host qualification still requires an unused storage path.
 

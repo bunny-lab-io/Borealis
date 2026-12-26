@@ -211,7 +211,7 @@ func sshJoinSourcePod(t *testing.T, job map[string]any, podUID, message string) 
 }
 
 func TestClusterSSHJoinSourceActualJobProofAndAuthority(t *testing.T) {
-	for _, mode := range []string{"complete", "lost authority", "wrong controller", "foreign source", "different expected", "lost POST", "job replaced", "job failed", "two pods", "wrong owner", "privileged", "secret reference changed", "no callback", "forged callback", "invalid private frame", "private receipt", "cancel", "incomplete"} {
+	for _, mode := range []string{"complete", "job unavailable", "pods throttled", "persistent outage", "read forbidden", "lease lost during outage", "job changed after outage", "lost authority", "wrong controller", "foreign source", "different expected", "lost POST", "job replaced", "job failed", "two pods", "wrong owner", "privileged", "secret reference changed", "no callback", "forged callback", "invalid private frame", "private receipt", "cancel", "incomplete"} {
 		t.Run(mode, func(t *testing.T) {
 			current, request, frame := sshJoinSourceFixture(t)
 			secret := strings.Repeat("s", 32)
@@ -219,8 +219,9 @@ func TestClusterSSHJoinSourceActualJobProofAndAuthority(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			var posted atomic.Bool
+			var jobReads, podReads atomic.Int64
 			authority := func(context.Context) (clusterSSHPreparationAuthority, error) {
-				if mode == "lost authority" && posted.Load() {
+				if mode == "lost authority" && posted.Load() || mode == "lease lost during outage" && jobReads.Load() > 0 {
 					return clusterSSHPreparationAuthority{}, errors.New("private authority failure")
 				}
 				return current, nil
@@ -297,14 +298,27 @@ func TestClusterSSHJoinSourceActualJobProofAndAuthority(t *testing.T) {
 					return
 				}
 				if strings.HasPrefix(r.URL.Path, "/apis/batch/") {
+					n := jobReads.Add(1)
+					if mode == "read forbidden" {
+						w.WriteHeader(http.StatusForbidden)
+						return
+					}
+					if mode == "persistent outage" || n == 1 && (mode == "job unavailable" || mode == "lease lost during outage" || mode == "job changed after outage") {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
+					}
 					out := sourceActionCopy(t, job)
-					if mode == "job replaced" {
+					if mode == "job replaced" || mode == "job changed after outage" {
 						sourceActionMap(out, "metadata")["uid"] = newClusterUUID()
 					}
 					if mode == "job failed" {
 						sourceActionMap(out, "status")["failed"] = 1
 					}
 					json.NewEncoder(w).Encode(out)
+					return
+				}
+				if podReads.Add(1) == 1 && mode == "pods throttled" {
+					w.WriteHeader(http.StatusTooManyRequests)
 					return
 				}
 				pod := sshJoinSourcePod(t, job, podUID, message)
@@ -350,7 +364,22 @@ func TestClusterSSHJoinSourceActualJobProofAndAuthority(t *testing.T) {
 				request.Expected.Target.Generation++
 			}
 			m, err := runner.readSSHSourceK3sJoin(ctx, b, authority, request.Expected, request.Source, request.Network)
-			if mode == "complete" {
+			switch mode {
+			case "job unavailable", "persistent outage", "job changed after outage", "pods throttled", "read forbidden", "lease lost during outage":
+				wantJobs, wantPods := int64(2), int64(0)
+				switch mode {
+				case "job unavailable":
+					wantPods = 1
+				case "pods throttled":
+					wantPods = 2
+				case "read forbidden", "lease lost during outage":
+					wantJobs = 1
+				}
+				if requests.Load() != 1 || jobReads.Load() != wantJobs || podReads.Load() != wantPods {
+					t.Fatalf("create/job/pods = %d/%d/%d, want 1/%d/%d", requests.Load(), jobReads.Load(), podReads.Load(), wantJobs, wantPods)
+				}
+			}
+			if mode == "complete" || mode == "job unavailable" || mode == "pods throttled" {
 				if err != nil || m == nil {
 					t.Fatal("complete source rejected", err)
 				}
