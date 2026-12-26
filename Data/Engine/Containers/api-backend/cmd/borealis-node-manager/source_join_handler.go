@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -69,16 +70,21 @@ func serveSourceJoinMaterial(w http.ResponseWriter, r *http.Request, observe fun
 		}
 		return nil
 	}
-	prove := func() bool {
-		if check(ctx) != nil {
-			return false
-		}
-		network, err := observe(ctx)
-		return err == nil && network == request.Network && check(ctx) == nil
-	}
-	if !prove() {
+	// A fresh, claim-bound request pins the service running now. A supervisor
+	// can legitimately restart on this boot between staging and joining. Never
+	// transfer a private read in progress to another invocation.
+	if check(ctx) != nil {
 		fail()
 		return
+	}
+	pinned, err := observe(ctx)
+	if err != nil || check(ctx) != nil || !sourceJoinInvocation(request.Network, pinned) {
+		log.Printf("source join request=%s stage=before_export status=rejected check=source_binding", request.ID)
+		fail()
+		return
+	}
+	if pinned != request.Network {
+		log.Printf("source join request=%s stage=before_export status=verified observation=same_boot_successor", request.ID)
 	}
 	// Allocate final bound once so buffer growth cannot leave abandoned copies.
 	storage := make([]byte, clusterbootstrap.MaxK3sJoinTokenBytes+clusterbootstrap.MaxK3sJoinCABytes+1024)
@@ -87,11 +93,35 @@ func serveSourceJoinMaterial(w http.ResponseWriter, r *http.Request, observe fun
 	err = read(ctx, request.Expected, request.Source, check, func(ctx context.Context, material *clusterbootstrap.K3sJoinMaterial, refresh func(context.Context) error) error {
 		return material.WriteJoinMaterial(ctx, request.Expected, request.Source, output, refresh)
 	})
-	if err != nil || output.Len() == 0 || output.Len() > len(storage) || !prove() {
+	if err != nil || output.Len() == 0 || output.Len() > len(storage) || check(ctx) != nil {
+		fail()
+		return
+	}
+	after, err := observe(ctx)
+	if err != nil || after != pinned || check(ctx) != nil {
+		log.Printf("source join request=%s stage=after_export status=rejected check=source_binding", request.ID)
 		fail()
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(output.Bytes())
+}
+
+// Both observations require complete native validation. Only the five
+// process attributes used by pairRestartDigest may move, and only together
+// with a newer start and a different service invocation. Boot, executable,
+// network, host root, and the complete CSI binding remain exact.
+func sourceJoinInvocation(approved, current clusterbootstrap.SourceNetwork) bool {
+	// ParseK3sJoinSourceRequest validated the original.
+	if current == approved {
+		return true
+	}
+	old, k := approved.Kubelet, current.Kubelet
+	if current.Validate() != nil || k.Invocation == old.Invocation || k.StartTicks <= old.StartTicks {
+		return false
+	}
+	k.PID, k.StartTicks, k.Invocation, k.ListenerInode, k.MountNamespace = old.PID, old.StartTicks, old.Invocation, old.ListenerInode, old.MountNamespace
+	current.Kubelet = k
+	return current == approved
 }

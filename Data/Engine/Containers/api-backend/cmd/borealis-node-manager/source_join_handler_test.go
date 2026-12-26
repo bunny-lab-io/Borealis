@@ -207,3 +207,89 @@ func TestSourceJoinCallbackFixedPeersAndAcknowledgement(t *testing.T) {
 		})
 	}
 }
+
+// Replacement can finish starting K3s while the original Engine's supervisor
+// restarts. Only the next independently authorized read may pin the successor.
+func TestSourceJoinHandlerSameBootRestart(t *testing.T) {
+	for _, mode := range []string{"successor", "PID only", "stale start", "same invocation", "invalid listener", "different boot", "other node", "different link", "other executable", "other CSI binding", "other network", "restart during export", "back to original"} {
+		t.Run(mode, func(t *testing.T) {
+			req, root, _ := nativeJoinRequestFixture(t)
+			raw, err := json.Marshal(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := httptest.NewRequest("POST", clusterbootstrap.K3sJoinSourceSocketPath, bytes.NewReader(raw))
+			r.Header.Set("Content-Type", "application/json")
+			current := req.Network
+			k := &current.Kubelet
+			k.PID = 1018625
+			k.StartTicks++
+			k.Invocation = strings.Repeat("b", 32)
+			k.ListenerInode++
+			k.MountNamespace++
+			switch mode {
+			case "PID only":
+				current = req.Network
+				k.PID++
+			case "stale start":
+				k.StartTicks = req.Network.Kubelet.StartTicks - 1
+			case "same invocation":
+				k.Invocation = req.Network.Kubelet.Invocation
+			case "invalid listener":
+				k.ListenerInode = 0
+			case "different boot":
+				current.BootID = req.ID
+			case "other node":
+				current.NodeUID = req.ID
+			case "different link":
+				current.ManagementLink.Index++
+			case "other executable":
+				k.ExecutableInode++
+			case "other CSI binding":
+				k.CSISocket.SocketInode++
+			case "other network":
+				current.ServiceCIDR = "10.50.0.0/16"
+			}
+			observations := 0
+			observe := func(context.Context) (clusterbootstrap.SourceNetwork, error) {
+				observations++
+				if observations == 2 {
+					switch mode {
+					case "restart during export":
+						k.PID++
+						k.StartTicks++
+						k.Invocation = strings.Repeat("c", 32)
+					case "back to original":
+						return req.Network, nil
+					}
+				}
+				return current, nil
+			}
+			w := httptest.NewRecorder()
+			serveSourceJoinMaterial(w, r, observe, func(candidate clusterbootstrap.K3sJoinSourceRequest) error {
+				if candidate.Network != req.Network {
+					t.Fatal("signed request was rewritten")
+				}
+				return nil
+			}, fixtureJoinRead(root))
+			if mode == "successor" {
+				if observations != 2 || w.Code != http.StatusOK {
+					t.Fatalf("same-boot successor rejected, status %d observations %d", w.Code, observations)
+				}
+				material, err := clusterbootstrap.ReceiveK3sJoinMaterial(r.Context(), req.Expected, req.Source, w.Body, func(context.Context) error { return nil })
+				if err != nil || w.Body.Len() != 0 {
+					t.Fatal("unverified material")
+				}
+				material.Close()
+				return
+			}
+			expected := 1
+			if mode == "restart during export" || mode == "back to original" {
+				expected = 2
+			}
+			if observations != expected || w.Code != http.StatusConflict || w.Body.String() != "source join material unavailable\n" {
+				t.Fatalf("unsafe result %d with %d observations", w.Code, observations)
+			}
+		})
+	}
+}
