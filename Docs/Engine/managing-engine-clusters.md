@@ -1006,11 +1006,16 @@ For published releases, use one of these paths.
 
 `Update All` records an immutable non-leader-first node order when the request begins, then transfers roles and updates one application node at a time.  Runtime role movement cannot reorder or repeat nodes in the middle of the operation.
 
-A failure halts the operation and leaves the failed node drained.  Healthy old and new nodes continue serving.  Retry resumes the explicit operation.  Borealis does not automatically roll back code or skip the failed node.
+If an update fails, the affected Engine stays drained. Other healthy Engines continue serving. Review the failed step in **Cluster Events**. A supported retry resumes the original operation. Borealis does not automatically roll back or skip the failed Engine.
 
 The cluster release baseline advances only after all active nodes reach the target.
 
-One-node updates require maintenance-outage acknowledgement.  Three-node continuity covers ready HTTP/API/Agent endpoints, durable queued work, graceful drain, and reconnect after socket movement.  Existing interactive shell, desktop, or WebSocket sessions cannot transfer live.
+!!! warning "Updating the last Engine after paired removal"
+    Wait for removal to finish and confirm **Healthy 1/1**. If two Engines remain in **Degraded Quorum** after a failure, complete replacement first.
+
+    Schedule and acknowledge a maintenance outage. No other Engine can serve the WebUI or accept Agent connections during the update. When service returns, open **Cluster Management** and check the original operation in **Cluster Events**. Verify **Healthy 1/1** and the selected version before resuming work.
+
+During a three-Engine update, healthy Engines keep HTTP, API and Agent endpoints available. Queued work persists. Active sessions drain, and clients can reconnect. Interactive shell, desktop and WebSocket sessions cannot transfer live.
 
 `Update Node` may intentionally leave the cluster in a mixed-version state.  The expand phase remains complete and the contract phase stays pending until the final active node reaches the same target through a later explicit update.
 
