@@ -132,13 +132,20 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 			}
 		}()
 		var timing *clusterSSHFinalInventoryTiming
+		// The fixed, read-only inventory is private to this scope. Its two
+		// cohort reads fence the batch before consumption. Keep the live
+		// heartbeat and individually fence membership and Secret reads.
 		get := func(ctx context.Context, path string, out any) error {
+			guarded := path == "/api/v1/nodes" || path == "/api/v1/namespaces/kube-system" || strings.Contains(path, "/secrets/")
 			check := func() error { return checkAuthority(ctx) }
-			if timing.measure(path, "before GET", check) != nil {
+			if ctx.Err() != nil || (guarded && timing.measure(path, "before GET", check) != nil) {
 				return clusterbootstrap.ErrPreparationConfig
 			}
 			err := timing.measure(path, "GET", func() error { return getJSON(ctx, path, out) })
-			if (err != nil && !(err == errClusterSSHCNPGConfigAbsent && clusterSSHCNPGOptionalConfigPath(path))) || ctx.Err() != nil || timing.measure(path, "after GET", check) != nil {
+			if err != nil && !(err == errClusterSSHCNPGConfigAbsent && clusterSSHCNPGOptionalConfigPath(path)) {
+				return clusterbootstrap.ErrPreparationConfig
+			}
+			if ctx.Err() != nil || (guarded && timing.measure(path, "after GET", check) != nil) {
 				return clusterbootstrap.ErrPreparationConfig
 			}
 			return err

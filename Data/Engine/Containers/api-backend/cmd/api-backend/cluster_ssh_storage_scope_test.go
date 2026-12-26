@@ -435,3 +435,59 @@ func TestClusterSSHReplacementQualificationInventory(t *testing.T) {
 		})
 	}
 }
+
+// The two surviving members supply one inventory, not a new execution
+// decision for each public resource. Revocation still invalidates the batch.
+func TestClusterSSHReplacementInventoryAuthority(t *testing.T) {
+	for _, at := range []string{"complete", "public", "private", "final", "cancel"} {
+		t.Run(at, func(t *testing.T) {
+			f := newSSHStorageFixture(t, true)
+			var checks atomic.Int32
+			var lost atomic.Bool
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			authority := func(ctx context.Context) (clusterSSHPreparationAuthority, error) {
+				checks.Add(1)
+				if lost.Load() {
+					return clusterSSHPreparationAuthority{}, clusterbootstrap.ErrSessionAuthority
+				}
+				return f.authority(ctx)
+			}
+			var reads, private, rounds int
+			var consumed, escaped bool
+			get := func(ctx context.Context, path string, out any) error {
+				reads++
+				secret := strings.Contains(path, "/secrets/")
+				if secret {
+					private++
+				}
+				if lost.Load() && (secret || at == "private" || at == "cancel") {
+					escaped = true
+				}
+				err := f.get(ctx, path, out)
+				if path == clusterSSHStoragePostgresPath {
+					rounds++
+				}
+				if at == "public" && path == clusterSSHStoragePostgresPath || at == "private" && secret || at == "final" && rounds == 3 || at == "cancel" && path == clusterSSHStoragePostgresPath {
+					lost.Store(true)
+					if at == "cancel" {
+						cancel()
+					}
+				}
+				return err
+			}
+			err := withClusterSSHSourceStorage(ctx, authority, get, func(context.Context, clusterSSHStorageRequirements, clusterSSHPreparationChecks) error {
+				consumed = true
+				return nil
+			})
+			t.Logf("read calls=%d private=%d authority=%d rounds=%d", reads, private, checks.Load(), rounds)
+			if at == "complete" {
+				if err != nil || !consumed || rounds != 3 || private == 0 || checks.Load() >= int32(reads) {
+					t.Fatalf("read-only inventory amplified authority or failed: %v", err)
+				}
+			} else if !lost.Load() || err == nil || escaped || consumed != (at == "final") {
+				t.Fatalf("revocation: consumed=%v escaped=%v err=%v", consumed, escaped, err)
+			}
+		})
+	}
+}
