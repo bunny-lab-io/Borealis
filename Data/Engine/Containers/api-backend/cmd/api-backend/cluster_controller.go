@@ -5581,6 +5581,11 @@ func (r *kubernetesClusterStepRunner) verifyMemberRemoved(ctx context.Context, o
 	if err := r.retireMemberWorkloads(ctx, targetName); err != nil {
 		return err
 	}
+	// A Pod waiting on hostname affinity has no spec.nodeName yet. Do
+	// not release the hostname while it could still land on a replacement.
+	if err := r.waitRemovedWorkloadExit(ctx, targetName, "labelSelector="+url.QueryEscape(removedWorkloadSelector(targetName))); err != nil {
+		return err
+	}
 	if err := r.waitOperationSoak(ctx, "member_removal"); err != nil {
 		return err
 	}
@@ -5638,7 +5643,11 @@ func (r *kubernetesClusterStepRunner) drainFencedWorkloads(ctx context.Context, 
 	if err := r.retireMemberWorkloads(ctx, node); err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?fieldSelector=%s&labelSelector=%s", r.namespace, url.QueryEscape("spec.nodeName="+node), url.QueryEscape("borealis.io/node-workload=true"))
+	return r.waitRemovedWorkloadExit(ctx, node, "fieldSelector="+url.QueryEscape("spec.nodeName="+node)+"&labelSelector="+url.QueryEscape("borealis.io/node-workload=true"))
+}
+
+func (r *kubernetesClusterStepRunner) waitRemovedWorkloadExit(ctx context.Context, node, query string) error {
+	path := fmt.Sprintf("/api/v1/namespaces/%s/pods?%s", r.namespace, query)
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -5665,16 +5674,75 @@ func (r *kubernetesClusterStepRunner) drainFencedWorkloads(ctx context.Context, 
 		}
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("waiting for %d node workloads to exit on %s before etcd removal: %w", pending, node, ctx.Err())
+			return fmt.Errorf("waiting for %d node workloads to exit for removed Engine %s: %w", pending, node, ctx.Err())
 		case <-ticker.C:
 		}
 	}
 }
 
+func removedWorkloadSelector(node string) string {
+	return "borealis.io/engine-node=" + node + ",borealis.io/node-workload=true"
+}
+
+// Retire the complete installed set, including application roles normally
+// withdrawn by a local drain. A powered-off member cannot run that drain.
+// Reuse the admission role list and fence each scale to the object observed.
 func (r *kubernetesClusterStepRunner) retireMemberWorkloads(ctx context.Context, nodeName string) error {
-	for _, appName := range []string{"borealis-operator", "wireguard-tunnel", "borealis-cluster-controller"} {
-		if err := r.scaleNodeWorkload(ctx, nodeName, appName, false); err != nil {
-			return fmt.Errorf("retire %s workload on removed node %s: %w", appName, nodeName, err)
+	if r.namespace != "borealis" || !clusterControllerNodeRegex.MatchString(nodeName) {
+		return errClusterConflict
+	}
+	var list struct {
+		APIVersion, Kind string
+		Metadata         struct {
+			Continue           string
+			RemainingItemCount int
+		}
+		Items []struct {
+			Metadata struct {
+				Name, Namespace, UID, ResourceVersion string
+				Labels                                map[string]string
+				DeletionTimestamp                     *string
+			}
+			Spec struct {
+				Replicas *int
+				Template struct {
+					Metadata struct{ Labels map[string]string }
+				}
+			}
+		}
+	}
+	path := strings.TrimSuffix(clusterSSHApplicationDeploymentPrefix, "/") + "?labelSelector=" + url.QueryEscape(removedWorkloadSelector(nodeName))
+	if err := r.kube.getJSON(ctx, path, &list); err != nil {
+		return fmt.Errorf("read removed Engine workloads on %s: %w", nodeName, err)
+	}
+	if list.APIVersion != "apps/v1" || list.Kind != "DeploymentList" || list.Metadata.Continue != "" || list.Metadata.RemainingItemCount != 0 || len(list.Items) != len(clusterSSHApplicationDeployments) {
+		return fmt.Errorf("incomplete workload inventory on removed Engine %s", nodeName)
+	}
+	expected := make(map[string]string, len(list.Items))
+	for _, app := range clusterSSHApplicationDeployments {
+		expected[nodeWorkloadDeploymentName(app, nodeName)] = app
+	}
+	for _, item := range list.Items {
+		m := item.Metadata
+		app, ok := expected[m.Name]
+		if !ok || m.Namespace != r.namespace || !clusterUUIDRE.MatchString(m.UID) || m.ResourceVersion == "" || m.DeletionTimestamp != nil || item.Spec.Replicas == nil || *item.Spec.Replicas < 0 {
+			return fmt.Errorf("ambiguous Deployment identity on removed Engine %s", nodeName)
+		}
+		for _, labels := range []map[string]string{m.Labels, item.Spec.Template.Metadata.Labels} {
+			if labels["borealis.io/engine-node"] != nodeName || labels["borealis.io/node-workload"] != "true" || labels["app.kubernetes.io/name"] != app || labels["app.kubernetes.io/part-of"] != "borealis" || labels["borealis.io/update-candidate"] != "false" {
+				return fmt.Errorf("unexpected workload owner for %s", m.Name)
+			}
+		}
+		delete(expected, m.Name)
+	}
+	for _, item := range list.Items {
+		if *item.Spec.Replicas == 0 {
+			continue
+		}
+		m := item.Metadata
+		patch := map[string]any{"metadata": map[string]string{"uid": m.UID, "resourceVersion": m.ResourceVersion}, "spec": map[string]int{"replicas": 0}}
+		if err := r.kube.doJSON(ctx, http.MethodPatch, clusterSSHApplicationDeploymentPrefix+m.Name, patch, "application/merge-patch+json", nil, 30*time.Second); err != nil {
+			return fmt.Errorf("retire %s on removed Engine %s: %w", m.Name, nodeName, err)
 		}
 	}
 	return nil

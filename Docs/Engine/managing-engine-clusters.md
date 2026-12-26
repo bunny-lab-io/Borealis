@@ -526,6 +526,8 @@ If the failed Engine cannot be repaired, [power it off and confirm emergency rem
 
     A retained claim does not copy the data. Replacing a disk or restoring a clean baseline can permanently erase its only local replica. Verify authoritative surviving data and recoverable backups before reusing the host.
 
+Wait for removal to finish before reusing a hostname. Borealis stops the removed Engine’s application workloads, including Pods waiting for that hostname. If removal reports an incomplete workload inventory, keep the old installation offline and review **Cluster Events** before continuing.
+
 1. Save the failure diagnostics and the old Kubernetes Node UID and etcd member ID.
 2. Use a clean Ubuntu host that meets the [joining-host requirements](#requirements). To reuse the same VM, keep it off until you have replaced its old installation with a verified clean baseline. Never boot the removed installation again.
 3. Verify that the old membership is absent on both survivors. Check that the clean host has no old cluster credentials, K3s data or attached application volumes. Stop if any check is uncertain.
@@ -1402,6 +1404,10 @@ Before upgrading from a release without this ownership protocol, let active work
     | Recovery | H03 partition/leader-loss fencing and recovery before heal; H04 five-minute recovery budget and five uninterrupted healthy minutes before controlled return | H03 integration and revised live gate remain separate. Never clear operator maintenance, remove an unfenced unreachable member or repeat uncertain non-idempotent work. |
     | Update and restore | Rolling Engine/K3s update success and failure, CNPG failover/quorum, snapshot restore and continuous API/UI/Agent traffic | Retain pre-change snapshot, immutable update order, failed-node drain and restoration procedure. Qualify exact supported stable K3s release. |
     | Visibility and closure | Durable event/status recovery after refresh, accurate failures and server-derived soak timing; all required matrix outcomes and accepted deferrals | Record owner and explicit acceptance for each deferral. Final merge/release remains an operator decision; engineering percentages provide no readiness proof. |
+
+    ### Permanent removal and hostname reuse
+
+    In `cluster_controller.go`, `retireMemberWorkloads` uses the eight admission roles in `clusterSSHApplicationDeployments`. A powered-off Engine cannot perform a local drain. A Pod with hostname affinity can start on a replacement before the identity handoff, even when the previous Node UID is gone. Validate the complete target Deployment set before scaling. Bind each scale to its UID and resource version. On retry, skip zero replicas. Check assigned workloads before planned etcd removal and include unassigned Pods by Engine label before completing removal. Preserve the runtime UID exclusion on the joining host.
 
     ### Historical preparation and single-host replacement gates
 

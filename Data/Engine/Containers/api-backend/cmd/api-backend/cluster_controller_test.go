@@ -3335,8 +3335,26 @@ func TestMemberRemovalHealthRequiresReadyEtcdVoters(t *testing.T) {
 	}
 }
 
+// An emergency removal used to leave five hostname-pinned Deployments at
+// one replica. Their Pending Pods could start on a fresh same-name Node
+// before the runtime account and identity handoff had completed.
+func removalDeploymentList(node string) map[string]any {
+	var items []any
+	for i, app := range []string{"api-backend", "borealis-cluster-controller", "borealis-operator", "job-scheduler", "remote-desktop-guacd", "traefik-edge", "webui-frontend", "wireguard-tunnel"} {
+		labels := map[string]any{"borealis.io/engine-node": node, "borealis.io/node-workload": "true", "app.kubernetes.io/name": app, "app.kubernetes.io/part-of": "borealis", "borealis.io/update-candidate": "false"}
+		items = append(items, map[string]any{
+			"metadata": map[string]any{"name": nodeWorkloadDeploymentName(app, node), "namespace": "borealis", "uid": newClusterUUID(), "resourceVersion": fmt.Sprint(71 + i), "labels": labels},
+			"spec":     map[string]any{"replicas": 1, "template": map[string]any{"metadata": map[string]any{"labels": labels}}},
+		})
+	}
+	return map[string]any{"apiVersion": "apps/v1", "kind": "DeploymentList", "metadata": map[string]any{"resourceVersion": "95"}, "items": items}
+}
+
 func TestMemberRemovalVerificationRetiresResidentWorkloads(t *testing.T) {
+	list := removalDeploymentList("engine-1")
+	items := anySlice(list["items"])
 	scaled := map[string]int{}
+	var reads int
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.URL.Path == "/api/v1/nodes/engine-1":
@@ -3347,32 +3365,41 @@ func TestMemberRemovalVerificationRetiresResidentWorkloads(t *testing.T) {
 				map[string]any{"type": "EtcdIsVoter", "status": "True"},
 			}}})
 		case r.Method == http.MethodGet && r.URL.Path == "/apis/apps/v1/namespaces/borealis/deployments":
-			selector := r.URL.Query().Get("labelSelector")
-			appName := ""
-			for _, candidate := range []string{"borealis-operator", "wireguard-tunnel", "borealis-cluster-controller"} {
-				if selector == "borealis.io/engine-node=engine-1,borealis.io/node-workload=true,app.kubernetes.io/name="+candidate {
-					appName = candidate
-					break
-				}
+			reads++
+			if r.URL.Query().Get("labelSelector") != "borealis.io/engine-node=engine-1,borealis.io/node-workload=true" {
+				t.Error("wrong scope")
 			}
-			if appName == "" {
-				t.Fatalf("unexpected removed-node workload selector %q", selector)
-			}
-			_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{
-				map[string]any{"metadata": map[string]any{"name": appName + "-engine-1"}},
-			}})
+			_ = json.NewEncoder(w).Encode(list)
 		case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/apis/apps/v1/namespaces/borealis/deployments/"):
 			name := strings.TrimPrefix(r.URL.Path, "/apis/apps/v1/namespaces/borealis/deployments/")
 			var patch map[string]any
 			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
 				t.Fatal(err)
 			}
-			replicas, present := nestedMap(patch, "spec")["replicas"]
+			replicas, present := clusterSSHStorageMap(patch, "spec")["replicas"]
 			if !present || coerceInt64(replicas) != 0 {
 				t.Fatalf("removed-node workload %s was not retired: %#v", name, patch)
 			}
-			scaled[name]++
-			_ = json.NewEncoder(w).Encode(map[string]any{"metadata": map[string]any{"name": name}})
+
+			for _, item := range items {
+				m := clusterSSHStorageMap(item.(map[string]any), "metadata")
+				if m["name"] == name {
+					meta := clusterSSHStorageMap(patch, "metadata")
+					if meta["uid"] != m["uid"] || meta["resourceVersion"] != m["resourceVersion"] {
+						t.Error("unfenced patch")
+					}
+					scaled[name]++
+					clusterSSHStorageMap(item.(map[string]any), "spec")["replicas"] = 0
+					_ = json.NewEncoder(w).Encode(item)
+					return
+				}
+			}
+			t.Error("unexpected patch", name)
+		case r.URL.Path == "/api/v1/namespaces/borealis/pods":
+			if r.URL.Query().Get("labelSelector") != "borealis.io/engine-node=engine-1,borealis.io/node-workload=true" || r.URL.Query().Get("fieldSelector") != "" {
+				t.Error("unbound Pods must be included")
+			}
+			_, _ = w.Write([]byte(`{"items":[]}`))
 		default:
 			t.Fatalf("unexpected member-removal verification request %s %s", r.Method, r.URL.String())
 		}
@@ -3388,18 +3415,98 @@ func TestMemberRemovalVerificationRetiresResidentWorkloads(t *testing.T) {
 	if err := runner.verifyMemberRemoved(context.Background(), operation, "engine-1", nodes); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"borealis-operator-engine-1", "wireguard-tunnel-engine-1", "borealis-cluster-controller-engine-1"} {
+	// Reconciliation after a lost result must not repeat a completed scale.
+	if err := runner.retireMemberWorkloads(context.Background(), "engine-1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(scaled) != 8 || reads != 2 {
+		t.Fatalf("scaled %v in %d lists", scaled, reads)
+	}
+	for _, item := range items {
+		name := cleanText(clusterSSHStorageMap(item.(map[string]any), "metadata")["name"])
 		if scaled[name] != 1 {
-			t.Fatalf("removed-node workload %s scaled %d times", name, scaled[name])
+			t.Errorf("retirement count for %s: %d", name, scaled[name])
 		}
 	}
-	for _, survivor := range []string{"engine-2", "engine-3"} {
-		if name := "borealis-cluster-controller-" + survivor; scaled[name] != 0 {
-			t.Fatalf("survivor controller %s scaled %d times", name, scaled[name])
-		}
+}
+
+func TestRemovalReconcilesLostScaleResponse(t *testing.T) {
+	list := removalDeploymentList("engine-3")
+	items := anySlice(list["items"])
+	// Three residents already withdrawn. The API applies the next scale
+	// but the caller receives an error. Only four writes should remain.
+	for _, i := range []int{1, 2, 7} {
+		clusterSSHStorageMap(items[i].(map[string]any), "spec")["replicas"] = 0
 	}
-	if len(scaled) != 3 {
-		t.Fatalf("unexpected workload retirement beyond exact removed-node residents: %v", scaled)
+	writes := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(list)
+			return
+		}
+		for _, value := range items {
+			obj := value.(map[string]any)
+			if r.URL.Path != clusterSSHApplicationDeploymentPrefix+clusterSSHStorageMap(obj, "metadata")["name"].(string) {
+				continue
+			}
+			spec := clusterSSHStorageMap(obj, "spec")
+			if spec["replicas"] != 1 {
+				t.Error("repeated completed scale")
+			}
+			spec["replicas"] = 0
+			writes++
+			if writes == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(obj)
+			return
+		}
+		t.Error("wrong Engine")
+	}))
+	defer server.Close()
+	runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
+	if err := runner.retireMemberWorkloads(context.Background(), "engine-3"); err == nil || writes != 1 {
+		t.Fatalf("failed to stop at uncertain write: %v, writes=%d", err, writes)
+	}
+	if err := runner.retireMemberWorkloads(context.Background(), "engine-3"); err != nil || writes != 5 {
+		t.Fatalf("reconcile: %v, writes=%d", err, writes)
+	}
+}
+
+func TestRemovalRejectsAmbiguousWorkloadBeforeScaling(t *testing.T) {
+	for _, mode := range []string{"foreign", "candidate", "duplicated", "incomplete", "paged", "recreated"} {
+		t.Run(mode, func(t *testing.T) {
+			list := removalDeploymentList("engine-1")
+			items := anySlice(list["items"])
+			last := items[7].(map[string]any)
+			m := clusterSSHStorageMap(last, "metadata")
+			switch mode {
+			case "foreign":
+				clusterSSHStorageMap(m, "labels")["borealis.io/engine-node"] = "engine-2"
+			case "candidate":
+				clusterSSHStorageMap(m, "labels")["borealis.io/update-candidate"] = "true"
+			case "duplicated":
+				items[7] = items[1]
+			case "incomplete":
+				list["items"] = items[:7]
+			case "paged":
+				clusterSSHStorageMap(list, "metadata")["continue"] = "more"
+			case "recreated":
+				m["name"] = "other"
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" {
+					t.Error("mutation with ambiguous workload ownership")
+				}
+				_ = json.NewEncoder(w).Encode(list)
+			}))
+			defer server.Close()
+			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}, namespace: "borealis"}
+			if runner.retireMemberWorkloads(context.Background(), "engine-1") == nil {
+				t.Fatal("accepted unsafe inventory")
+			}
+		})
 	}
 }
 
@@ -4091,21 +4198,16 @@ func TestPlannedRemovalWaitsForFencedWorkloads(t *testing.T) {
 		{"terminating", `{"items":[{"metadata":{"deletionTimestamp":"2026-12-21T23:00:00Z"},"status":{"phase":"Running"}}]}`, false},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
-			calls := make(chan bool, 4)
+			calls := make(chan bool, 9)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch {
 				case r.URL.Path == "/apis/apps/v1/namespaces/borealis/deployments" && r.Method == "GET":
-					selector := r.URL.Query().Get("labelSelector")
-					if !strings.HasPrefix(selector, "borealis.io/engine-node=engine-2,borealis.io/node-workload=true,app.kubernetes.io/name=") {
-						t.Errorf("wrong selector %s", selector)
-					}
-					_, app, _ := strings.Cut(selector, "app.kubernetes.io/name=")
-					_ = json.NewEncoder(w).Encode(map[string]any{"items": []any{map[string]any{"metadata": map[string]any{"name": app + "-engine-2"}}}})
+					_ = json.NewEncoder(w).Encode(removalDeploymentList("engine-2"))
 				case strings.HasPrefix(r.URL.Path, "/apis/apps/v1/namespaces/borealis/deployments/") && r.Method == "PATCH" && strings.HasSuffix(r.URL.Path, "-engine-2"):
 					calls <- true
 					w.Write([]byte("{}"))
 				case r.URL.Path == "/api/v1/namespaces/borealis/pods" && r.Method == "GET":
-					if len(calls) != 3 || r.URL.Query().Get("fieldSelector") != "spec.nodeName=engine-2" || r.URL.Query().Get("labelSelector") != "borealis.io/node-workload=true" {
+					if len(calls) != 8 || r.URL.Query().Get("fieldSelector") != "spec.nodeName=engine-2" || r.URL.Query().Get("labelSelector") != "borealis.io/node-workload=true" {
 						t.Error("wrong fence scope or ordering")
 					}
 					calls <- true
@@ -4119,7 +4221,7 @@ func TestPlannedRemovalWaitsForFencedWorkloads(t *testing.T) {
 			runner := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
-			if err := runner.drainFencedWorkloads(ctx, "engine-2"); (err == nil) != tc.allow || len(calls) != 4 {
+			if err := runner.drainFencedWorkloads(ctx, "engine-2"); (err == nil) != tc.allow || len(calls) != 9 {
 				t.Fatalf("calls=%d err=%v", len(calls), err)
 			}
 		})
