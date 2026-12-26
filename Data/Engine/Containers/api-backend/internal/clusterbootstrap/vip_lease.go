@@ -1,6 +1,7 @@
 package clusterbootstrap
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -102,16 +103,25 @@ type VIPLeaseProgress struct {
 
 func (p *VIPLeaseProgress) Observe(value VIPLease, started, now time.Time) (bool, time.Time, error) {
 	fail := func() (bool, time.Time, error) { p.failed = true; return false, time.Time{}, ErrPreparationConfig }
-	if p.failed || value.Validate() != nil || started.IsZero() || now.Before(started) || started.Before(p.lastRead) || now.Sub(started) > time.Second ||
+	if p.failed || value.Validate() != nil || started.IsZero() || now.Before(started) || started.Before(p.lastRead) ||
 		(!p.deadline.IsZero() && !now.Before(p.deadline)) {
 		return fail()
+	}
+	// Classify latency only after checking the epoch, renewal and revision.
+	// A late result is never usable, even when the observation itself was valid.
+	finish := func() (bool, time.Time, error) {
+		if now.Sub(started) > time.Second {
+			*p = VIPLeaseProgress{failed: true}
+			return false, time.Time{}, context.DeadlineExceeded
+		}
+		return p.ready, p.deadline, nil
 	}
 	p.lastRead = started
 	if p.versions == nil {
 		p.versions = map[string]bool{value.ResourceVersion: true}
 		p.current = value
 		p.deadline = started.Add(5 * time.Second)
-		return false, p.deadline, nil
+		return finish()
 	}
 	if !value.SameEpoch(p.current) {
 		return fail()
@@ -120,7 +130,7 @@ func (p *VIPLeaseProgress) Observe(value VIPLease, started, now time.Time) (bool
 		if value != p.current {
 			return fail()
 		}
-		return p.ready, p.deadline, nil
+		return finish()
 	}
 	if p.versions[value.ResourceVersion] || len(p.versions) >= 128 {
 		return fail()
@@ -138,5 +148,5 @@ func (p *VIPLeaseProgress) Observe(value VIPLease, started, now time.Time) (bool
 		p.deadline = started.Add(5 * time.Second)
 	}
 	p.current = value
-	return p.ready, p.deadline, nil
+	return finish()
 }

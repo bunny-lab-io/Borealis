@@ -37,7 +37,7 @@ func (f clusterSSHVIPFailure) Unwrap() error { return clusterbootstrap.ErrPrepar
 func (f clusterSSHVIPFailure) valid() bool {
 	switch f {
 	case "vip_lease_get.deadline_exceeded", "vip_lease_get.scope_canceled", "vip_lease_get.read_or_parse_rejected",
-		"vip_renewal.freshness_expired", "vip_lease_progress.renewal_rejected", "vip_holder.unrecognized_holder",
+		"vip_lease_progress.deadline_exceeded", "vip_renewal.freshness_expired", "vip_lease_progress.renewal_rejected", "vip_holder.unrecognized_holder",
 		"poll_queue.scope_closed", "authority_before_lease.rejected", "authority_after_lease.rejected", "source_observation.rejected":
 		return true
 	}

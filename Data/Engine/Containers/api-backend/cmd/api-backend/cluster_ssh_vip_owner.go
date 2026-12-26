@@ -156,7 +156,11 @@ func withClusterSSHVIPOwner(parent context.Context, maximum time.Duration, autho
 		if !found {
 			return fail("vip_holder", "source_member", "unrecognized_holder")
 		}
+		began = started
 		ready, deadline, err := progress.Observe(lease, started, time.Now())
+		if err == context.DeadlineExceeded && ctx.Err() == nil {
+			return fail("vip_lease_progress", "confirmed_within_one_second", "deadline_exceeded")
+		}
 		if err != nil || ctx.Err() != nil {
 			return fail("vip_lease_progress", "fresh_same_epoch", "renewal_rejected")
 		}

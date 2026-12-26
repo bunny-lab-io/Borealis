@@ -301,7 +301,7 @@ func (c *clusterSSHVIPBrokerClient) withNetworkOwner(parent context.Context, rea
 
 type clusterSSHNetworkProbe func(context.Context, []clusterSSHManagementPeer, clusterSSHVIPOwner, clusterSSHPreparationChecks) error
 
-// A timed-out Lease GET invalidates the entire VIP session. Once it has
+// A timed-out Lease read or confirmation invalidates the entire VIP session. Once it has
 // closed, qualification may observe that probe once more under fresh proof.
 // Never extend the parent deadline, reuse the owner, or replay a rejected probe.
 func qualifySSHVIPSession(ctx context.Context, lease clusterSSHTargetLease, peers clusterSSHPreparationChecks, run func(context.Context) (probeRejected bool, err error)) error {
@@ -316,7 +316,8 @@ func qualifySSHVIPSession(ctx context.Context, lease clusterSSHTargetLease, peer
 	if err == nil || code == nil {
 		return err
 	}
-	if *code != "vip_lease_get.deadline_exceeded" || rejected || ctx.Err() != nil {
+	timeout := *code == "vip_lease_get.deadline_exceeded" || *code == "vip_lease_progress.deadline_exceeded"
+	if !timeout || rejected || ctx.Err() != nil {
 		if record, ok := ctx.Value(clusterSSHVIPFailureSinkKey{}).(func(clusterSSHVIPFailure)); ok {
 			record(*code)
 		}

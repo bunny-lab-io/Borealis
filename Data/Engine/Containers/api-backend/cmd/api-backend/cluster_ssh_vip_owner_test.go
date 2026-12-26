@@ -45,7 +45,7 @@ func sshVIPObservation(n clusterbootstrap.SourceNetwork, address string, present
 }
 
 func TestClusterSSHVIPOwnerCompleteFreshScope(t *testing.T) {
-	for _, mode := range []string{"expansion", "replacement", "closed scope", "consumer copy", "input copy", "distinct VIPs", "no owner", "duplicate owners", "wrong actual owner", "foreign holder", "missing sources", "stale observation", "future observation", "read error", "wrong VIP", "MAC drift", "boot drift", "Node drift", "namespace drift", "CIDR drift", "source changed after consume", "authority changed", "authority failed", "lease UID changed", "lease epoch changed", "lease holder changed", "lease acquired changed", "lease read failed", "final lease deadline", "consumer error", "cancel source", "cancel consume", "ignored input failure", "ignored authority failure"} {
+	for _, mode := range []string{"expansion", "replacement", "closed scope", "consumer copy", "input copy", "distinct VIPs", "no owner", "duplicate owners", "wrong actual owner", "foreign holder", "missing sources", "stale observation", "future observation", "read error", "wrong VIP", "MAC drift", "boot drift", "Node drift", "namespace drift", "CIDR drift", "source changed after consume", "authority changed", "authority failed", "lease UID changed", "lease epoch changed", "lease holder changed", "lease acquired changed", "lease read failed", "final lease deadline", "late lease observation", "consumer error", "cancel source", "cancel consume", "ignored input failure", "ignored authority failure"} {
 		t.Run(mode, func(t *testing.T) {
 			a, networks, lease := sshVIPFixture(t, mode != "expansion")
 			original := slices.Clone(networks)
@@ -64,6 +64,9 @@ func TestClusterSSHVIPOwnerCompleteFreshScope(t *testing.T) {
 			authority := func(context.Context) (clusterSSHPreparationAuthority, error) {
 				v := a
 				v.Cohort.ObservedAt += leaseReads.Load()
+				if mode == "late lease observation" && leaseReads.Load() == 1 {
+					time.Sleep(1017 * time.Millisecond)
+				}
 				if reads.Load() > 0 {
 					if mode == "authority changed" {
 						v.Lease.Generation++
@@ -207,6 +210,11 @@ func TestClusterSSHVIPOwnerCompleteFreshScope(t *testing.T) {
 			if wantOK && (reads.Load() != 3*int64(len(original)) || consumed.Load() != 1) {
 				t.Fatal("post-consumption recheck missing")
 			}
+			if mode == "late lease observation" {
+				if line := diagnostic.Load(); line == nil || !strings.Contains(*line, "check=vip_lease_progress") || !strings.Contains(*line, "observed=deadline_exceeded") {
+					t.Fatal("slow post-read authority confirmation misclassified as renewal drift")
+				}
+			}
 			if mode == "lease read failed" || mode == "final lease deadline" {
 				line := diagnostic.Load()
 				want := "observed=read_or_parse_rejected"
@@ -221,7 +229,7 @@ func TestClusterSSHVIPOwnerCompleteFreshScope(t *testing.T) {
 			if !canConsume && consumed.Load() != 0 {
 				t.Fatal("failed acquisition reached consumer")
 			}
-			if !slices.Contains([]string{"distinct VIPs", "missing sources", "foreign holder"}, mode) && reads.Load() == 0 {
+			if !slices.Contains([]string{"distinct VIPs", "missing sources", "foreign holder", "late lease observation"}, mode) && reads.Load() == 0 {
 				t.Fatal("test failed before intended observation boundary")
 			}
 			if mode == "closed scope" {

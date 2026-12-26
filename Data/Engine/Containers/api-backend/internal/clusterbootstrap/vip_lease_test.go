@@ -2,6 +2,7 @@ package clusterbootstrap
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -35,7 +36,7 @@ func TestVIPLeaseStrictProjection(t *testing.T) {
 }
 
 func TestVIPLeaseProgressUsesLocalRenewalLifetime(t *testing.T) {
-	for _, mode := range []string{"success", "future remote clock", "metadata only", "expired", "epoch", "holder", "UID", "duration", "backward renewal", "same revision changed", "replayed revision", "slow read", "backward local", "version bound"} {
+	for _, mode := range []string{"success", "future remote clock", "metadata only", "expired", "epoch", "holder", "UID", "duration", "backward renewal", "same revision changed", "replayed revision", "slow read", "slow epoch change", "slow replay", "slow reversed renewal", "slow expired", "backward local", "version bound"} {
 		t.Run(mode, func(t *testing.T) {
 			v, _ := ParseVIPLease([]byte(vipLeaseFixture))
 			if mode == "future remote clock" {
@@ -62,9 +63,9 @@ func TestVIPLeaseProgressUsesLocalRenewalLifetime(t *testing.T) {
 			switch mode {
 			case "metadata only":
 				current.RenewTime = meta.RenewTime
-			case "expired":
+			case "expired", "slow expired":
 				now = deadline
-			case "epoch":
+			case "epoch", "slow epoch change":
 				current.Transitions++
 			case "holder":
 				current.Holder = "engine-02"
@@ -72,17 +73,17 @@ func TestVIPLeaseProgressUsesLocalRenewalLifetime(t *testing.T) {
 				current.UID = "22222222-2222-4222-8222-222222222222"
 			case "duration":
 				current.DurationSeconds = 20
-			case "backward renewal":
+			case "backward renewal", "slow reversed renewal":
 				current.RenewTime = v.AcquireTime
 			case "same revision changed":
 				current.ResourceVersion = meta.ResourceVersion
-			case "replayed revision":
+			case "replayed revision", "slow replay":
 				current.ResourceVersion = v.ResourceVersion
 			case "backward local":
 				now = start
 			}
 			finished := now.Add(time.Millisecond)
-			if mode == "slow read" {
+			if strings.HasPrefix(mode, "slow ") {
 				finished = now.Add(time.Second + time.Nanosecond)
 			}
 			ready, next, err = p.Observe(current, now, finished)
@@ -91,6 +92,9 @@ func TestVIPLeaseProgressUsesLocalRenewalLifetime(t *testing.T) {
 				t.Fatal("lease lifetime outcome", err)
 			}
 			if !ok {
+				if (err == context.DeadlineExceeded) != (mode == "slow read") || ready || !next.IsZero() {
+					t.Fatalf("unexpected renewal failure classification or usable proof: %v %v %v", err, ready, next)
+				}
 				if _, _, err := p.Observe(meta, start.Add(3*time.Second), start.Add(3*time.Second)); err == nil {
 					t.Fatal("failed tracker resurrected")
 				}
