@@ -234,7 +234,7 @@ func (c *clusterController) stageInspectionRelease(ctx context.Context, op clust
 	}
 	phase = "source profile observation"
 	err = runClusterSSHArtifactPreparationScope(bound, 5*time.Second, check, func(ctx context.Context) error {
-		source, err := readClusterSSHPreparationArtifactSource(ctx, proof.Source, runner.kube.getClusterSSHStorageJSON, check, nil)
+		source, err := readClusterSSHPreparationArtifactSource(ctx, proof.Source, runner.kube.getClusterSSHStorageJSON, check)
 		if err != nil {
 			return err
 		}

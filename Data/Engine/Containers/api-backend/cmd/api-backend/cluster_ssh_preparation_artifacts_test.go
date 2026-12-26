@@ -82,8 +82,8 @@ func TestClusterSSHPreparationArtifactsDemandConsumer(t *testing.T) {
 			d := sshApprovalArtifactDependencies(v)
 			var drift atomic.Bool
 			originalSource := d.source
-			d.source = func(ctx context.Context, check func(context.Context) error, projection *clusterSSHPreparationArtifactSource) (clusterSSHPreparationArtifactSource, error) {
-				value, err := originalSource(ctx, check, projection)
+			d.source = func(ctx context.Context, check func(context.Context) error) (clusterSSHPreparationArtifactSource, error) {
+				value, err := originalSource(ctx, check)
 				if drift.Load() {
 					value.Observation = strings.Repeat("f", 64)
 				}
@@ -172,7 +172,7 @@ func sshApprovalArtifactDependencies(v *sshApprovalArtifactBytes) clusterSSHPrep
 	check := func(ctx context.Context) error { return ctx.Err() }
 	return clusterSSHPreparationArtifactDependencies{
 		proposal: check,
-		source: func(ctx context.Context, check func(context.Context) error, projection *clusterSSHPreparationArtifactSource) (clusterSSHPreparationArtifactSource, error) {
+		source: func(ctx context.Context, check func(context.Context) error) (clusterSSHPreparationArtifactSource, error) {
 			return clusterSSHPreparationArtifactSource{Observation: strings.Repeat("b", 64), Postgres: clusterbootstrap.PostgresImageRepository + "@sha256:" + strings.Repeat("c", 64)}, check(ctx)
 		},
 		publication: func(ctx context.Context, check func(context.Context) error) (string, error) {
@@ -650,8 +650,8 @@ func TestClusterSSHPreparationArtifactsDriftAndJoinedCancellation(t *testing.T) 
 			d := sshApprovalArtifactDependencies(v)
 			var drift atomic.Bool
 			source := d.source
-			d.source = func(ctx context.Context, check func(context.Context) error, projection *clusterSSHPreparationArtifactSource) (clusterSSHPreparationArtifactSource, error) {
-				value, err := source(ctx, check, projection)
+			d.source = func(ctx context.Context, check func(context.Context) error) (clusterSSHPreparationArtifactSource, error) {
+				value, err := source(ctx, check)
 				if mode == "source" && drift.Load() {
 					value.Observation = strings.Repeat("f", 64)
 				}
@@ -694,20 +694,20 @@ func TestClusterSSHPreparationArtifactsNativeSource(t *testing.T) {
 		t.Run(map[bool]string{false: "pair", true: "replacement"}[replacement], func(t *testing.T) {
 			f := newSSHStorageFixture(t, replacement)
 			check := func(ctx context.Context) error { return ctx.Err() }
-			first, err := readClusterSSHPreparationArtifactSource(context.Background(), f.a.Source, f.get, check, nil)
+			first, err := readClusterSSHPreparationArtifactSource(context.Background(), f.a.Source, f.get, check)
 			if err != nil || !validClusterSSHPreparationDigest(first.Observation) || !clusterbootstrap.ValidPostgresImageReference(first.Postgres) {
 				t.Fatal("native source", err)
 			}
-			second, err := readClusterSSHPreparationArtifactSource(context.Background(), f.a.Source, f.get, check, nil)
+			second, err := readClusterSSHPreparationArtifactSource(context.Background(), f.a.Source, f.get, check)
 			if err != nil || first != second {
 				t.Fatal("stable source changed", err)
 			}
 			f.objects[clusterSSHStoragePostgresPath]["metadata"].(map[string]any)["resourceVersion"] = "changed"
-			changed, err := readClusterSSHPreparationArtifactSource(context.Background(), f.a.Source, f.get, check, nil)
-			if err != nil || changed == first {
-				t.Fatal("source revision not bound", err)
+			changed, err := readClusterSSHPreparationArtifactSource(context.Background(), f.a.Source, f.get, check)
+			if err != nil || changed != first {
+				t.Fatal("metadata update invalidated archive identity", err)
 			}
-			if _, err := readClusterSSHPreparationArtifactSource(context.Background(), f.a.Source, f.get, func(context.Context) error { return errClusterConflict }, nil); err == nil {
+			if _, err := readClusterSSHPreparationArtifactSource(context.Background(), f.a.Source, f.get, func(context.Context) error { return errClusterConflict }); err == nil {
 				t.Fatal("lost authority accepted")
 			}
 		})
@@ -720,7 +720,7 @@ func TestClusterSSHPreparationArtifactProjectionSource(t *testing.T) {
 		t.Run(row, func(t *testing.T) {
 			f := newSSHStorageFixture(t, true)
 			check := func(ctx context.Context) error { return ctx.Err() }
-			baseline, err := readClusterSSHPreparationArtifactSource(ctx, f.a.Source, f.get, check, nil)
+			baseline, err := readClusterSSHPreparationArtifactSource(ctx, f.a.Source, f.get, check)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -748,8 +748,8 @@ func TestClusterSSHPreparationArtifactProjectionSource(t *testing.T) {
 			case "other workload revision":
 				f.objects[clusterSSHCNPGOperatorPath]["metadata"].(map[string]any)["resourceVersion"] = "later"
 			}
-			projection, err := readClusterSSHPreparationArtifactSource(ctx, f.a.Source, f.get, check, &baseline)
-			if row != "stable reordered pods" && row != "other workload revision" {
+			projection, err := readClusterSSHPreparationArtifactSource(ctx, f.a.Source, f.get, check)
+			if row == "partial list" || row == "source namespace" || row == "late authority loss" {
 				if err == nil {
 					t.Fatal("invalid projection accepted")
 				}
@@ -759,10 +759,7 @@ func TestClusterSSHPreparationArtifactProjectionSource(t *testing.T) {
 			if err != nil || projection != baseline || !reflect.DeepEqual(f.calls, want) {
 				t.Fatalf("projection mismatch: reads=%v err=%v", f.calls, err)
 			}
-			full, err := readClusterSSHPreparationArtifactSource(ctx, f.a.Source, f.get, check, nil)
-			if err != nil || (full == baseline) != (row == "stable reordered pods") {
-				t.Fatal("full proof did not bind complete inventory", err)
-			}
+
 		})
 	}
 }
@@ -894,5 +891,113 @@ func TestClusterSSHPreparationOwnerPublicationBinding(t *testing.T) {
 	v.publication = func(context.Context) error { return errClusterConflict }
 	if v.verifyPublication(ctx, digest) == nil {
 		t.Fatal("changed release accepted")
+	}
+}
+
+func TestReplacementArtifactSelectionDuringReconciliation(t *testing.T) {
+	f := newSSHStorageFixture(t, true)
+	ctx := context.Background()
+	check := func(ctx context.Context) error { return ctx.Err() }
+	read := func() clusterSSHPreparationArtifactSource {
+		clear(f.calls)
+		s, err := readClusterSSHPreparationArtifactSource(ctx, f.a.Source, f.get, check)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, k := range f.calls {
+			n += k
+		}
+		if n != 6 {
+			t.Fatalf("unexpected archive selection requests: %v", f.calls)
+		}
+		t.Logf("%d requests (%d distinct paths)", n, len(f.calls))
+		return s
+	}
+	before := read()
+	f.objects[clusterSSHCNPGOperatorPath]["metadata"].(map[string]any)["resourceVersion"] = "next"
+	if read() != before {
+		t.Fatal("operator metadata invalidated approved PostgreSQL archive")
+	}
+}
+
+func TestReplacementPreparationDiagnostics(t *testing.T) {
+	for _, reason := range []string{archiveSource, archiveAuthority, archivePublication, archiveChanged, archiveAcquire, archiveProof} {
+		t.Run(reason, func(t *testing.T) {
+			v := &sshApprovalArtifactBytes{digest: strings.Repeat("e", 64)}
+			d := sshApprovalArtifactDependencies(v)
+			confidential := errors.New("secret-message")
+			switch reason {
+			case archiveSource, archiveChanged:
+				read := d.source
+				calls := 0
+				d.source = func(ctx context.Context, check func(context.Context) error) (clusterSSHPreparationArtifactSource, error) {
+					calls++
+					if reason == archiveSource {
+						return clusterSSHPreparationArtifactSource{}, confidential
+					}
+					s, err := read(ctx, check)
+					if calls > 1 {
+						s.Observation = strings.Repeat("9", 64)
+					}
+					return s, err
+				}
+			case archiveAuthority:
+				d.proposal = func(context.Context) error { return confidential }
+			case archivePublication:
+				d.publication = func(context.Context, func(context.Context) error) (string, error) { return "", confidential }
+			case archiveAcquire:
+				d.acquire = func(context.Context, string, func(context.Context) error) (clusterSSHPreparationArtifactBytes, error) {
+					return nil, confidential
+				}
+			case archiveProof:
+				v.onProve = func(context.Context) error { return confidential }
+			}
+			err := runClusterSSHPreparationArtifacts(context.Background(), strings.Repeat("a", 64), d, func(context.Context, clusterSSHPreparationArtifactGate, clusterSSHPreparationArtifactDemandRead, clusterSSHPreparationArtifactGate) (clusterSSHPreparationReadinessReceipt, error) {
+				t.Fatal("dispatched after failed verification")
+				return clusterSSHPreparationReadinessReceipt{}, nil
+			})
+			if got := clusterSSHPreparationBlockedReasons(err); !slices.Equal(got, []string{"immutable_artifacts: " + reason}) || strings.Contains(err.Error(), confidential.Error()) {
+				t.Fatal(got, err)
+			}
+		})
+	}
+}
+
+func TestClusterSSHPreparationArtifactSourceConflict(t *testing.T) {
+	for _, change := range []string{"pod identity", "wrong owner", "inactive pod", "image drift", "missing revision"} {
+		t.Run(change, func(t *testing.T) {
+			f := newSSHStorageFixture(t, true)
+			v := &sshApprovalArtifactBytes{digest: strings.Repeat("e", 64)}
+			d := sshApprovalArtifactDependencies(v)
+			d.source = func(ctx context.Context, check func(context.Context) error) (clusterSSHPreparationArtifactSource, error) {
+				return readClusterSSHPreparationArtifactSource(ctx, f.a.Source, f.get, check)
+			}
+			acquire := d.acquire
+			d.acquire = func(ctx context.Context, postgres string, check func(context.Context) error) (clusterSSHPreparationArtifactBytes, error) {
+				pod := f.pod(1)
+				meta := clusterSSHStorageMap(pod, "metadata")
+				switch change {
+				case "pod identity":
+					meta["uid"] = newClusterUUID()
+				case "wrong owner":
+					meta["ownerReferences"] = nil
+				case "inactive pod":
+					clusterSSHStorageMap(pod, "status")["phase"] = "Pending"
+				case "image drift":
+					clusterSSHStorageMap(f.objects[clusterSSHStoragePostgresPath], "spec")["imageName"] = "invalid"
+				case "missing revision":
+					delete(meta, "resourceVersion")
+				}
+				return acquire(ctx, postgres, check)
+			}
+			err := runClusterSSHPreparationArtifacts(context.Background(), strings.Repeat("a", 64), d, func(context.Context, clusterSSHPreparationArtifactGate, clusterSSHPreparationArtifactDemandRead, clusterSSHPreparationArtifactGate) (clusterSSHPreparationReadinessReceipt, error) {
+				t.Fatal("approved changed source")
+				return clusterSSHPreparationReadinessReceipt{}, nil
+			})
+			if err == nil || v.closes.Load() != 1 {
+				t.Fatal(err, v.closes.Load())
+			}
+		})
 	}
 }

@@ -159,113 +159,18 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 	if err != nil {
 		return fail("PostgreSQL cluster")
 	}
-	owner, ok := clusterSSHStorageMetadata(cluster, "postgresql.cnpg.io/v1", "Cluster", "borealis")
-	spec, status := clusterSSHStorageMap(cluster, "spec"), clusterSSHStorageMap(cluster, "status")
-	storage := clusterSSHStorageMap(spec, "storage")
-	pgBytes, sizeOK := clusterSSHStorageBytes(storage["size"])
-	pgClass := clusterSSHStorageText(storage, "storageClass")
-	instances, instancesOK := clusterSSHStorageInteger(spec["instances"])
-	ready, readyOK := clusterSSHStorageInteger(status["readyInstances"])
-	if !ok || owner.Name != "borealis-postgres" || !sizeOK || !clusterSSHStorageName(pgClass) || !instancesOK || !validSourceDatabaseSize(len(source.Members), instances) || !readyOK || ready != int64(len(source.Members)) ||
-		!clusterSSHStorageEmptyMap(spec["walStorage"]) || !clusterSSHStorageEmptyList(spec["tablespaces"]) || !clusterSSHStorageEmptyMap(spec["ephemeralVolumeSource"]) || !clusterSSHStorageEmptyMap(storage["pvcTemplate"]) {
-		return fail("PostgreSQL cluster sizing and readiness")
-	}
-	for key, value := range storage {
-		switch key {
-		case "size", "storageClass", "pvcTemplate":
-		case "resizeInUseVolumes":
-			if _, ok := value.(bool); !ok {
-				return fail("PostgreSQL storage options")
-			}
-		default:
-			return fail("PostgreSQL storage options")
-		}
-	}
 	pods, err := readList(clusterSSHStoragePodsPath, "Pod", "borealis", 3)
 	if err != nil || len(pods) != len(source.Members) {
 		return fail("PostgreSQL pod count")
 	}
-	memberNodes := map[string]bool{}
-	for _, member := range source.Members {
-		if memberNodes[member.Name] || !clusterSSHStorageName(member.Name) {
-			return fail("source member uniqueness")
-		}
-		memberNodes[member.Name] = true
+
+	pg, rejected := clusterSSHPostgresRuntimeFor(source, cluster, pods)
+	if rejected != "" {
+		return fail(rejected)
 	}
-	activeClaims, occupiedNodes := map[string]string{}, map[string]bool{}
-	primaryFound := false
-	for _, pod := range pods {
-		id, _ := clusterSSHStorageMetadata(pod, "v1", "Pod", "borealis")
-		ps, pt := clusterSSHStorageMap(pod, "spec"), clusterSSHStorageMap(pod, "status")
-		node := clusterSSHStorageText(ps, "nodeName")
-		if !clusterSSHStorageInstanceRE.MatchString(id.Name) || !clusterSSHStorageOwner(pod, owner) || !memberNodes[node] || occupiedNodes[node] || pt["phase"] != "Running" ||
-			clusterSSHStorageMap(clusterSSHStorageMap(pod, "metadata"), "labels")["cnpg.io/cluster"] != "borealis-postgres" {
-			return fail("PostgreSQL pod ownership and placement")
-		}
-		conditions, ok := pt["conditions"].([]any)
-		readyConditions := 0
-		if !ok {
-			return fail("PostgreSQL pod readiness")
-		}
-		for _, value := range conditions {
-			c, ok := value.(map[string]any)
-			if !ok {
-				return fail("PostgreSQL pod readiness")
-			}
-			if c["type"] == "Ready" {
-				if c["status"] != "True" {
-					return fail("PostgreSQL pod readiness")
-				}
-				readyConditions++
-			}
-		}
-		if readyConditions != 1 {
-			return fail("PostgreSQL pod readiness")
-		}
-		image, ok := observeClusterSSHPostgresImage(spec, pod)
-		if !ok || (result.Requirements.PostgresImage != (clusterSSHPostgresImage{}) && result.Requirements.PostgresImage != image) {
-			return fail("PostgreSQL image identity")
-		}
-		resources, resourcesOK := observeClusterSSHPostgresResources(spec, pod)
-		if !resourcesOK || (result.Requirements.PostgresResources != (clusterSSHApplicationResource{}) && result.Requirements.PostgresResources != resources) {
-			return fail("PostgreSQL resources")
-		}
-		result.Requirements.PostgresResources = resources
-		result.Requirements.PostgresImage = image
-		volumes, ok := ps["volumes"].([]any)
-		claimCount := 0
-		if !ok || len(volumes) > 32 {
-			return fail("PostgreSQL pod volumes")
-		}
-		for _, value := range volumes {
-			v, ok := value.(map[string]any)
-			if !ok {
-				return fail("PostgreSQL pod volumes")
-			}
-			if _, exists := v["ephemeral"]; exists {
-				return fail("PostgreSQL pod volumes")
-			}
-			if claim, exists := v["persistentVolumeClaim"]; exists {
-				c, ok := claim.(map[string]any)
-				if !ok || c["claimName"] != id.Name {
-					return fail("PostgreSQL writable claim")
-				}
-				if ro, exists := c["readOnly"]; exists && ro != false {
-					return fail("PostgreSQL writable claim")
-				}
-				claimCount++
-			}
-		}
-		if claimCount != 1 {
-			return fail("PostgreSQL writable claim count")
-		}
-		activeClaims[id.Name] = node
-		occupiedNodes[node] = true
-		primaryFound = primaryFound || status["currentPrimary"] == id.Name
-	}
-	if !primaryFound {
-		return fail("PostgreSQL primary")
-	}
+	result.Requirements.PostgresImage = pg.Image
+	result.Requirements.PostgresResources = pg.Resources
+	owner, pgBytes, pgClass, instances, activeClaims := pg.Owner, pg.Bytes, pg.Class, pg.Instances, pg.Claims
 	claims, err := readList(clusterSSHStorageClaimsPath, "PersistentVolumeClaim", "borealis", 16)
 	if err != nil || len(claims) < len(pods)+1 {
 		return fail("persistent volume claim count")
@@ -450,4 +355,132 @@ func retainedReplicaInventory(owner clusterSSHStorageIdentity, claim, pv, volume
 		removableInstance(v.Claim) && v.PV == "pvc-"+v.ClaimUID && v.StorageClass == "borealis-longhorn-local" && v.DataLocality == "strict-local" && v.Replicas == 1 && v.State == "detached" &&
 		clusterSSHStorageEmptyList(meta["ownerReferences"]) && ann["cnpg.io/pvcStatus"] == "detached" && labels["cnpg.io/cluster"] == owner.Name && labels["cnpg.io/instanceName"] == v.Claim && labels["cnpg.io/pvcRole"] == "PG_DATA" && labels["cnpg.io/instanceRole"] == "replica" &&
 		ps["persistentVolumeReclaimPolicy"] == "Retain" && vs["nodeID"] == "" && vt["currentNodeID"] == "" && clusterSSHStorageEmptyText(vt["pendingNodeID"])
+}
+
+// Shared by capacity qualification and archive selection. The caller validates
+// complete typed lists. Revisions are required for native reads but are not
+// identities of an approved artifact.
+type clusterSSHPostgresRuntime struct {
+	Owner           clusterSSHStorageIdentity
+	Image           clusterSSHPostgresImage
+	Resources       clusterSSHApplicationResource
+	Bytes           uint64
+	Class           string
+	Instances       int64
+	Claims, PodUIDs map[string]string
+}
+
+func clusterSSHPostgresRuntimeFor(source clusterSSHSourceCohort, cluster map[string]any, pods []map[string]any) (clusterSSHPostgresRuntime, string) {
+	fail := func(reason string) (clusterSSHPostgresRuntime, string) { return clusterSSHPostgresRuntime{}, reason }
+	if len(source.Members) < 1 || len(source.Members) > 2 || len(pods) != len(source.Members) {
+		return fail("PostgreSQL pod count")
+	}
+	pg := clusterSSHPostgresRuntime{PodUIDs: map[string]string{}}
+	owner, ok := clusterSSHStorageMetadata(cluster, "postgresql.cnpg.io/v1", "Cluster", "borealis")
+	spec, status := clusterSSHStorageMap(cluster, "spec"), clusterSSHStorageMap(cluster, "status")
+	storage := clusterSSHStorageMap(spec, "storage")
+	pgBytes, sizeOK := clusterSSHStorageBytes(storage["size"])
+	pgClass := clusterSSHStorageText(storage, "storageClass")
+	instances, instancesOK := clusterSSHStorageInteger(spec["instances"])
+	ready, readyOK := clusterSSHStorageInteger(status["readyInstances"])
+	if !ok || owner.Name != "borealis-postgres" || !sizeOK || !clusterSSHStorageName(pgClass) || !instancesOK || !validSourceDatabaseSize(len(source.Members), instances) || !readyOK || ready != int64(len(source.Members)) ||
+		!clusterSSHStorageEmptyMap(spec["walStorage"]) || !clusterSSHStorageEmptyList(spec["tablespaces"]) || !clusterSSHStorageEmptyMap(spec["ephemeralVolumeSource"]) || !clusterSSHStorageEmptyMap(storage["pvcTemplate"]) {
+		return fail("PostgreSQL cluster sizing and readiness")
+	}
+	for key, value := range storage {
+		switch key {
+		case "size", "storageClass", "pvcTemplate":
+		case "resizeInUseVolumes":
+			if _, ok := value.(bool); !ok {
+				return fail("PostgreSQL storage options")
+			}
+		default:
+			return fail("PostgreSQL storage options")
+		}
+	}
+	memberNodes := map[string]bool{}
+	for _, member := range source.Members {
+		if memberNodes[member.Name] || !clusterSSHStorageName(member.Name) {
+			return fail("source member uniqueness")
+		}
+		memberNodes[member.Name] = true
+	}
+	activeClaims, occupiedNodes := map[string]string{}, map[string]bool{}
+	primaryFound := false
+	for _, pod := range pods {
+		id, _ := clusterSSHStorageMetadata(pod, "v1", "Pod", "borealis")
+		ps, pt := clusterSSHStorageMap(pod, "spec"), clusterSSHStorageMap(pod, "status")
+		node := clusterSSHStorageText(ps, "nodeName")
+		if !clusterSSHStorageInstanceRE.MatchString(id.Name) || !clusterSSHStorageOwner(pod, owner) || !memberNodes[node] || occupiedNodes[node] || pt["phase"] != "Running" ||
+			clusterSSHStorageMap(clusterSSHStorageMap(pod, "metadata"), "labels")["cnpg.io/cluster"] != "borealis-postgres" {
+			return fail("PostgreSQL pod ownership and placement")
+		}
+		conditions, ok := pt["conditions"].([]any)
+		readyConditions := 0
+		if !ok {
+			return fail("PostgreSQL pod readiness")
+		}
+		for _, value := range conditions {
+			c, ok := value.(map[string]any)
+			if !ok {
+				return fail("PostgreSQL pod readiness")
+			}
+			if c["type"] == "Ready" {
+				if c["status"] != "True" {
+					return fail("PostgreSQL pod readiness")
+				}
+				readyConditions++
+			}
+		}
+		if readyConditions != 1 {
+			return fail("PostgreSQL pod readiness")
+		}
+		image, ok := observeClusterSSHPostgresImage(spec, pod)
+		if !ok || (pg.Image != (clusterSSHPostgresImage{}) && pg.Image != image) {
+			return fail("PostgreSQL image identity")
+		}
+		resources, resourcesOK := observeClusterSSHPostgresResources(spec, pod)
+		if !resourcesOK || (pg.Resources != (clusterSSHApplicationResource{}) && pg.Resources != resources) {
+			return fail("PostgreSQL resources")
+		}
+		pg.Resources = resources
+		pg.Image = image
+		volumes, ok := ps["volumes"].([]any)
+		claimCount := 0
+		if !ok || len(volumes) > 32 {
+			return fail("PostgreSQL pod volumes")
+		}
+		for _, value := range volumes {
+			v, ok := value.(map[string]any)
+			if !ok {
+				return fail("PostgreSQL pod volumes")
+			}
+			if _, exists := v["ephemeral"]; exists {
+				return fail("PostgreSQL pod volumes")
+			}
+			if claim, exists := v["persistentVolumeClaim"]; exists {
+				c, ok := claim.(map[string]any)
+				if !ok || c["claimName"] != id.Name {
+					return fail("PostgreSQL writable claim")
+				}
+				if ro, exists := c["readOnly"]; exists && ro != false {
+					return fail("PostgreSQL writable claim")
+				}
+				claimCount++
+			}
+		}
+		if claimCount != 1 {
+			return fail("PostgreSQL writable claim count")
+		}
+		activeClaims[id.Name] = node
+		pg.PodUIDs[id.Name] = id.UID
+		occupiedNodes[node] = true
+		primaryFound = primaryFound || status["currentPrimary"] == id.Name
+	}
+	if !primaryFound {
+		return fail("PostgreSQL primary")
+	}
+
+	pg.Owner, pg.Bytes, pg.Class, pg.Instances, pg.Claims = owner, pgBytes, pgClass, instances, activeClaims
+	return pg, ""
 }

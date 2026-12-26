@@ -250,6 +250,12 @@ func clusterSSHPreparationPublicGateErrors(err error) []error {
 			if _, exists := seen[blocked.Gate]; !exists {
 				seen[blocked.Gate] = ""
 			}
+			if blocked.Gate == "immutable_artifacts" {
+				switch blocked.Reason {
+				case archiveSource, archiveAuthority, archivePublication, archiveChanged, archiveAcquire, archiveProof:
+					seen[blocked.Gate] = blocked.Reason
+				}
+			}
 			if blocked.Gate == "supervised_recovery" {
 				switch blocked.Reason {
 				case supervisionScopeUnavailable, supervisionHelperUnavailable, supervisionTargetsUnavailable, supervisionEvidenceChanged:
