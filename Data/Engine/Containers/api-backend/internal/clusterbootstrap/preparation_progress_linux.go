@@ -43,7 +43,19 @@ func (j *MutationJournal) preparationProgressLocked(ctx context.Context, sourceI
 			return invalid, ErrMutationJournal
 		}
 		if record.State == "not_applied" {
-			if i != 0 || len(j.state.Steps) != 1 || j.state.Owner.Generation <= record.Binding.Generation || record.ResultSHA256 != sourcePublicationAbsenceDigest(sourceInput) {
+			if i+1 != len(j.state.Steps) || j.state.Owner.Generation <= record.Binding.Generation {
+				return invalid, ErrMutationUnknown
+			}
+			switch step {
+			case "stage_source":
+				if record.ResultSHA256 != sourcePublicationAbsenceDigest(sourceInput) {
+					return invalid, ErrMutationUnknown
+				}
+			case "prepare_identity_root":
+				if record.ResultSHA256 != prejoinRootAbsentDigest(record.InputSHA256) {
+					return invalid, ErrMutationUnknown
+				}
+			default:
 				return invalid, ErrMutationUnknown
 			}
 		} else if record.State != "applied" && record.State != "intent" {
@@ -57,7 +69,10 @@ func (j *MutationJournal) preparationProgressLocked(ctx context.Context, sourceI
 		if step == "stage_images" && record.State == "intent" && j.state.Owner.Generation > record.Binding.Generation {
 			progress.Step = "stage_images_intent"
 		}
-		if record.State == "not_applied" {
+		if step == "prepare_identity_root" && record.State != "applied" && j.state.Owner.Generation > record.Binding.Generation {
+			// A crash can also leave the durable absence proof before reissue.
+			progress.Step = "identity_root_intent"
+		} else if record.State == "not_applied" {
 			progress.Step = "source_absent"
 		}
 	}

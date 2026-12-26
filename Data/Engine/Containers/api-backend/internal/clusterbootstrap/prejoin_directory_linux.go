@@ -168,6 +168,11 @@ func prejoinDirectoryBoundary(ctx context.Context, j *MutationJournal, install e
 	return nil
 }
 
+func prejoinRootAbsentDigest(input string) string {
+	sum := sha256.Sum256([]byte("prejoin-root-absent-v1\x00" + input))
+	return hex.EncodeToString(sum[:])
+}
+
 func (p *PreparationInputs) preparePrejoinIdentityRoot(ctx context.Context, j *MutationJournal, install engineidentity.Installation, material *engineidentity.Material, parent string) (string, error) {
 	if j == nil {
 		return "", ErrMutationJournal
@@ -192,18 +197,41 @@ func (p *PreparationInputs) preparePrejoinIdentityRoot(ctx context.Context, j *M
 	}
 	defer clear(environment)
 	path := filepath.Join(parent, "Borealis")
-	if verifySourceArchive(ctx, archive, p.bundle.asset) != nil || verifyPublishedSource(ctx, archive, path, environment) != nil {
-		return "", ErrPreparationConfig
-	}
 	root, err := imageInstallRoot(filepath.Join(path, "Engine"))
 	if err != nil {
 		return "", err
 	}
 	defer root.Close()
-	if _, err := root.Lstat("Services"); !errors.Is(err, os.ErrNotExist) {
-		return "", ErrPreparationConfig
+	const step = "prepare_identity_root"
+	// A canceled peer can leave intent before the atomic publication. An
+	// exact source tree excludes even an abandoned staging directory. Never
+	// adopt or remove a partial tree or another identity transaction.
+	absent := func(ctx context.Context) (string, error) {
+		if _, err := root.Lstat("Services"); !errors.Is(err, os.ErrNotExist) {
+			return "", ErrPreparationConfig
+		}
+		if _, err := os.Lstat(install.Journal); !errors.Is(err, os.ErrNotExist) {
+			return "", ErrPreparationConfig
+		}
+		if verifySourceArchive(ctx, archive, p.bundle.asset) != nil || verifyPublishedSource(ctx, archive, path, environment) != nil {
+			return "", ErrPreparationConfig
+		}
+		return prejoinRootAbsentDigest(input), nil
 	}
-	return j.applyLocked(ctx, "prepare_identity_root", input, func(ctx context.Context, _ *os.File) (string, error) {
+	if previous, retained := j.state.Steps[step]; retained {
+		if j.state.Owner.Generation <= previous.Binding.Generation {
+			return "", ErrMutationFreshClaim
+		}
+		if j.priorExecutorsQuiescent(ctx) != nil || prejoinDirectoryBoundary(ctx, j, install) != nil {
+			return "", ErrMutationUnknown
+		}
+		if _, err := j.reconcileLocked(ctx, step, input, absent, "not_applied"); err != nil {
+			return "", err
+		}
+	} else if _, err := absent(ctx); err != nil {
+		return "", err
+	}
+	return j.applyLocked(ctx, step, input, func(ctx context.Context, _ *os.File) (string, error) {
 		if prejoinDirectoryBoundary(ctx, j, install) != nil {
 			return "", ErrSessionAuthority
 		}

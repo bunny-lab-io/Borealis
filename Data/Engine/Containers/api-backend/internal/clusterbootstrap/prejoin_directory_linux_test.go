@@ -201,3 +201,100 @@ func TestPrejoinDirectoryRejectsAlteredReconciliation(t *testing.T) {
 		})
 	}
 }
+
+// A sibling's failed useradd canceled the receiver after intent persistence
+// but before Engine/Services was published. Only the missing effect is eligible.
+func TestPrejoinDirectoryCanceledBeforePublication(t *testing.T) {
+	for _, mode := range []string{"absent", "restart after absence", "old generation", "active producer", "attempt", "pending", "foreign directory", "changed source", "lost authority"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			p, j, journal, parent, install, material := prejoinDirectoryFixture(t)
+			const step = "prepare_identity_root"
+			original := install.Check
+			install.Check = func() error {
+				if j.state.Steps[step].State == "intent" {
+					return context.Canceled
+				}
+				return original()
+			}
+			publish := func() error { _, err := p.preparePrejoinIdentityRoot(ctx, j, install, material, parent); return err }
+			if err := publish(); err != ErrMutationUnknown {
+				t.Fatal("did not interrupt at durable intent", err)
+			}
+			first := readMutationFixture(t, journal).Steps[step]
+			install.Check = original
+			if mode != "old generation" {
+				j = reopenSourcePublication(t, p, j, journal)
+			}
+			engine := filepath.Join(parent, "Borealis", "Engine")
+			switch mode {
+			case "restart after absence":
+				// Interrupt between the durable absence proof and new intent.
+				j.quiescent = func(context.Context, ExecutorIdentity) error {
+					if j.state.Steps[step].State == "not_applied" {
+						return ErrExecutorContainment
+					}
+					return nil
+				}
+				if publish() == nil || readMutationFixture(t, journal).Steps[step].State != "not_applied" {
+					t.Fatal("absence checkpoint lost")
+				}
+				j = reopenSourcePublication(t, p, j, journal)
+			case "active producer":
+				j.quiescent = func(context.Context, ExecutorIdentity) error { return ErrExecutorContainment }
+			case "attempt":
+				if err := os.Mkdir(install.Journal, 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "pending":
+				if err := os.Mkdir(filepath.Join(engine, ".borealis-identity-leftover"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			case "foreign directory":
+				if err := os.Mkdir(filepath.Join(engine, "Services"), 0755); err != nil {
+					t.Fatal(err)
+				}
+			case "changed source":
+				if err := os.WriteFile(filepath.Join(engine, "unexpected"), []byte("other"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "lost authority":
+				install.Check = func() error { return context.Canceled }
+			}
+			if mode != "absent" && mode != "restart after absence" {
+				if err := publish(); err == nil {
+					t.Fatal("unsafe replay")
+				}
+				if _, err := os.Lstat(install.Root); !errors.Is(err, os.ErrNotExist) {
+					t.Fatal("unverified root")
+				}
+				if readMutationFixture(t, journal).Steps[step] != first {
+					t.Fatal("intent changed")
+				}
+				return
+			}
+			cursor, err := p.InspectPreparationProgress(ctx, j)
+			if err != nil || cursor.Step != "identity_root_intent" || cursor.Validate() != nil {
+				t.Fatalf("cursor=%v err=%v", cursor, err)
+			}
+			if _, err := p.reconcilePrejoinIdentityRoot(ctx, j, install, material, parent); err == nil {
+				t.Fatal("absent publication passed proof")
+			}
+			if err := publish(); err != nil {
+				t.Fatal("verified absence could not resume", err)
+			}
+			state := readMutationFixture(t, journal)
+			if len(state.History) != 1 || state.History[0].Record.State != "not_applied" || state.History[0].Record.Executor != first.Executor || state.Steps[step].State != "applied" {
+				t.Fatal("lost predecessor or completion")
+			}
+			identityConsumerBlocked(t, install.Root)
+			j = reopenSourcePublication(t, p, j, journal)
+			if _, err := p.reconcilePrejoinIdentityRoot(ctx, j, install, material, parent); err != nil {
+				t.Fatal(err)
+			}
+			if err := publish(); err == nil {
+				t.Fatal("published twice")
+			}
+		})
+	}
+}

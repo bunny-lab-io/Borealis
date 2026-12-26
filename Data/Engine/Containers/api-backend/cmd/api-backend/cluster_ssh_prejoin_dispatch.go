@@ -679,11 +679,15 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		if !retainedIntent && (index == 1 || index == 3 || index == 4) {
 			return fail
 		}
-		if boundaryErr == nil && (index == 1 || index == 3) {
-			// Only a proven group or ordered private file prefix can transfer
-			// intent before completing the missing suffix. Ambiguous completion
-			// still requires an independent complete-account proof.
+		rootIntent := retainedIntent && index == 2 && progress.Step == "identity_root_intent"
+		if boundaryErr == nil && (index == 1 || rootIntent || index == 3) {
+			// The receiver must prove the exact group, absent atomic publication
+			// or ordered private file prefix before transferring a prior intent.
+			// Always prove the complete effect, even after a lost reply.
 			if _, boundaryErr := run(steps[index].name+" continuation", func(c clusterSSHPrejoinClient, e clusterbootstrap.PreparationExpected, sudo []byte) error {
+				if rootIntent {
+					return steps[index].apply(c, e, sudo)
+				}
 				if index == 3 {
 					return c.CompletePrejoinIdentity(checkCtx, inputs, e, source, material, sudo, check)
 				}
@@ -770,7 +774,7 @@ func dispatchClusterSSHPrejoinPhase(parent context.Context, connect func(context
 		retained = 0
 	case "prepare_runtime_identity":
 		retained = 1
-	case "prepare_identity_root":
+	case "prepare_identity_root", "identity_root_intent":
 		retained = 2
 	case "install_identity":
 		retained = 3

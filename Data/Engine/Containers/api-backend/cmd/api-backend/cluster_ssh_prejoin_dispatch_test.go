@@ -543,6 +543,63 @@ func TestClusterSSHPrejoinDispatchResume(t *testing.T) {
 	}
 }
 
+func TestClusterSSHPrejoinDispatchCanceledDirectory(t *testing.T) {
+	a, source, _ := sshPrejoinSourceFixture(t, false)
+	expected, err := buildClusterSSHPreparationExpected(a.Cohort, a.Source, a.Lease, a.Baseline, a.K3sVersion, "10.42.0.0/16", "10.43.0.0/16")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := sshIdentitySourceMaterial(t, t.TempDir())
+	for _, mode := range []string{"published", "absent", "lost reply", "still uncertain", "close failed"} {
+		t.Run(mode, func(t *testing.T) {
+			var calls []string
+			proofs := 0
+			connect := func(context.Context) (clusterSSHPrejoinClient, error) {
+				return &sshPrejoinDispatchTestClient{
+					inspect: func(context.Context) (clusterbootstrap.PreparationProgress, error) {
+						calls = append(calls, "inspect")
+						return clusterbootstrap.PreparationProgress{Step: "identity_root_intent"}, nil
+					},
+					run: func(ctx context.Context, action string, _ *clusterbootstrap.PreparationInputs, _ clusterbootstrap.PreparationExpected, _ engineidentity.Binding, _ *engineidentity.Material, _ []byte, check func(context.Context) error) error {
+						calls = append(calls, action)
+						if check(ctx) != nil {
+							t.Fatal("authority lost")
+						}
+						if action == "directory proof" {
+							proofs++
+							if mode == "still uncertain" || proofs == 1 && mode != "published" {
+								return errors.New("no proof")
+							}
+						}
+						if action == "directory" && mode == "lost reply" {
+							return errors.New("unknown result")
+						}
+						return nil
+					},
+					close: func() error {
+						if mode == "close failed" && proofs == 1 {
+							return errors.New("close")
+						}
+						return nil
+					},
+				}, nil
+			}
+			err := dispatchClusterSSHPrejoinIdentity(context.Background(), connect, &clusterbootstrap.PreparationInputs{}, expected, source.Binding, keys, nil, func(context.Context) error { return nil })
+			want := []string{"inspect", "directory proof"}
+			if mode != "published" && mode != "close failed" {
+				want = append(want, "directory", "directory proof")
+			}
+			ok := mode != "still uncertain" && mode != "close failed"
+			if ok {
+				want = append(want, "keys", "keys proof", "host", "host proof")
+			}
+			if (err == nil) != ok || !reflect.DeepEqual(calls, want) {
+				t.Fatalf("err=%v calls=%v want=%v", err, calls, want)
+			}
+		})
+	}
+}
+
 func TestClusterSSHPrejoinDispatchProvenAbsence(t *testing.T) {
 	a, source, _ := sshPrejoinSourceFixture(t, false)
 	expected, err := buildClusterSSHPreparationExpected(a.Cohort, a.Source, a.Lease, a.Baseline, a.K3sVersion, "10.42.0.0/16", "10.43.0.0/16")
