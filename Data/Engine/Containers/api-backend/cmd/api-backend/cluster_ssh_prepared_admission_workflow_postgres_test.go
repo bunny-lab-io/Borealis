@@ -21,10 +21,11 @@ import (
 // are doubled; SQL, action manifests, quorum parsing, soak and settlement execute
 // their production implementations.
 func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
-	for _, mode := range []string{"pair completes", "interrupted storage read", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations", "final operator config", "final malformed observation", "final asynchronous policy", "final missing standby", "final excluded standby", "final credential expiry"} {
+	for _, mode := range []string{"pair completes", "expired health window", "interrupted storage read", "legacy unreserved apply completes", "second target fails after first activation", "endpoints fail after both activations", "authority drifts after both activations", "final operator config", "final malformed observation", "final asynchronous policy", "final missing standby", "final excluded standby", "final credential expiry"} {
 		t.Run(mode, func(t *testing.T) {
 			finalFailure := strings.HasPrefix(mode, "final ")
-			completes := mode == "interrupted storage read" || mode == "pair completes" || mode == "legacy unreserved apply completes"
+			healthExpiry := mode == "expired health window"
+			completes := healthExpiry || mode == "interrupted storage read" || mode == "pair completes" || mode == "legacy unreserved apply completes"
 			lateFailure := mode == "endpoints fail after both activations" || mode == "authority drifts after both activations"
 			f, source, targets := newSSHPreparedAuthorityFixture(t, false)
 			f = recoveryTransportSQLExercise(t, f)
@@ -60,6 +61,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 			jobs, pods := map[string]map[string]any{}, map[string]map[string]any{}
 			deleted := map[string]bool{}
 			var actions []string
+			var healthReads int
 			var operationObject map[string]any
 			var activated, failed, reconciled, artifactPatches, cnpgPatches, endpointReads int
 			cnpgUID := newClusterUUID()
@@ -190,7 +192,21 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 						reconciled++
 					}
 					jobs[jobName] = submitted
-					pods[cleanText(metadata["uid"])] = sshJoinSourcePod(t, submitted, newClusterUUID(), "")
+					pod := sshJoinSourcePod(t, submitted, newClusterUUID(), "")
+					// A joining Engine can run out of lease time between checks
+					// after promotion. Lose only the first target's third read.
+					if healthExpiry && command.Action == "InspectHealth" {
+						healthReads++
+						if healthReads == 3 {
+							submitted["status"] = map[string]any{"failed": 1, "conditions": []any{map[string]any{"type": "Failed", "status": "True"}}}
+							status := clusterSSHStorageMap(pod, "status")
+							status["phase"] = "Failed"
+							c := anySlice(status["containerStatuses"])[0].(map[string]any)
+							exit := clusterSSHStorageMap(clusterSSHStorageMap(c, "state"), "terminated")
+							exit["exitCode"], exit["reason"] = clusterbootstrap.PreparedHealthWindowExit, "Error"
+						}
+					}
+					pods[cleanText(metadata["uid"])] = pod
 					return respond(request, http.StatusCreated, submitted)
 				case strings.HasPrefix(path, jobCollection+"/"):
 					name := strings.TrimPrefix(path, jobCollection+"/")
@@ -422,7 +438,10 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					}
 					break
 				}
-				for _, action := range []string{"RedeployRevision", "InspectCandidateHealth", "InspectCandidateHealth", "PromoteCandidate", "InspectHealth", "InspectHealth", "InspectHealth", "InspectHealth", "ExitApplicationDrain"} {
+				for actionIndex, action := range []string{"RedeployRevision", "InspectCandidateHealth", "InspectCandidateHealth", "PromoteCandidate", "InspectHealth", "InspectHealth", "InspectHealth", "InspectHealth", "ExitApplicationDrain"} {
+					if healthExpiry && index == 0 && actionIndex == 6 {
+						expectedActions = append(expectedActions, name+":InspectHealth", name+":ReconcilePreparedAdmissionStopped")
+					}
 					expectedActions = append(expectedActions, name+":"+action)
 				}
 			}
@@ -449,7 +468,11 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT status,active_size,desired_size FROM engine.cluster_state WHERE id=1 AND active_operation_id IS NULL`).Scan(&status, &active, &desired); err != nil || status != "Healthy" || active != 3 || desired != 3 {
 					t.Fatal("final cluster", status, active, desired, err)
 				}
-				if members != 3 || joined != 2 || credentials != 0 || activated != 2 || failed != 0 || reconciled != 0 || n.posts.Load() != 24 || endpointReads != 2 || soakStarts != 6 || soakElapsed != 6 {
+				wantStops := 0
+				if healthExpiry {
+					wantStops = 1
+				}
+				if members != 3 || joined != 2 || credentials != 0 || activated != 2 || failed != 0 || reconciled != wantStops || len(deleted) != wantStops || n.posts.Load() != 24 || endpointReads != 2 || soakStarts != 6 || soakElapsed != 6 {
 					t.Fatal("complete operation lacks full admission/soak/custody", members, joined, credentials, activated, failed, reconciled, n.posts.Load(), endpointReads, soakStarts, soakElapsed, actions)
 				}
 			} else {

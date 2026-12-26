@@ -4618,6 +4618,38 @@ func (r *kubernetesClusterStepRunner) patchNodeLabelValues(ctx context.Context, 
 }
 
 func (r *kubernetesClusterStepRunner) nodeActionJob(ctx context.Context, operation clusterControllerOperation, step clusterControllerStep, node clusterControllerNode, verb string) error {
+	// Only a fully contained, read-only health window can request another
+	// observation. Rebuild its request from current SQL authority every time.
+	for observation := 1; ; observation++ {
+		current := step
+		if observation > 1 {
+			current.Name = fmt.Sprintf("%s:observation:%d", step.Name, observation)
+		}
+		err := r.nodeActionJobOnce(ctx, operation, current, node, verb)
+		if err != errAdmissionHealthWindow || verb != "InspectHealth" || clusterSSHPreparedAdmissionRuntimeFrom(ctx) == nil {
+			return err
+		}
+		if observation == pairRecoveryAttempts {
+			if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
+				emit(fmt.Sprintf("check=admission_health_window_closed target=%s observations=%d", node.ID, observation))
+			}
+			return err
+		}
+		delay := r.jobPollInterval
+		if delay <= 0 || delay > time.Second {
+			delay = time.Second
+		}
+		delay <<= observation - 1
+		log.Printf("SSH admission operation=%s attempt=%d target=%s check=admission_health_window_closed observation=%d delay_ms=%d", operation.ID, operation.Attempt, node.ID, observation, delay.Milliseconds())
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
+}
+
+func (r *kubernetesClusterStepRunner) nodeActionJobOnce(ctx context.Context, operation clusterControllerOperation, step clusterControllerStep, node clusterControllerNode, verb string) error {
 	actionImage := clusterOperationActionImage(operation, r.actionImage)
 	if !borealisOperatorImmutableImageRefPattern.MatchString(actionImage) {
 		return errors.New("BOREALIS_CLUSTER_ACTION_IMAGE must be immutable")

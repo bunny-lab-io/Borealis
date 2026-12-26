@@ -424,6 +424,9 @@ func client(args []string) {
 		defer cancel()
 		defer transport.CloseIdleConnections()
 		responseRaw, err := readPreparedAdmissionAcknowledgement(ctx, httpClient, strings.TrimSpace(string(secret)), *preparedAdmission)
+		if err == errPreparedHealthWindow {
+			os.Exit(clusterbootstrap.PreparedHealthWindowExit)
+		}
 		if err != nil {
 			fatalf("prepared admission action failed; retain operation for reconciliation")
 		}

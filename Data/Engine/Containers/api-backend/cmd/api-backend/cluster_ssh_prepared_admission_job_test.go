@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -428,5 +429,173 @@ func TestAdmissionJobReadScope(t *testing.T) {
 		if _, err := tracker.RoundTrip(req); err == nil || tracker.clean() != tc.safe {
 			t.Fatalf("%s %s: unexpected custody after %v", tc.method, tc.uri, tc.cause)
 		}
+	}
+}
+
+// The short controller lease can close while the local manager reads the
+// database Pods. Only that explicit, contained read may get a fresh window.
+func TestPreparedHealthWindowRecovery(t *testing.T) {
+	for _, mode := range []string{"running", "failed", "fifth", "exhausted", "lost authority", "expired credentials", "cleanup failed", "generic failure", "mutation", "lost reply", "pending", "signal", "wrong reason", "completed"} {
+		t.Run(mode, func(t *testing.T) {
+			_, authority, _ := sshMembershipAuthorityFixture(t, false)
+			target := authority.receipt.Targets[0]
+			node := clusterControllerNode{ID: target.TargetID, Name: target.Prejoin.Receipt.Node.Hostname}
+			op := clusterControllerOperation{ID: target.Prejoin.Expected.Target.OperationID, Kind: "ssh_onboarding", Attempt: 1}
+			step := clusterControllerStep{Name: "admit:" + node.ID + ":role_health", NodeID: node.ID}
+			verb := "InspectHealth"
+			if mode == "mutation" {
+				verb = "PromoteCandidate"
+			}
+			var submissions, deletions, proofs, windows atomic.Int32
+			var mu sync.Mutex
+			var job map[string]any
+			var name, uid, podUID string
+			var deleted, cleanup bool
+			seen := map[string]bool{}
+			pass := int32(2)
+			if mode == "fifth" {
+				pass = 5
+			}
+			if mode == "exhausted" {
+				pass = 6
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				send := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+				switch r.Method {
+				case "POST":
+					job = nil
+					if json.NewDecoder(r.Body).Decode(&job) != nil {
+						t.Error("manifest")
+						w.WriteHeader(400)
+						return
+					}
+					meta := clusterSSHStorageMap(job, "metadata")
+					name = cleanText(meta["name"])
+					if seen[name] {
+						t.Error("duplicate Job name")
+					}
+					seen[name] = true
+					uid, podUID = newClusterUUID(), newClusterUUID()
+					meta["uid"] = uid
+					cleanup = strings.HasPrefix(name, "borealis-reconcile-")
+					if cleanup {
+						if !deleted || deletions.Load() != submissions.Load() {
+							t.Error("unfenced cleanup")
+						}
+						if mode == "cleanup failed" {
+							w.WriteHeader(409)
+							return
+						}
+					} else {
+						n := submissions.Add(1)
+						if n != proofs.Load()+1 || n != windows.Load() {
+							t.Error("missing stop proof or fresh window")
+						}
+						if mode == "lost reply" {
+							w.WriteHeader(503)
+							return
+						}
+					}
+					deleted = false
+					job["status"] = map[string]any{"active": 1}
+					if cleanup || submissions.Load() == pass {
+						job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
+					} else if mode == "failed" {
+						job["status"] = map[string]any{"failed": 1, "conditions": []any{map[string]any{"type": "Failed", "status": "True"}}}
+					}
+					w.WriteHeader(http.StatusCreated)
+					send(job)
+				case "DELETE":
+					var opt map[string]any
+					if json.NewDecoder(r.Body).Decode(&opt) != nil || clusterSSHStorageMap(opt, "preconditions")["uid"] != uid || cleanup || deleted || !strings.HasSuffix(r.URL.Path, "/"+name) {
+						t.Error("unsafe cleanup")
+					}
+					deleted = true
+					deletions.Add(1)
+					send(map[string]any{})
+				case "GET":
+					if strings.HasSuffix(r.URL.Path, "/jobs/"+name) {
+						if deleted {
+							w.WriteHeader(404)
+							send(map[string]any{"kind": "Status", "code": 404})
+							return
+						}
+						send(job)
+						return
+					}
+					if !strings.HasSuffix(r.URL.Path, "/pods") || r.URL.Query().Get("labelSelector") != "batch.kubernetes.io/controller-uid="+uid {
+						t.Error("unexpected observation")
+						w.WriteHeader(400)
+						return
+					}
+					items := []any{}
+					if !deleted {
+						pod := sshJoinSourcePod(t, job, podUID, "")
+						if cleanup {
+							proofs.Add(1)
+						} else if submissions.Load() < pass {
+							status := clusterSSHStorageMap(pod, "status")
+							status["phase"] = "Running"
+							if mode == "failed" {
+								status["phase"] = "Failed"
+							}
+							c := anySlice(status["containerStatuses"])[0].(map[string]any)
+							exit := clusterSSHStorageMap(clusterSSHStorageMap(c, "state"), "terminated")
+							exit["exitCode"], exit["reason"] = 75, "Error"
+							switch mode {
+							case "pending":
+								status["phase"] = "Pending"
+							case "signal":
+								exit["signal"] = 15
+							case "wrong reason":
+								exit["reason"] = "OOMKilled"
+							case "completed":
+								status["phase"] = "Succeeded"
+							}
+							if mode == "generic failure" {
+								exit["exitCode"] = 1
+							}
+						}
+						items = append(items, pod)
+					}
+					send(map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": items})
+				default:
+					t.Error("unexpected request")
+					w.WriteHeader(400)
+				}
+			}))
+			defer server.Close()
+			kube := &kubernetesAPIClient{baseURL: server.URL, token: "fixture", httpClient: server.Client()}
+			separate := *kube
+			runner := &kubernetesClusterStepRunner{namespace: "borealis", kube: kube, jobPollInterval: time.Millisecond, actionImage: "registry.example/node-manager@sha256:" + strings.Repeat("a", 64)}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			bound := &clusterSSHPreparedAdmissionRuntime{operation: op, authority: authority, cleanupKube: &separate, check: func(context.Context) error {
+				if mode == "lost authority" && proofs.Load() > 0 {
+					return errClusterConflict
+				}
+				return nil
+			}, startBefore: func(context.Context) (int64, error) {
+				if mode == "expired credentials" && proofs.Load() > 0 {
+					return time.Now().Unix() - 1, nil
+				}
+				return time.Now().Unix() + int64(12+windows.Add(1)), nil
+			}}
+			ctx = context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
+			err := runner.nodeActionJob(ctx, op, step, node, verb)
+			ok := mode == "running" || mode == "failed" || mode == "fifth"
+			want := int32(1)
+			if ok {
+				want = pass
+			} else if mode == "exhausted" {
+				want = 5
+			}
+			if (err == nil) != ok || submissions.Load() != want || ctx.Err() != nil {
+				t.Fatalf("result=%v, health jobs=%d want %d, deleted=%d stop proofs=%d", err, submissions.Load(), want, deletions.Load(), proofs.Load())
+			}
+		})
 	}
 }

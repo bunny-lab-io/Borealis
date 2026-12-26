@@ -20,6 +20,14 @@ import (
 var errPreparedAdmission = errors.New("prepared admission identity guard failed; retain operation for reconciliation")
 var errPreparedAdmissionManifest = errors.New("prepared admission could not verify the published runtime image manifest against the activation receipt")
 
+var errPreparedHealthWindow = errors.New("prepared admission health read window closed")
+
+// Bind a negative reply to the exact private request. Generic manager errors,
+// partial replies and lost acknowledgements never select the retry path.
+func preparedHealthWindowMessage(request clusterbootstrap.PreparedAdmissionRequest) string {
+	return errPreparedHealthWindow.Error() + ": " + request.SHA256()
+}
+
 type preparedAdmissionCheckKey struct{}
 
 // Only the prepared admission context opts into checks at existing child-command
@@ -46,7 +54,13 @@ func preparedAdmissionStartValid(now time.Time, request clusterbootstrap.Prepare
 func (m *manager) preparedAdmission(ctx context.Context, params map[string]any) (result map[string]any, resultErr error) {
 	request, err := parsePreparedAdmissionParams(params)
 	now := time.Now()
-	if err != nil || m == nil || m.nodeName != request.Expected.Target.Hostname || !preparedAdmissionStartValid(now, request) || os.Geteuid() != 0 || os.Getegid() != 0 {
+	if err != nil || m == nil || m.nodeName != request.Expected.Target.Hostname || os.Geteuid() != 0 || os.Getegid() != 0 {
+		return nil, errPreparedAdmission
+	}
+	if !preparedAdmissionStartValid(now, request) {
+		if ctx.Err() == nil && request.Action == "InspectHealth" && request.StartBefore > 0 && now.Unix() >= request.StartBefore {
+			return nil, errors.New(preparedHealthWindowMessage(request))
+		}
 		return nil, errPreparedAdmission
 	}
 	ctx, cancel := context.WithTimeout(ctx, nodeManagerActionTimeout(request.Action))
@@ -108,6 +122,9 @@ func (m *manager) preparedAdmission(ctx context.Context, params map[string]any) 
 		err = reconcilePreparedAdmissionStopped(ctx, request.StartBefore, run)
 	} else {
 		err = run()
+	}
+	if err == errPreparedHealthWindow && request.Action == "InspectHealth" && ctx.Err() == nil {
+		return nil, errors.New(preparedHealthWindowMessage(request))
 	}
 	if errors.Is(err, errPreparedAdmissionManifest) {
 		return nil, errPreparedAdmissionManifest
@@ -195,7 +212,10 @@ func withPreparedAdmissionNative(ctx context.Context, root *os.Root, identityPat
 		}
 		return nil
 	}
-	return withBootstrapK3sObservationFiles(ctx, root, request.Expected.Target.Hostname, true, check, func(files []bootstrapHostFile, refresh func(context.Context) error, memberName string) error {
+	// The common file-custody scope deliberately masks callback errors.
+	// Preserve only an explicit deadline rejection of this read-only proof.
+	expired := false
+	err = withBootstrapK3sObservationFiles(ctx, root, request.Expected.Target.Hostname, true, check, func(files []bootstrapHostFile, refresh func(context.Context) error, memberName string) error {
 		if memberName != request.Receipt.MemberName {
 			return errPreparedAdmission
 		}
@@ -220,7 +240,16 @@ func withPreparedAdmissionNative(ctx context.Context, root *os.Root, identityPat
 		defer client.CloseIdleConnections()
 		closed, failed := false, false
 		var mu sync.Mutex
-		defer func() { mu.Lock(); closed = true; mu.Unlock() }()
+		windowExpired, actionFailed := false, false
+		defer func() {
+			mu.Lock()
+			closed = true
+			expired = windowExpired && !actionFailed
+			mu.Unlock()
+			if expired && refresh(ctx) != nil {
+				expired = false
+			}
+		}()
 		// Allow at most four extra authenticated Node reads across the whole
 		// health action. Never retry a command, a mutation, or a failed proof.
 		retries := 0
@@ -241,6 +270,7 @@ func withPreparedAdmissionNative(ctx context.Context, root *os.Root, identityPat
 			}
 			reject := func(check string) error {
 				failed = true
+				windowExpired = check == "node_read_window_closed" && request.Action == "InspectHealth" && time.Now().Unix() >= request.StartBefore
 				report(check, "failed")
 				return errPreparedAdmission
 			}
@@ -299,11 +329,20 @@ func withPreparedAdmissionNative(ctx context.Context, root *os.Root, identityPat
 		}
 		guarded := context.WithValue(ctx, preparedAdmissionCheckKey{}, (func(context.Context) error)(prove))
 		err = action(guarded)
+		// A real probe failure must not become retryable just because the
+		// window also elapsed during the final check.
+		mu.Lock()
+		actionFailed = err != nil && !windowExpired
+		mu.Unlock()
 		if final := prove(ctx); final != nil {
 			return errors.Join(err, final)
 		}
 		return err
 	})
+	if expired && err != nil && ctx.Err() == nil {
+		return errPreparedHealthWindow
+	}
+	return err
 }
 
 func readPreparedAdmissionAcknowledgement(ctx context.Context, client *http.Client, token, payload string) (raw []byte, resultErr error) {
@@ -338,6 +377,15 @@ func readPreparedAdmissionAcknowledgement(ctx context.Context, client *http.Clie
 			raw, resultErr = nil, errPreparedAdmission
 		}
 	}()
+	if response.StatusCode == http.StatusUnprocessableEntity && request.Action == "InspectHealth" {
+		// Match the complete canonical writeJSON envelope including its
+		// terminator. Never treat a status code alone as proof of expiry.
+		want, _ := json.Marshal(map[string]string{"error": "node_action_failed", "message": preparedHealthWindowMessage(request), "verb": clusterbootstrap.PreparedAdmissionVerb})
+		got, readErr := io.ReadAll(io.LimitReader(response.Body, int64(len(want)+2)))
+		if readErr == nil && bytes.Equal(got, append(want, '\n')) {
+			return nil, errPreparedHealthWindow
+		}
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, errPreparedAdmission
 	}

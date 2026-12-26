@@ -183,7 +183,12 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 			return reject("admission_job_identity", errClusterConflict)
 		}
 		status := nestedMap(job, "status")
-		if !sourceCount(status["failed"], 0) || !validSourceConditions(status) || sourceConditionTrue(status, "Failed") || sourceConditionTrue(status, "FailureTarget") {
+		jobFailed := !sourceCount(status["failed"], 0) || sourceConditionTrue(status, "Failed") || sourceConditionTrue(status, "FailureTarget")
+		// A terminal Pod can be observed before or after the Job controller.
+		// Never interpret a failed Job alone as a retryable observation.
+		if !validSourceConditions(status) || (jobFailed && (request.Action != "InspectHealth" || !canReobserve ||
+			!sourceCount(status["succeeded"], 0) || sourceConditionTrue(status, "Complete") ||
+			(!sourceCount(status["failed"], 0) && !sourceCount(status["failed"], 1)))) {
 			return reject("admission_job_conditions", errClusterConflict)
 		}
 		var pods clusterSSHJobPods
@@ -204,17 +209,27 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 				if err == errAdmissionPodTermination {
 					// The contract already proved one action container and its owner.
 					container, _ := anySlice(nestedMap(pods[0], "status")["containerStatuses"])[0].(map[string]any)
-					code := nestedMap(nestedMap(container, "state"), "terminated")["exitCode"]
-					if n, ok := clusterSSHStorageInteger(code); ok && n <= 255 {
+					terminated := nestedMap(nestedMap(container, "state"), "terminated")
+					if n, ok := clusterSSHStorageInteger(terminated["exitCode"]); ok && n <= 255 {
 						exitCode = int(n)
+					}
+					phase := nestedMap(pods[0], "status")["phase"]
+					if (phase == "Running" || phase == "Failed") && canReobserve && request.Action == "InspectHealth" && request.Validate() == nil &&
+						exitCode == clusterbootstrap.PreparedHealthWindowExit && terminated["reason"] == "Error" && sourceCount(terminated["signal"], 0) &&
+						sourceCount(status["succeeded"], 0) && !sourceConditionTrue(status, "Complete") {
+						log.Printf("SSH admission operation=%s attempt=%d target=%s generation=%d job_uid=%s check=admission_health_window_closed elapsed_ms=%d", bound.operation.ID, bound.operation.Attempt, request.Expected.Target.TargetID, request.Expected.Target.Generation, uid, time.Since(started).Milliseconds())
+						return errAdmissionHealthWindow
 					}
 					return reject("admission_action_container_termination", err)
 				}
 				return reject("admission_pod_contract", err)
 			}
-			if complete && sourceConditionTrue(status, "Complete") && sourceCount(status["succeeded"], 1) && sourceCount(status["active"], 0) {
+			if !jobFailed && complete && sourceConditionTrue(status, "Complete") && sourceCount(status["succeeded"], 1) && sourceCount(status["active"], 0) {
 				return nil
 			}
+		}
+		if jobFailed {
+			return reject("admission_job_conditions", errClusterConflict)
 		}
 		select {
 		case <-ctx.Done():
@@ -224,6 +239,7 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 	}
 }
 
+var errAdmissionHealthWindow = fmt.Errorf("prepared admission health read window closed: %w", errClusterConflict)
 var errAdmissionPodTermination = fmt.Errorf("prepared admission action container termination rejected: %w", errClusterConflict)
 
 func validClusterSSHPreparedAdmissionPod(pod, manifest map[string]any, jobUID string) (bool, error) {
@@ -242,7 +258,7 @@ func validClusterSSHPreparedAdmissionPod(pod, manifest map[string]any, jobUID st
 		return false, errClusterConflict
 	}
 	phase := cleanText(status["phase"])
-	if phase != "Pending" && phase != "Running" && phase != "Succeeded" {
+	if phase != "Pending" && phase != "Running" && phase != "Succeeded" && phase != "Failed" {
 		return false, errClusterConflict
 	}
 	statuses := anySlice(status["containerStatuses"])
@@ -257,10 +273,10 @@ func validClusterSSHPreparedAdmissionPod(pod, manifest map[string]any, jobUID st
 		return false, errClusterConflict
 	}
 	terminated := nestedMap(nestedMap(container, "state"), "terminated")
-	if len(terminated) == 0 && phase != "Succeeded" {
+	if len(terminated) == 0 && phase != "Succeeded" && phase != "Failed" {
 		return false, nil
 	}
-	if !sourceCount(terminated["exitCode"], 0) || terminated["exitCode"] == nil || terminated["reason"] != "Completed" || phase == "Pending" {
+	if !sourceCount(terminated["exitCode"], 0) || terminated["exitCode"] == nil || terminated["reason"] != "Completed" || phase == "Pending" || phase == "Failed" {
 		return false, errAdmissionPodTermination
 	}
 	// Kubelet can report a clean container exit while the Pod is still Running.

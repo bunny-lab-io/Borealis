@@ -141,7 +141,7 @@ func TestPreparedAdmissionReconciliationStops(t *testing.T) {
 }
 
 func TestPreparedAdmissionNative(t *testing.T) {
-	for _, mode := range []string{"health fifth", "health missing", "health truncated", "health timeout", "health busy", "health UID", "health denied", "health exhausted", "promote busy", "valid", "active", "absent HMR", "HMR true", "HMR invalid", "native listener", "wrong host", "wrong identity", "identity marker", "wrong UID", "wrong boot", "wrong machine", "deleted", "mixed roles", "wrong member", "wrong certificate", "listener failure", "listener close", "HTTP close", "HTTP expiry", "cancel before", "cancel action", "late UID", "late identity", "late certificate", "command boundary", "swallowed command failure", "action failure", "caller alias"} {
+	for _, mode := range []string{"health expired", "health command expiry", "health failed probe", "health fifth", "health missing", "health truncated", "health timeout", "health busy", "health UID", "health denied", "health exhausted", "promote busy", "valid", "active", "absent HMR", "HMR true", "HMR invalid", "native listener", "wrong host", "wrong identity", "identity marker", "wrong UID", "wrong boot", "wrong machine", "deleted", "mixed roles", "wrong member", "wrong certificate", "listener failure", "listener close", "HTTP close", "HTTP expiry", "cancel before", "cancel action", "late UID", "late identity", "late certificate", "command boundary", "swallowed command failure", "action failure", "caller alias"} {
 		t.Run(mode, func(t *testing.T) {
 			r := nativePreparedAdmissionFixture(t)
 			health := strings.HasPrefix(mode, "health ")
@@ -312,6 +312,12 @@ func TestPreparedAdmissionNative(t *testing.T) {
 			effect := filepath.Join(t.TempDir(), "effect")
 			calls := 0
 			var escaped context.Context
+			switch mode {
+			case "health expired":
+				r.StartBefore = time.Now().Unix()
+			case "health command expiry", "health failed probe":
+				r.StartBefore = time.Now().Add(3 * time.Second).Unix()
+			}
 			err := withPreparedAdmissionNative(ctx, root, identity, r, func(context.Context) error {
 				if mode == "wrong host" {
 					return errBootstrapSource
@@ -329,6 +335,13 @@ func TestPreparedAdmissionNative(t *testing.T) {
 				}
 				_ = f.Close()
 				switch mode {
+				case "health command expiry", "health failed probe":
+					time.Sleep(time.Until(time.Unix(r.StartBefore, 0)))
+					if mode == "health failed probe" {
+						return errors.New("unhealthy")
+					}
+					_, err := run(actionCtx, "", "/usr/bin/touch", effect)
+					return err
 				case "cancel action":
 					cancel()
 				case "late UID", "command boundary", "swallowed command failure":
@@ -356,8 +369,11 @@ func TestPreparedAdmissionNative(t *testing.T) {
 				return nil
 			})
 			want := mode == "health fifth" || mode == "health timeout" || mode == "health busy" || mode == "valid" || mode == "active" || mode == "absent HMR" || mode == "native listener" || mode == "caller alias"
-			if count, ok := map[string]int32{"health fifth": 8, "health missing": 1, "health truncated": 1, "health timeout": 5, "health busy": 5, "health UID": 2, "promote busy": 1, "health denied": 1, "health exhausted": 5}[mode]; ok && reads.Load() != count {
+			if count, ok := map[string]int32{"health expired": 0, "health command expiry": 1, "health failed probe": 1, "health fifth": 8, "health missing": 1, "health truncated": 1, "health timeout": 5, "health busy": 5, "health UID": 2, "promote busy": 1, "health denied": 1, "health exhausted": 5}[mode]; ok && reads.Load() != count {
 				t.Fatalf("got %d Node reads, want %d", reads.Load(), count)
+			}
+			if (err == errPreparedHealthWindow) != (mode == "health expired" || mode == "health command expiry") {
+				t.Fatal("incorrect expiry classification", err)
 			}
 			if calls > 1 {
 				t.Fatal("repeated action")
@@ -374,7 +390,7 @@ func TestPreparedAdmissionNative(t *testing.T) {
 					t.Fatal("escaped guard accepted")
 				}
 			}
-			if calls > 0 && !want && !strings.HasPrefix(mode, "late ") && mode != "listener close" && mode != "cancel action" && mode != "command boundary" && mode != "swallowed command failure" && mode != "action failure" {
+			if calls > 0 && !want && mode != "health command expiry" && mode != "health failed probe" && !strings.HasPrefix(mode, "late ") && mode != "listener close" && mode != "cancel action" && mode != "command boundary" && mode != "swallowed command failure" && mode != "action failure" {
 				t.Fatal("action reached through initial failed guard")
 			}
 		})
@@ -514,5 +530,59 @@ func TestPreparedAdmissionHealthStopsAtFailedGuard(t *testing.T) {
 	var failure *healthInspectionError
 	if calls != 1 || !errors.As(err, &failure) || failure.check != "read_node" || strings.Contains(err.Error(), "sensitive") {
 		t.Fatalf("expected one sanitized failed node check, calls=%d", calls)
+	}
+}
+
+func TestPreparedHealthWindowAcknowledgement(t *testing.T) {
+	for _, mode := range []string{"exact", "mutation", "wrong digest", "wrong verb", "malformed", "truncated", "trailing", "status", "close error", "cancelled"} {
+		t.Run(mode, func(t *testing.T) {
+			r := nativePreparedAdmissionFixture(t)
+			if mode != "mutation" {
+				r.Action = "InspectHealth"
+			}
+			payload, err := clusterbootstrap.EncodePreparedAdmissionRequest(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			client := &http.Client{Transport: preparedAdmissionRoundTrip(func(req *http.Request) (*http.Response, error) {
+				reply := httptest.NewRecorder()
+				verb := clusterbootstrap.PreparedAdmissionVerb
+				if mode == "wrong digest" {
+					r.StartBefore++
+				}
+				if mode == "wrong verb" {
+					verb = "InspectHealth"
+				}
+				status := http.StatusUnprocessableEntity
+				if mode == "status" {
+					status = 503
+				}
+				writeJSON(reply, status, map[string]any{"error": "node_action_failed", "message": preparedHealthWindowMessage(r), "verb": verb})
+				raw := reply.Body.Bytes()
+				switch mode {
+				case "truncated":
+					raw = raw[:len(raw)-1]
+				case "trailing":
+					raw = append(raw, 'x')
+				case "malformed":
+					raw = []byte("{")
+				}
+				return &http.Response{StatusCode: status, Body: &preparedAdmissionBody{ReadCloser: io.NopCloser(bytes.NewReader(raw)), close: func() error {
+					if mode == "close error" {
+						return io.ErrUnexpectedEOF
+					}
+					if mode == "cancelled" {
+						cancel()
+					}
+					return nil
+				}}}, nil
+			})}
+			raw, err := readPreparedAdmissionAcknowledgement(ctx, client, strings.Repeat("s", 32), payload)
+			if raw != nil || err == nil || (err == errPreparedHealthWindow) != (mode == "exact") {
+				t.Fatalf("negative acknowledgement: %v", err)
+			}
+		})
 	}
 }

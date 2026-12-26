@@ -10,6 +10,10 @@ import (
 const PreparedAdmissionVerb = "PreparedAdmissionAction"
 const PreparedAdmissionRequestLimit = 24 << 10
 
+// Only a request-bound negative acknowledgement from InspectHealth uses
+// this exit. It grants no authority to repeat a mutation.
+const PreparedHealthWindowExit = 75
+
 // PreparedAdmissionRequest binds one existing admission action to settled
 // preparation. It is not permission: the original controller still owns the
 // operation, independent quorum evidence, Job lifetime and admission ordering.
