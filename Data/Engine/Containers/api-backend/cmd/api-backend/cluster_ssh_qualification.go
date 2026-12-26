@@ -23,7 +23,7 @@ type clusterSSHQualificationReport struct {
 	missingGitTarget string
 	vipFailure       clusterSSHVIPFailure
 	vipElapsedMS     int64
-	profileFailure   *clusterSSHPrejoinRejection
+	readFailure      *clusterSSHPrejoinRejection
 	Version          int                               `json:"version"`
 	Attempt          int64                             `json:"attempt"`
 	ObservedAt       int64                             `json:"observed_at"`
@@ -171,7 +171,7 @@ func runClusterSSHQualification(ctx context.Context, store *postgresOperatorStor
 		profileSourceRead, err := qualifyClusterSSHHostProfile(profileCtx, readers, source)
 		if err != nil {
 			reportClusterSSHPrejoinCheck(profileCtx, "target host evidence or sizing")
-			report.profileFailure = clusterSSHPrejoinRejectionFor(profileCtx)
+			report.readFailure = clusterSSHPrejoinRejectionFor(profileCtx)
 		}
 		if profileSourceRead {
 			report.Checks[0].State = "passed"
@@ -186,7 +186,9 @@ func runClusterSSHQualification(ctx context.Context, store *postgresOperatorStor
 		// PostgreSQL archive supply conditional target demand. Aggregate worker,
 		// OS/runtime headroom and workload fit remain separate readiness gates.
 		observe("replica_capacity")
-		if err := withClusterSSHImageStorageCapacity(ctx, readers, source, func(ctx context.Context, capacity []clusterSSHTargetStorageCapacity) error {
+		capacityCtx := context.WithValue(ctx, clusterSSHPrejoinDiagnosticKey{}, &clusterSSHPrejoinDiagnostic{operation: anchor.Lease.OperationID, started: time.Now()})
+		capacityCtx = context.WithValue(capacityCtx, clusterSSHPrejoinLeaseKey{}, anchor.Lease)
+		if err := withClusterSSHImageStorageCapacity(capacityCtx, readers, source, func(ctx context.Context, capacity []clusterSSHTargetStorageCapacity) error {
 			report.Storage = capacity
 			report.Checks[stage].State = "passed"
 			for _, target := range capacity {
@@ -196,6 +198,8 @@ func runClusterSSHQualification(ctx context.Context, store *postgresOperatorStor
 			}
 			return nil
 		}); err != nil {
+			reportClusterSSHPrejoinCheck(capacityCtx, "capacity scope")
+			report.readFailure = clusterSSHPrejoinRejectionFor(capacityCtx)
 			return err
 		}
 		stage = 3

@@ -170,34 +170,42 @@ func withClusterSSHImageStorageCapacityAcquired(ctx context.Context, readers clu
 		}
 		initial, err := source(ctx)
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "initial capacity source")
 			return err
 		}
 		images, err := resolveClusterSSHImageInventory(ctx, initial.Expected.Source)
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "application image inventory")
 			return err
 		}
 		demands, err := images.demands()
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "application image demand")
 			return err
 		}
 		k3s, err := resolveClusterSSHK3sInventory(ctx, initial.Expected.Source, initial.Expected.K3sVersion)
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "K3s inventory")
 			return err
 		}
 		k3sDemands, err := k3s.demands()
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "K3s demand")
 			return err
 		}
 		external, err := resolveClusterSSHExternalInventory(ctx, initial.Expected.Source)
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "external image inventory")
 			return err
 		}
 		externalDemands, err := external.demands()
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "external image demand")
 			return err
 		}
 		demands, err = mergeClusterSSHFilesystemDemands(demands, k3sDemands, externalDemands)
 		if err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "combined image demand")
 			return err
 		}
 		// Own a deep copy before lending the request to the archive provider.
@@ -215,6 +223,7 @@ func withClusterSSHImageStorageCapacityAcquired(ctx context.Context, readers clu
 				plan.CapacitySHA256 != value.CapacitySHA256 || !slices.Equal(plan.CapacityTargets, value.CapacityTargets) ||
 				!slices.Equal(plan.QualificationCPU, value.QualificationCPU) || !reflect.DeepEqual(plan.RecoveryDisk, value.RecoveryDisk) ||
 				storagePlanDifference(plan.Storage.Requirements, value.Storage.Requirements) != "" {
+				reportClusterSSHPrejoinCheck(ctx, "capacity source binding")
 				return clusterSSHPreparationSnapshot{}, clusterbootstrap.ErrImageArchive
 			}
 			return value, nil
@@ -226,11 +235,17 @@ func withClusterSSHImageStorageCapacityAcquired(ctx context.Context, readers clu
 		}
 		if err := withClusterSSHQualificationPostgresCapacity(ctx, plan.Storage.Requirements.PostgresImage, demands, readers.Refresh, acquire,
 			func(ctx context.Context, capacity clusterSSHPreparedImageCapacity) error {
-				return withClusterSSHTargetStorageCapacity(ctx, readers, boundSource, capacity.Target, consume)
+				err := withClusterSSHTargetStorageCapacity(ctx, readers, boundSource, capacity.Target, consume)
+				if err != nil {
+					reportClusterSSHPrejoinCheck(ctx, "target filesystem capacity")
+				}
+				return err
 			}); err != nil {
+			reportClusterSSHPrejoinCheck(ctx, "PostgreSQL archive verification")
 			return err
 		}
 		if images.refresh(ctx) != nil || k3s.refresh(ctx) != nil || external.refresh(ctx) != nil || readers.Refresh(ctx) != nil {
+			reportClusterSSHPrejoinCheck(ctx, "final image inventory or authority")
 			return clusterbootstrap.ErrImageArchive
 		}
 		return ctx.Err()

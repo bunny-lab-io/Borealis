@@ -360,9 +360,13 @@ func (s *postgresOperatorStore) completeClusterSSHQualification(ctx context.Cont
 	}
 	var check string
 	var elapsed int64
-	if failure := report.profileFailure; failure != nil {
+	if failure := report.readFailure; failure != nil {
 		check, elapsed = failure.Check, failure.ElapsedMS
-		message += " Host profile check: " + check + " (" + failure.Observation + ")."
+		label := "Host profile"
+		if report.Checks[2].State == "blocked" {
+			label = "Replica capacity"
+		}
+		message += " " + label + " check: " + check + " (" + failure.Observation + ")."
 	} else if report.vipFailure.valid() {
 		check, elapsed = string(report.vipFailure), report.vipElapsedMS
 		message += " Source VIP check: " + check + "."

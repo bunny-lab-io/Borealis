@@ -33,11 +33,13 @@ func withClusterSSHQualificationPostgresCapacity(ctx context.Context, source clu
 	if image != nil {
 		defer func() {
 			if image.Close() != nil {
+				reportClusterSSHPrejoinCheck(ctx, "PostgreSQL archive cleanup")
 				result = clusterbootstrap.ErrImageArchive
 			}
 		}()
 	}
 	if err != nil || image == nil || ctx.Err() != nil || check(ctx) != nil {
+		reportClusterSSHPrejoinCheck(ctx, "PostgreSQL archive acquisition")
 		return clusterbootstrap.ErrImageArchive
 	}
 	// Native acquisition physically reserves PostgreSQL worker scratch first.

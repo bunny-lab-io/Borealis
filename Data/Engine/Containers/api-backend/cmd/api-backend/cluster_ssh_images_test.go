@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 )
 
 func imageReleaseFixture(t *testing.T, expected ...clusterbootstrap.Expected) *bootstrapReleaseFixture {
@@ -43,9 +44,9 @@ func imageReleaseFixture(t *testing.T, expected ...clusterbootstrap.Expected) *b
 }
 
 func TestClusterSSHImageCapacityNativeAuthority(t *testing.T) {
-	for _, mode := range []string{"expansion", "replacement", "new storage sample", "image drift", "K3s drift", "external drift", "source drift", "Postgres drift", "source settings drift", "sibling lost", "lost during download", "source changed during download", "inode exhausted"} {
+	for _, mode := range []string{"expansion", "replacement", "new storage sample", "image drift", "K3s drift", "external drift", "source drift", "Postgres drift", "source settings drift", "sibling lost", "lost during download", "source changed during download", "inode exhausted", "acquisition failed"} {
 		t.Run(mode, func(t *testing.T) {
-			f := newSSHNetworkTargetsFixture(t, mode == "replacement", "filesystem")
+			f := newSSHNetworkTargetsFixture(t, mode == "replacement" || mode == "acquisition failed", "filesystem")
 			release := imageReleaseFixture(t, f.a.Baseline)
 			addK3sReleaseFixture(t, release)
 			externalBudget := addExternalReleaseFixture(t, release)
@@ -90,6 +91,9 @@ func TestClusterSSHImageCapacityNativeAuthority(t *testing.T) {
 					t.Fatal("PostgreSQL source/authority lost")
 				}
 				atDownload = true
+				if mode == "acquisition failed" {
+					return image, fmt.Errorf("confidential upstream response")
+				}
 				if mode == "lost during download" {
 					f.lost.Store(2)
 					if check(ctx) == nil {
@@ -120,7 +124,8 @@ func TestClusterSSHImageCapacityNativeAuthority(t *testing.T) {
 				}
 				return v, ctx.Err()
 			}
-			err = runClusterSSHNetworkTargets(bootstrapContext(), f.a.Baseline, f.claims, f.deps, func(ctx context.Context, readers clusterSSHNetworkTargetReaders) error {
+			ctx := context.WithValue(bootstrapContext(), clusterSSHPrejoinDiagnosticKey{}, &clusterSSHPrejoinDiagnostic{operation: f.a.Lease.OperationID, started: time.Now()})
+			err = runClusterSSHNetworkTargets(ctx, f.a.Baseline, f.claims, f.deps, func(ctx context.Context, readers clusterSSHNetworkTargetReaders) error {
 				return withClusterSSHImageStorageCapacityAcquired(ctx, readers, source, func(_ context.Context, out []clusterSSHTargetStorageCapacity) error {
 					consumed = true
 					if len(out) != len(f.claims) {
@@ -152,13 +157,22 @@ func TestClusterSSHImageCapacityNativeAuthority(t *testing.T) {
 					return nil
 				}, acquire)
 			})
+			if mode == "acquisition failed" {
+				rejection := clusterSSHPrejoinRejectionFor(ctx)
+				if rejection == nil || rejection.Check != "PostgreSQL archive acquisition" || rejection.Observation != "check_rejected" || sourceReads != 1 {
+					t.Fatalf("missing sanitized failure or duplicate source acquisition: %+v reads=%d", rejection, sourceReads)
+				}
+			}
+			if err == nil && clusterSSHPrejoinRejectionFor(ctx) != nil {
+				t.Fatal("successful read recorded as rejected")
+			}
 			if image.closes != 1 {
 				t.Fatal("qualification archive leaked")
 			}
 			if err == nil && sourceReads != 3 {
 				t.Fatalf("source reads %d", sourceReads)
 			}
-			if (err == nil) != (mode == "expansion" || mode == "replacement" || mode == "new storage sample") || consumed != (mode != "inode exhausted" && mode != "lost during download" && mode != "source changed during download") {
+			if (err == nil) != (mode == "expansion" || mode == "replacement" || mode == "new storage sample") || consumed != (mode != "acquisition failed" && mode != "inode exhausted" && mode != "lost during download" && mode != "source changed during download") {
 				t.Fatalf("image-capacity authority: consumed=%v error=%v", consumed, err)
 			}
 			f.assertClosed(t)

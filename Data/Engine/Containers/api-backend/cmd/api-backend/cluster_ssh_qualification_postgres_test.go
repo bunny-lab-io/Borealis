@@ -27,8 +27,9 @@ func newSSHQualificationFixture(t *testing.T, replacement bool) sshPreparationAu
 func TestClusterSSHQualificationPostgresReadOnlyLifecycle(t *testing.T) {
 	t.Run("source staging authority and custody", testInspectionReleaseStaging)
 	t.Run("reserve once while source stages", testReserveDuringSourceStaging)
-	for _, replacement := range []bool{false, true} {
-		t.Run(map[bool]string{false: "expansion", true: "replacement"}[replacement], func(t *testing.T) {
+	for _, scenario := range []string{"expansion", "replacement", "capacity"} {
+		t.Run(scenario, func(t *testing.T) {
+			replacement := scenario != "expansion"
 			f := newSSHQualificationFixture(t, replacement)
 			s := f.c.store
 			id, err := s.pendingClusterSSHQualification(f.ctx)
@@ -71,16 +72,22 @@ func TestClusterSSHQualificationPostgresReadOnlyLifecycle(t *testing.T) {
 				}
 			}
 			report := newClusterSSHQualificationReport(work.Proof.Cohort.Attempt)
-			report.Checks[0].State = "blocked"
+			failed := 0
 			check := "vip_lease_get.deadline_exceeded"
 			if replacement {
-				report.Checks[1].State = "blocked"
-				check = "profile worker limits"
-				report.profileFailure = &clusterSSHPrejoinRejection{Check: check, Observation: "check_rejected", ElapsedMS: 123}
+				if scenario == "capacity" {
+					failed = 2
+					check = "PostgreSQL archive acquisition"
+				} else {
+					report.Checks[1].State = "blocked"
+					check = "profile worker limits"
+				}
+				report.readFailure = &clusterSSHPrejoinRejection{Check: check, Observation: "check_rejected", ElapsedMS: 123}
 			} else {
 				report.Checks[3].State = "blocked"
 				report.vipFailure, report.vipElapsedMS = "vip_lease_get.deadline_exceeded", 1000
 			}
+			report.Checks[failed].State = "blocked"
 			if err := s.completeClusterSSHQualification(f.ctx, work, report); err != nil {
 				t.Fatal("complete", err)
 			}
@@ -89,7 +96,7 @@ func TestClusterSSHQualificationPostgresReadOnlyLifecycle(t *testing.T) {
 				t.Fatal("missing fenced qualification diagnostic", err)
 			}
 			progress, err := s.clusterSSHInspectionProgress(f.ctx, id)
-			if err != nil || progress.Qualification == nil || progress.Qualification.Ready || progress.Qualification.Checks[0].State != "blocked" || progress.State != "waiting" {
+			if err != nil || progress.Qualification == nil || progress.Qualification.Ready || progress.Qualification.Checks[failed].State != "blocked" || progress.State != "waiting" {
 				t.Fatal("public report", err)
 			}
 			for _, target := range progress.Targets {
