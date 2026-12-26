@@ -154,6 +154,20 @@ export function buildClusterOperationTimeline(operation, events = [], nodes = []
     let tone = "recorded";
     let next = null;
     switch (event.event_type) {
+      case "ssh_prepared_admission_blocked":
+        // The controller keeps the operation running to retain custody, but
+        // excludes it from execution. Only its own current attempt can block it.
+        if (operation.kind === "ssh_onboarding" && event.state === "running" &&
+          detail.custody === "original_cohort_reserved" && ["prepare_ssh_targets", "apply_membership", "verify_quorum"].includes(detail.step)) {
+          label = "Admission blocked · Original request retained";
+          tone = "failed";
+          if (operation.state === "running" && detail.step === operation.current_step && hasAttempt && eventAttempt > 0 && eventAttempt === operation.attempt) {
+            next = { state: "running", step: detail.step, active: false, admissionBlocked: true, tone,
+              label: "Admission blocked · Keep the Engines online. Copy details for support. Do not resubmit.",
+              message: event.message };
+          }
+        }
+        break;
       case "ssh_check_started":
       case "ssh_inspection_interrupted":
       case "ssh_source_stage_ready":
@@ -271,6 +285,7 @@ export function buildClusterOperationTimeline(operation, events = [], nodes = []
     entries: entries.filter((_, index) => ordered[index].event_type !== "operation_soak_observed"),
     current: {
       state, step: current.step || "", attempt: current.attempt || Number(operation.attempt || 1),
+      admissionBlocked: state === "running" && current.admissionBlocked === true,
       id: "current", label: state !== "superseded" && current.label ? current.label
         : preparationRecovery ? PREPARATION_RECOVERY_LABEL
         : `${status}${step && ["running", "queued", "waiting", "failed"].includes(state) ? ` · ${step}` : ""}`,

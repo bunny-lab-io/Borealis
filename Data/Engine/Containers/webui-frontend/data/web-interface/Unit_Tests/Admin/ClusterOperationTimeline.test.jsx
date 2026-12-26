@@ -101,6 +101,21 @@ describe("cluster operation timeline", () => {
     expect(timeline.current).toMatchObject({ label: "In progress · engine-1 · Wait for traffic withdrawal", active: true, timestamp: 102 });
   });
 
+  it.each(["prepare_ssh_targets", "apply_membership", "verify_quorum"])("stops animation for reserved admission at %s without changing custody", (step) => {
+    const parent = { kind: "ssh_onboarding", current_step: step, attempt: 2, updated_at: 102 };
+    const blocked = { ...event(2, "ssh_prepared_admission_blocked", {
+      attempt: 2, step, custody: "original_cohort_reserved",
+    }), state: "running" };
+    const timeline = build([blocked], parent);
+    expect(timeline.current).toMatchObject({ state: "running", step, active: false, tone: "failed", soakLabel: "" });
+    expect(timeline.current.label).toMatch(/Admission blocked/);
+    expect(build([blocked], { ...parent, attempt: 3 }).current.active).toBe(true);
+    expect(build([blocked], { ...parent, current_step: "complete", state: "succeeded" }).current.tone).toBe("complete");
+    expect(build([blocked], { ...parent, kind: "membership_admit" }).current.active).toBe(true);
+    expect(build([blocked], { ...parent, current_step: "other" }).current.active).toBe(true);
+    expect(build([{ ...blocked, details: { attempt: 2, step } }], parent).current.active).toBe(true);
+  });
+
   it("retains failed attempts, marks retry boundary, and resumes only recorded step", () => {
     const timeline = build([
       event(1, "operation_failed", { step: "inspect_health", error: "Health check failed" }),

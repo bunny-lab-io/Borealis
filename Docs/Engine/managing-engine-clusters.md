@@ -233,7 +233,7 @@ If verification stops, keep the request open and both hosts reserved. Record the
 
 If preparation stops after a joining host starts K3s, leave all Engines running. Check **Cluster Events** for the result of automatic reconciliation. A request can retain its reservation and show **Running** after reconciliation is blocked. Record the request ID and the failed check before planning coordinated recovery.
 
-If **Cluster Events** reports that prepared admission is blocked, keep all three Engines running and keep the original request open. Record the operation ID, host, and failed check. A Ready Kubernetes node can still be waiting for Borealis admission. The generic **Retry** action cannot resume a completed SSH preparation with a blocked admission.
+If **Cluster Events** reports that prepared admission is blocked, keep all three Engines running and keep the original request open. Select **Copy details** for the original request. Record the operation ID, host and failed check for support. Do not submit a second request. A Ready Kubernetes node can still be waiting for Borealis admission. The generic **Retry** action cannot resume a completed SSH preparation with a blocked admission.
 
 <a id="check-a-joining-host-from-the-existing-engine"></a>
 

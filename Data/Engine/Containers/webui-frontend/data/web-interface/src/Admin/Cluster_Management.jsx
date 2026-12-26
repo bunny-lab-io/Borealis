@@ -766,6 +766,7 @@ function friendlyClusterEventName(value) {
 
 function clusterOperationStatusLabel(operation) {
   if (String(operation?.superseded_by || "").trim()) return "Superseded";
+  if (operation?.timeline?.current?.admissionBlocked) return "Blocked";
   const state = String(operation?.state || "unknown").toLowerCase();
   return state === "running" ? "In Progress" : titleCase(state);
 }
@@ -1393,14 +1394,15 @@ export default function ClusterManagement() {
         linkedEvents.push(event);
         eventsByOperation.set(operationID, linkedEvents);
       });
+      const timelineStale = Boolean(eventError) || snapshotUnavailable || snapshotReceivedAt <= 0 || eventsReceivedAt <= 0
+        || versionClock < snapshotReceivedAt || versionClock < eventsReceivedAt
+        || versionClock - snapshotReceivedAt > CLUSTER_SNAPSHOT_STALE_MS || versionClock - eventsReceivedAt > CLUSTER_SNAPSHOT_STALE_MS;
       return operations.map((operation) => {
         const linkedEvents = eventsByOperation.get(String(operation?.id || "")) || [];
         const nodeLabel = clusterOperationNodeLabel(operation, nodes, admissions, linkedEvents);
-        const details = buildClusterOperationDetails(operation, linkedEvents, nodeLabel);
+        const timeline = buildClusterOperationTimeline(operation, linkedEvents, nodes, admissions, { clock: soakClock, now: performance.now(), fresh: !timelineStale });
+        const details = buildClusterOperationDetails({ ...operation, timeline }, linkedEvents, nodeLabel);
         const timestamp = Number(operation?.created_at || operation?.started_at || operation?.updated_at || operation?.finished_at || 0);
-        const timelineStale = Boolean(eventError) || snapshotUnavailable || snapshotReceivedAt <= 0 || eventsReceivedAt <= 0
-          || versionClock < snapshotReceivedAt || versionClock < eventsReceivedAt
-          || versionClock - snapshotReceivedAt > CLUSTER_SNAPSHOT_STALE_MS || versionClock - eventsReceivedAt > CLUSTER_SNAPSHOT_STALE_MS;
         return {
           ...operation,
           operationLabel: friendlyClusterOperationName(operation),
@@ -1408,7 +1410,7 @@ export default function ClusterManagement() {
           detailSummary: details.summary,
           recoverySummary: details.recovery,
           detailsText: details.copyText,
-          timeline: buildClusterOperationTimeline(operation, linkedEvents, nodes, admissions, { clock: soakClock, now: performance.now(), fresh: !timelineStale }),
+          timeline,
           timelineStale,
           timestamp,
           timestampLabel: formatClusterTimestamp(timestamp),

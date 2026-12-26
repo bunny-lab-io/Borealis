@@ -625,6 +625,17 @@ describe("Cluster Management", () => {
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
   });
 
+  it("shows blocked paired admission without offering a new execution", async () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    state.operations = [{ id, kind: "ssh_onboarding", state: "running", attempt: 1, updated_at: 102, current_step: "apply_membership" }];
+    state.events = [{ id: 2, operation_id: id, event_type: "ssh_prepared_admission_blocked", created_at: 102,
+      state: "running", details: { attempt: 1, step: "apply_membership", custody: "original_cohort_reserved" } }];
+    renderClusterManagement("/cluster-management?tab=operations");
+    expect(await screen.findByText("Blocked")).toBeVisible();
+    expect(screen.getByText(/Keep the Engines online/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^(Retry|Cancel)$/ })).toBeNull();
+  });
+
   it("distinguishes an automatic outage from manual maintenance in Cluster Events", async () => {
     const recovery = {
       version: 2, origin: "automatic", operation_id: "op-03", node_id: "engine-3",
