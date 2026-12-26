@@ -75,20 +75,22 @@ type voterWriters struct {
 }
 
 // A registering peer can write only the heartbeat. In degraded quorum a
-// surviving supervisor can own the whole EtcdIsVoter condition on its peer.
+// surviving supervisor can own only the heartbeat or the full
+// EtcdIsVoter condition on its peer.
 // Only its matching timestamp floats. The full ownership, condition, vote
 // and transition remain in the receipt.
 func (w voterWriters) ownsClock(manager string, fields map[string]any) bool {
 	if fields == nil {
 		return false
 	}
-	if w.joining[manager] && len(fields) == 1 {
+	survivor := len(w.survivors) == 2 && slices.ContainsFunc(w.survivors, func(m clusterSSHSourceMember) bool {
+		return m.NodeUID != "" && m.Name != "" && manager == "k3s-supervisor@"+m.Name
+	})
+	if len(fields) == 1 && (survivor || w.joining[manager]) {
 		clock := clusterSSHStorageMap(fields, "f:lastHeartbeatTime")
 		return clock != nil && len(clock) == 0
 	}
-	if len(w.survivors) != 2 || !slices.ContainsFunc(w.survivors, func(m clusterSSHSourceMember) bool {
-		return m.NodeUID != "" && m.Name != "" && manager == "k3s-supervisor@"+m.Name
-	}) {
+	if !survivor {
 		return false
 	}
 	keys := [...]string{".", "f:lastHeartbeatTime", "f:lastTransitionTime", "f:message", "f:reason", "f:status", "f:type"}

@@ -172,50 +172,57 @@ func TestClusterSSHJoiningVoterHeartbeat(t *testing.T) {
 // In degraded quorum the surviving supervisor can own the entire voter
 // condition on the other survivor, even before the replacement registers.
 func TestClusterSSHSurvivorVoterHeartbeat(t *testing.T) {
-	for _, change := range []string{"heartbeat", "foreign", "unrelated ownership", "transition", "lost vote", "reversed", "detached write", "owner changed"} {
-		t.Run(change, func(t *testing.T) {
-			f := newSSHStorageFixture(t, true)
-			node := f.objects["/api/v1/nodes/"+f.a.Source.Members[1].Name]
-			meta := clusterSSHStorageMap(node, "metadata")
-			const before = "2026-12-23T07:10:16Z"
-			const after = "2026-12-23T07:15:16Z"
-			voter := map[string]any{"type": "EtcdIsVoter", "status": "True", "lastHeartbeatTime": before, "lastTransitionTime": before}
-			clusterSSHStorageMap(node, "status")["conditions"] = []any{voter}
-			fields := map[string]any{}
-			for _, k := range []string{".", "f:lastHeartbeatTime", "f:lastTransitionTime", "f:message", "f:reason", "f:status", "f:type"} {
-				fields[k] = map[string]any{}
-			}
-			entry := map[string]any{"manager": "k3s-supervisor@" + f.a.Source.Members[0].Name, "time": before, "operation": "Update", "apiVersion": "v1", "subresource": "status", "fieldsType": "FieldsV1", "fieldsV1": map[string]any{"f:status": map[string]any{"f:conditions": map[string]any{`k:{"type":"EtcdIsVoter"}`: fields}}}}
-			meta["managedFields"] = []any{entry}
-			if change == "foreign" {
-				entry["manager"] = "k3s-supervisor@unregistered"
-			}
-			if change == "unrelated ownership" {
-				fields["f:extra"] = map[string]any{}
-			}
-			consumed := false
-			err := withClusterSSHSourceStorage(context.Background(), f.authority, f.get, func(ctx context.Context, s clusterSSHStorageRequirements, c clusterSSHPreparationChecks) error {
-				consumed = true
-				f.mu.Lock()
-				defer f.mu.Unlock()
-				voter["lastHeartbeatTime"], entry["time"], meta["resourceVersion"] = after, after, "201"
-				switch change {
-				case "reversed":
-					voter["lastHeartbeatTime"] = "2026-12-23T07:01:16Z"
-					entry["time"] = voter["lastHeartbeatTime"]
-				case "lost vote":
-					voter["status"] = "False"
-				case "transition":
-					voter["lastTransitionTime"] = after
-				case "detached write":
-					voter["lastHeartbeatTime"] = before
-				case "owner changed":
-					entry["manager"] = "k3s-supervisor@" + f.a.Source.Members[1].Name
-				}
-				return nil
-			})
-			if !consumed || (err == nil) != (change == "heartbeat") {
-				t.Fatalf("consumed=%v err=%v", consumed, err)
+	for _, ownership := range []string{"condition", "heartbeat-only"} {
+		t.Run(ownership, func(t *testing.T) {
+			for _, change := range []string{"heartbeat", "foreign", "unrelated ownership", "transition", "lost vote", "reversed", "detached write", "owner changed"} {
+				t.Run(change, func(t *testing.T) {
+					f := newSSHStorageFixture(t, true)
+					node := f.objects["/api/v1/nodes/"+f.a.Source.Members[1].Name]
+					meta := clusterSSHStorageMap(node, "metadata")
+					const before = "2026-12-23T07:10:16Z"
+					const after = "2026-12-23T07:15:16Z"
+					voter := map[string]any{"type": "EtcdIsVoter", "status": "True", "lastHeartbeatTime": before, "lastTransitionTime": before}
+					clusterSSHStorageMap(node, "status")["conditions"] = []any{voter}
+					fields := map[string]any{}
+					for _, k := range []string{".", "f:lastHeartbeatTime", "f:lastTransitionTime", "f:message", "f:reason", "f:status", "f:type"} {
+						fields[k] = map[string]any{}
+					}
+					if ownership == "heartbeat-only" {
+						fields = map[string]any{"f:lastHeartbeatTime": map[string]any{}}
+					}
+					entry := map[string]any{"manager": "k3s-supervisor@" + f.a.Source.Members[0].Name, "time": before, "operation": "Update", "apiVersion": "v1", "subresource": "status", "fieldsType": "FieldsV1", "fieldsV1": map[string]any{"f:status": map[string]any{"f:conditions": map[string]any{`k:{"type":"EtcdIsVoter"}`: fields}}}}
+					meta["managedFields"] = []any{entry}
+					if change == "foreign" {
+						entry["manager"] = "k3s-supervisor@unregistered"
+					}
+					if change == "unrelated ownership" {
+						fields["f:extra"] = map[string]any{}
+					}
+					consumed := false
+					err := withClusterSSHSourceStorage(context.Background(), f.authority, f.get, func(ctx context.Context, s clusterSSHStorageRequirements, c clusterSSHPreparationChecks) error {
+						consumed = true
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						voter["lastHeartbeatTime"], entry["time"], meta["resourceVersion"] = after, after, "201"
+						switch change {
+						case "reversed":
+							voter["lastHeartbeatTime"] = "2026-12-23T07:01:16Z"
+							entry["time"] = voter["lastHeartbeatTime"]
+						case "lost vote":
+							voter["status"] = "False"
+						case "transition":
+							voter["lastTransitionTime"] = after
+						case "detached write":
+							voter["lastHeartbeatTime"] = before
+						case "owner changed":
+							entry["manager"] = "k3s-supervisor@" + f.a.Source.Members[1].Name
+						}
+						return nil
+					})
+					if !consumed || (err == nil) != (change == "heartbeat") {
+						t.Fatalf("consumed=%v err=%v", consumed, err)
+					}
+				})
 			}
 		})
 	}
