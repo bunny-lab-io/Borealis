@@ -1794,7 +1794,24 @@ CLUSTER_STAGED_REVISION_FILE="$TEST_DIRECTORY/missing"
 K3S_CLUSTER_ASSET_DIR="$TEST_DIRECTORY"
 BOREALIS_CLUSTER_DEPLOYMENT_MODE=candidate
 BOREALIS_CLUSTER_NODE_NAME=borealis-node-02
-validate_cluster_node_revision() { [[ "$CLUSTER_TARGET_REVISION" == "$TEST_REVISION" ]]; }
+K3S_KUBECONFIG="$IMAGE_MANIFEST"
+git() { [[ "$*" == *"rev-parse HEAD" ]] && echo "$TEST_REVISION"; }
+k3s_cluster_installed() { return 0; }
+k3s_kubectl() {
+  [[ "$*" == "-n borealis get borealiscluster/borealis -o jsonpath="* ]] || return 81
+  echo observed >> "$TEST_DIRECTORY/reads"
+  case "${!#}" in
+    'jsonpath={.spec.activeSize}') printf '%s' "${TEST_STATE%%:*}" ;;
+    'jsonpath={.spec.activeSize}:{.spec.desiredSize}:{.spec.baselineSHA}') printf '%s' "$TEST_STATE" ;;
+    *) return 82 ;;
+  esac
+  return "${TEST_EXIT:-0}"
+}
+if [[ -n "${ORDINARY:-}" ]]; then
+  CLUSTER_TARGET_REVISION="$TEST_REVISION"
+  validate_cluster_node_revision "$ORDINARY"
+  exit 0
+fi
 ensure_gum_bootstrap() { exit 61; }
 sync_and_reexec_if_needed() { exit 62; }
 stage_cluster_node_revision_images() { exit 63; }
@@ -1812,9 +1829,24 @@ python3() {
 }
 main --cluster-node-redeploy --revision "$TEST_REVISION" "$TEST_DIGEST"
 '''
-                result = self.run_engine_library(script, extra_env=env)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), ["hydrated", "reconciled"])
+                # The replacement already has three voters but only two admitted
+                # applications. Exercise the real node revision and mode guards.
+                reads = root / "reads"
+                for active in (1, 3, 2):
+                    reads.write_text("")
+                    env["TEST_STATE"] = f"{active}:3:{revision}"
+                    result = self.run_engine_library(script, extra_env=env)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), ["hydrated", "reconciled"])
+                    self.assertEqual(reads.read_text().splitlines(), ["observed"])
+                for changes in ({"TEST_STATE": "2:1:" + revision}, {"TEST_STATE": "2:3:" + "a" * 40},
+                                {"TEST_STATE": "2:3:"}, {"TEST_STATE": "2"}, {"TEST_STATE": "0:3:" + revision},
+                                {"TEST_EXIT": "1"}, {"ORDINARY": "image staging"}, {"ORDINARY": "redeploy"}):
+                    with self.subTest(rejection=changes):
+                        result = self.run_engine_library(script, extra_env={**env, **changes})
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertNotIn("hydrated", result.stdout)
+                        self.assertIn("requires enabled Borealis cluster", result.stderr)
                 path.write_bytes(raw + b" ")
                 result = self.run_engine_library(script, extra_env=env)
                 self.assertNotEqual(result.returncode, 0)

@@ -12072,7 +12072,18 @@ raise SystemExit(0 if len(pods) == expected and valid == expected else 1)
 cluster_mode_enabled() {
   k3s_cluster_installed || return 1
   [[ -s "${K3S_KUBECONFIG}" ]] || return 1
-  [[ "$(k3s_kubectl -n "${K3S_NAMESPACE}" get borealiscluster/borealis -o jsonpath='{.spec.activeSize}' 2>/dev/null || true)" =~ ^(1|3)$ ]]
+  local projection='{.spec.activeSize}' observed
+  # Membership can already be complete while application admission is
+  # pending. Only a prepared candidate can cross the replacement gap.
+  if [[ "${1:-}" == prepared ]]; then
+    projection+=':{.spec.desiredSize}:{.spec.baselineSHA}'
+  fi
+  observed="$(k3s_kubectl -n "${K3S_NAMESPACE}" get borealiscluster/borealis -o "jsonpath=${projection}" 2>/dev/null)" || return 1
+  if [[ "${1:-}" == prepared ]]; then
+    [[ "${observed}" == "2:3:${CLUSTER_TARGET_REVISION}" ]] && return 0
+    observed="${observed%%:*}"
+  fi
+  [[ "${observed}" =~ ^(1|3)$ ]]
 }
 
 cluster_api_request() {
@@ -12312,7 +12323,7 @@ validate_cluster_node_revision() {
   local action="$1"
   [[ "${CLUSTER_TARGET_REVISION}" =~ ^[0-9a-f]{40}$ ]] || die "Cluster node ${action} requires --revision with lowercase 40-character commit SHA."
   [[ "$(git -c "safe.directory=${SCRIPT_DIR}" -C "${SCRIPT_DIR}" rev-parse HEAD)" == "${CLUSTER_TARGET_REVISION}" ]] || die "Cluster node ${action} revision does not match worktree HEAD."
-  cluster_mode_enabled || die "Cluster node ${action} requires enabled Borealis cluster."
+  cluster_mode_enabled "${2:-}" || die "Cluster node ${action} requires enabled Borealis cluster."
 }
 
 prepare_cluster_node_runtime() (
@@ -12534,20 +12545,23 @@ cluster_node_stage_revision() {
 }
 
 cluster_node_redeploy() {
-  validate_cluster_node_revision "redeploy"
   local prepared_digest="${1:-}"
-  local staged_revision=""
-  [[ -r "${CLUSTER_STAGED_REVISION_FILE}" ]] && staged_revision="$(tr -d '[:space:]' < "${CLUSTER_STAGED_REVISION_FILE}")"
   if [[ -n "${prepared_digest}" ]]; then
     [[ "${IMAGE_MANIFEST}" == "${SCRIPT_DIR}/Engine/Deploy/image-manifest.json" && "${prepared_digest}" =~ ^[0-9a-f]{64}$ \
       && -z "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" && "${BOREALIS_CLUSTER_DEPLOYMENT_MODE:-}" == candidate ]] || die "Invalid prepared admission manifest binding."
+    validate_cluster_node_revision "redeploy" prepared
     wait_for_snapshot_images "${prepared_digest}"
     prepare_cluster_node_runtime
     load_existing_image_tags
-  elif [[ "${staged_revision}" == "${CLUSTER_TARGET_REVISION}" && -f "${IMAGE_MANIFEST}" ]]; then
-    load_existing_image_tags
   else
-    stage_cluster_node_revision_images
+    validate_cluster_node_revision "redeploy"
+    local staged_revision=""
+    [[ -r "${CLUSTER_STAGED_REVISION_FILE}" ]] && staged_revision="$(tr -d '[:space:]' < "${CLUSTER_STAGED_REVISION_FILE}")"
+    if [[ "${staged_revision}" == "${CLUSTER_TARGET_REVISION}" && -f "${IMAGE_MANIFEST}" ]]; then
+      load_existing_image_tags
+    else
+      stage_cluster_node_revision_images
+    fi
   fi
   [[ -n "${IMAGE_TAGS[api-backend]:-}" ]] || die "Cluster node redeploy staged API image is unavailable."
   BOREALIS_CLUSTER_API_IMAGE="${IMAGE_TAGS[api-backend]}" "${K3S_CLUSTER_ASSET_DIR}/cluster-node-workflow.sh" redeploy
