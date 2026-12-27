@@ -369,3 +369,65 @@ func TestClusterSSHStorageReplicaProjection(t *testing.T) {
 		t.Fatal("replica projection roundtrip failed")
 	}
 }
+
+func TestReplacementSharedStorageReconciliation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		accept bool
+	}{
+		{"scheduling report", true}, {"stopped cleanup", true}, {"both", true},
+		{"Reclaim", false}, {"PV owner", false}, {"PV UID", false}, {"replica owner", false},
+		{"live replica removed", false}, {"survivor stopped", false}, {"unique image lost", false},
+		{"different policy", false}, {"credential drift", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSSHStorageFixture(t, true)
+			list := sshStorageReplicaList(f, 0)
+			last := sshStorageReplica(f, 0, 2)
+			clusterSSHStorageMap(last, "status")["currentState"] = "stopped"
+			if tc.name == "unique image lost" {
+				image := "docker.io/longhornio/longhorn-engine@" + sshLonghornDriverPin("longhorn-engine").ManifestDigest
+				clusterSSHStorageMap(last, "spec")["image"] = image
+				clusterSSHStorageMap(last, "status")["currentImage"] = image
+			}
+			if tc.name == "survivor stopped" {
+				clusterSSHStorageMap(last, "spec")["nodeID"] = f.a.Source.Members[1].Name
+			}
+			called := false
+			err := withClusterSSHSourceStorage(context.Background(), f.authority, f.get, func(ctx context.Context, v clusterSSHStorageRequirements, _ clusterSSHPreparationChecks) error {
+				called = true
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				m := clusterSSHStorageMap(f.pv(0), "metadata")
+				if tc.name != "stopped cleanup" {
+					m["resourceVersion"] = "64134"
+					m["annotations"] = map[string]any{"longhorn.io/volume-scheduling-error": "precheck new replica failed: disks are unavailable"}
+				}
+				items := list["items"].([]any)
+				if tc.name != "scheduling report" {
+					list["items"] = items[:2]
+				}
+				switch tc.name {
+				case "Reclaim":
+					clusterSSHStorageMap(f.pv(0), "spec")["persistentVolumeReclaimPolicy"] = "Delete"
+				case "PV owner":
+					m["ownerReferences"] = []any{map[string]any{"uid": newClusterUUID()}}
+				case "PV UID":
+					m["uid"] = newClusterUUID()
+				case "replica owner":
+					clusterSSHStorageMap(sshStorageReplica(f, 0, 0), "metadata")["ownerReferences"].([]any)[0].(map[string]any)["uid"] = newClusterUUID()
+				case "live replica removed":
+					list["items"] = items[1:]
+				case "different policy":
+					clusterSSHStorageMap(f.volume(0), "spec")["numberOfReplicas"] = 2
+				case "credential drift":
+					clusterSSHStorageMap(f.objects[clusterSSHCNPGSecretPath], "metadata")["resourceVersion"] = "3"
+				}
+				return nil
+			})
+			if !called || (err == nil) != tc.accept {
+				t.Fatalf("consumed=%v error=%v, want success %v", called, err, tc.accept)
+			}
+		})
+	}
+}

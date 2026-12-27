@@ -117,6 +117,9 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 		trace.add(path, digest, clusterSSHStorageText(object, "kind"), []map[string]any{object})
 		return object, nil
 	}
+	var sharedPV map[string]any
+	var sharedReplicas []map[string]any
+	var sharedReplicaPath string
 	readList := func(path, kind, namespace string, limit int) ([]map[string]any, error) {
 		reason = ""
 		var raw json.RawMessage
@@ -133,6 +136,9 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 		if err == nil {
 			result.receipts[path] = digest
 			trace.add(path, digest, kind, items)
+			if path == sharedReplicaPath {
+				sharedReplicas = items
+			}
 		} else {
 			reason = " invalid list"
 		}
@@ -209,6 +215,10 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 				return fail("shared artifact volume health and placement")
 			}
 			artifactFound = true
+			if len(source.Members) == 2 && !executing {
+				sharedPV = pv
+				sharedReplicaPath = clusterSSHStorageReplicasPath(pvName)
+			}
 			value.Role = "artifacts"
 			result.Requirements.ArtifactReplicaBytes = value.Bytes
 		} else if node, active := activeClaims[id.Name]; active {
@@ -315,6 +325,11 @@ func collectClusterSSHStorageFor(ctx context.Context, source clusterSSHSourceCoh
 	}
 	digest := sha256.Sum256(wire)
 	result.Requirements.observation = hex.EncodeToString(digest[:])
+	// Preserve the complete observation above. Only the private comparison
+	// between validated replacement reads uses the shared volume's custody.
+	if sharedPV != nil && !result.bindSharedStorageInputs(source, sharedPV, sharedReplicas) {
+		return fail("shared storage custody")
+	}
 	return result, ""
 }
 

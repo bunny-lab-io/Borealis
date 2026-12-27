@@ -1,8 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
 	"maps"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -58,8 +59,42 @@ func (s clusterSSHStorageUsage) consistentWith(prior clusterSSHStorageUsage) boo
 	return changed || s.revision == prior.revision
 }
 
+// Longhorn can collect a stopped, failed copy on the departed Engine and
+// publish a new scheduling report while the replacement is being prepared.
+// Keep the PV contract and all other replicas fixed. Every copy (including
+// failed copies) was checked for ownership and still contributes image demand.
+func (s clusterSSHStorageObservation) bindSharedStorageInputs(source clusterSSHSourceCohort, pv map[string]any, replicas []map[string]any) bool {
+	meta := clusterSSHStorageMap(pv, "metadata")
+	name := clusterSSHStorageText(meta, "name")
+	kept := make([]map[string]any, 0, len(replicas))
+	for _, replica := range replicas {
+		spec := clusterSSHStorageMap(replica, "spec")
+		node := clusterSSHStorageText(spec, "nodeID")
+		_, parseErr := time.Parse(time.RFC3339, clusterSSHStorageText(spec, "failedAt"))
+		if parseErr == nil && clusterSSHStorageName(node) && clusterSSHStorageMap(replica, "status")["currentState"] == "stopped" &&
+			!slices.ContainsFunc(source.Members, func(m clusterSSHSourceMember) bool { return m.Name == node }) {
+			continue
+		}
+		kept = append(kept, replica)
+	}
+	if len(kept) == 0 {
+		return false
+	}
+	contract, err := json.Marshal([]any{meta["uid"], meta["ownerReferences"], meta["finalizers"], meta["labels"], pv["spec"]})
+	if err != nil {
+		return false
+	}
+	copies, err := json.Marshal(kept)
+	if err != nil {
+		return false
+	}
+	s.receipts[clusterSSHStoragePVPrefix+name] = sha256.Sum256(contract)
+	s.receipts[clusterSSHStorageReplicasPath(name)] = sha256.Sum256(copies)
+	return true
+}
+
 func (s clusterSSHStorageObservation) sameInputs(prior clusterSSHStorageObservation) bool {
-	if !maps.Equal(s.receipts, prior.receipts) || !reflect.DeepEqual(s.Requirements, prior.Requirements) || len(s.usage) != len(prior.usage) {
+	if !maps.Equal(s.receipts, prior.receipts) || storagePlanDifference(s.Requirements, prior.Requirements) != "" || len(s.usage) != len(prior.usage) {
 		return false
 	}
 	for path, now := range s.usage {
