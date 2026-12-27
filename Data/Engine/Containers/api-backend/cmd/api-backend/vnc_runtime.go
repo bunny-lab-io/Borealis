@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -1063,6 +1064,40 @@ func vncHandoffHandler(auth *authService, runtime *vncRuntime) http.HandlerFunc 
 	}
 }
 
+func validViewerID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+func observeVNCParticipant(ctx context.Context, auth *authService, profile operatorProfile, agentID, sessionID string) (map[string]any, error) {
+	result, status, denied := vpnAuthorizedDevice(ctx, auth, profile, agentID)
+	if status >= 500 {
+		return nil, errors.New("device_lookup_unavailable")
+	}
+	if denied != nil || result.Route == nil || result.Device.AgentID != agentID || result.Device.GUID == "" {
+		return nil, nil
+	}
+	resp, _, failure := remoteFilePostWorkerJSON(ctx, auth, result.Route, "/remote-desktop/vnc/participant", map[string]any{
+		"worker_guid": result.Route.WorkerGUID, "route_generation": result.Route.Generation,
+		"device_guid": result.Device.GUID, "agent_id": agentID,
+		"session_id": sessionID, "operator_id": profile.Username,
+	}, 2*time.Second)
+	if failure != nil {
+		return nil, errors.New("viewer_lookup_unavailable")
+	}
+	id, ok := resp["participant_id"].(string)
+	if !ok || (id != "" && !validViewerID(id)) {
+		return nil, errors.New("invalid_participant_observation")
+	}
+	if id == "" {
+		return nil, nil
+	}
+	return map[string]any{"session_id": sessionID, "agent_id": agentID, "current_participant_id": id}, nil
+}
+
 func vncSessionsHandler(auth *authService, runtime *vncRuntime) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		profile, err := auth.currentProfile(r.Context(), r)
@@ -1076,7 +1111,24 @@ func vncSessionsHandler(auth *authService, runtime *vncRuntime) http.HandlerFunc
 		}
 		sessionID := cleanText(r.URL.Query().Get("session_id"))
 		agentID := cleanText(r.URL.Query().Get("agent_id"))
-		sessions := runtime.listSessions()
+		var sessions []*vncCollaborationSession
+		if sessionID == "" {
+			sessions = runtime.listSessions()
+		} else if session := runtime.sessionByID(sessionID); session != nil {
+			sessions = append(sessions, session)
+		} else if agentID != "" && validViewerID(sessionID) {
+			// Another API replica can own the collaboration map. This is a
+			// scoped read only. Never recreate a session, grant or credential.
+			viewer, err := observeVNCParticipant(r.Context(), auth, profile, agentID, sessionID)
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "site_worker_unavailable"})
+				return
+			}
+			if viewer != nil {
+				writeJSON(w, http.StatusOK, map[string]any{"sessions": []map[string]any{viewer}, "count": 1})
+				return
+			}
+		}
 		visible := []map[string]any{}
 		for _, session := range sessions {
 			if sessionID != "" && session.SessionID != sessionID {

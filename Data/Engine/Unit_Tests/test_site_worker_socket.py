@@ -2989,6 +2989,19 @@ def test_desktop_bridges_one_viewer_and_joins_before_settlement(tmp_path, monkey
     events = []
     monkeypatch.setattr(runtime, "_notify_vnc_session_event", lambda **event: events.append(event))
     reply = _desktop_post(runtime, data)
+    inquiry = dict(session_id="session", agent_id=AGENT_ID, operator_id="unit", device_guid=AGENT_GUID,
+                   worker_guid=runtime.worker_guid, route_generation=1)
+    def participant(**changes):
+        response = _desktop_post(runtime, {**inquiry, **changes}, "participant")
+        assert response.status_code == 200
+        return response.get_json()
+    expected = {"participant_id": "one" if protocol == "vnc" else ""}
+    assert participant() == expected
+    assert runtime.app.test_client().post("/remote-desktop/vnc/participant", json=inquiry).status_code == 401
+    assert _desktop_post(runtime, dict(inquiry, worker_guid="other"), "participant").status_code == 400
+    for wrong in (dict(agent_id="other"), dict(operator_id="other"), dict(session_id="other"),
+                  dict(device_guid="other"), dict(route_generation=2)):
+        assert participant(**wrong) == {"participant_id": ""}
     assert reply.status_code == 200 and "privTEST" not in reply.get_data(as_text=True)
     assert _claim_count(runtime) == 1
     token = reply.get_json()["token"]
@@ -3024,7 +3037,7 @@ def test_desktop_bridges_one_viewer_and_joins_before_settlement(tmp_path, monkey
                     assert browser.subprotocol == "guacamole"
                     while frame not in "".join(sent):
                         sent.append(await browser.recv())
-                    assert _claim_count(runtime) == 1
+                    assert _claim_count(runtime) == 1 and participant() == expected
                     async with websockets.connect(url, subprotocols=["guacamole"], proxy=None) as duplicate:
                         await duplicate.wait_closed()
                         assert duplicate.close_code == 1008
@@ -3034,6 +3047,7 @@ def test_desktop_bridges_one_viewer_and_joins_before_settlement(tmp_path, monkey
                     await browser.wait_closed()
 
     asyncio.run(asyncio.wait_for(exercise(), 8))
+    assert participant() == {"participant_id": ""}
     assert frame in "".join(sent) and "privTEST" not in "".join(sent)
     if protocol == "vnc":
         assert sorted(item["event"] for item in events) == ["close", "first_frame", "open", "transport_confirm"]

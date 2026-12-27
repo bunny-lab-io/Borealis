@@ -42,6 +42,7 @@ class ActiveVncConnection:
     role: str
     protocol: str
     revoked: threading.Event
+    input_guard: Callable
 
 
 class VncProxyServer:
@@ -191,7 +192,7 @@ class VncProxyServer:
             agent_id=session.agent_id or "",
             operator_id=session.operator_id or "",
             role=session.role or "",
-            protocol=session.protocol, revoked=session.revoked,
+            protocol=session.protocol, revoked=session.revoked, input_guard=session.input_guard,
         )
         with self._active_connections_lock:
             self._active_connections[connection_id] = record
@@ -227,6 +228,23 @@ class VncProxyServer:
             except Exception:
                 self.logger.debug("Failed to schedule Guacamole VNC websocket close.", exc_info=True)
         return revoked + len(targets)
+
+    def participant_id(self, agent_id: str, session_id: str, operator_id: str,
+                       generation: int, device_guid: str) -> str:
+        def matches(viewer):
+            return (viewer.protocol == "vnc" and viewer.agent_id == agent_id
+                    and viewer.session_id == session_id and viewer.operator_id == operator_id
+                    and not viewer.revoked.is_set())
+
+        # Reserve/restore use the same lock. Never hold it across a database read.
+        with self._active_connections_lock:
+            viewer = next((v for v in self._active_connections.values() if matches(v)), None)
+            if viewer is None:
+                viewer = self.guacamole_registry.pending_viewer(matches)
+        if viewer is None:
+            return ""
+        with viewer.input_guard(generation, device_guid):
+            return viewer.participant_id if not viewer.revoked.is_set() else ""
 
     def disconnect_agent(self, agent_id: str) -> int:
         return self._close_matching_connections(

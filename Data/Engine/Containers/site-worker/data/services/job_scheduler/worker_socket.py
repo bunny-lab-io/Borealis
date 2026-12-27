@@ -1611,6 +1611,28 @@ class SiteWorkerSocketRuntime:
                 if not handed_off:
                     self._queue_desktop_receipt(ticket, "Failed")
 
+        @self.app.route("/remote-desktop/vnc/participant", methods=["POST"])
+        def _remote_desktop_participant():
+            requirement = self._require_internal_request()
+            if requirement:
+                payload, status = requirement
+                return jsonify(payload), status
+            data = request.get_json(silent=True)
+            if (not isinstance(data, dict) or data.get("worker_guid") != self.worker_guid
+                    or type(data.get("route_generation")) is not int or data["route_generation"] < 1
+                    or not all(isinstance(data.get(k), str) and data[k] for k in (
+                        "session_id", "agent_id", "operator_id", "device_guid"))):
+                return jsonify({"error": "session_identity_required"}), 400
+            proxy = self._guacamole_proxy
+            try:
+                participant = proxy.participant_id(
+                    data["agent_id"], data["session_id"], data["operator_id"],
+                    data["route_generation"], data["device_guid"].upper(),
+                ) if proxy else ""
+            except PermissionError:
+                participant = ""
+            return jsonify({"participant_id": participant}), 200
+
         @self.app.route("/remote-desktop/vnc/disconnect", methods=["POST"])
         def _remote_desktop_disconnect():
             requirement = self._require_internal_request()
@@ -1984,7 +2006,9 @@ class SiteWorkerSocketRuntime:
         ticket = self.admission.admit(kind="desktop", hostname=hostname, route_generation=generation)
 
         @contextmanager
-        def guard():
+        def guard(expected_generation=generation, expected_guid=guid):
+            if expected_generation != generation or expected_guid != guid:
+                raise PermissionError("desktop_identity_changed")
             # Agent, peer and placement are live authority, not a copy of the
             # complete environment. Credentials remain in the bridge only.
             try:

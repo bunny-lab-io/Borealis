@@ -263,6 +263,11 @@ class GuacamoleSessionRegistry:
             self._cleanup()
             return self._sessions.get(token)
 
+    def pending_viewer(self, matches: Callable) -> Optional[GuacamoleVncSession]:
+        with self._lock:
+            self._cleanup()
+            return next((viewer for viewer in self._sessions.values() if matches(viewer)), None)
+
     def revoke(self, token: str) -> bool:
         return bool(token and self.revoke_matching(lambda item: item.token == token))
 
