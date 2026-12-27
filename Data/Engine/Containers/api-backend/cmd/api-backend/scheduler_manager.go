@@ -1293,6 +1293,23 @@ func (m *goSchedulerManager) callSiteWorkerHostService(ctx context.Context, rout
 	if strings.EqualFold(cleanText(response["status"]), "error") {
 		return response, "agent_error", errors.New(firstText(cleanText(response["detail"]), cleanText(response["message"]), cleanText(response["error"]), "agent_error"))
 	}
+	// A duplicate delivery may only acknowledge custody. Match the
+	// operation before allowing any scheduler transition, including failure.
+	request := schedulerAnyMap(body["payload"])
+	status := strings.ToLower(cleanText(response["status"]))
+	switch cleanText(body["event_name"]) {
+	case "patch_install_request":
+		ok, typed := response["ok"].(bool)
+		if !typed || ok != (status == "completed") || (status != "completed" && status != "failed") || cleanText(response["request_id"]) == "" ||
+			cleanText(response["request_id"]) != cleanText(request["request_id"]) {
+			return response, "patch_outcome_unconfirmed", errSchedulerOutcomeUnknown
+		}
+	case "agent_maintenance_request":
+		op := cleanText(response["operation_id"])
+		if op == "" || (status != "active" && (status != "ok" || op != cleanText(request["operation_id"]))) {
+			return response, "maintenance_outcome_unconfirmed", errSchedulerOutcomeUnknown
+		}
+	}
 	return response, "called", nil
 }
 

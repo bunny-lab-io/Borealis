@@ -334,7 +334,9 @@ def _authenticate_socket_agent(
     }
 
 
-_TRACKED_HOST_EVENTS = {
+_VNC_EVENTS = {"vnc_start", "vnc_stop", "vnc_refresh", "vnc_credential_request"}
+_MAINTENANCE_EVENTS = {"patch_install_request", "agent_maintenance_request"}
+_TRACKED_HOST_EVENTS = _VNC_EVENTS | _MAINTENANCE_EVENTS | {
     "quick_job_run", "service_control_action", "software_inventory_refresh_request",
     "patch_inventory_refresh_request", "process_management_request", "registry_management_request",
     "file_management_request", "remote_shell_restart",
@@ -343,9 +345,6 @@ _TRACKED_HOST_EVENTS = {
 }
 _PASSIVE_HOST_EVENTS = {
     "vpn_tunnel_start", "vpn_tunnel_stop", "vpn_tunnel_activity",
-}
-_UNSUPPORTED_TERMINAL_EVENTS = {
-    "vnc_start", "vnc_stop", "vnc_refresh", "vnc_credential_request",
 }
 
 
@@ -398,6 +397,10 @@ class SiteWorkerSocketRuntime:
         self._registered_generations: Dict[str, int] = {}
         self._operation_versions: Dict[str, int] = {}
         self._file_operation_versions: Dict[str, int] = {}
+        self._desktop_sids = set()
+        self._maintenance_sids = set()
+        self._desktop_receipts = {}
+        self._desktop_lock = threading.Lock()
         self._file_custody: Dict[str, Dict[str, Any]] = {}
         self._file_custody_ids: Dict[str, str] = {}
         self._file_custody_lock = threading.RLock()
@@ -1336,13 +1339,6 @@ class SiteWorkerSocketRuntime:
             if agent_id != str(claims.get("agent_id") or "").strip():
                 return jsonify({"error": "device_mismatch"}), 403
 
-            try:
-                self._require_desktop_terminal_adapter()
-            except AdmissionError as exc:
-                return jsonify({"error": _worker_error_code(exc)}), 503
-            if not self._ensure_guacamole_proxy():
-                return jsonify({"error": "guacamole_proxy_unavailable"}), 503
-
             protocol = str(data.get("protocol") or "vnc").strip().lower()
             if protocol not in {"vnc", "rdp"}:
                 return jsonify({"error": "invalid_remote_desktop_protocol"}), 400
@@ -1387,17 +1383,178 @@ class SiteWorkerSocketRuntime:
                 dpi = 96
             performance_preference = normalize_guacamole_performance_preference(data.get("performance_preference"))
             image_codec = normalize_guacamole_image_codec(data.get("image_codec"))
-            if protocol == "rdp":
-                guacamole_session = self._guacamole_registry.create(
+            try:
+                ticket, guard = self._admit_desktop(claims, agent_id, operator_id, host)
+            except AdmissionError as exc:
+                return jsonify({"error": _worker_error_code(exc)}), 503
+            handed_off = False
+
+            def register(**kwargs):
+                nonlocal handed_off
+                with guard():
+                    session = self._guacamole_registry.create(
+                        **kwargs, deadline=claims["exp"], input_guard=guard,
+                        settled=lambda status: self._queue_desktop_receipt(ticket, status),
+                    )
+                    handed_off = True
+                    return session
+
+            try:
+                if not self._ensure_guacamole_proxy():
+                    return jsonify({"error": "guacamole_proxy_unavailable"}), 503
+                if protocol == "rdp":
+                    guacamole_session = register(
+                        agent_id=agent_id,
+                        host=host,
+                        port=port,
+                        password=password,
+                        protocol="rdp",
+                        username=username,
+                        domain=domain,
+                        security=security,
+                        ignore_cert=ignore_cert,
+                        operator_id=operator_id,
+                        session_id=session_id,
+                        participant_id=participant_id,
+                        role=role,
+                        width=width,
+                        height=height,
+                        dpi=dpi,
+                        performance_preference=performance_preference,
+                        image_codec=image_codec,
+                    )
+                    self._log("remote_desktop_rdp_session_registered port={0}".format(port))
+                    return jsonify({"status": "ok", "token": guacamole_session.token}), 200
+                auth_probe_enabled = _normalize_bool(
+                    data.get("auth_probe"),
+                    _normalize_bool(os.environ.get("BOREALIS_VNC_AUTH_PROBE"), False),
+                )
+                security_preflight_enabled = (
+                    not auth_probe_enabled
+                    and _normalize_bool(
+                        data.get("security_preflight"),
+                        _normalize_bool(os.environ.get("BOREALIS_VNC_SECURITY_PREFLIGHT"), True),
+                    )
+                )
+                if security_preflight_enabled:
+                    security_preflight = probe_vnc_security(
+                        host,
+                        port,
+                        timeout_seconds=_env_float("BOREALIS_VNC_SECURITY_PREFLIGHT_TIMEOUT_SECONDS", 1.5, 0.25),
+                    )
+                else:
+                    security_preflight = VncAuthProbeResult(False, True, "security_preflight_disabled")
+                security_preflight_detail = vnc_auth_probe_payload(security_preflight)
+                security_types = ".".join(str(item) for item in security_preflight_detail.get("offered_security_types") or [])
+                self._log(
+                    (
+                        "remote_desktop_vnc_security_preflight_result port={0} "
+                        "enabled={1} checked={2} ok={3} reason={4} stage={5} server_version={6} "
+                        "offered_security_types={7} elapsed_ms={8} socket_error={9}"
+                    ).format(
+                        port,
+                        bool(security_preflight_enabled),
+                        security_preflight.checked,
+                        security_preflight.ok,
+                        security_preflight.reason,
+                        security_preflight.stage,
+                        security_preflight.server_version,
+                        security_types or "-",
+                        security_preflight.elapsed_ms,
+                        security_preflight.socket_error,
+                    ),
+                    level="INFO" if security_preflight.ok else "WARNING",
+                )
+                if security_preflight.checked and not security_preflight.ok:
+                    error_code = _vnc_auth_probe_error(security_preflight.reason)
+                    status_code = _vnc_auth_probe_status(error_code)
+                    self._log(
+                        "remote_desktop_vnc_security_preflight_failed port={0} error={1} reason={2}".format(
+                            port,
+                            error_code,
+                            security_preflight.reason,
+                        ),
+                        level="WARNING",
+                    )
+                    return (
+                        jsonify(
+                            {
+                                "error": error_code,
+                                "detail": security_preflight.reason,
+                                "auth_probe": security_preflight_detail,
+                            }
+                        ),
+                        status_code,
+                    )
+                self._log(
+                    "remote_desktop_vnc_auth_probe_start port={0} enabled={1}".format(
+                        port,
+                        bool(auth_probe_enabled),
+                    )
+                )
+                auth_probe = wait_for_vnc_auth_ready(
+                    host,
+                    port,
+                    password,
+                    timeout_seconds=_env_float("BOREALIS_VNC_AUTH_PROBE_WAIT_SECONDS", 5.0, 0.25),
+                    poll_interval_seconds=_env_float("BOREALIS_VNC_AUTH_PROBE_POLL_INTERVAL_SECONDS", 0.5, 0.1),
+                    enabled=auth_probe_enabled,
+                )
+                auth_probe_detail = vnc_auth_probe_payload(auth_probe)
+                offered_security_types = ".".join(str(item) for item in auth_probe_detail.get("offered_security_types") or [])
+                self._log(
+                    (
+                        "remote_desktop_vnc_auth_probe_result port={0} "
+                        "enabled={1} checked={2} ok={3} reason={4} stage={5} server_version={6} "
+                        "offered_security_types={7} selected_security_type={8} auth_result={9} "
+                        "framebuffer_width={10} framebuffer_height={11} desktop_name_length={12} "
+                        "elapsed_ms={13} socket_error={14}"
+                    ).format(
+                        port,
+                        bool(auth_probe_enabled),
+                        auth_probe.checked,
+                        auth_probe.ok,
+                        auth_probe.reason,
+                        auth_probe.stage,
+                        auth_probe.server_version,
+                        offered_security_types or "-",
+                        auth_probe.selected_security_type,
+                        auth_probe.auth_result if auth_probe.auth_result is not None else "",
+                        auth_probe.framebuffer_width,
+                        auth_probe.framebuffer_height,
+                        auth_probe.desktop_name_length,
+                        auth_probe.elapsed_ms,
+                        auth_probe.socket_error,
+                    ),
+                    level="INFO" if auth_probe.ok else "WARNING",
+                )
+                if auth_probe.checked and not auth_probe.ok:
+                    error_code = _vnc_auth_probe_error(auth_probe.reason)
+                    status_code = _vnc_auth_probe_status(error_code)
+                    self._log(
+                        "remote_desktop_vnc_auth_probe_failed port={0} error={1} reason={2}".format(
+                            port,
+                            error_code,
+                            auth_probe.reason,
+                        ),
+                        level="WARNING",
+                    )
+                    return (
+                        jsonify(
+                            {
+                                "error": error_code,
+                                "detail": auth_probe.reason,
+                                "auth_probe": auth_probe_detail,
+                            }
+                        ),
+                        status_code,
+                    )
+
+                guacamole_session = register(
                     agent_id=agent_id,
                     host=host,
                     port=port,
                     password=password,
-                    protocol="rdp",
-                    username=username,
-                    domain=domain,
-                    security=security,
-                    ignore_cert=ignore_cert,
                     operator_id=operator_id,
                     session_id=session_id,
                     participant_id=participant_id,
@@ -1407,189 +1564,52 @@ class SiteWorkerSocketRuntime:
                     dpi=dpi,
                     performance_preference=performance_preference,
                     image_codec=image_codec,
-                )
-                self._log("remote_desktop_rdp_session_registered port={0}".format(port))
-                return jsonify({"status": "ok", "token": guacamole_session.token}), 200
-            auth_probe_enabled = _normalize_bool(
-                data.get("auth_probe"),
-                _normalize_bool(os.environ.get("BOREALIS_VNC_AUTH_PROBE"), False),
-            )
-            security_preflight_enabled = (
-                not auth_probe_enabled
-                and _normalize_bool(
-                    data.get("security_preflight"),
-                    _normalize_bool(os.environ.get("BOREALIS_VNC_SECURITY_PREFLIGHT"), True),
-                )
-            )
-            if security_preflight_enabled:
-                security_preflight = probe_vnc_security(
-                    host,
-                    port,
-                    timeout_seconds=_env_float("BOREALIS_VNC_SECURITY_PREFLIGHT_TIMEOUT_SECONDS", 1.5, 0.25),
-                )
-            else:
-                security_preflight = VncAuthProbeResult(False, True, "security_preflight_disabled")
-            security_preflight_detail = vnc_auth_probe_payload(security_preflight)
-            security_types = ".".join(str(item) for item in security_preflight_detail.get("offered_security_types") or [])
-            self._log(
-                (
-                    "remote_desktop_vnc_security_preflight_result port={0} "
-                    "enabled={1} checked={2} ok={3} reason={4} stage={5} server_version={6} "
-                    "offered_security_types={7} elapsed_ms={8} socket_error={9}"
-                ).format(
-                    port,
-                    bool(security_preflight_enabled),
-                    security_preflight.checked,
-                    security_preflight.ok,
-                    security_preflight.reason,
-                    security_preflight.stage,
-                    security_preflight.server_version,
-                    security_types or "-",
-                    security_preflight.elapsed_ms,
-                    security_preflight.socket_error,
-                ),
-                level="INFO" if security_preflight.ok else "WARNING",
-            )
-            if security_preflight.checked and not security_preflight.ok:
-                error_code = _vnc_auth_probe_error(security_preflight.reason)
-                status_code = _vnc_auth_probe_status(error_code)
-                self._log(
-                    "remote_desktop_vnc_security_preflight_failed port={0} error={1} reason={2}".format(
-                        port,
-                        error_code,
-                        security_preflight.reason,
+                    confirm_transport=lambda reason: self._notify_vnc_session_event(
+                        event="transport_confirm",
+                        agent_id=agent_id,
+                        session_id=session_id,
+                        participant_id=participant_id,
+                        reason=reason,
                     ),
-                    level="WARNING",
+                    on_open=lambda: self._notify_vnc_session_event(
+                        event="open",
+                        agent_id=agent_id,
+                        session_id=session_id,
+                        participant_id=participant_id,
+                    ),
+                    on_first_frame=lambda opcode: self._notify_vnc_session_event(
+                        event="first_frame",
+                        agent_id=agent_id,
+                        session_id=session_id,
+                        participant_id=participant_id,
+                        reason=str(opcode or ""),
+                    ),
+                    on_close=lambda reason: self._notify_vnc_session_event(
+                        event="close",
+                        agent_id=agent_id,
+                        session_id=session_id,
+                        participant_id=participant_id,
+                        reason=reason,
+                    ),
+                )
+                self._log(
+                    "remote_desktop_session_registered port={0}".format(port)
                 )
                 return (
                     jsonify(
                         {
-                            "error": error_code,
-                            "detail": security_preflight.reason,
-                            "auth_probe": security_preflight_detail,
-                        }
-                    ),
-                    status_code,
-                )
-            self._log(
-                "remote_desktop_vnc_auth_probe_start port={0} enabled={1}".format(
-                    port,
-                    bool(auth_probe_enabled),
-                )
-            )
-            auth_probe = wait_for_vnc_auth_ready(
-                host,
-                port,
-                password,
-                timeout_seconds=_env_float("BOREALIS_VNC_AUTH_PROBE_WAIT_SECONDS", 5.0, 0.25),
-                poll_interval_seconds=_env_float("BOREALIS_VNC_AUTH_PROBE_POLL_INTERVAL_SECONDS", 0.5, 0.1),
-                enabled=auth_probe_enabled,
-            )
-            auth_probe_detail = vnc_auth_probe_payload(auth_probe)
-            offered_security_types = ".".join(str(item) for item in auth_probe_detail.get("offered_security_types") or [])
-            self._log(
-                (
-                    "remote_desktop_vnc_auth_probe_result port={0} "
-                    "enabled={1} checked={2} ok={3} reason={4} stage={5} server_version={6} "
-                    "offered_security_types={7} selected_security_type={8} auth_result={9} "
-                    "framebuffer_width={10} framebuffer_height={11} desktop_name_length={12} "
-                    "elapsed_ms={13} socket_error={14}"
-                ).format(
-                    port,
-                    bool(auth_probe_enabled),
-                    auth_probe.checked,
-                    auth_probe.ok,
-                    auth_probe.reason,
-                    auth_probe.stage,
-                    auth_probe.server_version,
-                    offered_security_types or "-",
-                    auth_probe.selected_security_type,
-                    auth_probe.auth_result if auth_probe.auth_result is not None else "",
-                    auth_probe.framebuffer_width,
-                    auth_probe.framebuffer_height,
-                    auth_probe.desktop_name_length,
-                    auth_probe.elapsed_ms,
-                    auth_probe.socket_error,
-                ),
-                level="INFO" if auth_probe.ok else "WARNING",
-            )
-            if auth_probe.checked and not auth_probe.ok:
-                error_code = _vnc_auth_probe_error(auth_probe.reason)
-                status_code = _vnc_auth_probe_status(error_code)
-                self._log(
-                    "remote_desktop_vnc_auth_probe_failed port={0} error={1} reason={2}".format(
-                        port,
-                        error_code,
-                        auth_probe.reason,
-                    ),
-                    level="WARNING",
-                )
-                return (
-                    jsonify(
-                        {
-                            "error": error_code,
-                            "detail": auth_probe.reason,
+                            "status": "ok",
+                            "token": guacamole_session.token,
                             "auth_probe": auth_probe_detail,
                         }
                     ),
-                    status_code,
+                    200,
                 )
-
-            guacamole_session = self._guacamole_registry.create(
-                agent_id=agent_id,
-                host=host,
-                port=port,
-                password=password,
-                operator_id=operator_id,
-                session_id=session_id,
-                participant_id=participant_id,
-                role=role,
-                width=width,
-                height=height,
-                dpi=dpi,
-                performance_preference=performance_preference,
-                image_codec=image_codec,
-                confirm_transport=lambda reason: self._notify_vnc_session_event(
-                    event="transport_confirm",
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    participant_id=participant_id,
-                    reason=reason,
-                ),
-                on_open=lambda: self._notify_vnc_session_event(
-                    event="open",
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    participant_id=participant_id,
-                ),
-                on_first_frame=lambda opcode: self._notify_vnc_session_event(
-                    event="first_frame",
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    participant_id=participant_id,
-                    reason=str(opcode or ""),
-                ),
-                on_close=lambda reason: self._notify_vnc_session_event(
-                    event="close",
-                    agent_id=agent_id,
-                    session_id=session_id,
-                    participant_id=participant_id,
-                    reason=reason,
-                ),
-            )
-            self._log(
-                "remote_desktop_session_registered port={0}".format(port)
-            )
-            return (
-                jsonify(
-                    {
-                        "status": "ok",
-                        "token": guacamole_session.token,
-                        "auth_probe": auth_probe_detail,
-                    }
-                ),
-                200,
-            )
+            except (AdmissionError, PermissionError, ValueError):
+                return jsonify({"error": "worker_placement_changed"}), 409
+            finally:
+                if not handed_off:
+                    self._queue_desktop_receipt(ticket, "Failed")
 
         @self.app.route("/remote-desktop/vnc/disconnect", methods=["POST"])
         def _remote_desktop_disconnect():
@@ -1602,20 +1622,47 @@ class SiteWorkerSocketRuntime:
                 data = {}
             session_id = str(data.get("session_id") or "").strip()
             participant_id = str(data.get("participant_id") or "").strip()
-            reason = str(data.get("reason") or "session_closed").strip()
-            close_session = bool(data.get("close_session"))
-            if not session_id:
-                return jsonify({"error": "session_id_required"}), 400
+            agent_id = str(data.get("agent_id") or "").strip()
+            operator = str(data.get("operator_id") or "").strip()
+            protocol = str(data.get("protocol") or "").strip()
+            if not session_id or not agent_id or not operator or protocol not in {"rdp", "vnc"}:
+                return jsonify({"error": "session_identity_required"}), 400
             proxy = self._guacamole_proxy
             disconnected = 0
             if proxy is not None:
-                if close_session:
-                    disconnected = proxy.disconnect_session(session_id, reason=reason)
-                elif participant_id:
-                    disconnected = proxy.disconnect_participant(session_id, participant_id, reason=reason)
+                disconnected = proxy.disconnect(
+                    agent_id=agent_id, protocol=protocol, session_id=session_id, participant_id=participant_id,
+                    operator_id=operator, close_session=data.get("close_session") is True,
+                )
             return jsonify({"status": "ok", "disconnected": disconnected}), 200
 
+    def _queue_desktop_receipt(self, ticket: AdmissionTicket, status: str) -> None:
+        # Registry callbacks run under a lock or on the bridge event loop.
+        # Persist only the original terminal status, never session material.
+        with self._desktop_lock:
+            self._desktop_receipts.setdefault(ticket, (status, 0, 0.0))
+
+    def _flush_desktop_receipts(self) -> None:
+        now = time.monotonic()
+        with self._desktop_lock:
+            pending = [(key, status, attempt) for key, (status, attempt, due) in
+                       self._desktop_receipts.items() if now >= due][:32]
+        for ticket, status, attempt in pending:
+            try:
+                self.admission.complete_local(ticket, status=status)
+            except Exception:
+                # Only retry the identical idempotent receipt after a lost ACK.
+                with self._desktop_lock:
+                    self._desktop_receipts[ticket] = (status, attempt + 1,
+                        now + 2 ** attempt if attempt < 4 else float("inf"))
+                self._log(f"desktop_receipt_unconfirmed job={ticket.job_id} attempt={attempt+1} retained=true", level="WARNING")
+            else:
+                with self._desktop_lock:
+                    self._desktop_receipts.pop(ticket, None)
+
     def reconcile_agent_connections(self) -> None:
+        self._guacamole_registry.expire()
+        self._flush_desktop_receipts()
         with self._registration_lock:
             registered = dict(self._registered_generations)
         if not registered:
@@ -1699,6 +1746,14 @@ class SiteWorkerSocketRuntime:
             )
             version = data.get("worker_operation_version") if isinstance(data, dict) else None
             self._operation_versions[request.sid] = 1 if type(version) is int and version == 1 else 0
+            self._desktop_sids.discard(request.sid)
+            self._maintenance_sids.discard(request.sid)
+            desktop = data.get("worker_operation_desktop_version") if isinstance(data, dict) else None
+            if type(desktop) is int and desktop == 1 and self._operation_versions[request.sid] == 1:
+                self._desktop_sids.add(request.sid)
+            maintenance = data.get("worker_operation_maintenance_version") if isinstance(data, dict) else None
+            if type(maintenance) is int and maintenance == 1 and self._operation_versions[request.sid] == 1:
+                self._maintenance_sids.add(request.sid)
             file_version = data.get("worker_operation_file_transfer_version") if isinstance(data, dict) else None
             self._file_operation_versions[request.sid] = 1 if type(file_version) is int and file_version == 1 and self._operation_versions[request.sid] == 1 else 0
             self.logger.info(
@@ -1724,9 +1779,13 @@ class SiteWorkerSocketRuntime:
                 self._registered_generations.pop(request.sid, None)
             self._operation_versions.pop(request.sid, None)
             self._file_operation_versions.pop(request.sid, None)
+            self._desktop_sids.discard(request.sid)
+            self._maintenance_sids.discard(request.sid)
             agent_id = self.registry.unregister(request.sid)
             shell_closed = self._close_shell_session(request.sid, reason="operator_socket_disconnect")
             if agent_id:
+                if self._guacamole_proxy is not None:
+                    self._guacamole_proxy.disconnect_agent(agent_id)
                 self._close_agent_shell_session(agent_id, reason="agent_socket_disconnected")
                 self.logger.info(
                     "Site-worker Agent socket disconnected worker_guid=%s site_id=%s",
@@ -1772,15 +1831,22 @@ class SiteWorkerSocketRuntime:
     def _lookup_shell_peer(self, agent_id: str) -> Optional[ShellPeer]:
         try:
             with closing(self.db_conn_factory()) as conn:
-                row = conn.execute(
-                    """SELECT ip.virtual_ip, s.tunnel_id, k.client_public_key,
-                              COALESCE((SELECT enabled FROM cluster_state WHERE id=1), 0)
-                       FROM device_vpn_ip_leases ip
-                       LEFT JOIN device_vpn_sessions s ON s.agent_id=ip.agent_id
-                            AND s.virtual_ip=ip.virtual_ip AND s.state='active'
-                       LEFT JOIN device_vpn_key_leases k ON k.agent_id=ip.agent_id
-                       WHERE ip.agent_id=?""", (agent_id,),
-                ).fetchone()
+                return self._peer_on_connection(conn, agent_id)
+        except Exception:
+            self.logger.debug("site-worker shell VPN peer connection failed", exc_info=True)
+            return None
+
+    def _peer_on_connection(self, conn, agent_id: str) -> Optional[ShellPeer]:
+        try:
+            row = conn.execute(
+                """SELECT ip.virtual_ip, s.tunnel_id, k.client_public_key,
+                          COALESCE((SELECT enabled FROM cluster_state WHERE id=1), 0)
+                   FROM device_vpn_ip_leases ip
+                   LEFT JOIN device_vpn_sessions s ON s.agent_id=ip.agent_id
+                        AND s.virtual_ip=ip.virtual_ip AND s.state='active'
+                   LEFT JOIN device_vpn_key_leases k ON k.agent_id=ip.agent_id
+                   WHERE ip.agent_id=?""", (agent_id,),
+            ).fetchone()
             if row is None:
                 return None
             raw_ip, tunnel_id, public_key, clustered = row
@@ -1900,11 +1966,38 @@ class SiteWorkerSocketRuntime:
             self._close_shell_session(request.sid, reason="close_request")
             return {"status": "ok"}
 
-    @staticmethod
-    def _require_desktop_terminal_adapter() -> None:
-        # A relay close or endpoint setup ACK does not prove all desktop work
-        # ended. New sessions remain unavailable until that custody exists.
-        raise AdmissionError("worker_desktop_terminal_unavailable")
+    def _admit_desktop(self, claims, agent_id, operator_id, host):
+        agent = self.registry.snapshot().get(agent_id)
+        if not agent or agent.get("sid") not in self._desktop_sids:
+            raise AdmissionError("worker_desktop_terminal_unavailable")
+        sid = agent["sid"]
+        generation = claims.get("route_generation")
+        guid = str(agent.get("guid") or "").upper()
+        hostname = str(agent.get("hostname") or "")
+        peer = self._lookup_shell_peer(agent_id)
+        if (not operator_id or claims.get("user") != operator_id or not guid
+                or guid != str(claims.get("device_guid") or "").upper()
+                or hostname.casefold() != str(claims.get("hostname") or "").casefold()
+                or not peer or peer.address != host or type(claims.get("exp")) is not int
+                or self._registered_generations.get(sid) != generation):
+            raise AdmissionError("worker_placement_changed")
+        ticket = self.admission.admit(kind="desktop", hostname=hostname, route_generation=generation)
+
+        @contextmanager
+        def guard():
+            # Agent, peer and placement are live authority, not a copy of the
+            # complete environment. Credentials remain in the bridge only.
+            try:
+                with self.admission.desktop_input(ticket) as conn:
+                    if (self._peer_on_connection(conn, agent_id) != peer
+                            or sid not in self._desktop_sids
+                            or self._registered_generations.get(sid) != generation
+                            or not self.registry.owns_connection(agent_id, sid, guid, hostname)):
+                        raise PermissionError("desktop_identity_changed")
+                    yield
+            except AdmissionError:
+                raise PermissionError("desktop_placement_changed") from None
+        return ticket, guard
 
     def _open_shell_session(
         self,
@@ -2285,8 +2378,6 @@ class SiteWorkerSocketRuntime:
 
     @staticmethod
     def _validate_host_operation(event: str, payload: Any) -> None:
-        if event in _UNSUPPORTED_TERMINAL_EVENTS:
-            raise AdmissionError("worker_operation_terminal_unavailable")
         if event not in _TRACKED_HOST_EVENTS:
             raise AdmissionError("worker_operation_unsupported")
         if not isinstance(payload, Mapping):
@@ -2322,6 +2413,17 @@ class SiteWorkerSocketRuntime:
             return None
         if self._operation_versions.get(str(agent.get("sid") or "")) != 1:
             raise AdmissionError("worker_operation_capability_required")
+        if event in _VNC_EVENTS and (agent["sid"] not in self._desktop_sids or payload.get("agent_id") != agent_id):
+            raise AdmissionError("worker_desktop_terminal_unavailable")
+        if event in _MAINTENANCE_EVENTS:
+            if agent["sid"] not in self._maintenance_sids:
+                raise AdmissionError("worker_operation_terminal_unavailable")
+            if (service_mode.lower() != "system" or str(payload.get("hostname") or "").casefold() != hostname.casefold()
+                    or (event == "patch_install_request" and payload.get("agent_id") != agent_id)
+                    or (event == "agent_maintenance_request" and (
+                        str(payload.get("guid") or "").upper() != agent["guid"] or payload.get("action") != "update_now"
+                        or not isinstance(payload.get("operation_id"), str) or not payload["operation_id"].strip()))):
+                raise AdmissionError("worker_operation_invalid")
         prepared = copy.deepcopy(dict(payload))
         context = prepared.get("context") or {}
         if not isinstance(context, dict) or "worker_operation" in context:

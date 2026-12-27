@@ -22,6 +22,7 @@ from .guacamole_proxy import (
     DEFAULT_GUACD_HOST,
     DEFAULT_GUACD_PORT,
     GUACAMOLE_WS_PATH,
+    GuacdCleanupError,
     GuacamoleSessionRegistry,
     proxy_guacamole_vnc_session,
 )
@@ -39,7 +40,8 @@ class ActiveVncConnection:
     agent_id: str
     operator_id: str
     role: str
-    viewer: str = "guacamole"
+    protocol: str
+    revoked: threading.Event
 
 
 class VncProxyServer:
@@ -71,7 +73,7 @@ class VncProxyServer:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._ready = threading.Event()
         self._failed = threading.Event()
-        self._active_connections_lock = threading.Lock()
+        self._active_connections_lock = threading.RLock()
         self._active_connections: Dict[str, ActiveVncConnection] = {}
 
     def ensure_started(self, timeout: float = 3.0) -> bool:
@@ -123,7 +125,7 @@ class VncProxyServer:
         if normalized_path and not normalized_path.startswith("/"):
             normalized_path = f"/{normalized_path}"
         if normalized_path != self.guacamole_path:
-            self.logger.warning("Guacamole VNC proxy rejected request with invalid path: %s", raw_path)
+            self.logger.warning("Guacamole proxy rejected invalid path")
             await websocket.close(code=1008, reason="guacamole_required")
             return
         await self._handle_guacamole_client(websocket, parsed, raw_path)
@@ -131,71 +133,53 @@ class VncProxyServer:
     async def _handle_guacamole_client(self, websocket: Any, parsed: Any, raw_path: str) -> None:
         query = parse_qs(parsed.query or "")
         token = (query.get("token") or [""])[0]
-        session = self.guacamole_registry.lookup(token)
-        host = session.host if session else ""
-        port = session.port if session else 0
-        agent_id = session.agent_id if session else ""
-        if not host or not port or not agent_id:
-            self.logger.warning("Guacamole proxy rejected session")
+        # Reserve one opener atomically with disconnect. Only a completely
+        # joined, pre-confirmation transport failure may return this ticket.
+        with self._active_connections_lock:
+            session = self.guacamole_registry.consume(token)
+            if session:
+                connection_id = self._register_active_connection(session, websocket)
+        if not session:
             await websocket.close(code=1008, reason="invalid_session")
             return
-        original_confirm_transport = session.confirm_transport
-
-        def _confirm_transport(reason: str) -> None:
-            self.guacamole_registry.revoke(token)
-            if callable(original_confirm_transport):
-                original_confirm_transport(reason)
-
-        session.confirm_transport = _confirm_transport
-
-        logger = self.logger.getChild("guacamole")
-        connection_id = ""
-        close_reason = "session_end"
-        logger.info(
-            "Guacamole VNC session start role=%s",
-            session.role or "-",
-        )
+        reason = "session_end"
+        retry = False
+        settled = "Failed"
         try:
-            connection_id = self._register_active_connection(session, websocket)
-            try:
-                await proxy_guacamole_vnc_session(
-                    websocket=websocket,
-                    session=session,
-                    logger=logger,
-                    guacd_host=self.guacd_host,
-                    guacd_port=self.guacd_port,
-                )
-            except websockets.exceptions.ConnectionClosed as exc:
-                close_reason = str(getattr(exc, "reason", "") or "client_closed").strip()[:120]
-                logger.info(
-                    "Guacamole VNC websocket closed code=%s reason=%s",
-                    getattr(exc, "code", "-"),
-                    close_reason or "-",
-                )
-            except Exception as exc:
-                logger.warning("Guacamole VNC bridge failed: %s", exc, exc_info=True)
-                close_reason = "guacamole_unavailable"
-                await websocket.close(code=1011, reason="guacamole_unavailable")
-                return
+            with session.input_guard():
+                if session.revoked.is_set():
+                    raise PermissionError("desktop_session_revoked")
+            await proxy_guacamole_vnc_session(
+                websocket=websocket, session=session, logger=self.logger.getChild("guacamole"),
+                guacd_host=self.guacd_host, guacd_port=self.guacd_port,
+            )
+            settled = "Completed"
+        except websockets.exceptions.ConnectionClosed:
+            reason, settled = "client_closed", "Completed"
+        except GuacdCleanupError:
+            # A writer with unknown closure is not a terminal receipt.
+            settled = None
+            reason = "guacd_cleanup_failed"
+            self.logger.error("Desktop writer closure uncertain, retaining admission")
+            await websocket.close(code=1011, reason="guacamole_unavailable")
+        except Exception as exc:
+            reason = "guacamole_unavailable"
+            retry = not isinstance(exc, PermissionError) and not session.confirmed
+            self.logger.warning("Desktop bridge failed (%s)", type(exc).__name__)
+            await websocket.close(code=1011, reason=reason)
         finally:
-            websocket_close_reason = getattr(websocket, "close_reason", None)
-            if websocket_close_reason and close_reason == "session_end":
-                close_reason = str(websocket_close_reason).strip()[:120] or close_reason
-            if connection_id:
+            with self._active_connections_lock:
                 self._unregister_active_connection(connection_id)
+                restored = retry and self.guacamole_registry.restore_unconfirmed(session)
+            if not restored:
+                session.password = ""
+                if settled:
+                    session.dispose(settled)
             if callable(session.on_close):
                 try:
-                    session.on_close(close_reason)
+                    session.on_close(reason)
                 except Exception:
-                    self.logger.debug(
-                        "Failed to notify Guacamole VNC session close",
-                        exc_info=True,
-                    )
-            logger.info(
-                "Guacamole VNC session ended role=%s reason=%s",
-                session.role or "-",
-                close_reason,
-            )
+                    self.logger.warning("Desktop close notification failed")
 
     def _register_active_connection(self, session: Any, websocket: Any) -> str:
         connection_id = uuid.uuid4().hex
@@ -207,6 +191,7 @@ class VncProxyServer:
             agent_id=session.agent_id or "",
             operator_id=session.operator_id or "",
             role=session.role or "",
+            protocol=session.protocol, revoked=session.revoked,
         )
         with self._active_connections_lock:
             self._active_connections[connection_id] = record
@@ -224,10 +209,15 @@ class VncProxyServer:
 
     def _close_matching_connections(self, predicate: Callable[[ActiveVncConnection], bool], *, reason: str) -> int:
         loop = self._loop
-        if loop is None or loop.is_closed():
-            return 0
         with self._active_connections_lock:
-            targets = [record.websocket for record in self._active_connections.values() if predicate(record)]
+            revoked = self.guacamole_registry.revoke_matching(predicate)
+            targets = []
+            for record in self._active_connections.values():
+                if predicate(record):
+                    record.revoked.set()
+                    targets.append(record.websocket)
+        if loop is None or loop.is_closed():
+            return revoked
         for websocket in targets:
             try:
                 asyncio.run_coroutine_threadsafe(
@@ -236,35 +226,25 @@ class VncProxyServer:
                 )
             except Exception:
                 self.logger.debug("Failed to schedule Guacamole VNC websocket close.", exc_info=True)
-        return len(targets)
+        return revoked + len(targets)
 
-    def disconnect_session(self, session_id: str, *, reason: str = "session_closed") -> int:
-        normalized_session_id = str(session_id or "").strip()
-        if not normalized_session_id:
-            return 0
+    def disconnect_agent(self, agent_id: str) -> int:
         return self._close_matching_connections(
-            lambda record: record.session_id == normalized_session_id,
-            reason=reason,
+            lambda record: record.agent_id == agent_id, reason="agent_disconnected",
         )
 
-    def disconnect_participant(
-        self,
-        session_id: str,
-        participant_id: str,
-        *,
-        reason: str = "participant_disconnect",
-    ) -> int:
-        normalized_session_id = str(session_id or "").strip()
-        normalized_participant_id = str(participant_id or "").strip()
-        if not normalized_session_id or not normalized_participant_id:
-            return 0
-        return self._close_matching_connections(
-            lambda record: (
-                record.session_id == normalized_session_id
-                and record.participant_id == normalized_participant_id
-            ),
-            reason=reason,
-        )
+    def disconnect(self, *, agent_id: str, protocol: str, session_id: str,
+                   participant_id: str, operator_id: str, close_session: bool) -> int:
+        def matches(record):
+            if (record.agent_id, record.protocol, record.session_id) != (agent_id, protocol, session_id):
+                return False
+            if protocol == "rdp":
+                return bool(operator_id and record.operator_id == operator_id)
+            # The API broker authorizes collaborative close. A participant
+            # leaving alone must never disconnect another operator.
+            return close_session or (record.operator_id == operator_id and
+                                      (not participant_id or record.participant_id == participant_id))
+        return self._close_matching_connections(matches, reason="operator_disconnect")
 
 
 def _ensure_guacamole_registry(context: Any, logger: logging.Logger) -> GuacamoleSessionRegistry:

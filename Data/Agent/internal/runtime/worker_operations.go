@@ -46,13 +46,14 @@ type workerOperationOutbox struct {
 }
 
 type workerOperationConnection struct {
-	journal    *agentconfig.WorkerOperations
-	emitter    workerOperationEmitter
-	outbox     *workerOperationOutbox
-	mu         sync.Mutex
-	active     map[string]agentconfig.WorkerOperationKey
-	closed     bool
-	stopReplay func()
+	configPath, buildID string
+	journal             *agentconfig.WorkerOperations
+	emitter             workerOperationEmitter
+	outbox              *workerOperationOutbox
+	mu                  sync.Mutex
+	active              map[string]agentconfig.WorkerOperationKey
+	closed              bool
+	stopReplay          func()
 }
 
 func (a *Agent) workerOperationConnection(emitter workerOperationEmitter) *workerOperationConnection {
@@ -77,6 +78,7 @@ func (a *Agent) workerOperationConnection(emitter workerOperationEmitter) *worke
 		return connection
 	}
 	connection.journal = journal
+	connection.configPath, connection.buildID = a.configPath, a.options.BuildID
 	return connection
 }
 
@@ -113,6 +115,8 @@ func (c *workerOperationConnection) addRegistrationCapabilities(payload map[stri
 	}
 	payload["worker_operation_version"] = 1
 	payload["worker_operation_file_transfer_version"] = 1
+	payload["worker_operation_desktop_version"] = 1
+	payload["worker_operation_maintenance_version"] = 1
 }
 
 func workerOperationBinding(payload any) (map[string]any, string, int64, bool, error) {
@@ -458,6 +462,88 @@ func (c *workerOperationConnection) emitTerminal(ctx context.Context, record age
 	return c.journal.PruneCommitted()
 }
 
+// Bind the updater to this exact request, including its original operation
+// ID. The shared local config never contains the Worker token or nonce.
+func maintenanceBinding(key agentconfig.WorkerOperationKey, id string) string {
+	encoded, _ := json.Marshal(key)
+	sum := sha256.Sum256(append(append(encoded, 0), id...))
+	return hex.EncodeToString(sum[:])
+}
+
+func (c *workerOperationConnection) maintenance(a *Agent) transport.Handler {
+	return func(ctx context.Context, payload any) (any, error) {
+		owned, key, tracked, execute, err := c.begin(ctx, "agent_maintenance_request", payload)
+		if err != nil || tracked && !execute {
+			return workerOperationAck(err)
+		}
+		if !tracked {
+			return a.handleAgentMaintenanceRequest(ctx, payload)
+		}
+		body := owned.(map[string]any)
+		id := stringFromPayload(body, "operation_id")
+		reject := func() (any, error) {
+			c.complete(key, owned, "Failed", "", "Maintenance rejected before updater launch.", nil)
+			return map[string]any{"status": "error", "detail": "maintenance identity mismatch"}, nil
+		}
+		guid := a.authClient.Config().Agent.GUID
+		if id == "" || body["action"] != "update_now" || guid == "" || !strings.EqualFold(guid, stringFromPayload(body, "guid")) {
+			return reject()
+		}
+		reply, err := a.prepareUpdate(owned, maintenanceBinding(key, id))
+		if err == nil {
+			if result, ok := reply.(map[string]any); ok {
+				// No after-ACK callback was scheduled.
+				if result["status"] == "active" {
+					c.complete(key, owned, "Skipped", "", "Existing update retained.", nil)
+				} else {
+					c.complete(key, owned, "Failed", "", "Maintenance unavailable before launch.", nil)
+				}
+				return reply, nil
+			}
+		}
+		// The durable updater owns the outcome from here. Neither ACK nor
+		// launcher exit proves completion, even on a same-build repair.
+		c.mu.Lock()
+		delete(c.active, key.Token)
+		c.mu.Unlock()
+		return reply, err
+	}
+}
+
+func (c *workerOperationConnection) maintenanceReceipt(key agentconfig.WorkerOperationKey, update agentconfig.AgentUpdateSection) []byte {
+	if update.OperationID == "" || update.Kind != "update_now" || update.WorkerBinding != maintenanceBinding(key, update.OperationID) ||
+		update.CompletedAt <= 0 || len(update.Events) == 0 {
+		return nil
+	}
+	// A late progress notification can follow the healthy Agent's event.
+	// Only the most recent terminal event belongs in the outcome comparison.
+	var last agentconfig.AgentUpdateEvent
+	for i := len(update.Events) - 1; i >= 0; i-- {
+		if update.Events[i].TerminalStatus != "" {
+			last = update.Events[i]
+			break
+		}
+	}
+	if last.PhaseID != "update_completed" || last.TerminalStatus != update.Status || last.State != update.Status {
+		return nil
+	}
+	status, detail := "Failed", "Agent updater reported terminal failure."
+	switch update.Status {
+	case "success":
+		running := agentconfig.NormalizeBuildID(c.buildID)
+		if running == "" || update.InstalledBuildAfter != running || update.TargetBuildID != running {
+			return nil
+		}
+		status, detail = "Completed", ""
+	case "failed":
+	default:
+		return nil // A timeout or missing observation does not establish cessation.
+	}
+	raw, _ := json.Marshal(map[string]any{"job_id": key.JobID, "status": status, "stdout": "", "stderr": detail,
+		"context": map[string]any{"worker_operation": workerOperationCorrelation(key.Token)}})
+	return raw
+}
+
 func (c *workerOperationConnection) replay(ctx context.Context) {
 	c.outbox.delivery.Lock()
 	defer c.outbox.delivery.Unlock()
@@ -479,10 +565,28 @@ func (c *workerOperationConnection) replay(ctx context.Context) {
 			return
 		}
 	}
-	retained, err := c.journal.Pending()
+	retained, maintenance, err := c.journal.DeliveryState()
 	if err != nil {
 		c.outbox.logger.Printf("tracked terminal replay unavailable: %v", err)
 		return
+	}
+	if len(maintenance) > 0 && ctx.Err() == nil {
+		cfg, loadErr := agentconfig.Load(c.configPath)
+		if loadErr != nil {
+			c.outbox.logger.Printf("tracked maintenance state unavailable, retaining charge")
+		} else {
+			for _, key := range maintenance {
+				raw := c.maintenanceReceipt(key, cfg.Agent.Update)
+				if raw == nil {
+					continue
+				}
+				if err := c.journal.Complete(key, raw); err != nil {
+					c.outbox.logger.Printf("tracked maintenance settlement unavailable, retaining charge")
+					continue
+				}
+				retained = append(retained, agentconfig.WorkerOperationRecord{Key: key, State: "terminal", Receipt: raw})
+			}
+		}
 	}
 	unacknowledged := 0
 	for _, record := range retained {

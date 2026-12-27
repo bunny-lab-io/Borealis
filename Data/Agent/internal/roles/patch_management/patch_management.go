@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os/exec"
 	"regexp"
 	"runtime"
@@ -243,6 +244,20 @@ func (m *Manager) HandleRefreshRequestWithCompletion(ctx context.Context, payloa
 }
 
 func (m *Manager) HandleInstallRequest(ctx context.Context, payload any) (any, error) {
+	return m.HandleInstallRequestWithCompletion(ctx, payload, nil)
+}
+
+func (m *Manager) HandleInstallRequestWithCompletion(ctx context.Context, payload any, complete func(error)) (any, error) {
+	reply, err := m.startInstall(ctx, payload, complete)
+	if body, ok := reply.(map[string]any); complete != nil && ok && body["ok"] == false && body["status"] == nil {
+		// Only validation failures occur before a request enters the queue.
+		body["status"] = "error"
+		complete(fmt.Errorf("patch_request_rejected"))
+	}
+	return reply, err
+}
+
+func (m *Manager) startInstall(ctx context.Context, payload any, complete func(error)) (any, error) {
 	body, ok := payload.(map[string]any)
 	if !ok {
 		return errorResponse("invalid_request", "Patch install payload must be an object."), nil
@@ -268,7 +283,11 @@ func (m *Manager) HandleInstallRequest(ctx context.Context, payload any) (any, e
 	patch["requested_at"] = coerceInt64(body["requested_at"])
 	patch["requested_by"] = cleanText(body["requested_by"])
 	patch["scope"] = cleanText(body["scope"])
-	if jobID := coerceInt64(firstValue(body, "scheduled_job_id", "job_id")); jobID > 0 {
+	jobID := coerceInt64(body["scheduled_job_id"])
+	if complete == nil && jobID == 0 {
+		jobID = coerceInt64(body["job_id"])
+	}
+	if jobID > 0 {
 		patch["scheduled_job_id"] = jobID
 	}
 	if runID := coerceInt64(firstValue(body, "scheduled_job_run_id", "run_id")); runID > 0 {
@@ -281,10 +300,10 @@ func (m *Manager) HandleInstallRequest(ctx context.Context, payload any) (any, e
 		patch["agent_id"] = agentID
 	}
 	if truthy(body["wait_for_completion"]) || truthy(body["wait"]) {
-		result := m.runInstallSync(ctx, patch, requestID)
+		result := m.runInstall(ctx, patch, requestID, complete)
 		return result, nil
 	}
-	go m.runInstall(context.Background(), patch, requestID)
+	go m.runInstall(context.Background(), patch, requestID, complete)
 	return map[string]any{
 		"ok":         true,
 		"status":     "accepted",
@@ -545,7 +564,7 @@ func (m *Manager) collectPatches(ctx context.Context) ([]Patch, error) {
 	return parseWindowsPatchInventory(result.Stdout)
 }
 
-func (m *Manager) waitForInstallSlot(ctx context.Context, patch map[string]any) error {
+func (m *Manager) waitForInstallSlot(ctx context.Context, patch map[string]any, posts *sync.WaitGroup) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -563,7 +582,7 @@ func (m *Manager) waitForInstallSlot(ctx context.Context, patch map[string]any) 
 			m.lastInstallError = ""
 			m.mu.Unlock()
 			if waiting {
-				m.queuePatchInstallProgress(patch, map[string]any{
+				m.queuePatchInstallProgress(posts, patch, map[string]any{
 					"phase":       "prepare",
 					"percent":     int64(0),
 					"message":     "Starting queued patch install.",
@@ -577,7 +596,7 @@ func (m *Manager) waitForInstallSlot(ctx context.Context, patch map[string]any) 
 		if !waiting || now.Sub(lastProgressAt) >= 30*time.Second {
 			waiting = true
 			lastProgressAt = now
-			m.queuePatchInstallProgress(patch, map[string]any{
+			m.queuePatchInstallProgress(posts, patch, map[string]any{
 				"phase":       "prepare",
 				"percent":     int64(0),
 				"message":     "Waiting for current patch install to finish before starting this update.",
@@ -606,17 +625,13 @@ func (m *Manager) finishInstall(err error) {
 	}
 }
 
-func (m *Manager) runInstall(ctx context.Context, patch map[string]any, requestID string) {
-	err := m.waitForInstallSlot(ctx, patch)
-	if err == nil {
-		_, err = m.installPatch(ctx, patch)
-		m.finishInstall(err)
-	}
-	m.RequestRefresh("patch_install_complete:" + fallbackText(requestID, "unknown"))
-}
-
-func (m *Manager) runInstallSync(ctx context.Context, patch map[string]any, requestID string) map[string]any {
-	if err := m.waitForInstallSlot(ctx, patch); err != nil {
+func (m *Manager) runInstall(ctx context.Context, patch map[string]any, requestID string, complete func(error)) map[string]any {
+	var posts sync.WaitGroup
+	if err := m.waitForInstallSlot(ctx, patch, &posts); err != nil {
+		posts.Wait()
+		if complete != nil {
+			complete(fmt.Errorf("patch_install_not_started"))
+		}
 		return map[string]any{
 			"ok":         false,
 			"status":     "failed",
@@ -628,9 +643,31 @@ func (m *Manager) runInstallSync(ctx context.Context, patch map[string]any, requ
 			"title":      cleanText(patch["title"]),
 		}
 	}
-	result, err := m.installPatch(ctx, patch)
+	result, err := m.installPatch(ctx, patch, &posts)
+	posts.Wait()
+	if result.uncertain {
+		// Neither a missing native result nor a lost Wait proves WUA stopped.
+		// Keep the install slot and original Worker grant. Never repeat it.
+		m.mu.Lock()
+		m.lastInstallError = "patch_install_outcome_unknown"
+		m.mu.Unlock()
+		return map[string]any{"ok": false, "status": "pending", "error": "patch_install_outcome_unknown", "request_id": requestID}
+	}
 	m.finishInstall(err)
-	m.RequestRefresh("patch_install_complete:" + fallbackText(requestID, "unknown"))
+	var joined func(error)
+	if complete != nil {
+		joined = func(refreshErr error) {
+			switch {
+			case err != nil:
+				complete(fmt.Errorf("patch_install_failed"))
+			case refreshErr != nil:
+				complete(fmt.Errorf("patch_inventory_after_install_failed"))
+			default:
+				complete(nil)
+			}
+		}
+	}
+	m.requestRefresh("patch_install_complete:"+fallbackText(requestID, "unknown"), joined)
 	response := map[string]any{
 		"ok":         err == nil,
 		"status":     "completed",
@@ -659,13 +696,14 @@ func (m *Manager) runInstallSync(ctx context.Context, patch map[string]any, requ
 }
 
 type patchInstallResult struct {
-	Stdout   string
-	Stderr   string
-	ExitCode int
-	Parsed   map[string]any
+	uncertain bool
+	Stdout    string
+	Stderr    string
+	ExitCode  int
+	Parsed    map[string]any
 }
 
-func (m *Manager) installPatch(ctx context.Context, patch map[string]any) (patchInstallResult, error) {
+func (m *Manager) installPatch(ctx context.Context, patch map[string]any, posts *sync.WaitGroup) (patchInstallResult, error) {
 	if !m.supported {
 		return patchInstallResult{}, fmt.Errorf("%s", fallbackText(m.unsupportedReason, "unsupported platform"))
 	}
@@ -674,7 +712,7 @@ func (m *Manager) installPatch(ctx context.Context, patch map[string]any) (patch
 		runner = runWindowsPatchInstallCommand
 	}
 	installResult, err := runner(ctx, patchInstallTimeout, patch, func(progress map[string]any) {
-		m.queuePatchInstallProgress(patch, progress)
+		m.queuePatchInstallProgress(posts, patch, progress)
 	})
 	if parsed := installResult.Parsed; parsed != nil {
 		if okValue, exists := parsed["ok"]; exists && !truthy(okValue) {
@@ -688,7 +726,7 @@ func (m *Manager) installPatch(ctx context.Context, patch map[string]any) (patch
 	return installResult, nil
 }
 
-func (m *Manager) queuePatchInstallProgress(patch map[string]any, progress map[string]any) {
+func (m *Manager) queuePatchInstallProgress(posts *sync.WaitGroup, patch map[string]any, progress map[string]any) {
 	if m == nil || len(progress) == 0 || m.progressPoster == nil {
 		return
 	}
@@ -697,7 +735,9 @@ func (m *Manager) queuePatchInstallProgress(patch map[string]any, progress map[s
 		return
 	}
 	poster := m.progressPoster
+	posts.Add(1)
 	go func() {
+		defer posts.Done()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = poster(ctx, payload)
@@ -1456,6 +1496,9 @@ func runWindowsPatchInstallCommand(ctx context.Context, timeout time.Duration, r
 				parsed = result
 			}
 		}
+		if scanner.Err() != nil {
+			_, _ = io.Copy(io.Discard, stdoutPipe)
+		}
 		stdoutDone <- scanner.Err()
 	}()
 	go func() {
@@ -1465,12 +1508,16 @@ func runWindowsPatchInstallCommand(ctx context.Context, timeout time.Duration, r
 			stderr.WriteString(scanner.Text())
 			stderr.WriteString("\n")
 		}
+		if scanner.Err() != nil {
+			_, _ = io.Copy(io.Discard, stderrPipe)
+		}
 		stderrDone <- scanner.Err()
 	}()
 
-	waitErr := cmd.Wait()
+	// Wait closes StdoutPipe and StderrPipe. Drain both before reaping.
 	stdoutErr := <-stdoutDone
 	stderrErr := <-stderrDone
+	waitErr := cmd.Wait()
 	exitCode := 0
 	if exitErr, ok := waitErr.(*exec.ExitError); ok {
 		exitCode = exitErr.ExitCode()
@@ -1486,6 +1533,8 @@ func runWindowsPatchInstallCommand(ctx context.Context, timeout time.Duration, r
 	if result.Parsed == nil {
 		result.Parsed = parsePatchInstallResult(result.Stdout)
 	}
+	_, terminal := result.Parsed["ok"].(bool)
+	result.uncertain = cmd.ProcessState == nil || !terminal || stdoutErr != nil
 	if stdoutErr != nil && waitErr == nil {
 		waitErr = stdoutErr
 	}

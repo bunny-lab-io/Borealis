@@ -1146,3 +1146,45 @@ func containsCall(calls []string, expected string) bool {
 	}
 	return false
 }
+
+func TestTrackedVNCControlRetainsFastPathAndOriginalCommandCustody(t *testing.T) {
+	m := &Manager{authClient: fakeVNCAuthClient{agentID: "agent-1"}, supported: true, started: true,
+		controllerPassword: "fixture", credentialIssuedAt: time.Now(), credentialRevision: 42, port: 5900,
+		allowedIPs: "10.255.0.1/32", lastReady: true, lastServiceState: "RUNNING", lastListenerState: "listening",
+		listenerProbe: func(port int) bool { return port == 5900 },
+		runner: func(context.Context, time.Duration, string, ...string) (commandResult, error) {
+			t.Fatal("unnecessary native reconciliation")
+			return commandResult{}, nil
+		}}
+	for _, h := range []func(context.Context, any) (any, error){m.HandleCredentialRequest, m.HandleStart, m.HandleStop} {
+		count := 0
+		resp, err := m.TrackCommand(h)(context.Background(), map[string]any{"agent_id": "agent-1", "reason": "vnc_establish"}, func(err error) {
+			count++
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err != nil || count != 1 || resp.(map[string]any)["status"] != "ok" {
+			t.Fatal("wrong terminal result")
+		}
+	}
+	ran := false
+	command := m.TrackCommand(func(ctx context.Context, data any) (any, error) {
+		ran = true
+		ctx.Value(foregroundKey{}).(*foregroundWork).unknown = true
+		return map[string]any{"status": "ok", "controller_password": "fixture"}, nil
+	})
+	failed := 0
+	command(context.Background(), map[string]any{"agent_id": "other"}, func(err error) {
+		if err != nil {
+			failed++
+		}
+	})
+	if failed != 1 || ran {
+		t.Fatal("wrong endpoint admitted")
+	}
+	raw, err := command(context.Background(), map[string]any{"agent_id": "agent-1"}, func(error) { t.Fatal("uncertain wait released capacity") })
+	if err != nil || raw.(map[string]any)["status"] != "pending" || raw.(map[string]any)["controller_password"] != nil {
+		t.Fatal("unknown completion exposed response")
+	}
+}

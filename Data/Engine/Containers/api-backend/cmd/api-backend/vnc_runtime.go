@@ -926,7 +926,31 @@ func vncDisconnectHandler(auth *authService, runtime *vncRuntime, rdp *rdpRuntim
 				writeJSON(w, status, payloadErr)
 				return
 			}
-			session = runtime.sessionByAgent(result.Device.AgentID)
+			if sessionID != "" {
+				// A different API replica may own the collaboration index.
+				// Never substitute a newer session on the same endpoint.
+				if result.Route == nil {
+					writeJSON(w, http.StatusConflict, map[string]any{"error": "site_worker_unavailable"})
+					return
+				}
+				resp, code, fail := remoteFilePostWorkerJSON(r.Context(), auth, result.Route, "/remote-desktop/vnc/disconnect", map[string]any{
+					"agent_id": result.Device.AgentID, "operator_id": profile.Username, "protocol": "vnc",
+					"session_id": sessionID, "close_session": false,
+				}, 5*time.Second)
+				if fail != nil {
+					if code == 0 {
+						code = http.StatusServiceUnavailable
+					}
+					writeJSON(w, code, fail)
+					return
+				}
+				if coerceInt64(resp["disconnected"]) > 0 {
+					writeJSON(w, http.StatusOK, map[string]any{"status": "left", "session_id": sessionID})
+					return
+				}
+			} else {
+				session = runtime.sessionByAgent(result.Device.AgentID)
+			}
 		}
 		if session == nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": "session_not_found"})
@@ -950,6 +974,9 @@ func vncDisconnectHandler(auth *authService, runtime *vncRuntime, rdp *rdpRuntim
 		if route != nil {
 			if boolFromAny(result["closed"]) {
 				_, _, _ = remoteFilePostWorkerJSON(r.Context(), auth, route, "/remote-desktop/vnc/disconnect", map[string]any{
+					"agent_id":      session.AgentID,
+					"operator_id":   profile.Username,
+					"protocol":      "vnc",
 					"session_id":    session.SessionID,
 					"reason":        reason,
 					"close_session": true,
@@ -957,6 +984,9 @@ func vncDisconnectHandler(auth *authService, runtime *vncRuntime, rdp *rdpRuntim
 				runtime.scheduleVNCStop(auth, route, device.Hostname, serviceModeFromAgentID(session.AgentID), session.AgentID, reason)
 			} else if participantID := cleanText(result["participant_id"]); participantID != "" {
 				_, _, _ = remoteFilePostWorkerJSON(r.Context(), auth, route, "/remote-desktop/vnc/disconnect", map[string]any{
+					"agent_id":       session.AgentID,
+					"operator_id":    profile.Username,
+					"protocol":       "vnc",
 					"session_id":     session.SessionID,
 					"participant_id": participantID,
 					"reason":         reason,

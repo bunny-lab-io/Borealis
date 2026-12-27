@@ -269,7 +269,7 @@ class WorkerAdmission:
                 raise AdmissionError("worker_engine_unavailable")
             row = self._route(conn, self.worker_guid, lock=True)
             placement = self._placement(row)
-            if kind == "shell" and (not _integer(route_generation) or route_generation != placement["route_generation"]):
+            if kind in {"shell", "desktop"} and (not _integer(route_generation) or route_generation != placement["route_generation"]):
                 raise AdmissionError("worker_placement_changed")
             if placement != before:
                 raise AdmissionError("worker_placement_changed")
@@ -335,8 +335,14 @@ class WorkerAdmission:
                 raise AdmissionError("worker_placement_changed")
             yield
 
-    @contextmanager
     def shell_input(self, ticket: AdmissionTicket):
+        return self._interactive_input(ticket, "shell")
+
+    def desktop_input(self, ticket: AdmissionTicket):
+        return self._interactive_input(ticket, "desktop")
+
+    @contextmanager
+    def _interactive_input(self, ticket: AdmissionTicket, kind: str):
         """Order a bounded input write against route withdrawal and terminal settlement."""
         conn = self.db_factory()
         try:
@@ -347,7 +353,7 @@ class WorkerAdmission:
             row = self._route(conn, self.worker_guid, lock=True)
             placement = self._placement(row)
             ref = admission_ledger(row[3])["operations"].get(ticket.token)
-            if not ref or ref["job_id"] != ticket.job_id or ref["kind"] != "shell" or any(
+            if not ref or ref["job_id"] != ticket.job_id or ref["kind"] != kind or any(
                 ref[key] != placement[key] for key in ("site_id", "node_name", "pod_uid", "route_generation")
             ):
                 raise AdmissionError("worker_placement_changed")
@@ -355,10 +361,12 @@ class WorkerAdmission:
             _, activity = self._activity(conn, ticket.job_id)
             current = _binding(activity)
             if (current["token"] != ticket.token or current["worker_guid"] != self.worker_guid
-                    or not current.get("grant_nonce") or "receipt_sha256" in current
+                    or (kind == "shell" and not current.get("grant_nonce"))
+                    or (kind == "desktop" and (current["agent_guid"] or "grant_nonce" in current))
+                    or "receipt_sha256" in current
                     or any(current[key] != value for key, value in ref.items())):
-                raise AdmissionError("worker_shell_operation_unbound")
-            yield
+                raise AdmissionError("worker_shell_operation_unbound" if kind == "shell" else "worker_receipt_unbound")
+            yield conn
         finally:
             conn.close()
 
@@ -506,7 +514,11 @@ class WorkerAdmission:
         if expected["job_id"] != receipt["job_id"] or expected["token"] != operation["token"] or expected["agent_guid"] != agent_guid:
             raise AdmissionError("worker_receipt_unbound")
         if _local:
-            if agent_guid or expected["kind"] not in {"ansible", "file_content", "file_stage"} or "grant_nonce" in expected:
+            if agent_guid or expected["kind"] not in {"ansible", "file_content", "file_stage", "desktop"} or "grant_nonce" in expected:
+                raise AdmissionError("worker_receipt_unbound")
+            if expected["kind"] == "desktop" and any(
+                expected[key] != getattr(self, key) for key in ("worker_guid", "site_id", "node_name", "pod_uid")
+            ):
                 raise AdmissionError("worker_receipt_unbound")
         elif not agent_guid or "grant_nonce" not in expected:
             raise AdmissionError("worker_receipt_ungranted")

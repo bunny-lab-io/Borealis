@@ -15,7 +15,8 @@ import socket
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from websockets.exceptions import ConnectionClosed
@@ -103,11 +104,11 @@ _GUACAMOLE_RDP_QUALITY_ARGUMENTS: Dict[str, str] = {
 
 @dataclass
 class GuacamoleVncSession:
-    token: str
+    token: str = field(repr=False)
     agent_id: str
     host: str
     port: int
-    password: str
+    password: str = field(repr=False)
     created_at: float
     expires_at: float
     protocol: str = "vnc"
@@ -129,6 +130,20 @@ class GuacamoleVncSession:
     on_open: Optional[Callable[[], None]] = None
     on_close: Optional[Callable[[str], None]] = None
     on_first_frame: Optional[Callable[[str], None]] = None
+    input_guard: Callable = nullcontext
+    settled: Optional[Callable[[str], None]] = None
+    revoked: threading.Event = field(default_factory=threading.Event)
+    confirmed: bool = False
+
+    def dispose(self, status: str) -> None:
+        self.revoked.set()
+        self.password = ""
+        if self.settled:
+            self.settled(status)
+
+
+class GuacdCleanupError(RuntimeError):
+    """The original writer did not prove closure. Retain its admission."""
 
 
 class GuacdBackendRetryableError(RuntimeError):
@@ -149,7 +164,11 @@ class GuacamoleSessionRegistry:
         current = now if now is not None else time.time()
         expired = [token for token, session in self._sessions.items() if session.expires_at <= current]
         for token in expired:
-            self._sessions.pop(token, None)
+            self._sessions.pop(token).dispose("Failed")
+
+    def expire(self) -> None:
+        with self._lock:
+            self._cleanup()
 
     def create(
         self,
@@ -177,6 +196,9 @@ class GuacamoleSessionRegistry:
         on_open: Optional[Callable[[], None]] = None,
         on_close: Optional[Callable[[str], None]] = None,
         on_first_frame: Optional[Callable[[str], None]] = None,
+        input_guard: Callable = nullcontext,
+        settled: Optional[Callable[[str], None]] = None,
+        deadline: Optional[float] = None,
     ) -> GuacamoleVncSession:
         token = uuid.uuid4().hex
         now = time.time()
@@ -192,7 +214,9 @@ class GuacamoleSessionRegistry:
             security=str(security or "").strip().lower(),
             ignore_cert=bool(ignore_cert),
             created_at=now,
-            expires_at=now + self.ttl_seconds,
+            expires_at=min(now + self.ttl_seconds, deadline) if deadline is not None else now + self.ttl_seconds,
+            input_guard=input_guard,
+            settled=settled,
             operator_id=operator_id,
             session_id=session_id,
             participant_id=participant_id,
@@ -210,6 +234,8 @@ class GuacamoleSessionRegistry:
         )
         with self._lock:
             self._cleanup(now)
+            if session.expires_at <= now:
+                raise ValueError("desktop_authorization_expired")
             self._sessions[token] = session
         return session
 
@@ -221,6 +247,15 @@ class GuacamoleSessionRegistry:
             session = self._sessions.pop(token, None)
         return session
 
+    def restore_unconfirmed(self, session: GuacamoleVncSession) -> bool:
+        # Caller owns the only connection and has joined all of its work.
+        # Never mint a fresh deadline or restore revoked/confirmed authority.
+        with self._lock:
+            if session.confirmed or session.revoked.is_set() or session.expires_at <= time.time() or session.token in self._sessions:
+                return False
+            self._sessions[session.token] = session
+            return True
+
     def lookup(self, token: str) -> Optional[GuacamoleVncSession]:
         if not token:
             return None
@@ -229,23 +264,27 @@ class GuacamoleSessionRegistry:
             return self._sessions.get(token)
 
     def revoke(self, token: str) -> bool:
-        if not token:
-            return False
-        with self._lock:
-            self._cleanup()
-            return self._sessions.pop(token, None) is not None
+        return bool(token and self.revoke_matching(lambda item: item.token == token))
 
     def revoke_agent(self, agent_id: str) -> int:
-        if not agent_id:
-            return 0
-        removed = 0
+        return self.revoke_matching(lambda item: item.agent_id == agent_id) if agent_id else 0
+
+    def revoke_matching(self, predicate: Callable) -> int:
         with self._lock:
             self._cleanup()
-            tokens = [token for token, session in self._sessions.items() if session.agent_id == agent_id]
-            for token in tokens:
-                if self._sessions.pop(token, None):
-                    removed += 1
-        return removed
+            tokens = [key for key, item in self._sessions.items() if predicate(item)]
+            for key in tokens:
+                self._sessions.pop(key).dispose("Skipped")
+            return len(tokens)
+
+
+def _authorized_write(session: GuacamoleVncSession, writer: Any, data: bytes) -> None:
+    # Order the actual buffer write with route withdrawal. Never hold a
+    # database lock across network backpressure or a browser read.
+    with session.input_guard():
+        if session.revoked.is_set():
+            raise PermissionError("desktop_session_revoked")
+        writer.write(data)
 
 
 def encode_instruction(opcode: Any, *args: Any) -> str:
@@ -531,7 +570,7 @@ async def _close_writer(writer: Any) -> None:
     except (Exception, asyncio.CancelledError):
         failed = True
     if failed:
-        raise RuntimeError("guacd_cleanup_failed") from None
+        raise GuacdCleanupError("guacd_cleanup_failed") from None
 
 
 async def _finish_guacd_cleanup(writer: Any, tasks: List[asyncio.Task]) -> None:
@@ -592,7 +631,8 @@ async def _handshake_guacd(
     await _write_instruction(writer, "image", *guacamole_vnc_image_mimetypes(session.performance_preference, session.image_codec))
     await _write_instruction(writer, "timezone", "UTC")
     await _write_instruction(writer, "name", f"Borealis {protocol.upper()} {session.agent_id}")
-    await _write_instruction(writer, "connect", *guacamole_connect_arguments(session, args))
+    _authorized_write(session, writer, encode_instruction("connect", *guacamole_connect_arguments(session, args)).encode("utf-8"))
+    await writer.drain()
 
     opcode, ready_args, pending = await _read_instruction(
         reader,
@@ -689,10 +729,10 @@ async def _open_ready_guacd(
                 attempt,
                 _GUACD_READY_ATTEMPTS,
                 exc.status,
-                exc.message,
+                "backend_rejected",
             )
             break
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, PermissionError):
             await _finish_guacd_cleanup(writer, [])
             raise
         except Exception as exc:
@@ -704,7 +744,7 @@ async def _open_ready_guacd(
                 "Guacamole VNC backend not ready attempt=%s/%s error=%s",
                 attempt,
                 _GUACD_READY_ATTEMPTS,
-                str(exc)[:180],
+                type(exc).__name__,
             )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -758,6 +798,11 @@ async def proxy_guacamole_vnc_session(
             guacd_host=guacd_host,
             guacd_port=guacd_port,
         )
+        # A disconnect can race the startup read. Never disclose a pending
+        # frame or acknowledge the transport to a withdrawn participant.
+        if session.revoked.is_set():
+            raise PermissionError("desktop_session_revoked")
+        session.confirmed = True
         if callable(session.confirm_transport):
             try:
                 session.confirm_transport("vnc_backend_connect")
@@ -816,10 +861,10 @@ async def proxy_guacamole_vnc_session(
                     await websocket.send(encode_instruction("", *args))
 
                 if forward_text:
-                    writer.write(forward_text.encode("utf-8"))
+                    _authorized_write(session, writer, forward_text.encode("utf-8"))
                     await writer.drain()
                 elif raw_bytes and not ping_args:
-                    writer.write(raw_bytes)
+                    _authorized_write(session, writer, raw_bytes)
                     await writer.drain()
 
                 if disconnect_requested:
@@ -831,7 +876,7 @@ async def proxy_guacamole_vnc_session(
             instruction_buffer = ""
             while True:
                 data = await reader.read(8192)
-                if not data:
+                if not data or session.revoked.is_set():
                     break
                 server_byte_count += len(data)
                 instruction_buffer += decoder.decode(data)

@@ -428,9 +428,9 @@ def test_worker_token_verifier_uses_only_public_key(tmp_path, monkeypatch):
         jwt_service.load_verifier()
 
 
-def _registered_agent(runtime, token, *, version=1, file_version=None, helper_contexts=()):
+def _registered_agent(runtime, token, *, version=1, file_version=None, desktop_version=None, maintenance_version=None, helper_contexts=()):
     client = runtime.socketio.test_client(runtime.app, headers={"Authorization":f"Bearer {token}"})
-    assert client.emit("connect_agent", {"agent_id":AGENT_ID,"hostname":AGENT_HOSTNAME,"service_mode":"system","worker_operation_version":version,"worker_operation_file_transfer_version":file_version,"helper_contexts":list(helper_contexts)}, callback=True)["status"] == "ok"
+    assert client.emit("connect_agent", {"agent_id":AGENT_ID,"hostname":AGENT_HOSTNAME,"service_mode":"system","worker_operation_version":version,"worker_operation_file_transfer_version":file_version,"worker_operation_desktop_version":desktop_version,"worker_operation_maintenance_version":maintenance_version,"helper_contexts":list(helper_contexts)}, callback=True)["status"] == "ok"
     client.get_received()
     return client
 
@@ -928,7 +928,7 @@ def test_worker_desktop_session_blocks_before_proxy_probe_or_registration(tmp_pa
     monkeypatch.setattr(runtime,"_ensure_guacamole_proxy",forbidden)
     monkeypatch.setattr(runtime._guacamole_registry,"create",forbidden)
     monkeypatch.setattr(worker_socket,"probe_vnc_security",forbidden)
-    response = runtime.app.test_client().post("/remote-desktop/vnc/session",headers={INTERNAL_TOKEN_HEADER:internal_token("unit-internal-secret")},json={"operation_token":_issue_remote_desktop_token(runtime),"agent_id":AGENT_ID,"protocol":protocol})
+    response = runtime.app.test_client().post("/remote-desktop/vnc/session",headers={INTERNAL_TOKEN_HEADER:internal_token("unit-internal-secret")},json={"operation_token":_issue_remote_desktop_token(runtime),"agent_id":AGENT_ID,"username":"unit","password":"value","session_id":"one","participant_id":"caller","operator_id":"unit","host":"10.255.0.20","protocol":protocol})
     assert response.status_code == 503
     assert response.get_json() == {"error":"worker_desktop_terminal_unavailable"}
     assert _claim_count(runtime) == 0
@@ -938,12 +938,11 @@ def test_worker_desktop_session_blocks_before_proxy_probe_or_registration(tmp_pa
     *(("quick_job_run",{"run_mode":mode},"worker_currentuser_terminal_unavailable") for mode in ("current_user", "interactive", "user", "unknown", True, ["currentuser"], {"mode":"currentuser"})),
     ("file_management_request",{"action":"upload_start"},"worker_file_transfer_managed_request_required"),
     ("file_management_request",{"action":"download_start"},"worker_file_transfer_managed_request_required"),
-    ("patch_install_request",{},"worker_operation_unsupported"),
+    ("patch_install_request",{},"worker_operation_terminal_unavailable"),
     ("patch_reboot_request",{},"worker_operation_unsupported"),
     ("patch_policy_apply",{},"worker_operation_unsupported"),
     ("agent_update_request",{},"worker_operation_unsupported"),
-    ("agent_maintenance_request",{},"worker_operation_unsupported"),
-    *((event,{},"worker_operation_terminal_unavailable") for event in ("vnc_start","vnc_stop","vnc_refresh","vnc_credential_request")),
+    ("agent_maintenance_request",{},"worker_operation_terminal_unavailable"),
 ))
 def test_worker_active_events_without_terminal_adapter_reject_before_effects(tmp_path, monkeypatch, event, payload, error):
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
@@ -973,13 +972,16 @@ def test_worker_active_events_without_terminal_adapter_reject_before_effects(tmp
     ("file_management_request",{"action":"list"}),
     ("remote_shell_restart",{}),
     ("patch_policy_enforcement_request",{"request_id":"fixture-policy","enforcement_mode":"managed"}),
+    ("patch_install_request",{"agent_id":AGENT_ID,"hostname":AGENT_HOSTNAME,"request_id":"fixture"}),
+    ("agent_maintenance_request",{"guid":AGENT_GUID,"hostname":AGENT_HOSTNAME,"operation_id":"unique","action":"update_now"}),
     ("rdp_start",{"agent_id":AGENT_ID,"rdp_port":3389}),
+    *((event, {"agent_id":AGENT_ID}) for event in ("vnc_start","vnc_stop","vnc_refresh","vnc_credential_request")),
 ))
 def test_worker_terminal_receipt_and_preflight_use_authenticated_socket(tmp_path, monkeypatch, event, payload):
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, token = _runtime(tmp_path)
-    agent = _registered_agent(runtime, token)
+    agent = _registered_agent(runtime, token, desktop_version=1, maintenance_version=1)
     unaffiliated = runtime.socketio.test_client(runtime.app)
     try:
         assert runtime.emit_host_service_event(AGENT_HOSTNAME,"system",event,payload)
@@ -1362,8 +1364,8 @@ def test_worker_http_errors_return_only_literal_codes(tmp_path, monkeypatch, end
         monkeypatch.setattr(runtime,"_begin_upload_stage" if endpoint == "upload" else "_admit_file_transfer",fail)
         response = _start_file_transfer(runtime,endpoint)
     else:
-        monkeypatch.setattr(runtime,"_require_desktop_terminal_adapter",fail)
-        response = client.post("/remote-desktop/vnc/session",headers=headers,json={"operation_token":_issue_remote_desktop_token(runtime),"agent_id":AGENT_ID})
+        monkeypatch.setattr(runtime,"_admit_desktop",fail)
+        response = client.post("/remote-desktop/vnc/session",headers=headers,json={"operation_token":_issue_remote_desktop_token(runtime),"agent_id":AGENT_ID,"username":"unit","password":"value","session_id":"one","participant_id":"caller","operator_id":"unit","host":"10.255.0.20"})
     assert response.status_code == 503
     assert response.get_json() == {"error":expected}
     assert "private" not in response.get_data(as_text=True) and "fixture-secret" not in response.get_data(as_text=True)
@@ -1735,8 +1737,8 @@ def test_site_worker_remote_desktop_registers_worker_guacamole_session(tmp_path:
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, _token = _runtime(tmp_path)
-    # Exercise retained transport internals behind separately tested unavailable gate.
-    monkeypatch.setattr(runtime, "_require_desktop_terminal_adapter", lambda: None)
+    _registered_agent(runtime, _token, desktop_version=1)
+    _seed_vpn_lease(runtime, virtual_ip="10.255.0.20")
     operation_token = _issue_remote_desktop_token(runtime)
     monkeypatch.setattr(runtime, "_ensure_guacamole_proxy", lambda: True)
     monkeypatch.setattr(
@@ -1792,8 +1794,8 @@ def test_site_worker_remote_desktop_registers_rdp_without_vnc_probe(tmp_path: Pa
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, _token = _runtime(tmp_path)
-    # Exercise retained transport internals behind separately tested unavailable gate.
-    monkeypatch.setattr(runtime, "_require_desktop_terminal_adapter", lambda: None)
+    _registered_agent(runtime, _token, desktop_version=1)
+    _seed_vpn_lease(runtime, virtual_ip="10.255.0.20")
     operation_token = _issue_remote_desktop_token(runtime)
     monkeypatch.setattr(runtime, "_ensure_guacamole_proxy", lambda: True)
     monkeypatch.setattr(
@@ -1845,8 +1847,8 @@ def test_site_worker_remote_desktop_honors_request_scoped_vnc_auth_probe(tmp_pat
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     monkeypatch.setenv("BOREALIS_VNC_AUTH_PROBE", "0")
     runtime, _token = _runtime(tmp_path)
-    # Exercise retained transport internals behind separately tested unavailable gate.
-    monkeypatch.setattr(runtime, "_require_desktop_terminal_adapter", lambda: None)
+    _registered_agent(runtime, _token, desktop_version=1)
+    _seed_vpn_lease(runtime, virtual_ip="10.255.0.20")
     operation_token = _issue_remote_desktop_token(runtime)
     monkeypatch.setattr(runtime, "_ensure_guacamole_proxy", lambda: True)
     calls: list[dict[str, object]] = []
@@ -2024,8 +2026,8 @@ def test_site_worker_remote_desktop_rejects_passwordless_vnc_before_guacd(tmp_pa
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, _token = _runtime(tmp_path)
-    # Exercise retained transport internals behind separately tested unavailable gate.
-    monkeypatch.setattr(runtime, "_require_desktop_terminal_adapter", lambda: None)
+    _registered_agent(runtime, _token, desktop_version=1)
+    _seed_vpn_lease(runtime, virtual_ip="10.255.0.20")
     operation_token = _issue_remote_desktop_token(runtime)
     monkeypatch.setattr(runtime, "_ensure_guacamole_proxy", lambda: True)
     rejection = (
@@ -2075,8 +2077,8 @@ def test_site_worker_remote_desktop_rejects_vnc_lockout_before_guacd(tmp_path: P
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, _token = _runtime(tmp_path)
-    # Exercise retained transport internals behind separately tested unavailable gate.
-    monkeypatch.setattr(runtime, "_require_desktop_terminal_adapter", lambda: None)
+    _registered_agent(runtime, _token, desktop_version=1)
+    _seed_vpn_lease(runtime, virtual_ip="10.255.0.20")
     operation_token = _issue_remote_desktop_token(runtime)
     monkeypatch.setattr(runtime, "_ensure_guacamole_proxy", lambda: True)
     rejection = "too_many_auth_failures:Your connection has been rejected to many attempts."
@@ -2123,8 +2125,8 @@ def test_site_worker_remote_desktop_rejects_failed_vnc_auth_probe(tmp_path: Path
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, _token = _runtime(tmp_path)
-    # Exercise retained transport internals behind separately tested unavailable gate.
-    monkeypatch.setattr(runtime, "_require_desktop_terminal_adapter", lambda: None)
+    _registered_agent(runtime, _token, desktop_version=1)
+    _seed_vpn_lease(runtime, virtual_ip="10.255.0.20")
     operation_token = _issue_remote_desktop_token(runtime)
     monkeypatch.setattr(runtime, "_ensure_guacamole_proxy", lambda: True)
     monkeypatch.setattr(
@@ -2168,8 +2170,8 @@ def test_site_worker_remote_desktop_rejects_wrong_worker_token(tmp_path: Path, m
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, _token = _runtime(tmp_path)
-    # Exercise retained transport internals behind separately tested unavailable gate.
-    monkeypatch.setattr(runtime, "_require_desktop_terminal_adapter", lambda: None)
+    _registered_agent(runtime, _token, desktop_version=1)
+    _seed_vpn_lease(runtime, virtual_ip="10.255.0.20")
     operation_token = _issue_remote_desktop_token(runtime, worker_guid="other-worker")
     monkeypatch.setattr(runtime, "_ensure_guacamole_proxy", lambda: True)
 
@@ -2653,7 +2655,7 @@ def _rdp_readiness_payload():
 
 
 @pytest.mark.parametrize("terminal_status", ("Completed", "Failed"))
-def test_worker_rdp_readiness_requires_receipt_and_keeps_desktop_blocked(tmp_path, monkeypatch, terminal_status):
+def test_worker_rdp_readiness_does_not_grant_desktop_capability(tmp_path, monkeypatch, terminal_status):
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, token = _runtime(tmp_path)
@@ -2710,7 +2712,7 @@ def test_worker_rdp_readiness_requires_receipt_and_keeps_desktop_blocked(tmp_pat
         monkeypatch.setattr(runtime._guacamole_registry, "create", forbidden)
         monkeypatch.setattr(worker_socket, "probe_vnc_security", forbidden)
         for protocol in ("vnc", "rdp"):
-            desktop = runtime.app.test_client().post("/remote-desktop/vnc/session", headers={INTERNAL_TOKEN_HEADER:internal_token("unit-internal-secret")}, json={"operation_token":_issue_remote_desktop_token(runtime), "agent_id":AGENT_ID, "protocol":protocol})
+            desktop = runtime.app.test_client().post("/remote-desktop/vnc/session", headers={INTERNAL_TOKEN_HEADER:internal_token("unit-internal-secret")}, json={"operation_token":_issue_remote_desktop_token(runtime), "agent_id":AGENT_ID, "protocol":protocol, "username":"unit","password":"value","session_id":"one","participant_id":"caller","operator_id":"unit","host":"10.255.0.20"})
             assert desktop.status_code == 503
             assert desktop.get_json() == {"error":"worker_desktop_terminal_unavailable"}
         assert _claim_count(runtime) == 0
@@ -2950,3 +2952,149 @@ def test_file_rpc_timeout_orders_cancellation_against_grant(tmp_path, monkeypatc
         assert _claim_count(runtime) == 0
     finally:
         agent.disconnect()
+
+
+def _desktop_fixture(tmp_path, monkeypatch, protocol="rdp"):
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    runtime, token = _runtime(tmp_path)
+    agent = _registered_agent(runtime, token, desktop_version=1)
+    _seed_vpn_lease(runtime, virtual_ip="10.255.0.20")
+    monkeypatch.setattr(runtime, "_ensure_guacamole_proxy", lambda: True)
+    monkeypatch.setattr(runtime, "_notify_vnc_session_event", lambda **kwargs: None)
+    runtime._guacamole_proxy = worker_socket.VncProxyServer(
+        host="127.0.0.1", port=4823, guacamole_registry=runtime._guacamole_registry,
+        logger=logging.getLogger("test.desktop"),
+    )
+    data = {"operation_token": _issue_remote_desktop_token(runtime), "agent_id": AGENT_ID,
+            "protocol": protocol, "host": "10.255.0.20", "password": "privTEST", "username": "user",
+            "session_id": "session", "participant_id": "one", "operator_id": "unit", "security_preflight": False}
+    return runtime, agent, data
+
+
+def _desktop_post(runtime, data, action="session"):
+    return runtime.app.test_client().post(
+        "/remote-desktop/vnc/" + action, json=data,
+        headers={INTERNAL_TOKEN_HEADER: internal_token("unit-internal-secret")},
+    )
+
+
+@pytest.mark.parametrize("protocol", ["rdp", "vnc"])
+def test_desktop_bridges_one_viewer_and_joins_before_settlement(tmp_path, monkeypatch, protocol):
+    import asyncio
+    from Data.Engine.services.RemoteDesktop.guacamole_proxy import encode_instruction as instruction
+    runtime, _, data = _desktop_fixture(tmp_path, monkeypatch, protocol)
+    reply = _desktop_post(runtime, data)
+    assert reply.status_code == 200 and "privTEST" not in reply.get_data(as_text=True)
+    assert _claim_count(runtime) == 1
+    token = reply.get_json()["token"]
+    path = "/remote-desktop/vnc/guacamole?token=" + token
+    proxy = runtime._guacamole_proxy
+    keys = instruction("key", "65", "1") + instruction("mouse", "10", "20", "1")
+    frame = instruction("size", "0", "100", "100") + instruction("sync", "1")
+    sent, closed = [], []
+
+    class Browser:
+        async def send(self, message):
+            sent.append(message)
+
+        async def close(self, **reason):
+            closed.append(reason["code"])
+
+        async def __aiter__(self):
+            assert _claim_count(runtime) == 1
+            await proxy._handle_client(self, path)
+            assert closed == [1008]
+            yield keys
+            yield instruction("disconnect")
+
+    async def exercise():
+        observed = asyncio.get_running_loop().create_future()
+
+        async def backend(reader, writer):
+            try:
+                assert await reader.readuntil(b";") == instruction("select", protocol).encode()
+                writer.write(instruction("args", "hostname", "port", "password").encode())
+                handshake = (await reader.readuntil(b"privTEST;")).decode()
+                assert "10.255.0.20" in handshake
+                writer.write((instruction("ready", "connection") + frame).encode())
+                observed.set_result(await reader.read())
+            except Exception as exc:
+                observed.set_exception(exc)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(backend, "127.0.0.1", 0) as server:
+            proxy.guacd_host = "127.0.0.1"
+            proxy.guacd_port = server.sockets[0].getsockname()[1]
+            await asyncio.wait_for(proxy._handle_client(Browser(), path), 6)
+            assert keys.encode() in await asyncio.wait_for(observed, 1)
+
+    asyncio.run(exercise())
+    assert frame in "".join(sent) and "privTEST" not in "".join(sent)
+    assert not proxy._active_connections and runtime._guacamole_registry.lookup(token) is None
+    assert _claim_count(runtime) == 1
+    complete = runtime.admission.complete_local
+
+    def lost_ack(*args, **kwargs):
+        complete(*args, **kwargs)
+        raise RuntimeError("reply lost")
+
+    monkeypatch.setattr(runtime.admission, "complete_local", lost_ack)
+    runtime.reconcile_agent_connections()
+    assert _claim_count(runtime) == 0 and len(runtime._desktop_receipts) == 1
+    monkeypatch.setattr(runtime.admission, "complete_local", complete)
+    monkeypatch.setattr(worker_socket.time, "monotonic", lambda: 1e12)
+    runtime.reconcile_agent_connections()
+    assert not runtime._desktop_receipts and _claim_count(runtime) == 0
+    with runtime.db_conn_factory() as conn:
+        row = conn.execute("SELECT stdout,stderr,metadata_json,status FROM activity_history WHERE script_name='desktop'").fetchone()
+    assert row[3].lower() == "success" and all(value not in str(row) for value in ("privTEST", token, data["operation_token"]))
+
+
+@pytest.mark.parametrize("effect", ["disconnect", "expiry", "agent_lost", "placement", "peer"])
+def test_desktop_pending_custody_and_withdrawal(tmp_path, monkeypatch, effect):
+    runtime, agent, data = _desktop_fixture(tmp_path, monkeypatch)
+    for invalid in ({"operator_id": "other"}, {"host": "10.255.0.21"}):
+        assert _desktop_post(runtime, {**data, **invalid}).status_code == 503
+    assert _claim_count(runtime) == 0
+    token = _desktop_post(runtime, data).get_json()["token"]
+    registry = runtime._guacamole_registry
+    session = registry.lookup(token)
+    assert _claim_count(runtime) == 1
+    if effect == "disconnect":
+        assert _desktop_post(runtime, {**data, "operator_id": "other"}, "disconnect").get_json()["disconnected"] == 0
+        assert _desktop_post(runtime, data, "disconnect").get_json()["disconnected"] == 1
+    elif effect == "expiry":
+        session.expires_at = time.time() - 1
+    elif effect == "agent_lost":
+        agent.disconnect()
+    else:
+        if effect == "placement":
+            with runtime.db_conn_factory() as conn:
+                conn.execute("UPDATE job_scheduler_worker_routes SET generation=2").close()
+                conn.commit()
+        else:
+            _seed_vpn_lease(runtime, virtual_ip="10.255.0.21")
+        with pytest.raises(PermissionError), session.input_guard():
+            pytest.fail("stale viewer authority")
+        registry.revoke(token)
+    runtime.reconcile_agent_connections()
+    assert registry.lookup(token) is None and not session.password and _claim_count(runtime) == 0
+
+@pytest.mark.parametrize("event,payload", [
+    ("patch_install_request", {"hostname":AGENT_HOSTNAME,"agent_id":"wrong"}),
+    ("agent_maintenance_request", {"action":"update_now","hostname":AGENT_HOSTNAME,"operation_id":"test","guid":"other"}),
+    ("agent_maintenance_request", {"action":"unknown","hostname":AGENT_HOSTNAME,"operation_id":"test","guid":AGENT_GUID}),
+])
+def test_maintenance_rejects_mismatched_target_before_admission(tmp_path,monkeypatch,event,payload):
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    runtime, token = _runtime(tmp_path)
+    agent = _registered_agent(runtime,token,maintenance_version=1)
+    response = runtime.app.test_client().post("/remote-ops/host-service/call",
+        headers={INTERNAL_TOKEN_HEADER:internal_token("unit-internal-secret")},
+        json={"hostname":AGENT_HOSTNAME,"service_mode":"system","event_name":event,"payload":payload})
+    assert response.status_code == 503 and response.get_json()["error"] == "worker_operation_invalid"
+    assert agent.get_received() == [] and _claim_count(runtime) == 0

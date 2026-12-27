@@ -968,7 +968,7 @@ def test_guacamole_cleanup_preserves_websocket_close_after_join(monkeypatch, cle
             writer.release_close.set()
             await handle
             assert writer.closed and writer.close_finished
-            assert callbacks == [("guacamole_unavailable" if cleanup_fails else "fixture close", True)]
+            assert callbacks == [("guacd_cleanup_failed" if cleanup_fails else "client_closed", True)]
             assert closed == ([(1011, "guacamole_unavailable")] if cleanup_fails else [])
         finally:
             writer.release_close.set()

@@ -128,12 +128,13 @@ func evictedWorkerCharges(metadata string, claimed int64) (map[string]map[string
 		if !valid || charge.Agent == "" {
 			return nil, false
 		}
-		// File staging/transfer and worker-side Ansible have additional
+		// Desktop bridges, file transfers and worker-side Ansible have additional
 		// local custody. Unknown operation kinds also require settlement.
 		switch charge.Kind {
 		case "quick_job_run", "shell", "service_control_action", "software_inventory_refresh_request",
 			"patch_inventory_refresh_request", "process_management_request", "registry_management_request",
-			"file_management_request", "remote_shell_restart", "patch_policy_enforcement_request", "rdp_start":
+			"file_management_request", "remote_shell_restart", "patch_policy_enforcement_request", "rdp_start",
+			"vnc_start", "vnc_stop", "vnc_refresh", "vnc_credential_request", "patch_install_request", "agent_maintenance_request":
 		default:
 			return nil, false
 		}
@@ -148,8 +149,12 @@ func cancelFencedCalls(ctx context.Context, tx *sql.Tx, guid, uid, node string, 
 	var canceled int
 	for token, ref := range refs {
 		charge, valid := parseWorkerCharge(ref)
-		if !valid || (charge.Kind != "shell" && charge.Kind != "file_management_request") ||
-			charge.Pod != uid || charge.Node != node || charge.Site != site {
+		switch charge.Kind {
+		case "shell", "file_management_request", "vnc_start", "vnc_stop", "vnc_refresh", "vnc_credential_request", "patch_install_request", "agent_maintenance_request":
+		default:
+			continue
+		}
+		if !valid || charge.Agent == "" || charge.Pod != uid || charge.Node != node || charge.Site != site {
 			continue
 		}
 		var raw string

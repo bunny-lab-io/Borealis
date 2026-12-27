@@ -113,6 +113,7 @@ Operator-requested updates perform install-equivalent repair even when installed
 
     - Device List status is derived from `devices.last_seen` plus the site-worker Agent socket registry exposed through `/api/devices` as `agent_socket`.
     - Bulk `Update Agent` posts selected Agent GUIDs to `/api/devices/agent-maintenance` with `action=update_now`, which creates `agent_maintenance` scheduled-job history and site-worker work items.
+    - The Site Worker sends `agent_maintenance_request` with the original operation ID, device GUID and job/run IDs. The request uses the same durable Agent update lifecycle after restart. An update already in progress must not start again. Check the [Agent runtime](../Reference/Core%20Runtimes/agent-runtime.md) for terminal custody and [Sites](sites.md) for the matched enrollment artifact.
     - Canonical Agent Updates URL is `?tab=remote_ops&view=agent_updates`; `operation_id` deep-links one operation and is removed when operator leaves that workspace.
     - Agent update progress emits `agent_update_progress_changed` through Go SSE. UI refetches on matching device events and retains active/idle polling fallback.
     - `GET /api/devices` enriches device rows by fetching each visible site worker's `/agents` snapshot once with an Engine-signed, ten-second inventory token for that site and worker. Clustered requests also name the published Pod UID. The Engine checks the returned site and worker before matching system sockets by hostname, Agent ID, or GUID.

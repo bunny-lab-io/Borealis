@@ -198,6 +198,38 @@ func (m *Manager) Stop(ctx context.Context) {
 	}
 }
 
+// A VNC control owns only its foreground reconciliation. The always-on
+// service and each browser transport have their own independent lifetimes.
+type foregroundKey struct{}
+type foregroundWork struct{ unknown bool }
+
+func (m *Manager) TrackCommand(handle func(context.Context, any) (any, error)) func(context.Context, any, func(error)) (any, error) {
+	return func(ctx context.Context, payload any, complete func(error)) (any, error) {
+		if complete == nil {
+			return handle(ctx, payload)
+		}
+		data := asMap(payload)
+		if !m.supported || cleanText(data["agent_id"]) == "" || !m.payloadForThisAgent(data) {
+			complete(fmt.Errorf("vnc_target_unavailable"))
+			return map[string]any{"status": "error", "error": "vnc_target_unavailable"}, nil
+		}
+		work := &foregroundWork{}
+		response, err := handle(context.WithValue(ctx, foregroundKey{}, work), payload)
+		if work.unknown {
+			return map[string]any{"status": "pending", "error": "vnc_completion_unconfirmed"}, nil
+		}
+		// The synchronous handler has joined every foreground child. Do not
+		// copy the credential response or native errors into the durable journal.
+		body, _ := response.(map[string]any)
+		if err != nil || body["status"] != "ok" || body["ready"] == false {
+			complete(fmt.Errorf("vnc_control_failed"))
+		} else {
+			complete(nil)
+		}
+		return response, err
+	}
+}
+
 func (m *Manager) HandleStart(ctx context.Context, payload any) (any, error) {
 	data := asMap(payload)
 	if !m.payloadForThisAgent(data) {
@@ -259,7 +291,9 @@ func (m *Manager) HandleStop(ctx context.Context, payload any) (any, error) {
 	m.mu.Lock()
 	m.activeSessionID = ""
 	m.mu.Unlock()
-	_ = m.ensureAlwaysOn(ctx, reason)
+	if err := m.ensureAlwaysOn(ctx, reason); err != nil {
+		return map[string]any{"status": "error", "error": "vnc_reconciliation_failed"}, nil
+	}
 	return map[string]any{"status": "ok", "reason": reason}, nil
 }
 
@@ -524,7 +558,7 @@ func (m *Manager) ensureAlwaysOn(ctx context.Context, reason string) error {
 		return nil
 	}
 	lockStarted := time.Now()
-	locked, err := m.acquireEnsure(ctx, isCoalescibleEnsureReason(reason))
+	locked, err := m.acquireEnsure(ctx, ctx.Value(foregroundKey{}) == nil && isCoalescibleEnsureReason(reason))
 	if err != nil {
 		return err
 	}
@@ -1035,8 +1069,7 @@ func (m *Manager) listenerReady(port int) bool {
 	if err != nil {
 		return false
 	}
-	_ = conn.Close()
-	return true
+	return conn.Close() == nil
 }
 
 func (m *Manager) waitForListener(ctx context.Context, port int, timeout time.Duration) bool {
@@ -1293,7 +1326,14 @@ func runCommand(ctx context.Context, timeout time.Duration, name string, args ..
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(commandCtx, name, args...)
+	work, _ := ctx.Value(foregroundKey{}).(*foregroundWork)
+	if work != nil && work.unknown {
+		return commandResult{}, fmt.Errorf("vnc_completion_unconfirmed")
+	}
 	output, err := cmd.CombinedOutput()
+	if work != nil && cmd.Process != nil && cmd.ProcessState == nil {
+		work.unknown = true
+	}
 	result := commandResult{Stdout: string(output)}
 	if cmd.ProcessState != nil {
 		result.ExitCode = cmd.ProcessState.ExitCode()

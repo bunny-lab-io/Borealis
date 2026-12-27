@@ -75,6 +75,7 @@ type Agent struct {
 	socketState   string
 	socketStateAt int64
 	workerRoute   *workerRouteLease
+	updateMu      sync.Mutex
 	workerMu      sync.Mutex
 	workerOutbox  *workerOperationOutbox
 }
@@ -414,7 +415,7 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 	}
 	if a.patches != nil {
 		onWorkerEvent("patch_inventory_refresh_request", operations.async("patch_inventory_refresh_request", a.patches.HandleRefreshRequestWithCompletion))
-		onWorkerEvent("patch_install_request", operations.synchronous("patch_install_request", a.patches.HandleInstallRequest, workerOperationUnsupported))
+		onWorkerEvent("patch_install_request", operations.async("patch_install_request", a.patches.HandleInstallRequestWithCompletion))
 		onWorkerEvent("patch_policy_enforcement_request", operations.async("patch_policy_enforcement_request", a.patches.HandlePolicyEnforcementRequestWithCompletion))
 		onWorkerEvent("patch_reboot_request", operations.synchronous("patch_reboot_request", a.patches.HandleRebootRequest, workerOperationUnsupported))
 	}
@@ -436,16 +437,16 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 		onWorkerEvent("remote_shell_restart", operations.async("remote_shell_restart", a.handleRemoteShellRestartWithCompletion))
 	}
 	if a.vnc != nil {
-		onWorkerEvent("vnc_start", operations.synchronous("vnc_start", a.vnc.HandleStart, workerOperationUnsupported))
-		onWorkerEvent("vnc_stop", operations.synchronous("vnc_stop", a.vnc.HandleStop, workerOperationUnsupported))
-		onWorkerEvent("vnc_refresh", operations.synchronous("vnc_refresh", a.vnc.HandleRefresh, workerOperationUnsupported))
-		onWorkerEvent("vnc_credential_request", operations.synchronous("vnc_credential_request", a.vnc.HandleCredentialRequest, workerOperationUnsupported))
+		onWorkerEvent("vnc_start", operations.async("vnc_start", a.vnc.TrackCommand(a.vnc.HandleStart)))
+		onWorkerEvent("vnc_stop", operations.async("vnc_stop", a.vnc.TrackCommand(a.vnc.HandleStop)))
+		onWorkerEvent("vnc_refresh", operations.async("vnc_refresh", a.vnc.TrackCommand(a.vnc.HandleRefresh)))
+		onWorkerEvent("vnc_credential_request", operations.async("vnc_credential_request", a.vnc.TrackCommand(a.vnc.HandleCredentialRequest)))
 	}
 	if a.rdp != nil {
 		onWorkerEvent("rdp_start", operations.async("rdp_start", a.rdp.HandleStartWithCompletion))
 	}
 	onWorkerEvent("agent_update_request", operations.synchronous("agent_update_request", a.handleUpdateRequest, workerOperationUnsupported))
-	onWorkerEvent("agent_maintenance_request", operations.synchronous("agent_maintenance_request", a.handleAgentMaintenanceRequest, workerOperationUnsupported))
+	onWorkerEvent("agent_maintenance_request", operations.maintenance(a))
 	socket.OnConnected(func(ctx context.Context) error {
 		payload := map[string]any{
 			"agent_id":     a.authClient.AgentID(),

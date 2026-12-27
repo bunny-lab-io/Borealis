@@ -20,7 +20,17 @@ func TestEvictionCustodyPreservesUnknownAgentOutcomes(t *testing.T) {
 	if evictedWorkerChargesSafe(mustJSON(meta), 0) {
 		t.Fatal("mismatched worker count")
 	}
+	for _, kind := range []string{"vnc_start", "vnc_stop", "vnc_refresh", "vnc_credential_request", "patch_install_request", "agent_maintenance_request"} {
+		ref["kind"] = kind
+		if !evictedWorkerChargesSafe(mustJSON(meta), 1) {
+			t.Fatalf("%s blocked original Agent receipt", kind)
+		}
+	}
 	ref["agent_guid"] = ""
+	ref["kind"] = "desktop"
+	if evictedWorkerChargesSafe(mustJSON(meta), 1) {
+		t.Fatal("desktop bridge is not an Agent command")
+	}
 	ref["kind"] = "ansible"
 	if evictedWorkerChargesSafe(mustJSON(meta), 1) {
 		t.Fatal("unfinished worker-local work cannot be fenced by withdrawing dispatch")
@@ -138,7 +148,7 @@ func testEvictedWorkerFence(t *testing.T) {
 	json.Unmarshal([]byte(ledger), &expected)
 	json.Unmarshal([]byte(ledger), &outstanding)
 	var ids []int64
-	for i, kind := range []string{"file_management_request", "shell", "file_management_request", "shell"} {
+	for i, kind := range []string{"file_management_request", "shell", "file_management_request", "shell", "vnc_start", "agent_maintenance_request", "patch_install_request"} {
 		var id int64
 		if err := m.store.db.QueryRowContext(ctx, `INSERT INTO engine.activity_history(hostname,script_name,script_path,status,ran_at)
 		 VALUES('eviction','fixture','fixture','Running',1) RETURNING id`).Scan(&id); err != nil {
@@ -151,10 +161,10 @@ func testEvictedWorkerFence(t *testing.T) {
 		if i == 3 {
 			ref["pod_uid"] = newClusterUUID()
 		}
-		token := strings.Repeat([]string{"a", "c", "d", "e"}[i], 32)
+		token := strings.Repeat([]string{"a", "c", "d", "e", "1", "2", "3"}[i], 32)
 		op := copyMap(ref)
 		op["worker_guid"], op["version"], op["token"] = guid, 1, token
-		if i == 1 {
+		if i == 1 || i == 5 {
 			op["grant_nonce"] = strings.Repeat("f", 32)
 		}
 		if i == 2 {
@@ -164,7 +174,7 @@ func testEvictedWorkerFence(t *testing.T) {
 			t.Fatal(err)
 		}
 		outstanding["operations"].(map[string]any)[token] = ref
-		if i != 0 {
+		if i != 0 && i != 4 && i != 6 {
 			expected["operations"].(map[string]any)[token] = ref
 		}
 	}
@@ -172,7 +182,7 @@ func testEvictedWorkerFence(t *testing.T) {
 	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_worker_routes SET metadata_json=jsonb_set(metadata_json::jsonb,'{worker_admission}',$2::jsonb)::text WHERE worker_guid=$1`, guid, mustJSON(outstanding)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_workers SET claimed_count=5 WHERE worker_guid=$1`, guid); err != nil {
+	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_workers SET claimed_count=8 WHERE worker_guid=$1`, guid); err != nil {
 		t.Fatal(err)
 	}
 	current["ready"] = false
@@ -215,12 +225,12 @@ func testEvictedWorkerFence(t *testing.T) {
 	}
 	for i, id := range ids {
 		var status string
-		if err := m.store.db.QueryRowContext(ctx, `SELECT status FROM engine.activity_history WHERE id=$1`, id).Scan(&status); err != nil || status != []string{"Failed", "Running", "Running", "Running"}[i] {
+		if err := m.store.db.QueryRowContext(ctx, `SELECT status FROM engine.activity_history WHERE id=$1`, id).Scan(&status); err != nil || status != []string{"Failed", "Running", "Running", "Running", "Failed", "Running", "Failed"}[i] {
 			t.Fatalf("eviction case %d status %q err %v", i, status, err)
 		}
 	}
 	var retained bool
-	if err := m.store.db.QueryRowContext(ctx, `SELECT r.metadata_json::jsonb->'worker_admission'=$2::jsonb AND w.claimed_count=4
+	if err := m.store.db.QueryRowContext(ctx, `SELECT r.metadata_json::jsonb->'worker_admission'=$2::jsonb AND w.claimed_count=5
     FROM engine.job_scheduler_worker_routes r JOIN engine.job_scheduler_workers w USING(worker_guid) WHERE r.worker_guid=$1`, guid, ledger).Scan(&retained); err != nil || !retained {
 		t.Fatal("unknown endpoint job lost at replacement", err)
 	}

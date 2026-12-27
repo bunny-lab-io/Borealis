@@ -520,3 +520,99 @@ func TestTrackedRefreshCallbacksStayWithTheirScan(t *testing.T) {
 		t.Fatal("completed callbacks retained")
 	}
 }
+
+func TestTrackedPatchWaitsForProgressAndMatchingInventory(t *testing.T) {
+	for _, wait := range []bool{false, true} {
+		for _, scenario := range []string{"success", "install_failed", "scan_failed", "unknown"} {
+			t.Run(fmt.Sprintf("%v-%s", wait, scenario), func(t *testing.T) {
+				m := New(nil, "fixture", "system")
+				m.supported = true
+				m.loopRunning = true // Run exactly the next scan in this test.
+				progress, release := make(chan struct{}), make(chan struct{})
+				m.progressPoster = func(_ context.Context, payload map[string]any) error {
+					if coerceInt64(payload["scheduled_job_id"]) != 0 {
+						t.Error("used admission as scheduled job")
+					}
+					close(progress)
+					<-release
+					return nil
+				}
+				m.installRunner = func(_ context.Context, _ time.Duration, _ map[string]any, post func(map[string]any)) (patchInstallResult, error) {
+					post(map[string]any{"phase": "install", "percent": 50})
+					return patchInstallResult{uncertain: scenario == "unknown", Parsed: map[string]any{"ok": scenario != "install_failed"}}, nil
+				}
+				done := make(chan error, 2)
+				returned := make(chan map[string]any, 1)
+				go func() {
+					reply, _ := m.HandleInstallRequestWithCompletion(context.Background(), map[string]any{
+						"hostname": "fixture", "job_id": 21, "request_id": "fixture-id", "wait_for_completion": wait,
+						"patch": map[string]any{"patch_key": "kb:KB5000003:state:pending", "kb": "KB5000003", "title": "fixture", "state": "pending"},
+					}, func(err error) { done <- err })
+					returned <- reply.(map[string]any)
+				}()
+				select {
+				case <-progress:
+				case <-time.After(time.Second):
+					t.Fatal("missing progress")
+				}
+				select {
+				case <-m.wakeup:
+					t.Fatal("unjoined progress")
+				case <-done:
+					t.Fatal("settled before scan")
+				default:
+				}
+				close(release)
+				var reply map[string]any
+				select {
+				case reply = <-returned:
+				case <-time.After(time.Second):
+					t.Fatal("missing response")
+				}
+				if !wait && reply["status"] != "accepted" {
+					t.Fatal(reply)
+				}
+				if scenario == "unknown" {
+					if wait && reply["status"] != "pending" {
+						t.Fatal(reply)
+					}
+					if !wait { // Join the fixture's worker at the actual condition.
+						end := time.Now().Add(time.Second)
+						for time.Now().Before(end) {
+							m.mu.Lock()
+							held := m.lastInstallError != ""
+							m.mu.Unlock()
+							if held {
+								break
+							}
+							runtime.Gosched()
+						}
+					}
+					m.mu.Lock()
+					defer m.mu.Unlock()
+					if !m.installRunning || m.lastInstallError == "" || len(done) != 0 || len(m.refreshCallbacks) != 0 {
+						t.Fatal("uncertain work released")
+					}
+					return
+				}
+				select {
+				case <-m.wakeup:
+				case <-time.After(time.Second):
+					t.Fatal("no inventory")
+				}
+				if len(done) != 0 {
+					t.Fatal("settled before scan")
+				}
+				m.refreshBatch(func() error {
+					if scenario == "scan_failed" {
+						return fmt.Errorf("fixture")
+					}
+					return nil
+				})
+				if len(done) != 1 || (<-done == nil) != (scenario == "success") {
+					t.Fatal("incorrect terminal proof")
+				}
+			})
+		}
+	}
+}

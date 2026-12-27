@@ -692,7 +692,7 @@ func TestWorkerOperationFileCapabilityRequiresUsableJournal(t *testing.T) {
 			}
 			payload := map[string]any{}
 			c.addRegistrationCapabilities(payload)
-			for _, name := range []string{"worker_operation_version", "worker_operation_file_transfer_version"} {
+			for _, name := range []string{"worker_operation_version", "worker_operation_file_transfer_version", "worker_operation_desktop_version", "worker_operation_maintenance_version"} {
 				value, exists := payload[name]
 				if mode == "ready" && value != 1 || mode != "ready" && exists {
 					t.Fatalf("%s capability in %s journal: %v", name, mode, payload)
@@ -740,4 +740,131 @@ func TestWorkerOperationReplayContinuesPastUnacknowledgedResult(t *testing.T) {
 	server.changeTerminalProof = nil
 	c.replay(context.Background())
 	workerOperationTestPending(t, c, 0)
+}
+
+func TestWorkerDesktopLostReceiptNeverReplaysCommandOrPersistsCredential(t *testing.T) {
+	for _, event := range []string{"vnc_start", "vnc_stop", "vnc_refresh", "vnc_credential_request"} {
+		t.Run(event, func(t *testing.T) {
+			c, server, path := workerOperationTestFixture(t)
+			server.dropTerminal = true
+			calls := 0
+			handler := c.async(event, func(ctx context.Context, data any, done func(error)) (any, error) {
+				calls++
+				done(nil)
+				return map[string]any{"status": "ok", "controller_password": "fixture-password"}, nil
+			})
+			first, err := handler(context.Background(), workerOperationTestPayload())
+			if err != nil || first.(map[string]any)["controller_password"] != "fixture-password" {
+				t.Fatal("missing direct response")
+			}
+			workerOperationTestPending(t, c, 1)
+			record := workerOperationTestRecord(t, path)
+			if strings.Contains(fmt.Sprint(record), "fixture-password") {
+				t.Fatal("sensitive receipt")
+			}
+			server.dropTerminal = false
+			again, _ := handler(context.Background(), workerOperationTestPayload())
+			if strings.Contains(fmt.Sprint(again), "fixture-password") || calls != 1 {
+				t.Fatal("replayed control or credential")
+			}
+			workerOperationTestPending(t, c, 0)
+		})
+	}
+}
+
+func TestTrackedMaintenanceAfterAckRebindsOnlyVerifiedOutcome(t *testing.T) {
+	c, server, path := workerOperationTestFixture(t)
+	cfg := agentconfig.Default()
+	cfg.ServerURL = "https://engine.example"
+	cfg.Agent.GUID = "11111111-2222-3333-4444-555555555555"
+	cfg.Agent.AgentID = "agent-identity"
+	if err := agentconfig.Save(path, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	a, err := New(Options{ConfigPath: path, ServiceMode: "system", BuildID: "source"}, log.New(io.Discard, "", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := startLocalUpdaterForRequest
+	t.Cleanup(func() { startLocalUpdaterForRequest = original })
+	starts := 0
+	startLocalUpdaterForRequest = func(path string) error {
+		starts++
+		return agentconfig.UpdateWithWriter(path, "fixture", func(cfg *agentconfig.AgentConfig) {
+			cfg.Agent.Update.Status = "awaiting_health"
+			cfg.Agent.Update.TargetBuildID = "intended"
+		})
+	}
+	packet := workerOperationTestPayload()
+	packet["operation_id"] = "unique"
+	packet["action"] = "update_now"
+	packet["guid"] = cfg.Agent.GUID
+	run := c.maintenance(a)
+	ctx := context.Background()
+	reply, err := run(ctx, packet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, after := responseBody(t, reply)
+	if starts != 0 || body["status"] != "ok" || len(server.committed) != 0 {
+		t.Fatal("premature receipt", body)
+	}
+	after()
+	cfg, err = agentconfig.Load(path)
+	if err != nil || starts != 1 || cfg.Agent.Update.Status != "awaiting_health" || cfg.Agent.Update.ScheduledJobID != 0 || cfg.Agent.Update.WorkerBinding == "" {
+		t.Fatal("launcher regressed durable checkpoint", err)
+	}
+	if _, err = run(ctx, packet); err != nil {
+		t.Fatal(err)
+	}
+	next := workerOperationTestConnection(t, path, server, c.outbox)
+	next.configPath = path
+	next.buildID = "intended"
+	next.replay(ctx)
+	if len(server.committed) != 0 {
+		t.Fatal("launch is not terminal")
+	}
+	roles := map[string]any{"roles": []map[string]any{{"role_id": "inventory", "status_code": "healthy"}}}
+	reconcileUpdateWithRoleHealth(path, roles, "intended")
+	cfg, err = agentconfig.Load(path)
+	if err != nil || cfg.Agent.Update.Status != "success" {
+		t.Fatal("missing health evidence", err)
+	}
+	_, maintenance, err := next.journal.DeliveryState()
+	if err != nil || len(maintenance) != 1 {
+		t.Fatal("missing grant", err)
+	}
+	for _, corrupt := range []func(*agentconfig.AgentUpdateSection){
+		func(u *agentconfig.AgentUpdateSection) { u.WorkerBinding = "foreign" },
+		func(u *agentconfig.AgentUpdateSection) { u.OperationID = "other" },
+		func(u *agentconfig.AgentUpdateSection) { u.Status = "timed_out" },
+		func(u *agentconfig.AgentUpdateSection) { u.InstalledBuildAfter = "incorrect" },
+		func(u *agentconfig.AgentUpdateSection) { u.Events = nil },
+	} {
+		changed := cfg.Agent.Update
+		corrupt(&changed)
+		if next.maintenanceReceipt(maintenance[0], changed) != nil {
+			t.Fatal("unproven update released")
+		}
+	}
+	if err := agentconfig.UpdateWithWriter(path, "late_progress", func(current *agentconfig.AgentConfig) {
+		current.Agent.Update.Events = append(current.Agent.Update.Events, agentconfig.AgentUpdateEvent{PhaseID: "waiting_agent_reconnection", State: "running"})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	next.buildID = "old"
+	next.replay(ctx)
+	if len(server.committed) != 0 {
+		t.Fatal("wrong active build")
+	}
+	next.buildID = "intended"
+	server.dropTerminal = true
+	next.replay(ctx)
+	workerOperationTestPending(t, next, 1)
+	server.dropTerminal = false
+	next.replay(ctx)
+	workerOperationTestPending(t, next, 0)
+	if len(server.committed) != 1 || starts != 1 || !strings.Contains(server.committed[strings.Repeat("a", 32)], "Completed") {
+		t.Fatal("did not settle original operation exactly once")
+	}
 }

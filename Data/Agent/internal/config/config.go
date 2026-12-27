@@ -58,6 +58,8 @@ type AgentStateSection struct {
 }
 
 type AgentUpdateSection struct {
+	// Correlate the local updater across a restart without copying its grant.
+	WorkerBinding        string             `json:"worker_binding,omitempty"`
 	OperationID          string             `json:"operation_id,omitempty"`
 	Kind                 string             `json:"kind,omitempty"`
 	Source               string             `json:"source,omitempty"`

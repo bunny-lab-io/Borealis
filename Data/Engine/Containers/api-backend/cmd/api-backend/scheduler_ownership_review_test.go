@@ -471,3 +471,33 @@ func TestSchedulerPostgresDisconnectedScriptDeferral(t *testing.T) {
 		})
 	}
 }
+
+func TestSchedulerHostServiceDoesNotSettleUnknownMaintenance(t *testing.T) {
+	for _, tt := range []struct {
+		event, status, id string
+		uncertain         bool
+	}{
+		{"patch_install_request", "pending", "original", true},
+		{"patch_install_request", "completed", "another", true},
+		{"patch_install_request", "completed", "original", false},
+		{"patch_install_request", "failed", "original", false},
+		{"agent_maintenance_request", "rejected", "original", true},
+		{"agent_maintenance_request", "pending", "original", true},
+		{"agent_maintenance_request", "ok", "another", true},
+		{"agent_maintenance_request", "ok", "original", false},
+		{"agent_maintenance_request", "active", "existing", false},
+	} {
+		t.Run(tt.event+"/"+tt.status+"/"+tt.id, func(t *testing.T) {
+			endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				writeJSON(w, 200, map[string]any{"called": true, "response": map[string]any{"ok": tt.status != "failed", "status": tt.status, "request_id": tt.id, "operation_id": tt.id}})
+			}))
+			defer endpoint.Close()
+			m := &goSchedulerManager{httpClient: endpoint.Client()}
+			body := map[string]any{"event_name": tt.event, "payload": map[string]any{"request_id": "original", "operation_id": "original"}}
+			_, _, err := m.callSiteWorkerHostService(context.Background(), routeForTestWorker(t, endpoint.URL), body, time.Second)
+			if errors.Is(err, errSchedulerOutcomeUnknown) != tt.uncertain || (err != nil && !tt.uncertain) {
+				t.Fatal("incorrect custody", err)
+			}
+		})
+	}
+}

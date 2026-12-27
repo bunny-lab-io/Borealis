@@ -225,3 +225,40 @@ def test_ensure_guacamole_vnc_proxy_creates_shared_registry(monkeypatch) -> None
     assert isinstance(registry, GuacamoleSessionRegistry)
     assert context.guacamole_vnc_registry is registry
     assert started == [True]
+
+
+def test_withdrawn_viewer_cannot_reopen_after_failed_handshake(monkeypatch):
+    proxy = _build_proxy()
+    registry = proxy.guacamole_registry
+    settled = []
+    session = registry.create(agent_id="agent", host="10.255.0.6", port=5900, password="fixture",
+                              session_id="shared", participant_id="first", operator_id="one",
+                              settled=settled.append)
+    other = registry.create(agent_id="agent", host="10.255.0.6", port=5900, password="fixture",
+                            session_id="shared", participant_id="second", operator_id="two")
+
+    async def interrupted(**kwargs):
+        proxy.disconnect(agent_id="agent", protocol="vnc", session_id="shared",
+                         participant_id="first", operator_id="one", close_session=False)
+        assert kwargs["session"].revoked.is_set()
+        raise RuntimeError("pre-confirmation transport failed")
+
+    monkeypatch.setattr(vnc_proxy, "proxy_guacamole_vnc_session", interrupted)
+    asyncio.run(proxy._handle_client(_FakeWebSocket(), f"/remote-desktop/vnc/guacamole?token={session.token}"))
+    assert not session.password and settled == ["Failed"]
+    assert registry.lookup(session.token) is None and registry.lookup(other.token) is other
+
+
+def test_uncertain_writer_cleanup_neither_restores_nor_releases(monkeypatch):
+    proxy = _build_proxy()
+    settled = []
+    session = proxy.guacamole_registry.create(agent_id="agent", host="10.255.0.6", port=5900,
+                                              password="fixture", settled=settled.append)
+
+    async def interrupted(**kwargs):
+        raise vnc_proxy.GuacdCleanupError("guacd_cleanup_failed")
+
+    monkeypatch.setattr(vnc_proxy, "proxy_guacamole_vnc_session", interrupted)
+    asyncio.run(proxy._handle_client(_FakeWebSocket(), f"/remote-desktop/vnc/guacamole?token={session.token}"))
+    assert not session.password and not settled
+    assert proxy.guacamole_registry.lookup(session.token) is None

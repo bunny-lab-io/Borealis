@@ -224,7 +224,14 @@ func (j *WorkerOperations) transition(key WorkerOperationKey, receipt []byte, co
 	})
 }
 
-func (j *WorkerOperations) Pending() (records []WorkerOperationRecord, err error) {
+func (j *WorkerOperations) Pending() ([]WorkerOperationRecord, error) {
+	records, _, err := j.DeliveryState()
+	return records, err
+}
+
+// DeliveryState never grants execution. Return maintenance keys separately so
+// the reconnected Agent can check for a matching durable updater outcome.
+func (j *WorkerOperations) DeliveryState() (records []WorkerOperationRecord, maintenance []WorkerOperationKey, err error) {
 	err = j.locked(func() error {
 		file, err := j.load()
 		if err != nil {
@@ -233,6 +240,8 @@ func (j *WorkerOperations) Pending() (records []WorkerOperationRecord, err error
 		for _, record := range file.Records {
 			if record.State == "terminal" {
 				records = append(records, record)
+			} else if record.State == "granted" && record.Key.Event == "agent_maintenance_request" {
+				maintenance = append(maintenance, record.Key)
 			}
 		}
 		return nil

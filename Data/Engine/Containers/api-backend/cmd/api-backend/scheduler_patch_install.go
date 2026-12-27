@@ -113,6 +113,9 @@ func (m *goSchedulerManager) runPatchInstallWorkItem(ctx context.Context, item s
 		"payload":         eventPayload,
 	}, callTimeout+10*time.Second)
 	if workerErr != nil {
+		if errors.Is(workerErr, errSchedulerOutcomeUnknown) {
+			return fmt.Errorf("%w: patch request %s requires reconciliation", errSchedulerOutcomeUnknown, requestID)
+		}
 		errorText := schedulerPatchInstallWorkerError(hostname, workerState, workerErr)
 		if schedulerAgentRejectedResponse(response, workerState) {
 			stdout, stderr, _ := schedulerPatchInstallOutput(requestID, hostname, componentName, patch, response)

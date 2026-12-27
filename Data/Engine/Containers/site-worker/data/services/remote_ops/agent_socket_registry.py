@@ -116,6 +116,13 @@ class AgentSocketRegistry:
                 "helper_contexts": normalize_helper_contexts(helper_contexts),
             }
 
+    def owns_connection(self, agent_id: str, sid: str, guid: str, hostname: str) -> bool:
+        """Match one live socket without copying the entire Site's inventory."""
+        with self._lock:
+            meta = self._meta_by_sid.get(sid, {})
+            return (self._sid_by_agent.get(agent_id) == sid
+                    and meta.get("guid") == guid and meta.get("hostname") == hostname)
+
     def snapshot(self) -> Dict[str, Dict[str, Any]]:
         with self._lock:
             pairs = list(self._sid_by_agent.items())
