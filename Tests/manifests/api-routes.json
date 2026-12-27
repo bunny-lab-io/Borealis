@@ -1001,7 +1001,7 @@
   {
     "pattern": "GET /api/vnc/sessions",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go",
-    "line": 117,
+    "line": 118,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1010,7 +1010,7 @@
   {
     "pattern": "GET /api/vnc/viewers",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go",
-    "line": 112,
+    "line": 113,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1541,7 +1541,7 @@
   {
     "pattern": "POST /api/internal/vnc/session-event",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go",
-    "line": 118,
+    "line": 119,
     "class": "internal-scheduler",
     "authentication": "internal-hmac",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1874,7 +1874,7 @@
   {
     "pattern": "POST /api/vnc/disconnect",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go",
-    "line": 115,
+    "line": 116,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1883,7 +1883,7 @@
   {
     "pattern": "POST /api/vnc/establish",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go",
-    "line": 113,
+    "line": 114,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1892,7 +1892,7 @@
   {
     "pattern": "POST /api/vnc/handoff",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go",
-    "line": 116,
+    "line": 117,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1901,7 +1901,7 @@
   {
     "pattern": "POST /api/vnc/session",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vnc_runtime.go",
-    "line": 114,
+    "line": 115,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
