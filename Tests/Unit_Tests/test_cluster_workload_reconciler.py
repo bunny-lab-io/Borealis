@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import importlib.util
 import json
 import hashlib
@@ -482,17 +483,19 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
 
     def test_worker_image_handoff_waits_for_every_original_member(self):
         revision = "a" * 40
-        old = "borealis-engine/site-worker:sha-" + "b" * 12
+        legacy = "borealis-engine/site-worker:sha-" + "b" * 12
         target = "docker.io/borealis-engine/site-worker@sha256:" + "c" * 64
         images = {"site-worker": target, **{
             service: "borealis-engine/" + service + "@sha256:" + "a" * 64
             for service in ("job-scheduler", "borealis-operator")}}
-        self.assertEqual(MODULE.worker_image_policy("job-scheduler", images, old), old)
-        self.assertEqual(MODULE.worker_image_policy("borealis-operator", images, old), f"{old},{target}")
+        self.assertEqual(MODULE.worker_image_policy("job-scheduler", images, legacy), legacy)
+        self.assertEqual(MODULE.worker_image_policy("borealis-operator", images, legacy), f"{legacy},{target}")
         for mode in ("ready", "old member", "absent member", "old terminating pod", "missing image",
                      "unready operator", "interrupted handoff", "generic still eligible",
                      "removed", "removed and survivor drained", "removed stale", "removed active", "removed terminating", "removed pod", "removed foreign"):
             with self.subTest(mode=mode):
+                resume = mode == "removed and survivor drained"
+                old = "docker.io/borealis-engine/site-worker@sha256:" + "b" * 64 if resume else legacy
                 deployments, pods, nodes, patched = [], [], [], []
                 for base in MODULE.SITE_WORKER_IMAGE_ENV:
                     env = MODULE.SITE_WORKER_IMAGE_ENV[base]
@@ -569,14 +572,15 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
 
                 with mock.patch.object(MODULE, "kubectl", side_effect=kube) as calls:
                     if mode in ("removed", "removed and survivor drained"):
-                        if mode == "removed and survivor drained":
+                        if resume:
                             # A single-member update drains the surviving scheduler.
                             scheduler = next(d for d in deployments if d["metadata"]["name"] == "job-scheduler-a")
                             scheduler["metadata"]["labels"]["app.kubernetes.io/managed-by"] = "Engine.sh"
                             scheduler["metadata"]["generation"] = 8
                             scheduler["spec"]["replicas"] = 0
                             scheduler["status"] = {"observedGeneration": 8}
-                            pods[:] = [p for p in pods if p["metadata"]["labels"]["app.kubernetes.io/name"] != "job-scheduler"]
+                            scheduler_pod = next(p for p in pods if p["metadata"]["labels"]["app.kubernetes.io/name"] == "job-scheduler")
+                            pods.remove(scheduler_pod)
                         for obj in deployments + pods:
                             if obj["metadata"]["labels"].get("borealis.io/engine-node") == "a":
                                 obj["metadata"]["labels"]["borealis.io/node-workload"] = "true"
@@ -587,11 +591,32 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                             MODULE.advance_worker_image(revision, images, old)
                     else:
                         MODULE.advance_worker_image(revision, images, old)
+                    if resume:
+                        self.assertEqual(patched, [])
+                        scheduler["spec"]["replicas"] = 1
+                        scheduler["metadata"]["generation"] += 1
+                        with self.assertRaisesRegex(MODULE.WorkerRolloutPending, "Pods are incomplete"):
+                            MODULE.advance_worker_image(revision, images, old)
+                        self.assertEqual(patched, [])
+
+                        # Updating a Deployment cannot change the running Pod's
+                        # policy. Keep both images authorized until it turns over.
+                        incumbent_pod = copy.deepcopy(scheduler_pod)
+                        pods.append(incumbent_pod)
+                        with self.assertRaisesRegex(MODULE.WorkerRolloutPending, "incumbent schedulers"):
+                            MODULE.advance_worker_image(revision, images, old)
+                        self.assertEqual(patched, ["deployment/job-scheduler-a", "deployment/job-scheduler"])
+                        self.assertEqual(MODULE.current_worker_images(revision, images, False), (old, old))
+                        pods.remove(incumbent_pod)
+                        replacement_pod = copy.deepcopy(incumbent_pod)
+                        replacement_pod["spec"] = copy.deepcopy(scheduler["spec"]["template"]["spec"])
+                        pods.append(replacement_pod)
+                        MODULE.advance_worker_image(revision, images, old)
                 expected = [f"deployment/{base}{suffix}" for base in ("job-scheduler", "borealis-operator")
                             for suffix in ("-a", "-b", "-c", "")]
-                if mode == "removed":
+                if mode == "removed" or resume:
                     expected = [x for x in expected if not x.endswith(("-b", "-c"))]
-                self.assertEqual(patched, expected if mode in ("ready", "removed") else
+                self.assertEqual(patched, expected if mode in ("ready", "removed") or resume else
                                  expected[1:] if mode == "interrupted handoff" else [])
 
     def test_only_recognized_legacy_image_gets_the_original_worker_mount(self):
