@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -397,6 +398,50 @@ func TestClusterSSHStorageControllerTLSBoundary(t *testing.T) {
 }
 
 func TestClusterSSHReplacementQualificationInventory(t *testing.T) {
+	for _, failure := range []string{"timeout", "connection", "authority lost", "malformed", "preparation"} {
+		t.Run("inventory "+failure, func(t *testing.T) {
+			f := newSSHStorageFixture(t, true)
+			if failure != "preparation" {
+				f.a.Lease.OperationStep, f.a.Lease.Step = clusterSSHQualificationStep, "qualify"
+			}
+			calls := 0
+			transport := bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodGet || req.URL.RequestURI() != clusterSSHStoragePostgresPath {
+					t.Fatal("unexpected storage request")
+				}
+				calls++
+				if failure == "authority lost" {
+					f.mu.Lock()
+					f.a.Lease.Generation++
+					f.mu.Unlock()
+				}
+				if failure == "connection" {
+					return nil, io.EOF
+				}
+				if failure == "malformed" {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{"))}, nil
+				}
+				return nil, context.DeadlineExceeded
+			})
+			cleanup := &clusterSSHMembershipHTTP{transport: clusterSSHPreparationConfigurationHTTP{transport}}
+			kube := &kubernetesAPIClient{baseURL: "https://fixture.invalid", httpClient: &http.Client{Transport: cleanup}}
+			get := func(ctx context.Context, path string, out any) error {
+				if path == clusterSSHStoragePostgresPath && calls == 0 {
+					return kube.getClusterSSHStorageJSON(ctx, path, out)
+				}
+				return f.get(ctx, path, out)
+			}
+			consumed := false
+			err := withClusterSSHSourceStorage(context.Background(), f.authority, get, func(context.Context, clusterSSHStorageRequirements, clusterSSHPreparationChecks) error {
+				consumed = true
+				return nil
+			})
+			recovered := failure == "timeout" || failure == "connection"
+			if calls != 1 || consumed != recovered || (err == nil) != recovered || (recovered && (!cleanup.clean() || f.calls[clusterSSHStoragePostgresPath] != 1)) {
+				t.Fatalf("failed GETs=%d accepted reads=%d consumed=%v cleanup=%v err=%v", calls, f.calls[clusterSSHStoragePostgresPath], consumed, cleanup.clean(), err)
+			}
+		})
+	}
 	for _, change := range []string{"stable", "metadata", "reboot", "lease", "preparation"} {
 		t.Run(change, func(t *testing.T) {
 			f := newSSHStorageFixture(t, true)

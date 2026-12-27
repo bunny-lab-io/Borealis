@@ -301,41 +301,45 @@ func (c *clusterSSHVIPBrokerClient) withNetworkOwner(parent context.Context, rea
 
 type clusterSSHNetworkProbe func(context.Context, []clusterSSHManagementPeer, clusterSSHVIPOwner, clusterSSHPreparationChecks) error
 
-// A timed-out Lease read or confirmation invalidates the entire VIP session. Once it has
-// closed, qualification may observe that probe once more under fresh proof.
-// Never extend the parent deadline, reuse the owner, or replay a rejected probe.
+// A timed-out Lease observation invalidates the entire VIP session. Only a
+// closed read-only session may be replaced, within the original deadline.
+// Each new session proves ownership itself. Never replay a rejected probe.
 func qualifySSHVIPSession(ctx context.Context, lease clusterSSHTargetLease, peers clusterSSHPreparationChecks, run func(context.Context) (probeRejected bool, err error)) error {
 	if !lease.isNetworkQualification() {
 		_, err := run(ctx)
 		return err
 	}
-	var failure atomic.Pointer[clusterSSHVIPFailure]
-	attempt := context.WithValue(ctx, clusterSSHVIPFailureSinkKey{}, func(code clusterSSHVIPFailure) { failure.CompareAndSwap(nil, &code) })
-	rejected, err := run(attempt)
-	code := failure.Load()
-	if err == nil || code == nil {
-		return err
-	}
-	timeout := *code == "vip_lease_get.deadline_exceeded" || *code == "vip_lease_progress.deadline_exceeded"
-	if !timeout || rejected || ctx.Err() != nil {
-		if record, ok := ctx.Value(clusterSSHVIPFailureSinkKey{}).(func(clusterSSHVIPFailure)); ok {
-			record(*code)
+	for session := 1; ; session++ {
+		// A timeout from an earlier session cannot authorize another retry.
+		var failure atomic.Pointer[clusterSSHVIPFailure]
+		attempt := context.WithValue(ctx, clusterSSHVIPFailureSinkKey{}, func(code clusterSSHVIPFailure) { failure.CompareAndSwap(nil, &code) })
+		started := time.Now()
+		rejected, err := run(attempt)
+		if session > 1 {
+			log.Printf("cluster SSH qualification VIP observation retried operation=%s target=%s attempt=%d generation=%d session=%d verified=%t elapsed_ms=%d", lease.OperationID, lease.TargetID, lease.OperationAttempt, lease.Generation, session, err == nil, time.Since(started).Milliseconds())
 		}
-		return err
+		code := failure.Load()
+		if err == nil || code == nil {
+			return err
+		}
+		timeout := *code == "vip_lease_get.deadline_exceeded" || *code == "vip_lease_progress.deadline_exceeded"
+		if !timeout || rejected || ctx.Err() != nil || session >= pairRecoveryAttempts {
+			if record, ok := ctx.Value(clusterSSHVIPFailureSinkKey{}).(func(clusterSSHVIPFailure)); ok {
+				record(*code)
+			}
+			return err
+		}
+		delay := time.Second << (session - 1)
+		log.Printf("cluster SSH qualification VIP observation interrupted operation=%s target=%s attempt=%d generation=%d session=%d check=%s recovery=fresh_session backoff_ms=%d", lease.OperationID, lease.TargetID, lease.OperationAttempt, lease.Generation, session, *code, delay.Milliseconds())
+		select {
+		case <-ctx.Done():
+			return clusterbootstrap.ErrPreparationConfig
+		case <-time.After(delay):
+		}
+		if peers.Inputs(ctx) != nil || ctx.Err() != nil {
+			return clusterbootstrap.ErrPreparationConfig
+		}
 	}
-	started := time.Now()
-	log.Printf("cluster SSH qualification VIP observation interrupted operation=%s target=%s attempt=%d generation=%d check=%s recovery=fresh_session", lease.OperationID, lease.TargetID, lease.OperationAttempt, lease.Generation, *code)
-	select {
-	case <-ctx.Done():
-		return clusterbootstrap.ErrPreparationConfig
-	case <-time.After(time.Second):
-	}
-	if peers.Inputs(ctx) != nil || ctx.Err() != nil {
-		return clusterbootstrap.ErrPreparationConfig
-	}
-	_, err = run(ctx)
-	log.Printf("cluster SSH qualification VIP observation retried operation=%s target=%s attempt=%d generation=%d verified=%t elapsed_ms=%d", lease.OperationID, lease.TargetID, lease.OperationAttempt, lease.Generation, err == nil, time.Since(started).Milliseconds())
-	return err
 }
 
 // The outer peer scope verifies the initial and final networks. Between read-only

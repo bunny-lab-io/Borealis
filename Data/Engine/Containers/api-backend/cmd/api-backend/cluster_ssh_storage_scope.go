@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"reflect"
 	"slices"
 	"strings"
@@ -28,6 +29,9 @@ func (r *kubernetesClusterStepRunner) withSSHSourceStorage(ctx context.Context, 
 func clusterSSHStorageReadNeedsFence(path string) bool {
 	return path == "/api/v1/nodes" || path == "/api/v1/namespaces/kube-system" || strings.Contains(path, "/secrets/")
 }
+
+// The value is the exact fixed GET URI, scoped to one read-only inspection.
+type replacementInventoryReadKey struct{}
 
 func (a clusterSSHPreparationAuthority) replacementInspection() bool {
 	return a.Lease.isNetworkQualification() && len(a.Cohort.Targets) == 1 && len(a.Source.Members) == 2
@@ -137,6 +141,7 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 				result = clusterbootstrap.ErrPreparationConfig
 			}
 		}()
+		qualification := expected.replacementInspection()
 		var timing *clusterSSHFinalInventoryTiming
 		// The fixed, read-only inventory is private to this scope. Its two
 		// cohort reads fence the batch before consumption. Keep the live
@@ -147,7 +152,34 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 			if ctx.Err() != nil || (guarded && timing.measure(path, "before GET", check) != nil) {
 				return clusterbootstrap.ErrPreparationConfig
 			}
-			err := timing.measure(path, "GET", func() error { return getJSON(ctx, path, out) })
+			recoverable := qualification && !strings.Contains(path, "/secrets/")
+			readCtx := ctx
+			if recoverable {
+				readCtx = context.WithValue(ctx, replacementInventoryReadKey{}, path)
+			}
+			var err error
+			for attempt := 1; ; attempt++ {
+				err = timing.measure(path, "GET", func() error { return getJSON(readCtx, path, out) })
+				// Only a classified loss before headers leaves out untouched.
+				// Keep the rest of this inventory and recheck live authority.
+				if !recoverable || (err != context.DeadlineExceeded && err != errAdmissionConnection) {
+					break
+				}
+				reason, retry := admissionStatusFailure(ctx, err)
+				route, _, _ := strings.Cut(path, "?")
+				log.Printf("SSH replacement inventory operation=%s attempt=%d generation=%d GET %s read=%d reason=%s", expected.Lease.OperationID, expected.Lease.OperationAttempt, expected.Lease.Generation, route, attempt, reason)
+				if !retry || attempt >= pairRecoveryAttempts {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return clusterbootstrap.ErrPreparationConfig
+				case <-time.After(time.Second << (attempt - 1)):
+				}
+				if checkAuthority(ctx) != nil {
+					return clusterbootstrap.ErrPreparationConfig
+				}
+			}
 			if err != nil && !(err == errClusterSSHCNPGConfigAbsent && clusterSSHCNPGOptionalConfigPath(path)) {
 				return clusterbootstrap.ErrPreparationConfig
 			}
@@ -166,7 +198,6 @@ func withClusterSSHSourceStorageFor(parent context.Context, budget time.Duration
 		// Replacement inspection cannot dispatch preparation. Take one validated
 		// inventory for sizing and keep checking membership and authority around
 		// the source jobs. A later preparation lease takes its own custody proof.
-		qualification := expected.replacementInspection()
 		var retained *clusterSSHStorageObservation
 		inputGate := make(chan struct{}, 1)
 		checkInputs := func(ctx context.Context) error {

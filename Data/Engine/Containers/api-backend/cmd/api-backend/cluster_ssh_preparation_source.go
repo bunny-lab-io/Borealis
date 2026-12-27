@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -685,6 +686,17 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSONWithin(ctx context.Context, m
 	}
 	response, err := client.Do(request)
 	if err != nil {
+		// The scoped membership transport distinguishes a missing GET
+		// response from a partial response or failed body cleanup. Do not
+		// pass through URL errors, status bodies or errors from other reads.
+		if method == http.MethodGet && response == nil && ctx.Value(replacementInventoryReadKey{}) == path {
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				return context.DeadlineExceeded
+			case errors.Is(err, errAdmissionConnection):
+				return errAdmissionConnection
+			}
+		}
 		return clusterbootstrap.ErrPreparationConfig
 	}
 	defer response.Body.Close()

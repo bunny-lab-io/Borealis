@@ -247,7 +247,7 @@ func (c *clusterSSHMembershipHTTP) RoundTrip(request *http.Request) (*http.Respo
 		if response == nil && request.Method == http.MethodGet {
 			uri := request.URL.RequestURI()
 			statusRead := request.Context().Value(admissionJobReadKey{}) == uri || request.Context().Value(admissionCNPGStatusReadKey{}) == uri ||
-				request.Context().Value(admissionArtifactReadKey{}) == uri
+				request.Context().Value(admissionArtifactReadKey{}) == uri || request.Context().Value(replacementInventoryReadKey{}) == uri
 			if errors.Is(err, context.DeadlineExceeded) && statusRead {
 				c.active.Add(-1)
 				return nil, context.DeadlineExceeded
