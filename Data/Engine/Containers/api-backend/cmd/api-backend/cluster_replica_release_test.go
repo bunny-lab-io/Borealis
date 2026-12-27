@@ -328,8 +328,30 @@ func TestReplacementReusesOnlyTheName(t *testing.T) {
 		}
 		m["uid"] = original
 	}
+	// A rebuilt host can have a new name while Longhorn retains the old
+	// disk registration. A reused CNPG serial does not transfer placement.
+	const replacement = "replacement-engine"
+	checkNewHost := func() error { return r.verifyReplacementStorage(context.Background(), old.v, replacement) }
+	if checkNewHost() == nil {
+		t.Fatal("accepted the retired host for a different replacement")
+	}
+	clusterSSHStorageMap(fresh.vol, "spec")["nodeID"] = replacement
+	st["currentNodeID"] = replacement
+	if checkNewHost() == nil {
+		t.Fatal("accepted a fresh Longhorn attachment with retired PV affinity")
+	}
+	spec := clusterSSHStorageMap(fresh.pv, "spec")
+	spec["nodeAffinity"] = map[string]any{"required": map[string]any{"nodeSelectorTerms": []any{map[string]any{
+		"matchExpressions": []any{map[string]any{"key": "kubernetes.io/hostname", "operator": "In", "values": []any{replacement}}},
+	}}}}
+	if err := checkNewHost(); err != nil {
+		t.Fatal(err)
+	}
+	if !clusterSSHPostgresVolumeAffinity(clusterSSHStorageMap(old.pv, "spec")["nodeAffinity"], old.v.Node) {
+		t.Fatal("retired PV affinity changed")
+	}
 	clusterSSHStorageMap(old.pv, "spec")["persistentVolumeReclaimPolicy"] = "Delete"
-	if verify() == nil {
+	if checkNewHost() == nil {
 		t.Fatal("old storage protection was lost")
 	}
 }

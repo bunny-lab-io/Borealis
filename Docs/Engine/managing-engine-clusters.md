@@ -530,14 +530,15 @@ If the failed Engine cannot be repaired, [power it off and confirm emergency rem
 
     A retained claim does not copy the data. Replacing a disk or restoring a clean baseline can permanently erase its only local replica. Verify authoritative surviving data and recoverable backups before reusing the host.
 
-Wait for removal to finish before reusing a hostname. Borealis stops the removed Engine’s application workloads, including Pods waiting for that hostname. If removal reports an incomplete workload inventory, keep the old installation offline and review **Cluster Events** before continuing.
+Wait for removal to finish before preparing the replacement. Borealis stops the removed Engine’s application workloads, including Pods waiting for that hostname. If removal reports an incomplete workload inventory, keep the old installation offline and review **Cluster Events** before continuing.
 
 1. Save the failure diagnostics and the old Kubernetes Node UID and etcd member ID.
 2. Use a clean Ubuntu host that meets the [joining-host requirements](#requirements). To reuse the same VM, keep it off until you have replaced its old installation with a verified clean baseline. Never boot the removed installation again.
-3. Verify that the old membership is absent on both survivors. Check that the clean host has no old cluster credentials, K3s data or attached application volumes. Stop if any check is uncertain.
-4. In **Cluster Management**, select **Inspect Engine Hosts**. Verify the replacement host key against its console. Inspect only the new host.
-5. Open **View Host Inspection** and select **Review preparation** when available. Check the host and software version. Select the surviving Engine that will supply the shared identity. Follow the prompts and select **Record preparation confirmation** once. If the connection drops, check the same operation in **Cluster Events** before taking further action.
-6. Verify a new Kubernetes Node UID and a new etcd voter ID, even if the hostname is unchanged. Confirm **Healthy 3/3**, three voters with no learners, synchronous PostgreSQL replication and ready workloads.
+3. Choose the replacement hostname before inspection. Use a new hostname if the old host’s Longhorn disk registration remains and the replacement has a different disk identity. Reusing that name can leave the new disk unavailable even after Kubernetes accepts the host. Never copy the old disk identity or remove storage records to force a match.
+4. Verify that the old membership is absent on both survivors. Check that the clean host has no old cluster credentials, K3s data or attached application volumes. Stop if any check is uncertain.
+5. In **Cluster Management**, select **Inspect Engine Hosts**. Verify the replacement host key against its console. Inspect only the new host.
+6. Open **View Host Inspection** and select **Review preparation** when available. Check the host and software version. Select the surviving Engine that will supply the shared identity. Follow the prompts and select **Record preparation confirmation** once. If the connection drops, check the same operation in **Cluster Events** before taking further action.
+7. Verify a new Kubernetes Node UID and a new etcd voter ID, even if the hostname is unchanged. Confirm **Healthy 3/3**, three voters with no learners, synchronous PostgreSQL replication and ready workloads.
 
 If inspection blocks **Replica capacity**, open **Cluster Events** for the failed check. Borealis must verify the source, image sizes and target filesystem before it can report how much space is available. A failed read alone does not establish a disk shortage.
 
