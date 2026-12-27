@@ -13,7 +13,22 @@ import (
 )
 
 func TestClusterSSHAdmittedMemberBootPostgres(t *testing.T) {
-	f, _, original, _ := preparedAdmissionCompletionFixture(t, false, true)
+	t.Run("pair", func(t *testing.T) { exerciseAdmittedMemberBoot(t, false) })
+	t.Run("replacement on retired address", func(t *testing.T) { exerciseAdmittedMemberBoot(t, true) })
+}
+
+func exerciseAdmittedMemberBoot(t *testing.T, replacement bool) {
+	t.Helper()
+	f, _, original, _ := preparedAdmissionCompletionFixture(t, replacement, true)
+	var retiredID string
+	if replacement {
+		// The clean replacement keeps its management address, but has a new
+		// hostname and storage identity. The removed row must remain retired.
+		retiredID = newClusterUUID()
+		preparedAdmissionCompletionMemberCleanup(t, f, retiredID)
+		f.exec(t, `INSERT INTO engine.cluster_nodes(id,node_name,hostname,management_ip,architecture,os_version,membership_state,application_state,release_tag,release_sha,roles_json,probe_health_json,last_seen_at,created_at,updated_at)
+VALUES($1,'retired-node','retired-node',$2,'amd64','Ubuntu 24.04','Removed','drained',$3,$4,'{}','{}',1,1,1)`, retiredID, original.proof.Cohort.Targets[0].Binding.Address, original.baseline.Release, original.baseline.SourceSHA)
+	}
 	preparedAdmissionCompletionAdvance(t, &f, original)
 	ctx, cancel := context.WithTimeout(f.ctx, 55*time.Second)
 	defer cancel()
@@ -135,6 +150,34 @@ func TestClusterSSHAdmittedMemberBootPostgres(t *testing.T) {
 		t.Fatal("missing durable diagnostic for changed member", failedCheck, failedUID, effects, elapsed, err)
 	}
 	changedNode = false
+	if replacement {
+		// The same controller must reconcile the successful Job before
+		// settling this single-target operation. Never dispatch to the old ID.
+		for i := 0; i < 2; i++ {
+			if err := f.c.activateAdmittedMemberBoot(ctx, op); err != nil || len(seen) != 1 {
+				t.Fatal("reconcile replacement boot without resubmission", err, seen)
+			}
+		}
+		joined := original.receipt.Targets[0]
+		var settled bool
+		if err := f.c.store.db.QueryRowContext(ctx, `SELECT
+   EXISTS (SELECT FROM engine.cluster_nodes old JOIN engine.cluster_nodes fresh USING (management_ip)
+    WHERE old.id=$2 AND old.membership_state='Removed' AND old.application_state='drained'
+    AND fresh.id=$3 AND fresh.membership_state='Active' AND fresh.application_state='active')
+   AND EXISTS (SELECT FROM engine.cluster_operations o CROSS JOIN engine.cluster_state s
+    WHERE o.id=$1 AND o.state='succeeded' AND o.current_step='complete' AND s.id=1
+    AND s.active_operation_id IS NULL AND s.active_size=3 AND s.desired_size=3)
+   AND NOT EXISTS (SELECT FROM engine.cluster_onboarding_credentials WHERE target_id=$3)
+   AND (SELECT count(*)=1 AND bool_and(details_json::jsonb->>'node_id'=$3 AND details_json::jsonb->>'node_uid'=$4)
+    FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='member_boot_enabled')`,
+			op.ID, retiredID, joined.TargetID, joined.Prejoin.Receipt.Node.NodeUID).Scan(&settled); err != nil || !settled {
+			t.Fatal("replacement membership, boot receipt or custody mismatch", err)
+		}
+		if f.c.activateAdmittedMemberBoot(ctx, op) == nil || len(seen) != 1 {
+			t.Fatal("terminal replacement reauthorized boot")
+		}
+		return
+	}
 	// A second reconciler records the successful Job while the first receives
 	// a 404 after collection. The first must not submit another Job.
 	base := r.kube.httpClient.Transport
