@@ -48,6 +48,7 @@ class EngineReleaseBootstrapTests(unittest.TestCase):
         fixture = r"""
 source ./Engine.sh
 DEPLOY_DIR="$TEST_DIR"
+RUNTIME_ROOT="$TEST_DIR/Engine"
 detect_host_vcpu() { echo 16; }
 detect_host_memory_mib() { echo 47000; }
 ensure_gum_bootstrap() { echo bootstrap; }
@@ -105,6 +106,7 @@ main "$@" deploy prod
         with tempfile.TemporaryDirectory() as temp:
             fixture = f"""
 DEPLOY_DIR="{temp}"
+RUNTIME_ROOT="{temp}/Engine"
 unset BOREALIS_PUBLIC_HOSTNAME
 ensure_gum_bootstrap() {{ echo downloading; exit 42; }}
 """
@@ -128,6 +130,7 @@ ensure_gum_bootstrap() {{ echo downloading; exit 42; }}
             fixture = f"""
 BOREALIS_PUBLIC_HOSTNAME=my-engine.example.test
 COMPOSE_ENV="{env_file}"
+RUNTIME_ROOT="{temp_dir}/Engine"
 ensure_gum_bootstrap() {{ :; }}
 sync_and_reexec_if_needed() {{ :; }}
 reconcile_install_checkout_owner() {{ :; }}
@@ -277,12 +280,12 @@ sync_repo
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("expected", rejected.stderr)
 
-    def make_release_fixture(self, root: pathlib.Path, *, immutable=True, release=RELEASE):
+    def make_release_fixture(self, root: pathlib.Path, *, immutable=True, release=RELEASE, engine_script=None):
         source = root / "source"
         source.mkdir()
         engine = source / "Engine.sh"
         engine.write_text(
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$BOREALIS_TEST_CAPTURE\"\n",
+            engine_script or "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"$BOREALIS_TEST_CAPTURE\"\n",
             encoding="utf-8",
         )
         engine.chmod(0o755)
@@ -433,6 +436,37 @@ cp "$source" "$output"
             root, artifacts, fake_bin, release_json, tag_json
         )
         return result, capture, artifacts
+
+    def test_verified_bootstrap_rejects_legacy_before_source_sync(self):
+        # Exercise the verified handoff to the actual launcher with read-only
+        # database responses. Trap the first possible host change.
+        script = (REPO_ROOT / "Engine.sh").read_text()
+        entry = 'if [[ "${BOREALIS_ENGINE_LIBRARY_MODE:-0}" != "1" ]]; then'
+        self.assertEqual(script.count(entry), 1)
+        script = script.replace(entry, r'''
+K3S_KUBECONFIG="$BOREALIS_TEST_TAG_JSON"
+k3s_cluster_installed() { return 0; }
+k3s_kubectl() {
+  case "$*" in
+    *"get crd"*) return 0 ;;
+    *"SELECT EXISTS"*) return 1 ;;
+    *"starts_with(c.relname,"*) echo t ;;
+    *) return 99 ;;
+  esac
+}
+for stage in ensure_gum_bootstrap sync_repo run_privileged reconcile_install_checkout_owner; do
+  eval "$stage() { touch \"$BOREALIS_TEST_CAPTURE\"; exit 99; }"
+done
+''' + entry)
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            files = self.make_release_fixture(root, engine_script=script)
+            result, capture = self.invoke_bootstrap(root, *files)
+            self.assertIn("Verified immutable", result.stdout)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("pre-clustering", result.stderr)
+            self.assertFalse(capture.exists())
+            self.assertFalse((root / "install").exists())
 
     def test_verified_bootstrap_passes_exact_identity_to_engine(self):
         with tempfile.TemporaryDirectory() as temp_dir:

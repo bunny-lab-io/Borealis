@@ -1096,7 +1096,7 @@ cluster_hmr_guard dev "$BOREALIS_TEST_SERVICE"
                     self.assertNotIn("UNEXPECTED API MUTATION", result.stderr)
 
     def test_dev_dispatch_blocks_before_runtime_preparation(self):
-        for command in ("deploy_engine dev", "service_action webui-frontend rebuild dev", "service_action webui-frontend restart dev", "service_action api-backend rebuild dev", "service_action remote-desktop-guacd restart dev", "service_action traefik-edge reload dev"):
+        for command in ("main deploy dev", "service_action webui-frontend rebuild dev", "service_action webui-frontend restart dev", "service_action api-backend rebuild dev", "service_action remote-desktop-guacd restart dev", "service_action traefik-edge reload dev"):
             with self.subTest(command=command):
                 result = self.run_engine_library(
                     r'''
@@ -1118,8 +1118,10 @@ prepare_runtime() { printf 'UNEXPECTED RUNTIME\n' >&2; exit 99; }
                 result = self.run_engine_library(
                     r'''
 K3S_KUBECONFIG="$BOREALIS_TEST_CONFIG"
+RUNTIME_ROOT="$BOREALIS_TEST_CONFIG.engine"
 k3s_cluster_installed() { [[ "$BOREALIS_TEST_CASE" != fresh ]]; }
 k3s_kubectl() {
+  if [[ "$*" == *"get statefulset postgres-db "* ]]; then printf "postgres-db|k3s"; return 0; fi
   if [[ "$*" == *"exec postgres-db-0"* ]]; then
     printf 'f\n'
     return 0
@@ -1138,38 +1140,78 @@ cluster_hmr_guard dev webui-frontend
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertNotIn("UNEXPECTED API CALL", result.stderr)
 
-    def test_production_upgrade_recognizes_precluster_standalone(self):
+    def test_direct_install_classifies_original_database_before_any_mutation(self):
         fixture = r'''
-K3S_KUBECONFIG="$TEST_CONFIG"
-k3s_cluster_installed() { return 0; }
+K3S_KUBECONFIG="$TEST_ROOT/config"
+INSTALL_DIR="$TEST_ROOT/source"
+k3s_cluster_installed() { [[ "$TEST_CASE" != offline ]]; }
 k3s_kubectl() {
   case "$*" in
     *'get crd '*) [[ "$TEST_CASE" != crd ]] || printf 'customresourcedefinition/borealisclusters.borealis.io\n' ;;
     *'get borealiscluster/'*) return 0 ;;
-    *'SELECT EXISTS (SELECT 1 FROM engine.cluster_state);'*) return 1 ;;
+    *'SELECT EXISTS (SELECT 1 FROM engine.cluster_state);'*)
+      [[ "$*" == *'default_transaction_read_only=on'* ]] || return 99
+      case "$TEST_CASE" in
+        current|shadow|retained) printf f ;;
+        clustered) printf t ;;
+        *) return 1 ;;
+      esac ;;
     *'starts_with(c.relname,'*) [[ "$TEST_CASE" != db_error ]] || return 1
-      [[ "$TEST_CASE" == partial_schema ]] && printf 'f' || printf 't' ;;
-    *'get statefulset postgres-db --ignore-not-found=true'*) [[ "$TEST_CASE" != shadow ]] && printf 'postgres-db|k3s' || printf 'postgres-db|docker-compose' ;;
-    *'get pod postgres-db-0'*) printf 'previous-standalone\n' ;;
-    *'get nodes -o name'*) printf 'node/previous-standalone\n'
-      [[ "$TEST_CASE" != extra_node ]] || printf 'node/peer\n' ;;
+      [[ "$TEST_CASE" == partial_schema ]] && printf f || printf t ;;
+    *'get statefulset postgres-db --ignore-not-found=true'*)
+      case "$TEST_CASE" in
+        retained) return 0 ;;
+        shadow) printf 'postgres-db|docker-compose' ;;
+        *) printf 'postgres-db|k3s' ;;
+      esac ;;
+    *'get pvc postgres-data-postgres-db-0 '*) printf 'persistentvolumeclaim/postgres-data-postgres-db-0' ;;
     *) return 99 ;;
   esac
 }
-cluster_hmr_guard "$TEST_MODE" all
+cluster_api_request() { [[ "$1" == GET ]] || exit 97; return 1; }
+for stage in collect_initial_deployment_inputs ensure_gum_bootstrap sync_repo reconcile_install_checkout_owner ensure_engine_dependencies prepare_runtime; do
+  eval "$stage() { echo effect >>\"$TEST_ROOT/effects\"; exit 73; }"
+done
+case "$TEST_ENTRY" in
+  stable) main --install-dir "$INSTALL_DIR" --release 2026.12.1 --release-sha 1111111111111111111111111111111111111111 --network-mode local deploy prod ;;
+  direct) main production ;;
+  dev) main deploy dev ;;
+  rc) main --install-dir "$INSTALL_DIR" --release-channel qualification --release 2026.12.1-rc.12 deploy prod ;;
+esac
 '''
-        with tempfile.TemporaryDirectory() as directory:
-            config = pathlib.Path(directory, "kubeconfig")
-            config.write_text("fixture\n")
-            for mode, case in (("prod", "standalone"), ("dev", "standalone"), ("prod", "crd"), ("prod", "db_error"),
-                               ("prod", "partial_schema"), ("prod", "extra_node"), ("prod", "shadow")):
-                with self.subTest(mode=mode, case=case):
-                    result = self.run_engine_library(fixture, extra_env={"TEST_CONFIG": str(config), "TEST_MODE": mode, "TEST_CASE": case})
-                    if (mode, case) == ("prod", "standalone"):
-                        self.assertEqual(result.returncode, 0, result.stderr)
+        for entry in ("stable", "direct", "dev", "rc"):
+            for case in ("legacy", "db_error", "partial_schema", "crd", "offline", "shadow", "retained", "clustered", "current"):
+                with self.subTest(entry=entry, case=case), tempfile.TemporaryDirectory() as directory:
+                    root = pathlib.Path(directory)
+                    (root / "config").write_text("fixture")
+                    (root / "source").mkdir()
+                    if entry != "rc":
+                        (root / "source" / "original").write_text("original")
+                    result = self.run_engine_library(fixture, extra_env={
+                        "TEST_ROOT": directory, "TEST_CASE": case, "TEST_ENTRY": entry,
+                    })
+                    if case == "current" and entry != "rc":
+                        self.assertEqual(result.returncode, 73, result.stderr)
                     else:
                         self.assertNotEqual(result.returncode, 0)
-                        self.assertIn("Cluster membership unavailable", result.stderr)
+                        self.assertFalse((root / "effects").exists(), result.stderr)
+                        if case == "legacy":
+                            self.assertIn("pre-clustering", result.stderr)
+                    if entry != "rc":
+                        self.assertEqual((root / "source" / "original").read_text(), "original")
+
+    def test_offline_runtime_or_unidentified_directory_is_not_a_fresh_install(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "Engine").mkdir()
+            result = self.run_engine_library(r'''
+k3s_cluster_installed() { return 1; }
+K3S_KUBECONFIG="$TEST_ROOT/absent"
+collect_initial_deployment_inputs() { exit 73; }
+main --install-dir "$TEST_ROOT" deploy prod
+''', extra_env={"TEST_ROOT": directory})
+            self.assertIn("Cluster membership unavailable", result.stderr)
+            self.assertNotEqual(result.returncode, 73)
 
     def test_deploy_requires_known_postgres_owner_before_legacy_cutover(self):
         fixture = r'''
@@ -1241,7 +1283,7 @@ k3s_kubectl() {
 cluster_api_request() { printf 'UNEXPECTED API CALL\n' >&2; return 99; }
 prepare_runtime() { printf 'UNEXPECTED RUNTIME\n' >&2; exit 99; }
 CLUSTER_NON_HA_ACKNOWLEDGED=1
-deploy_engine dev
+main deploy dev
 ''',
                         extra_env={"BOREALIS_TEST_CONFIG": str(config), "BOREALIS_TEST_RESOURCE": resource, "BOREALIS_TEST_STATE": state},
                     )

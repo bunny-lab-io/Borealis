@@ -962,6 +962,8 @@ Engine compatibility follows the cluster's verified K3s version. A completed K3s
 
 Every cluster-capable release must include `Data/Engine/release-manifest.json`.  `allowed_release_channels` must explicitly contain `stable`, `qualification`, or both.  The manifest also declares the minimum rolling source, mixed-version window, schema phase, K3s baseline, and required probe conformance.
 
+Start with an Engine installed from the clustering generation. The first clustering release has no supported upgrade from earlier standalone versions. New installations still start standalone. Convert through Cluster Management when ready. For the support boundary and backup guidance, see [Updating the Engine](updating-the-engine.md).
+
 ### Deploy a Qualification Release
 
 Deploying a qualification release requires a whole-cluster action and the exact acknowledgement `DEPLOY QUALIFICATION`.

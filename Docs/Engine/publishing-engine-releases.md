@@ -14,6 +14,10 @@ Start each month at revision 1. Increase the revision for each normal release. S
 
 ## Prepare Source
 
+For the first clustering release, state the fresh-install requirement in both the candidate and stable release notes. Link to [Updating the Engine](updating-the-engine.md). Keep the original standalone installation and backups intact. Subsequent releases must retain compatible upgrade paths within this generation.
+
+Before merge, verify an eligible current-generation source and immutable target, update order, interruption and supported retry. Check schema expansion and deferred finalization. After authorized stable publication, promote the entire qualification cluster and verify every active node reaches the stable tag and commit before schema finalization. Verify data, identity and service continuity and test a separate clean stable install.
+
 === "Prepare via GitHub"
 
     1. Open [Borealis on GitHub](https://github.com/bunny-lab-io/Borealis). Select the tested branch for an RC or `main` for stable.
@@ -148,9 +152,11 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
     `REVISION` counts normal releases published during calendar month. `HOTFIX` counts focused corrections based on one normal release. `N` starts at `1` and increases for each qualification candidate built for same intended stable version. These values express publication order, not semantic major, minor, or patch scope. See [Security Policy](https://github.com/bunny-lab-io/Borealis/blob/main/SECURITY.md).
 
     !!! tip "Qualification and stable publication"
-        For the clustering MVP, follow **Qualification before merge** under **Prepare Source**. Freeze reviewed source and complete mandatory checks for that commit. Prepare and verify assets, then obtain explicit distribution approval before creating a tag, draft or immutable pre-release. Only the published immutable candidate qualifies through the release installer. Local snapshots and prepared attachments provide development evidence.
+        For the first clustering release, follow [Prepare Source](#prepare-source). Freeze reviewed source and complete mandatory checks for that commit. Prepare and verify assets, then obtain explicit distribution approval before creating a tag, draft or immutable pre-release. Only the published immutable candidate qualifies through the release installer. Local snapshots and prepared attachments provide development evidence.
 
         Record integrated results and independent review before asking for merge authority. After merge, verify `main` ancestry, tree, required checks and rebuilt provenance. Requalify affected paths if the tree or packaged behavior changed. Stable publication requires a separate decision. For routine releases without pre-merge acceptance, use reviewed `main` source for both channels.
+
+    The initial rolling source floor is `2026.12.1` for the first supported release line. Confirm the calendar base before freezing. Keep the floor aligned with the oldest supported source when preparing subsequent releases. Preserve exact K3s compatibility, one-release skew, verified ancestry and the development snapshot exit checks. A matching version alone cannot authorize a transition.
 
     ### Reuse pinned packaging inputs
 

@@ -10699,12 +10699,6 @@ collect_initial_deployment_inputs() {
 deploy_engine() {
   local mode
   mode="$(normalize_mode "${1:-prod}")"
-  local hmr_guard_status=0
-  cluster_hmr_guard "${mode}" all || hmr_guard_status=$?
-  if [[ "${hmr_guard_status}" -eq 10 ]]; then
-    return 0
-  fi
-  [[ "${hmr_guard_status}" -eq 0 ]] || return "${hmr_guard_status}"
   local network_mode
   network_mode="$(resolve_engine_network_mode)"
   log_deploy_header "${mode}" "${network_mode}"
@@ -12143,11 +12137,23 @@ print(next((str(item.get("state") or "unknown") for item in (payload.get("operat
   die "Cluster operation ${operation_id} did not complete within 60 minutes."
 }
 
-# HMR needs a confirmed membership result: 0 clustered, 1 standalone,
-# 2 unavailable. General cluster detection remains separate from this gate.
+# 0 clustered, 1 eligible standalone or fresh, 2 unknown, 3 pre-clustering.
 cluster_hmr_membership_status() {
   if ! k3s_cluster_installed; then
-    [[ ! -e "${K3S_KUBECONFIG}" ]] || return 2
+    local runtime="${RUNTIME_ROOT}" existing
+    [[ ! -e "${K3S_KUBECONFIG}" && ! -L "${K3S_KUBECONFIG}" && ! -e "${K3S_BOREALIS_CONFIG}" ]] || return 2
+    if ! source_available || [[ "${SYNC_REQUESTED}" == 1 ]]; then
+      # Source sync can erase an existing checkout. Missing K3s alone does
+      # not establish that a populated destination is a fresh installation.
+      runtime="${BOREALIS_ENGINE_RUNTIME_ROOT:-${BOREALIS_ENGINE_HOST_ROOT:-${INSTALL_DIR}}/Engine}"
+      [[ ! -L "${INSTALL_DIR}" ]] || return 2
+      if [[ -e "${INSTALL_DIR}" ]]; then
+        [[ -d "${INSTALL_DIR}" ]] || return 2
+        existing="$(find "${INSTALL_DIR}" -mindepth 1 -maxdepth 1 -printf x -quit)" || return 2
+        [[ -z "${existing}" ]] || return 2
+      fi
+    fi
+    [[ ! -e "${runtime}" && ! -L "${runtime}" ]] || return 2
     return 1
   fi
   [[ -s "${K3S_KUBECONFIG}" ]] || return 2
@@ -12168,10 +12174,10 @@ cluster_hmr_membership_status() {
   local -a membership_query=(--request-timeout=10s -n "${K3S_NAMESPACE}" exec postgres-db-0 -c postgres-db -- sh -c
     'PGPASSWORD="$POSTGRES_PASSWORD" PGCONNECT_TIMEOUT=5 PGOPTIONS="-c statement_timeout=5000 -c default_transaction_read_only=on" psql -X -v ON_ERROR_STOP=1 -h 127.0.0.1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atqc "$1"' sh)
   if ! recorded_cluster="$(k3s_kubectl "${membership_query[@]}" 'SELECT EXISTS (SELECT 1 FROM engine.cluster_state);' 2>/dev/null)"; then
-    # The published pre-clustering standalone has a populated Engine schema
-    # but no cluster tables. Prove that layout on its original K3s primary.
-    [[ "${1:-}" == prod && "${cluster_definition_present}" == 0 ]] || return 2
-    local legacy_database nodes owner primary_node
+    # Distinguish a known old layout only for diagnostics. A failed
+    # membership read can never authorize installation or schema conversion.
+    [[ "${cluster_definition_present}" == 0 ]] || return 2
+    local legacy_database
     legacy_database="$(k3s_kubectl "${membership_query[@]}" "
       SELECT NOT pg_is_in_recovery()
         AND to_regclass('engine.users') IS NOT NULL
@@ -12181,15 +12187,17 @@ cluster_hmr_membership_status() {
         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
           WHERE n.nspname='engine' AND starts_with(c.relname, 'cluster_'));" 2>/dev/null)" || return 2
     [[ "${legacy_database}" == t ]] || return 2
-    owner="$(current_k3s_postgres_traffic_owner)" && [[ "${owner}" == k3s ]] || return 2
-    nodes="$(k3s_kubectl --request-timeout=10s get nodes -o name 2>/dev/null)" || return 2
-    primary_node="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get pod postgres-db-0 -o jsonpath='{.spec.nodeName}' 2>/dev/null)" || return 2
-    [[ -n "${primary_node}" && "${nodes}" == "node/${primary_node}" ]] || return 2
-    return 1
+    return 3
   fi
   case "${recorded_cluster}" in
     t) return 0 ;;
-    f) return 1 ;;
+    f)
+      # An empty source directory cannot turn an installed database into
+      # a fresh RC or development installation.
+      [[ "${RELEASE_CHANNEL,,}" != qualification && -z "${FRESH_SOURCE_OPTION}" ]] || return 2
+      local owner
+      owner="$(current_k3s_postgres_traffic_owner)" && [[ "${owner}" == k3s ]] || return 2
+      return 1 ;;
     *) return 2 ;;
   esac
 }
@@ -12202,7 +12210,8 @@ cluster_hmr_guard() {
   case "${membership_status}" in
     0) ;;
     1) return 0 ;;
-    *) die "Cluster membership unavailable; refusing direct dev/prod deployment. Restore cluster access before retrying." ;;
+    3) die "In-place upgrades from pre-clustering Borealis are unsupported. Preserve the existing installation and deploy on a separate clean host." ;;
+    *) die "Cluster membership unavailable or installation ownership uncertain. Verify the original database, K3s access and installation directory before retrying." ;;
   esac
   if [[ "${mode}" == "dev" ]]; then
     die "New clustered HMR entry is disabled. Restore existing isolation to pinned production through Cluster Management."
@@ -12812,24 +12821,31 @@ main() {
     cluster_node_redeploy "${LAUNCH_ARGS[1]}"
     return
   fi
+  # Check the original host before dependency setup, destructive source
+  # sync or chown. Re-exec starts a new trust boundary. Never pass an
+  # environment flag authorizing deployment across that boundary.
+  local mode="" hmr_guard_status=0
   case "${pending_command}" in
-    deploy) collect_initial_deployment_inputs "$(normalize_mode "${LAUNCH_ARGS[1]:-prod}")" ;;
-    prod|production|dev|developer) collect_initial_deployment_inputs "$(normalize_mode "${pending_command}")" ;;
+    deploy) mode="$(normalize_mode "${LAUNCH_ARGS[1]:-prod}")" ;;
+    prod|production|dev|developer) mode="$(normalize_mode "${pending_command}")" ;;
+    -h|--help|help) usage; return ;;
   esac
-  case "${pending_command}" in
-    --joining-host-prerequisites)
-      [[ "${#LAUNCH_ARGS[@]}" -eq 1 ]] || die "Usage: Engine.sh --joining-host-prerequisites"
-      ensure_git_dependency
-      run_privileged systemctl daemon-reload
-      return
-      ;;
-    -h|--help|help)
-      ;;
-    *)
-      printf 'Starting Borealis Engine Bootstrap\n'
-      ensure_gum_bootstrap
-      ;;
-  esac
+  if [[ -n "${mode}" ]]; then
+    cluster_hmr_guard "${mode}" all || hmr_guard_status=$?
+    [[ "${hmr_guard_status}" != 10 ]] || return 0
+    [[ "${hmr_guard_status}" == 0 ]] || return "${hmr_guard_status}"
+    collect_initial_deployment_inputs "${mode}"
+  elif [[ "${pending_command}" != --joining-host-prerequisites ]] && { [[ "${SYNC_REQUESTED}" == 1 ]] || ! source_available; }; then
+    die "Source sync requires a deployment command. Run maintenance from the installed checkout."
+  fi
+  if [[ "${pending_command}" == --joining-host-prerequisites ]]; then
+    [[ "${#LAUNCH_ARGS[@]}" -eq 1 ]] || die "Usage: Engine.sh --joining-host-prerequisites"
+    ensure_git_dependency
+    run_privileged systemctl daemon-reload
+    return
+  fi
+  printf 'Starting Borealis Engine Bootstrap\n'
+  ensure_gum_bootstrap
   if launch_requires_engine_network_mode "${pending_command}"; then
     require_explicit_engine_network_mode || exit $?
   fi

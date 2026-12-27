@@ -2,6 +2,9 @@
 
 Install your first Borealis Engine on a dedicated Linux host, then sign in through its WebUI. If you plan to add two more Engines, review [Managing Engine Clusters](managing-engine-clusters.md#webui-cluster-deployment) before installing the first one.
 
+!!! warning "Fresh installation baseline"
+    The first clustering release starts a new installation generation. Use a clean host and empty destination. Keep any pre-clustering installation and its backups separate. For an existing Engine from this generation, see [Updating the Engine](updating-the-engine.md).
+
 ## Prepare the host
 
 Use an updated Linux host with a sudo-capable operator account. Ubuntu Server 24.04 LTS or newer is the preferred baseline. The stable installer supports AMD64 and ARM64. Use a dedicated host because deployment prunes unused Docker images and build cache.

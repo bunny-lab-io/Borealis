@@ -14,6 +14,46 @@ import (
 	"testing"
 )
 
+func TestClusterFirstGenerationRollingSources(t *testing.T) {
+	// Exercise the shipped manifest against the same picker and snapshot-exit
+	// checks used for a later stable and for whole-cluster RC promotion.
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "release-manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest clusterReleaseManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if manifest.MinimumRollingVersion != "2026.12.1" || manifest.DatabaseMigration != "expand-contract" ||
+		manifest.MaximumVersionSkewReleases != 1 || !validRollingManifest(manifest, "qualification") ||
+		!validRollingManifest(manifest, "stable") {
+		t.Fatalf("unexpected first-generation contract: %+v", manifest)
+	}
+	f := newReleaseIdentityFixture(t)
+	f.manifest = manifest
+	f.release.TagName = "2026.12.1"
+	for _, tc := range []struct {
+		from string
+		want bool
+	}{
+		{"2026.08.7", false},
+		{"2026.12.1-rc.12", true},
+		{"2026.12.1", true},
+		{"2026.12.2", false},
+	} {
+		item, err := hydrateClusterRelease(context.Background(), f.release, tc.from, strings.Repeat("a", 40), manifest.RequiredK3sBaseline)
+		if err != nil || item["selectable"] != tc.want {
+			t.Fatalf("source %s: %v %v", tc.from, item, err)
+		}
+		snapshot := map[string]any{"baseline_release": "dev-" + strings.Repeat("a", 64),
+			"config": map[string]any{"development_version_floor": clusterReleaseBase(tc.from)}}
+		if supportedSnapshotExit(snapshot, item) != tc.want {
+			t.Fatalf("snapshot exit disagrees for %s", tc.from)
+		}
+	}
+}
+
 // Exercise the production reader and authenticated network broker. Only the
 // artifact payload and database custody decision are fixture inputs.
 func TestClusterDevelopmentCatalogRequiresCurrentAuthority(t *testing.T) {
