@@ -151,3 +151,37 @@ func TestHostPackageSelectionHistoricalEncoding(t *testing.T) {
 		t.Fatal("historical selection changed on recovery", err)
 	}
 }
+
+// A completed OS update may change the inventory digest while preparation
+// waits. Keep the exact approved package transaction for both supported suites.
+func TestHostPackageSelectionFreshInventoryAfterUpdate(t *testing.T) {
+	for _, suite := range []string{"noble", "resolute"} {
+		t.Run(suite, func(t *testing.T) {
+			const curl = "curl\tamd64\tinstall ok installed\t8.5.0\n"
+			approved, err := SelectHostPackagesForSuite([]byte(hostPackageSelectionBase+curl), suite)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original := approved.Clone()
+			updated := strings.Replace(curl, "8.5.0", "8.5.0-1ubuntu1", 1) +
+				strings.Replace(hostPackageSelectionBase, "1.22.6", "1.22.6ubuntu1", 1)
+			if err := approved.ValidateFreshInventory([]byte(updated)); err != nil {
+				t.Fatal("reordered, compatible updates changed eligibility", err)
+			}
+			for label, raw := range map[string]string{
+				"newly missing":          hostPackageSelectionBase,
+				"newly installed":        updated + "ca-certificates\tall\tinstall ok installed\t1\n",
+				"other architecture":     strings.Replace(updated, "curl\tamd64", "curl\tarm64", 1),
+				"unfinished transaction": strings.Replace(updated, "ok installed", "ok unpacked", 1),
+				"conflicting runtime":    updated + "containerd.io\tamd64\tdeinstall ok config-files\t1\n",
+			} {
+				if approved.ValidateFreshInventory([]byte(raw)) == nil {
+					t.Errorf("accepted %s", label)
+				}
+			}
+			if !reflect.DeepEqual(approved, original) {
+				t.Fatal("fresh checks changed the approved selection")
+			}
+		})
+	}
+}
