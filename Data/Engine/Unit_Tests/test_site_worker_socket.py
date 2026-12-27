@@ -2983,7 +2983,11 @@ def _desktop_post(runtime, data, action="session"):
 def test_desktop_bridges_one_viewer_and_joins_before_settlement(tmp_path, monkeypatch, protocol):
     import asyncio
     from Data.Engine.services.RemoteDesktop.guacamole_proxy import encode_instruction as instruction
+    import websockets
+
     runtime, _, data = _desktop_fixture(tmp_path, monkeypatch, protocol)
+    events = []
+    monkeypatch.setattr(runtime, "_notify_vnc_session_event", lambda **event: events.append(event))
     reply = _desktop_post(runtime, data)
     assert reply.status_code == 200 and "privTEST" not in reply.get_data(as_text=True)
     assert _claim_count(runtime) == 1
@@ -2992,21 +2996,7 @@ def test_desktop_bridges_one_viewer_and_joins_before_settlement(tmp_path, monkey
     proxy = runtime._guacamole_proxy
     keys = instruction("key", "65", "1") + instruction("mouse", "10", "20", "1")
     frame = instruction("size", "0", "100", "100") + instruction("sync", "1")
-    sent, closed = [], []
-
-    class Browser:
-        async def send(self, message):
-            sent.append(message)
-
-        async def close(self, **reason):
-            closed.append(reason["code"])
-
-        async def __aiter__(self):
-            assert _claim_count(runtime) == 1
-            await proxy._handle_client(self, path)
-            assert closed == [1008]
-            yield keys
-            yield instruction("disconnect")
+    sent = []
 
     async def exercise():
         observed = asyncio.get_running_loop().create_future()
@@ -3028,11 +3018,29 @@ def test_desktop_bridges_one_viewer_and_joins_before_settlement(tmp_path, monkey
         async with await asyncio.start_server(backend, "127.0.0.1", 0) as server:
             proxy.guacd_host = "127.0.0.1"
             proxy.guacd_port = server.sockets[0].getsockname()[1]
-            await asyncio.wait_for(proxy._handle_client(Browser(), path), 6)
-            assert keys.encode() in await asyncio.wait_for(observed, 1)
+            async with websockets.serve(proxy._handle_client, "127.0.0.1", 0, subprotocols=["guacamole"]) as bridge:
+                url = f"ws://127.0.0.1:{bridge.sockets[0].getsockname()[1]}{path}"
+                async with websockets.connect(url, subprotocols=["guacamole"], proxy=None) as browser:
+                    assert browser.subprotocol == "guacamole"
+                    while frame not in "".join(sent):
+                        sent.append(await browser.recv())
+                    assert _claim_count(runtime) == 1
+                    async with websockets.connect(url, subprotocols=["guacamole"], proxy=None) as duplicate:
+                        await duplicate.wait_closed()
+                        assert duplicate.close_code == 1008
+                    await browser.send(keys)
+                    await browser.send(instruction("disconnect"))
+                    assert keys.encode() in await observed
+                    await browser.wait_closed()
 
-    asyncio.run(exercise())
+    asyncio.run(asyncio.wait_for(exercise(), 8))
     assert frame in "".join(sent) and "privTEST" not in "".join(sent)
+    if protocol == "vnc":
+        assert sorted(item["event"] for item in events) == ["close", "first_frame", "open", "transport_confirm"]
+        assert events[-1]["event"] == "close"
+        assert all(item["session_id"] == "session" and item["participant_id"] == "one" for item in events)
+    else:
+        assert events == []  # Native RDP has no shared VNC participant.
     assert not proxy._active_connections and runtime._guacamole_registry.lookup(token) is None
     assert _claim_count(runtime) == 1
     complete = runtime.admission.complete_local
