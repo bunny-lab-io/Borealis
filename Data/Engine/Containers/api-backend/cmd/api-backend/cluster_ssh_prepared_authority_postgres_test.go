@@ -22,7 +22,12 @@ func newSSHPreparedAuthorityFixture(t *testing.T, replacement bool) (sshPreparat
 		if err != nil {
 			t.Fatal(err)
 		}
-		receipt := sshPrejoinReceiptIdentityFixture(expected, *a.IdentitySource, newClusterUUID(), uint64(42+i))
+		memberID := uint64(42 + i)
+		if replacement {
+			// Exercise a real full-width etcd ID across receipt settlement and admission.
+			memberID = 18446744073709551614
+		}
+		receipt := sshPrejoinReceiptIdentityFixture(expected, *a.IdentitySource, newClusterUUID(), memberID)
 		completions = append(completions, clusterSSHPrejoinCompletion{PayloadSHA256: a.PayloadSHA256, Claim: clusterSSHNetworkTargetClaim{Lease: a.Lease, Sealed: value.Sealed}, Expected: expected, Receipt: receipt})
 		uids[a.Lease.TargetID] = receipt.Node.NodeUID
 	}
@@ -33,6 +38,28 @@ func newSSHPreparedAuthorityFixture(t *testing.T, replacement bool) (sshPreparat
 }
 
 func TestClusterSSHPreparedAuthorityPostgresObservation(t *testing.T) {
+	t.Run("replacement release binds the reserved voter", func(t *testing.T) {
+		f, _, original, _ := preparedAdmissionCompletionFixture(t, true)
+		if err := f.c.reserveClusterSSHPreparedAdmissionRun(f.ctx, f.op, original, preparedAdmissionReservationObservation(t, f, original)); err != nil {
+			t.Fatal(err)
+		}
+		f.c.runner = &kubernetesClusterStepRunner{controllerHolder: f.c.holder, kube: &kubernetesAPIClient{httpClient: &http.Client{}}}
+		var matches bool
+		err := f.c.withClusterSSHPreparedAdmissionRuntime(f.ctx, f.op, original, func(ctx context.Context, _ *kubernetesClusterStepRunner) error {
+			op, payload, err := replicaReleaseAuthority(ctx, f.op)
+			if err != nil {
+				return err
+			}
+			// Use the release transaction's JSONB comparison on the stored receipt.
+			// An adjacent member can have the same floating-point representation.
+			return f.c.store.db.QueryRowContext(ctx, `SELECT payload_json::jsonb=$2::jsonb
+                AND $2::jsonb #>> '{ssh_preparation,targets,0,prejoin,receipt,member_id}'='18446744073709551614'
+                FROM engine.cluster_operations WHERE id=$1`, op.ID, payload).Scan(&matches)
+		})
+		if err != nil || !matches {
+			t.Fatal("release did not bind the exact reserved voter", err)
+		}
+	})
 	for _, mode := range []string{"pair", "replacement", "second target replaced", "source replaced", "namespace drift", "not ready", "missing target", "controller lost", "attempt drift", "payload drift", "member receipt drift", "source row drift", "target row drift", "credential drift", "cancelled"} {
 		t.Run(mode, func(t *testing.T) {
 			f, a, uids := newSSHPreparedAuthorityFixture(t, mode == "replacement")
