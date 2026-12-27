@@ -10,7 +10,7 @@ import (
 )
 
 func TestBootstrapFreshHostPreflight(t *testing.T) {
-	for _, mode := range []string{"valid", "base configured", "base unpacked", "missing approval", "inventory drift", "selection drift", "existing runtime", "generated file", "pending file", "repository scratch", "unit exists", "late authority", "cancel"} {
+	for _, mode := range []string{"valid", "base configured", "base unpacked", "missing approval", "invalid inventory digest", "selection drift", "existing runtime", "generated file", "pending file", "repository scratch", "unit exists", "late authority", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
 			root, read := bootstrapDockerFixture(t)
 			expected := bootstrapHostFilesFixture()
@@ -61,8 +61,8 @@ func TestBootstrapFreshHostPreflight(t *testing.T) {
 			switch mode {
 			case "missing approval":
 				expected.TargetPackages = nil
-			case "inventory drift":
-				selection.InventorySHA256 = strings.Repeat("b", 64)
+			case "invalid inventory digest":
+				selection.InventorySHA256 = strings.Repeat("0", 64)
 			case "selection drift":
 				selection.Missing = selection.Missing[1:]
 			case "existing runtime":

@@ -124,8 +124,10 @@ func prepareBootstrapHostPackagesWith(ctx context.Context, directory string, pha
 	}) != nil || boundary() != nil || observeBootstrapHostStep(ctx, "apt_verify_simulation", func() error { return plan.validateSimulation(observed) }) != nil {
 		return errBootstrapSource
 	}
+	// The plan retains every parsed package from the approved pre-simulation
+	// read. Validate that exact map here, including versions, regardless of order.
 	current, err := read(ctx)
-	if err != nil || plan.validateBefore(current) != nil || approvedInventory != nil && approvedInventory(current) != nil || boundary() != nil {
+	if err != nil || plan.validateBefore(current) != nil || boundary() != nil {
 		return errBootstrapSource
 	}
 	if preflight || !plan.needsInstall() {

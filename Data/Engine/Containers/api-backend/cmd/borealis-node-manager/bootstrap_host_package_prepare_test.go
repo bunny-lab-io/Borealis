@@ -16,7 +16,7 @@ import (
 
 func TestBootstrapHostPackageApprovedInventoryBeforeEffects(t *testing.T) {
 	for _, preflight := range []bool{false, true} {
-		for _, mode := range []string{"approved", "missing", "inventory drift", "selection drift", "reordered during simulation"} {
+		for _, mode := range []string{"approved", "missing", "invalid inventory digest", "selection drift", "reordered during simulation", "changed during simulation"} {
 			t.Run(fmt.Sprintf("preflight=%t/%s", preflight, mode), func(t *testing.T) {
 				plan, before := bootstrapHostPackagePlanFixture(t, bootstrapHostInstallBase, true)
 				if preflight {
@@ -30,14 +30,17 @@ func TestBootstrapHostPackageApprovedInventoryBeforeEffects(t *testing.T) {
 				switch mode {
 				case "missing":
 					approved = nil
-				case "inventory drift":
-					selection.InventorySHA256 = strings.Repeat("b", 64)
+				case "invalid inventory digest":
+					selection.InventorySHA256 = strings.Repeat("0", 64)
 				case "selection drift":
 					selection.Missing = selection.Missing[1:]
 				}
-				reads, simulations, installs := 0, 0, 0
+				reads, simulations, installs, checks := 0, 0, 0, 0
 				read := func(context.Context) ([]byte, error) {
 					reads++
+					if reads == 2 && mode == "changed during simulation" {
+						return bytes.ReplaceAll(before, []byte("2.8.3"), []byte("2.8.4")), nil
+					}
 					if reads == 2 && mode == "reordered during simulation" {
 						lines := strings.Split(strings.TrimSuffix(string(before), "\n"), "\n")
 						slices.Reverse(lines)
@@ -58,11 +61,12 @@ func TestBootstrapHostPackageApprovedInventoryBeforeEffects(t *testing.T) {
 				}
 				err = prepareBootstrapHostPackagesWith(context.Background(), plan.directory, bootstrapHostInstallBase, preflight, "noble",
 					func(ctx context.Context) error { return ctx.Err() },
-					func(raw []byte) error { return validateBootstrapTargetPackages(approved, raw) }, read, run)
-				if (err == nil) != (mode == "approved") || (installs == 1) != (mode == "approved" && !preflight) {
+					func(raw []byte) error { checks++; return validateBootstrapTargetPackages(approved, raw) }, read, run)
+				safe := mode == "approved" || mode == "reordered during simulation"
+				if checks != 1 || (err == nil) != safe || (installs == 1) != (safe && !preflight) {
 					t.Fatal("unapproved inventory reached installation", err, installs)
 				}
-				if (simulations == 1) != (mode == "approved" || mode == "reordered during simulation") {
+				if (simulations == 1) != (safe || mode == "changed during simulation") {
 					t.Fatal("initial approval was not checked before simulation")
 				}
 			})
@@ -71,7 +75,7 @@ func TestBootstrapHostPackageApprovedInventoryBeforeEffects(t *testing.T) {
 }
 
 func TestBootstrapHostPackageApprovedFirstEffectAndContinuation(t *testing.T) {
-	for _, mode := range []string{"base then Docker", "Docker first", "drift before Docker first"} {
+	for _, mode := range []string{"base then Docker", "Docker first", "update before Docker first", "runtime before Docker first"} {
 		t.Run(mode, func(t *testing.T) {
 			base, current := bootstrapHostPackagePlanFixture(t, bootstrapHostInstallBase, false)
 			baseMissing := mode == "base then Docker"
@@ -84,8 +88,11 @@ func TestBootstrapHostPackageApprovedFirstEffectAndContinuation(t *testing.T) {
 			}
 			installs := 0
 			for _, phase := range []bootstrapHostCommand{0, bootstrapHostInstallBase, bootstrapHostInstallDocker} {
-				if phase == bootstrapHostInstallDocker && mode == "drift before Docker first" {
+				if phase == bootstrapHostInstallDocker && mode == "update before Docker first" {
 					current = bytes.ReplaceAll(current, []byte("2.8.3"), []byte("2.8.4"))
+				}
+				if phase == bootstrapHostInstallDocker && mode == "runtime before Docker first" {
+					current = append(current, []byte("runc\tamd64\tinstall ok installed\t1\n")...)
 				}
 				var plan *bootstrapHostPackagePlan
 				if phase == 0 {
@@ -112,14 +119,14 @@ func TestBootstrapHostPackageApprovedFirstEffectAndContinuation(t *testing.T) {
 						current = bootstrapHostPackageResultFixture(plan, before)
 						return nil, nil
 					})
-				if (err != nil) != (phase == bootstrapHostInstallDocker && mode == "drift before Docker first") {
+				if (err != nil) != (phase == bootstrapHostInstallDocker && mode == "runtime before Docker first") {
 					t.Fatal("wrong first-effect/continuation result", phase, err)
 				}
 			}
 			wantInstalls := 1
 			if baseMissing {
 				wantInstalls = 2
-			} else if mode == "drift before Docker first" {
+			} else if mode == "runtime before Docker first" {
 				wantInstalls = 0
 			}
 			if installs != wantInstalls {

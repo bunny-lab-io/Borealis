@@ -9,7 +9,7 @@ import (
 )
 
 func TestBootstrapTargetPackagesBeforeSourceMutation(t *testing.T) {
-	for _, mode := range []string{"fresh", "missing fresh approval", "legacy recovery", "post-install authority", "inventory drift", "selection drift", "plan drift", "malformed inventory", "reader failure", "missing reader", "cancelled", "cancel during read"} {
+	for _, mode := range []string{"fresh", "missing fresh approval", "legacy recovery", "post-install authority", "completed OS update", "conflicting runtime", "partial update", "selection drift", "plan drift", "malformed inventory", "reader failure", "missing reader", "cancelled", "cancel during read"} {
 		t.Run(mode, func(t *testing.T) {
 			expected := bootstrapHostFilesFixture()
 			approved, err := clusterbootstrap.SelectHostPackages([]byte(bootstrapHostPackageBefore))
@@ -43,7 +43,11 @@ func TestBootstrapTargetPackagesBeforeSourceMutation(t *testing.T) {
 					t.Fatal("unexpected probe")
 				}
 				switch mode {
-				case "inventory drift":
+				case "conflicting runtime":
+					return []byte(bootstrapHostPackageBefore + "podman-docker\tamd64\tinstall ok installed\t1\n"), nil
+				case "partial update":
+					return []byte(bootstrapHostPackageBefore + "libc6\tamd64\tinstall ok unpacked\t1\n"), nil
+				case "completed OS update":
 					return []byte(strings.Replace(bootstrapHostPackageBefore, "2.8.3", "2.8.4", 1)), nil
 				case "post-install authority", "malformed inventory":
 					return []byte("changed after owned install"), nil
@@ -58,7 +62,7 @@ func TestBootstrapTargetPackagesBeforeSourceMutation(t *testing.T) {
 				read = nil
 			}
 			err = verifyBootstrapTargetPackages(ctx, expected, action, read)
-			valid := mode == "fresh" || mode == "legacy recovery" || mode == "post-install authority"
+			valid := mode == "fresh" || mode == "completed OS update" || mode == "legacy recovery" || mode == "post-install authority"
 			if (err == nil) != valid || err != nil && err != errBootstrapSource {
 				t.Fatal("unsafe fresh source or broken recovery boundary", err)
 			}

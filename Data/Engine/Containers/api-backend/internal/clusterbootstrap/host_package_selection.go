@@ -100,8 +100,53 @@ func SelectHostPackagesForSuite(raw []byte, suite string) (HostPackageSelection,
 	if err != nil || pinErr != nil {
 		return HostPackageSelection{}, ErrPreparationConfig
 	}
+	missing, err := missingHostPackages(plan, states)
+	if err != nil {
+		return HostPackageSelection{}, err
+	}
 	hash := sha256.Sum256(raw)
-	selection := HostPackageSelection{PlanSHA256: digest, InventorySHA256: hex.EncodeToString(hash[:]), Missing: []string{}}
+	return HostPackageSelection{PlanSHA256: digest, InventorySHA256: hex.EncodeToString(hash[:]), Missing: missing}, nil
+}
+
+// ParseFreshHostPackageState excludes existing container runtimes, including
+// residual configuration. The ordinary parser also serves post-install proofs.
+func ParseFreshHostPackageState(raw []byte) (map[string]HostPackageState, error) {
+	states, err := ParseHostPackageState(raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range states {
+		if strings.HasPrefix(p.Name, "docker") || strings.HasPrefix(p.Name, "containerd") || p.Name == "runc" || p.Name == "podman-docker" {
+			return nil, ErrPreparationConfig
+		}
+	}
+	return states, nil
+}
+
+// ValidateFreshInventory keeps the original inventory digest bound to the
+// approval. A completed OS update may change versions without changing which
+// pinned archives are needed. APT still has to prove the current transaction.
+func (s HostPackageSelection) ValidateFreshInventory(raw []byte) error {
+	if err := s.Validate(); err != nil {
+		return err
+	}
+	plan, _, err := s.Plan()
+	if err != nil {
+		return err
+	}
+	states, err := ParseFreshHostPackageState(raw)
+	if err != nil {
+		return err
+	}
+	missing, err := missingHostPackages(plan, states)
+	if err != nil || !slices.Equal(s.Missing, missing) {
+		return ErrPreparationConfig
+	}
+	return nil
+}
+
+func missingHostPackages(plan HostPackagePlan, states map[string]HostPackageState) ([]string, error) {
+	missing := []string{}
 	for _, pin := range plan.Packages {
 		present := false
 		for _, state := range states {
@@ -109,14 +154,14 @@ func SelectHostPackagesForSuite(raw []byte, suite string) (HostPackageSelection,
 				continue
 			}
 			if present || state.Architecture != pin.Architecture || state.State != "install ok installed" {
-				return HostPackageSelection{}, ErrPreparationConfig
+				return nil, ErrPreparationConfig
 			}
 			present = true
 		}
 		if !present {
-			selection.Missing = append(selection.Missing, pin.Name)
+			missing = append(missing, pin.Name)
 		}
 	}
-	slices.Sort(selection.Missing)
-	return selection, nil
+	slices.Sort(missing)
+	return missing, nil
 }

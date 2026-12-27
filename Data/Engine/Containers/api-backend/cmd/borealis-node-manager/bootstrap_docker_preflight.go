@@ -11,15 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
 )
 
-var bootstrapDockerPackage = regexp.MustCompile(`^[a-z0-9][a-z0-9+.-]{0,199}$`)
-
-const bootstrapDockerInventoryLimit = 2 << 20
+const bootstrapDockerInventoryLimit = clusterbootstrap.HostPackageInventoryLimit
 const bootstrapDockerAbsentProperties = "LoadState,ActiveState,SubState,NeedDaemonReload,Job"
 
 type bootstrapDockerFileState struct {
@@ -288,30 +285,8 @@ func validateBootstrapDockerProbe(probe string, raw []byte) error {
 		return nil
 	}
 	if probe == "packages" {
-		seen := map[string]bool{}
-		required := map[string]bool{"apt": false, "dpkg": false, "base-files": false}
-		for _, line := range strings.Split(string(raw[:len(raw)-1]), "\n") {
-			f := strings.Split(line, "\t")
-			if len(f) != 4 || !bootstrapDockerPackage.MatchString(f[0]) || !bootstrapDockerPackage.MatchString(f[1]) ||
-				seen[f[0]+":"+f[1]] || !bootstrapHostPackageVersion.MatchString(f[3]) ||
-				(f[2] != "install ok installed" && f[2] != "deinstall ok config-files") {
-				return errBootstrapSource
-			}
-			seen[f[0]+":"+f[1]] = true
-			if strings.HasPrefix(f[0], "docker") || strings.HasPrefix(f[0], "containerd") || f[0] == "runc" || f[0] == "podman-docker" {
-				return errBootstrapSource
-			}
-			if _, ok := required[f[0]]; ok {
-				if f[2] != "install ok installed" || f[1] != "amd64" && f[1] != "all" {
-					return errBootstrapSource
-				}
-				required[f[0]] = true
-			}
-		}
-		for _, present := range required {
-			if !present {
-				return errBootstrapSource
-			}
+		if _, err := clusterbootstrap.ParseFreshHostPackageState(raw); err != nil {
+			return errBootstrapSource
 		}
 		return nil
 	}
