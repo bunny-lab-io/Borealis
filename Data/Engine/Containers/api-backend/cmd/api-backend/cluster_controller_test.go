@@ -526,7 +526,7 @@ func TestClusterControllerLeaseGuardBoundsBlockedRenewalAndClose(t *testing.T) {
 }
 
 func TestPostgresPrimaryTransferRejectsReadyButUnsynchronizedReplica(t *testing.T) {
-	patches := 0
+	var patches atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		switch {
 		case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/clusters/borealis-postgres"):
@@ -543,27 +543,40 @@ func TestPostgresPrimaryTransferRejectsReadyButUnsynchronizedReplica(t *testing.
 				}}},
 			}}})
 		case request.Method == http.MethodPatch:
-			patches++
-			t.Fatalf("unsynchronized replica received primary patch")
+			patches.Add(1)
+			http.Error(w, "unsynchronized replica received primary patch", http.StatusConflict)
 		default:
-			t.Fatalf("unexpected Kubernetes request %s %s", request.Method, request.URL.String())
+			t.Errorf("unexpected Kubernetes request %s %s", request.Method, request.URL.String())
+			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer server.Close()
-	runner := &kubernetesClusterStepRunner{
-		kube:                     &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()},
-		namespace:                "borealis",
-		jobPollInterval:          time.Millisecond,
-		postgresReplicationProbe: func(context.Context, string, int64) (bool, error) { return false, nil },
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	// The timeout only guards a stuck test. End the wait after observing
+	// the unsynchronized replica twice, independent of HTTP setup latency.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	err := runner.ensurePostgresPrimaryOnNode(ctx, "borealis-engine-02")
-	if err == nil || !strings.Contains(err.Error(), "did not become a synchronized streaming quorum candidate") {
-		t.Fatalf("expected synchronization rejection, got %v", err)
+	probes := 0
+	runner := &kubernetesClusterStepRunner{
+		kube:            &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()},
+		namespace:       "borealis",
+		jobPollInterval: time.Millisecond,
+		postgresReplicationProbe: func(_ context.Context, target string, replicas int64) (bool, error) {
+			if target != "borealis-postgres-2" || replicas != 0 {
+				t.Fatalf("unexpected replication probe target=%q replicas=%d", target, replicas)
+			}
+			probes++
+			if probes == 2 {
+				cancel()
+			}
+			return false, nil
+		},
 	}
-	if patches != 0 {
-		t.Fatalf("unsynchronized replica primary patches=%d", patches)
+	err := runner.ensurePostgresPrimaryOnNode(ctx, "borealis-engine-02")
+	if probes < 2 || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "did not become a synchronized streaming quorum candidate") {
+		t.Fatalf("expected synchronization rejection after replica probes, got probes=%d err=%v", probes, err)
+	}
+	if count := patches.Load(); count != 0 {
+		t.Fatalf("unsynchronized replica primary patches=%d", count)
 	}
 }
 
