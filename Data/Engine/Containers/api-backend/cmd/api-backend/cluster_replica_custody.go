@@ -120,16 +120,28 @@ func (r *kubernetesClusterStepRunner) retiredCustody(ctx context.Context, op clu
 	return v, requested, nil
 }
 
+// The generic operation is a projection. In particular, parsing a prepared
+// receipt into map[string]any can round a uint64 etcd member ID. Bind the
+// locked row to the same original payload as the admission authority checks.
+func replicaReleaseAuthority(ctx context.Context, op clusterControllerOperation) (clusterControllerOperation, string, error) {
+	if bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx); bound != nil {
+		if bound.operation.ID != op.ID || bound.operation.Kind != "ssh_onboarding" || bound.authority.payload == "" || bound.check == nil || bound.check(ctx) != nil {
+			return clusterControllerOperation{}, "", errClusterConflict
+		}
+		return bound.operation, bound.authority.payload, nil
+	}
+	if op.Kind != "membership_admit" {
+		return clusterControllerOperation{}, "", errClusterConflict
+	}
+	return op, marshalClusterJSON(op.Payload), nil
+}
+
 // The single-use intent is committed before sending DELETE. A successor can
 // observe its result but cannot send another request using a newer revision.
 func (r *kubernetesClusterStepRunner) recordReleaseIntent(ctx context.Context, op clusterControllerOperation, v replicaCustody, standby, revision string) error {
-	if bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx); bound != nil {
-		if bound.operation.ID != op.ID || bound.check == nil || bound.check(ctx) != nil {
-			return errClusterConflict
-		}
-		op = bound.operation
-	} else if op.Kind != "membership_admit" {
-		return errClusterConflict
+	op, payload, err := replicaReleaseAuthority(ctx, op)
+	if err != nil {
+		return err
 	}
 	if !removableInstance(standby) || standby == v.Volume.Claim || revision == "" || !v.valid() {
 		return errClusterConflict
@@ -152,7 +164,7 @@ func (r *kubernetesClusterStepRunner) recordReleaseIntent(ctx context.Context, o
  AND l.expires_at>extract(epoch FROM clock_timestamp())+7 AND NOT pg_is_in_recovery()
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$8 AND current_setting('synchronous_commit')='on'
  AND (SELECT count(*)=1 AND bool_and(application_name=$9 AND state='streaming' AND sync_state IN ('quorum','sync') AND flush_lsn IS NOT NULL) FROM pg_stat_replication)
- FOR UPDATE OF o NOWAIT`, clusterControllerLeaseName, r.controllerHolder, op.ID, op.Kind, op.Attempt, marshalClusterJSON(op.Payload), v.NodeID, v.SystemID, standby).Scan(&cluster)
+ FOR UPDATE OF o NOWAIT`, clusterControllerLeaseName, r.controllerHolder, op.ID, op.Kind, op.Attempt, payload, v.NodeID, v.SystemID, standby).Scan(&cluster)
 	if err != nil {
 		return fmt.Errorf("replacement authority or synchronous surviving database unverified: %w", err)
 	}

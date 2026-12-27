@@ -372,3 +372,35 @@ func TestReplacementRejectsIncompleteAttachmentEvidence(t *testing.T) {
 		t.Fatal("unrelated volume blocked release")
 	}
 }
+
+func TestReplacementReleaseUsesApprovedMemberID(t *testing.T) {
+	// Adjacent etcd IDs can have the same float64 projection. Only the exact
+	// approved payload belongs in the release transaction.
+	const original = `{"ssh_preparation":{"targets":[{"prejoin":{"receipt":{"member_id":18446744073709551614}}}]}}`
+	op := clusterControllerOperation{ID: newClusterUUID(), Kind: "ssh_onboarding", CurrentStep: "apply_membership", Attempt: 1, Payload: parseClusterJSON(original)}
+	projected := op
+	projected.Payload = map[string]any{"admission_ids": []string{newClusterUUID()}}
+	ctx := context.Background()
+	if _, _, err := replicaReleaseAuthority(ctx, op); err == nil {
+		t.Fatal("unbound SSH operation authorized")
+	}
+	for _, receipt := range []string{original, strings.Replace(original, "614", "613", 1)} {
+		checked := false
+		bound := &clusterSSHPreparedAdmissionRuntime{operation: op, authority: clusterSSHPreparedAuthority{payload: receipt},
+			check: func(context.Context) error { checked = true; return nil }}
+		current := context.WithValue(ctx, clusterSSHPreparedAdmissionRuntimeKey{}, bound)
+		got, payload, err := replicaReleaseAuthority(current, projected)
+		if err != nil || !checked || payload != receipt || got.ID != op.ID || got.Attempt != op.Attempt {
+			t.Fatal("did not bind the exact prepared payload under current authority")
+		}
+		bound.check = func(context.Context) error { return errClusterConflict }
+		if _, _, err := replicaReleaseAuthority(current, projected); err == nil {
+			t.Fatal("stale authority accepted")
+		}
+		bound.check = func(context.Context) error { return nil }
+		bound.operation.ID = newClusterUUID()
+		if _, _, err := replicaReleaseAuthority(current, projected); err == nil {
+			t.Fatal("another operation accepted")
+		}
+	}
+}
