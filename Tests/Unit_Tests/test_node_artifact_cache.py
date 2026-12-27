@@ -6,6 +6,8 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from node_artifact_cache import ArtifactCache
@@ -22,6 +24,29 @@ class NodeArtifactCacheTests(unittest.TestCase):
     def get(self, data, name, fetch=None, *, offline=False):
         return self.store.materialize(hashlib.sha256(data).hexdigest(), len(data),
                                       self.root / name, fetch or (lambda p: p.write_bytes(data)), offline=offline)
+
+    def test_missing_inode_counts_are_not_an_exhausted_fixed_pool(self):
+        fs = SimpleNamespace(f_files=0, f_ffree=0, f_favail=0, f_bavail=32, f_frsize=1)
+        with patch.object(os, "statvfs", return_value=fs):
+            self.assertTrue(self.store._space(self.root, 32, 2))
+            self.assertFalse(self.store._space(self.root, 33, 2))
+            fs.f_files = 50
+            self.assertFalse(self.store._space(self.root, 1, 1))
+            fs.f_favail = fs.f_ffree = 2
+            self.assertTrue(self.store._space(self.root, 1, 2))
+            self.store.reserve_inodes = 1
+            self.assertFalse(self.store._space(self.root, 1, 2))
+
+    def test_unverifiable_inode_reserve_stops_before_eviction(self):
+        fs = SimpleNamespace(f_files=0, f_ffree=0, f_favail=0, f_bavail=100, f_frsize=1)
+        self.get(b"original", "first")
+        original = self.store.root / hashlib.sha256(b"original").hexdigest()
+        self.store.reserve_inodes = 1
+        with patch.object(os, "statvfs", return_value=fs):
+            with self.assertRaisesRegex(ValueError, "inode reserve"):
+                self.get(b"other", "second")
+        self.assertEqual(original.read_bytes(), b"original")
+        self.assertFalse((self.root / "second").exists())
 
     def test_single_population_independent_outputs_and_offline(self):
         acquired = []

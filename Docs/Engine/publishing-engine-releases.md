@@ -163,6 +163,8 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
     | `BOREALIS_BUILD_CACHE_RESERVE_BYTES` / `BOREALIS_BUILD_CACHE_RESERVE_INODES` | Capacity that must remain available for staged output, other workloads and recovery |
     | `BOREALIS_BUILD_INPUTS_OFFLINE=1` | Require these inputs to be present before packaging |
 
+    When the filesystem reports no inode counts, the cache cannot verify a positive inode reserve. Use a filesystem that reports inode capacity when that reserve is required. With a zero inode reserve, file creation still has to succeed and the byte and object budgets still apply.
+
     Derive the budgets from available capacity after accounting for the running Engine, retained releases, build workspace and expanded outputs. The packagers verify each input against the checked-out pin and still run their native archive checks. A missing offline input or damaged object stops packaging. Build outputs are independent files. Existing release publication and deployment checks apply.
 
     ### Development before publication

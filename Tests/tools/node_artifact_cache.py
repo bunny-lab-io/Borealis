@@ -42,8 +42,15 @@ class ArtifactCache:
 
     def _space(self, path, needed, inodes):
         fs = os.statvfs(path)
-        return (fs.f_bavail * fs.f_frsize >= needed + self.reserve_bytes
-                and fs.f_favail >= inodes + self.reserve_inodes)
+        # Filesystems with dynamic inode allocation can report no counters.
+        # Eviction cannot establish a reserve in that case. Without a reserve,
+        # file creation enforces allocation and its errors propagate normally.
+        if fs.f_files == fs.f_ffree == fs.f_favail == 0:
+            if self.reserve_inodes:
+                raise ValueError("filesystem cannot verify artifact cache inode reserve")
+        elif fs.f_favail < inodes + self.reserve_inodes:
+            return False
+        return fs.f_bavail * fs.f_frsize >= needed + self.reserve_bytes
 
     def _make_room(self, size, duplicate, inodes):
         objects = []
