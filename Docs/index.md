@@ -19,11 +19,11 @@ Status means productized support in current Borealis codebase and docs, not long
 
     | Feature | What it Does | Windows | Linux | macOS |
     | --- | --- | --- | --- | --- |
-    | Agent Runtime | Script-staged Python Agent with role loading, enrollment, telemetry, and remote-operation roles. | Full | Full | - |
+    | Agent Runtime | The Engine builds a native Go Agent for enrollment, telemetry and remote management. | Full | Full | - |
     | Inventory Collection | Collect hardware, OS, software, services, sessions, status, and health payloads from endpoint. | Full | Full | - |
     | WireGuard Tunnel | Maintain outbound WireGuard transport for remote operations and Engine-side automation reachability. | Full | Full | - |
     | Remote Shell Host | Expose interactive shell over managed WireGuard tunnel. | Full | Full | - |
-    | Remote Desktop | Run endpoint-side remote desktop service used by Apache Guacamole browser sessions. | Full | - | - |
+    | Remote Desktop | Share an UltraVNC desktop or open a separate Windows RDP session in the browser over managed WireGuard. | Full | - | - |
     | File Operations | Browse, upload, folder-upload, download, cancel transfers, copy, cut, paste, rename, move, delete, create folders, create text files, and edit text files remotely. | Full | Full | - |
     | Registry Operations | Browse and edit Windows registry keys and values from Device Summary. | Full | - | - |
     | Process Operations | Report live process data and accept process-control actions such as End Task. | Full | Full | - |
@@ -40,7 +40,7 @@ Status means productized support in current Borealis codebase and docs, not long
     | Device Inventory Store | Store device inventory, status, health, software, services, sessions, and activity history in PostgreSQL. |
     | Sites, Agent Approvals, and RBAC | Scope devices by site, approve agent enrollments, and restrict operators by site. |
     | Device Filters | Build typed filters, preview matches, scope automations by site, and save per-operator device-list views. |
-    | Remote Operations API and UI | Provide operator-facing APIs and UI for shell, desktop, files, processes, services, and software actions. |
+    | Remote Operations API and UI | Manage shell and desktop sessions, files, Windows registry entries, processes, services and software. |
     | Scheduled and Quick Jobs | Dispatch signed scripts, workflows, and Engine-side Ansible playbook runs with target history. |
     | Workflow Editor | Build and run graph-based automation from web UI. |
     | Watchdogs and Auto-Remediation | Preview watchdog matches, track incidents, suppress noise, and dispatch remediation automations. |
@@ -64,7 +64,7 @@ Deploy the Borealis Engine to a Linux host with [Deploying the Engine](Engine/de
 
     - Engine package shim and tests: `Data/Engine/`.
     - Engine public API source code: `Data/Engine/Containers/api-backend/cmd/api-backend/`; retained Python worker support: `Data/Engine/Containers/site-worker/data/`.
-    - Agent source code: `Data/Agent/`.
+    - [Agent runtime](Reference/Core%20Runtimes/agent-runtime.md) and [Remote Desktop](Using%20the%20Platform/remote-desktop.md) cover the compiled Agent roles, Site Worker sessions and Windows prerequisites. Source lives in `Data/Agent/`.
     - Web UI source: `Data/Engine/Containers/webui-frontend/data/web-interface/src/`.
     - Runtime copies: `Engine/` and `Agent/`; do not edit directly.
     - Logs: `Engine/Services/api-backend/logs/` and `Agent/Logs/`.
