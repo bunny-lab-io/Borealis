@@ -120,6 +120,10 @@ func (install Installation) ReleasePrejoinFencedCommitted(material *Material) (s
 	return install.releaseFencedCommittedMode(material, true)
 }
 
+// ErrPrejoinActivationFenced means proof-only recovery found a restart marker.
+// The caller cannot infer that it may remove the marker or replay activation.
+var ErrPrejoinActivationFenced = errors.New("pre-join activation marker remains; no removal replay")
+
 // WithPrejoinActivationFencedCommitted extends the existing committed release
 // proof through the caller's durable activation journal and final observation.
 // allowAbsent is only for proof-only reconciliation of a recorded activation
@@ -138,7 +142,7 @@ func (install Installation) WithPrejoinActivationFencedCommitted(material *Mater
 		return err
 	}
 	if allowAbsent && proof.markerPresent {
-		return errors.Join(errors.New("pre-join activation marker remains; no removal replay"), proof.close())
+		return errors.Join(ErrPrejoinActivationFenced, proof.close())
 	}
 	completed := false
 	defer func() {
@@ -180,9 +184,9 @@ func (install Installation) WithPrejoinActivationFencedCommitted(material *Mater
 			if err := syncDirectory(proof.fence.root, "."); err != nil {
 				return err
 			}
-		}
-		if err := install.recheckCommittedFence(material, proof, true); err != nil {
-			return err
+			if err := install.recheckCommittedFence(material, proof, true); err != nil {
+				return err
+			}
 		}
 		released, releaseFailed = true, false
 		return nil

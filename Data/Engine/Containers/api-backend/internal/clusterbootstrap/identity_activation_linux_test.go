@@ -13,7 +13,7 @@ import (
 )
 
 func TestPrejoinIdentityActivationJournal(t *testing.T) {
-	for _, mode := range []string{"complete", "intent lost acknowledgement", "retained marker", "same executor", "same history executor", "active producer", "missing verification", "verification input", "verification result", "prior intent", "source drift", "private configuration drift", "identity drift", "image drift", "Node drift", "member drift", "post-unlink observation", "outer persistence", "post-commit observation", "manager install fails", "manager verification fails", "manager missing on reconciliation"} {
+	for _, mode := range []string{"complete", "intent lost acknowledgement", "retained marker", "same executor", "same history executor", "active producer", "missing verification", "verification input", "verification result", "prior intent", "source drift", "private configuration drift", "identity drift", "image drift", "Node drift", "member drift", "post-unlink observation", "outer persistence", "post-commit observation", "manager install fails", "manager verification fails", "manager missing on reconciliation", "applied receipt read", "applied read drift", "applied read unavailable"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := context.Background()
 			p, j, ledger, parent, system, identity, artifacts, join, token, ca, pins, targets := preparedImageVerificationFixture(t)
@@ -89,6 +89,7 @@ func TestPrejoinIdentityActivationJournal(t *testing.T) {
 				}
 			}
 			calls := 0
+			reconciling := false
 			phase.actions.Observe = func(ctx context.Context, hostLock, identityLock *os.File, expected []ContainerdImageTarget) (PreparedImageObservation, error) {
 				calls++
 				requirePrejoinHostLock(t, hostLock, j.lock.Name())
@@ -104,7 +105,15 @@ func TestPrejoinIdentityActivationJournal(t *testing.T) {
 				if mode == "post-unlink observation" && errors.Is(markerErr, os.ErrNotExist) || mode == "post-commit observation" && record.State == "applied" || mode == "retained marker" {
 					return PreparedImageObservation{}, ErrMutationUnknown
 				}
+				// Replay an interruption during redundant receipt collection. A new
+				// executor must still obtain a complete, current observation once.
+				if reconciling && (mode == "applied receipt read" && calls > 1 || mode == "applied read unavailable") {
+					return PreparedImageObservation{}, errors.New("private transport details")
+				}
 				value, _ := observe(ctx, hostLock, identityLock, expected)
+				if reconciling && mode == "applied read drift" {
+					value.After.Membership.LocalID++
+				}
 				switch mode {
 				case "image drift":
 					value.Images[0].Digest = "sha256:" + strings.Repeat("f", 64)
@@ -141,12 +150,18 @@ func TestPrejoinIdentityActivationJournal(t *testing.T) {
 				},
 			}
 			var receipt PrejoinPreparationReceipt
+			hostChecks := 0
+			checkHost := func(context.Context) error {
+				hostChecks++
+				return nil
+			}
 			run := func(reconcile bool) (string, error) {
+				hostChecks = 0
 				receipt = PrejoinPreparationReceipt{}
-				return p.prejoinArtifactPhaseTransactionWithReceipt(ctx, j, identity.install, identity.material, artifacts, artifacts.postgresReference, check, parent, system, reconcile, nil, nil, nil, phase, manager, &receipt)
+				return p.prejoinArtifactPhaseTransactionWithReceipt(ctx, j, identity.install, identity.material, artifacts, artifacts.postgresReference, checkHost, parent, system, reconcile, nil, nil, nil, phase, manager, &receipt)
 			}
 			result, err := run(false)
-			success := mode == "complete" || mode == "intent lost acknowledgement" || mode == "manager missing on reconciliation"
+			success := mode == "complete" || mode == "intent lost acknowledgement" || mode == "manager missing on reconciliation" || strings.HasPrefix(mode, "applied ")
 			if (err == nil) != success || success && !digestPattern.MatchString(result) {
 				t.Fatal("wrong activation outcome", result, err)
 			}
@@ -198,6 +213,24 @@ func TestPrejoinIdentityActivationJournal(t *testing.T) {
 				}
 			}
 			reopen()
+			reconciling, calls = true, 0
+			if mode == "applied read drift" || mode == "applied read unavailable" {
+				_, err := run(true)
+				want := PrejoinProofFailure("proof_image_identity")
+				if mode == "applied read unavailable" {
+					want = "proof_image_observation"
+				}
+				var proof PrejoinProofFailure
+				if !errors.Is(err, ErrMutationUnknown) || !errors.As(err, &proof) || proof != want || !ValidPrejoinProofCode(string(proof)) || strings.Contains(err.Error(), "private") || receipt != (PrejoinPreparationReceipt{}) || installs != 1 {
+					t.Fatal("unverified activation did not fail closed with a sanitized reason", err)
+				}
+				identityConsumerBlocked(t, identity.install.Root)
+				reopen()
+				if _, err = run(true); !errors.As(err, &proof) || proof != "proof_activation_fenced" || calls != 1 || installs != 1 {
+					t.Fatal("restored fence was ignored or not diagnosed", err)
+				}
+				return
+			}
 			if mode == "manager missing on reconciliation" {
 				installed = false
 				if _, err := run(true); err == nil || installs != 1 || installed || receipt != (PrejoinPreparationReceipt{}) {
@@ -207,6 +240,12 @@ func TestPrejoinIdentityActivationJournal(t *testing.T) {
 			}
 			if value, err := run(true); err != nil || value != result || installs != 1 {
 				t.Fatal("lost acknowledgement proof failed", value, err)
+			}
+			if mode == "applied receipt read" && (calls != 1 || hostChecks != 1) {
+				t.Fatalf("applied receipt made %d image and %d host observations, want one each", calls, hostChecks)
+			}
+			if mode == "intent lost acknowledgement" && calls != 2 {
+				t.Fatalf("uncertain activation needs proof before and after commit, got %d observations", calls)
 			}
 			if receipt.Validate(p.configuration.wire.Expected, identity.install.Binding) != nil {
 				t.Fatal("reconciliation omitted complete receipt")
