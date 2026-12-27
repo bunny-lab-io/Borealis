@@ -2695,8 +2695,24 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 			return contain(err)
 		}
 	}
-	if err := r.expandCNPGForAdmission(ctx, len(activeNodes) == 2); err != nil {
+	var retired *replicaCustody
+	if len(activeNodes) == 2 {
+		var err error
+		retired, err = r.prepareReplicaSlot(ctx, operation, activeNodes)
+		if err != nil {
+			return contain(fmt.Errorf("replacement stopped before database expansion; verify retired claim custody, references and backups: %w", err))
+		}
+	}
+	if err := r.expandCNPGForAdmission(ctx, len(activeNodes) == 2, retired); err != nil {
 		return contain(err)
+	}
+	if retired != nil {
+		if err := r.verifyReplacementStorage(ctx, *retired, pending[0].Name); err != nil {
+			if emit, ok := ctx.Value(clusterSSHPreparationObserverKey{}).(func(string)); ok {
+				emit("check=admission_retired_claim stage=post_scale_storage reason=distinct_storage_unverified")
+			}
+			return contain(fmt.Errorf("verify separate replacement and retained volumes: %w", err))
+		}
 	}
 	storageNodes := append(append(make([]clusterControllerNode, 0, newSize), activeNodes...), pending...)
 	if err := r.waitForAdmissionArtifacts(ctx, storageNodes); err != nil {
@@ -3185,7 +3201,7 @@ type admissionCNPGStatusReadKey struct{}
 
 // Scaling a sole primary and requiring a synchronous standby in the same patch
 // blocks commits, including controller lease renewals, while the replica copies.
-func (r *kubernetesClusterStepRunner) expandCNPGForAdmission(ctx context.Context, replacement bool) (resultErr error) {
+func (r *kubernetesClusterStepRunner) expandCNPGForAdmission(ctx context.Context, replacement bool, retired *replicaCustody) (resultErr error) {
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
 	check := "admission_cnpg_scale_instances"
 	reason := "scale_request_failed"
@@ -3198,6 +3214,9 @@ func (r *kubernetesClusterStepRunner) expandCNPGForAdmission(ctx context.Context
 	}()
 	var cluster map[string]any
 	var uid string
+	if retired != nil {
+		uid = retired.OwnerUID
+	}
 	if !replacement {
 		if err := r.kube.doJSON(ctx, http.MethodPatch, path, map[string]any{"spec": map[string]any{"instances": 3}},
 			"application/merge-patch+json", &cluster, 30*time.Second); err != nil {
@@ -3325,6 +3344,17 @@ func (r *kubernetesClusterStepRunner) expandCNPGForAdmission(ctx context.Context
 			continue
 		}
 		if needsScale {
+			if retired != nil {
+				name, err := replacementSlot(cluster)
+				if err != nil || name != retired.Volume.Claim || status["systemID"] != retired.SystemID || !required {
+					reason = "retired_release_binding_changed"
+					return errClusterConflict
+				}
+				if _, err = r.removalObject(ctx, clusterSSHStorageClaimsPath+"/"+name); !kubernetesAPIErrorHasStatus(err, http.StatusNotFound) {
+					reason = "retired_replica_name_not_free"
+					return errClusterConflict
+				}
+			}
 			check = "admission_cnpg_scale_instances"
 			accepted, err := guardedPatch(version, map[string]any{"instances": 3})
 			if err != nil {

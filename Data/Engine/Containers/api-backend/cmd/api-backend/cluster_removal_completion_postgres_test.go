@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -495,6 +496,7 @@ func TestClusterRemovalCompletionPostgresReleasesOnlyFencedAdmission(t *testing.
 }
 
 func TestClusterRemovalCompletionPostgresExternalReservation(t *testing.T) {
+	t.Run("retired replica custody survives controller replacement", testRetiredReplicaCustody)
 	for _, mode := range []string{"matched", "other cohort", "other target", "live lease", "unconfirmed", "retry", "no receipt", "stale receipt", "first attempt"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newRemovalCompletionFixture(t)
@@ -582,5 +584,51 @@ func TestClusterRemovalCompletionPostgresExternalReservation(t *testing.T) {
 				t.Fatalf("state %s: %v", state, err)
 			}
 		})
+	}
+}
+
+func testRetiredReplicaCustody(t *testing.T) {
+	f := newRemovalCompletionFixture(t)
+	db, ctx := f.c.store.db, f.ctx
+	r := &kubernetesClusterStepRunner{db: db, controllerHolder: f.c.holder, namespace: "borealis"}
+	op := f.operation
+	op.CurrentStep = "scale_postgres_membership"
+	op.Payload = map[string]any{"emergency": true, "target_size": 2, "fencing_confirmation": "TARGET IS POWERED OFF"}
+	v := releaseTestData(t).v
+	if err := db.QueryRowContext(ctx, `SELECT system_identifier::text FROM pg_catalog.pg_control_system()`).Scan(&v.SystemID); err != nil {
+		t.Fatal(err)
+	}
+	v.Removal, v.NodeID, v.Node, v.Attempt = op.ID, op.TargetNodeID, f.nodes[1].Name, op.Attempt
+	f.exec(t, `UPDATE engine.cluster_operations SET current_step=$2,payload_json=$3 WHERE id=$1`, op.ID, op.CurrentStep, marshalClusterJSON(op.Payload))
+	if err := r.rememberReplicaCustody(ctx, op, v); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.rememberReplicaCustody(ctx, op, v); err != nil {
+		t.Fatal(err)
+	}
+	drift := v
+	drift.Volume.PVUID = newClusterUUID()
+	if err := r.rememberReplicaCustody(ctx, op, drift); err == nil {
+		t.Fatal("changed PV identity accepted")
+	}
+	next := clusterControllerOperation{ID: newClusterUUID(), Kind: "membership_admit", State: "running", CurrentStep: "apply_membership", Attempt: 1, Payload: map[string]any{}}
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(), `DELETE FROM engine.cluster_operations WHERE id=$1`, next.ID)
+	})
+	f.exec(t, `UPDATE engine.cluster_operations SET current_step='complete',state='succeeded' WHERE id=$1`, op.ID)
+	f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,event_type,state,message,details_json,created_at) VALUES($1,'operation_succeeded','succeeded','done','{}',$2)`, op.ID, f.now)
+	f.exec(t, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,requested_by,payload_json,attempt,created_at,updated_at) VALUES($1,'membership_admit','running','apply_membership',$2,'{}',1,$3,$3)`, next.ID, r.controllerHolder, f.now)
+	f.exec(t, `UPDATE engine.cluster_nodes SET membership_state='Removed',application_state='drained' WHERE id=$1`, v.NodeID)
+	f.exec(t, `UPDATE engine.cluster_state SET active_operation_id=$1,active_size=2 WHERE id=1`, next.ID)
+	if _, _, err := r.retiredCustody(ctx, next); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("missing member-removal proof", err)
+	}
+	f.exec(t, `INSERT INTO engine.cluster_operation_events(operation_id,event_type,state,message,details_json,created_at) VALUES($1,'operation_step_passed','running','verified',$2,$3)`, op.ID, marshalClusterJSON(map[string]any{"step": "node:" + v.NodeID + ":verify_member_removed"}), f.now)
+	got, pending, err := r.retiredCustody(ctx, next)
+	if err != nil || pending || got != v {
+		t.Fatal("could not recover exact custody", err)
+	}
+	if err := r.recordReleaseIntent(ctx, next, v, "borealis-postgres-2", "42"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatal("standalone database must reject release", err)
 	}
 }

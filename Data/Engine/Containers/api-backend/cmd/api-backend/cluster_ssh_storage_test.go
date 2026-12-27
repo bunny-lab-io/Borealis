@@ -497,7 +497,7 @@ func TestClusterSSHStorageParsers(t *testing.T) {
 	}
 }
 
-func TestReplacementRetainsOfflineReplicaWithoutCountingItAsServing(t *testing.T) {
+func retainedStorageFixture(t *testing.T) *sshStorageFixture {
 	f := newSSHStorageFixture(t, true)
 	pg := f.objects[clusterSSHStoragePostgresPath]
 	clusterSSHStorageMap(pg, "spec")["instances"] = 2
@@ -521,6 +521,12 @@ func TestReplacementRetainsOfflineReplicaWithoutCountingItAsServing(t *testing.T
 	vt := clusterSSHStorageMap(vol, "status")
 	vt["robustness"] = "faulted"
 	clusterSSHStorageMap(vt, "kubernetesStatus")["pvcName"] = name
+	return f
+}
+
+func TestReplacementRetainsOfflineReplicaWithoutCountingItAsServing(t *testing.T) {
+	f := retainedStorageFixture(t)
+	meta := clusterSSHStorageMap(f.claim(3), "metadata")
 	got, err := observeClusterSSHStorage(context.Background(), f.a.Source, f.get)
 	if err != nil {
 		t.Fatal(err)

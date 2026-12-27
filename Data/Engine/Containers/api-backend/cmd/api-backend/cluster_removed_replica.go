@@ -126,33 +126,33 @@ func (v removedReplica) detachPatch(op string) []map[string]any {
 	}
 }
 
-func (r *kubernetesClusterStepRunner) replicaVolume(ctx context.Context, claim map[string]any, node string, removed bool) error {
+func (r *kubernetesClusterStepRunner) replicaVolume(ctx context.Context, claim map[string]any, node string, removed bool) (clusterSSHStorageVolume, error) {
+	var empty clusterSSHStorageVolume
 	spec := nestedMap(claim, "spec")
 	name := cleanText(spec["volumeName"])
 	if !clusterSSHStorageName(name) || name != "pvc-"+cleanText(nestedMap(claim, "metadata")["uid"]) || spec["storageClassName"] != "borealis-longhorn-local" {
-		return errors.New("unexpected local replica claim")
+		return empty, errors.New("unexpected local replica claim")
 	}
 	pv, err := r.removalObject(ctx, clusterSSHStoragePVPrefix+name)
 	if err != nil {
-		return err
+		return empty, err
 	}
 	vol, err := r.removalObject(ctx, clusterSSHStorageVolumePrefix+name)
 	if err != nil {
-		return err
+		return empty, err
 	}
 	ps, vs, vt := nestedMap(pv, "spec"), nestedMap(vol, "spec"), nestedMap(vol, "status")
 	if ps["persistentVolumeReclaimPolicy"] != "Retain" || !clusterSSHPostgresVolumeAffinity(ps["nodeAffinity"], node) || vs["dataLocality"] != "strict-local" || !sourceJSONEqual(vs["numberOfReplicas"], 1) {
-		return errors.New("replica retention or permanent placement unverified")
+		return empty, errors.New("replica retention or permanent placement unverified")
 	}
 	if removed {
 		if vt["state"] != "detached" || vt["currentNodeID"] != "" || vs["nodeID"] != "" || !clusterSSHStorageEmptyText(vt["pendingNodeID"]) || !textInSet(cleanText(vt["robustness"]), "unknown", "faulted", "healthy") {
-			return errors.New("failed replica storage is not detached")
+			return empty, errors.New("failed replica storage is not detached")
 		}
 	} else if vt["state"] != "attached" || vt["robustness"] != "healthy" || vt["currentNodeID"] != node || vs["nodeID"] != node {
-		return errors.New("surviving replica storage unhealthy")
+		return empty, errors.New("surviving replica storage unhealthy")
 	}
-	_, err = inspectClusterVolumeBinding(claim, pv, vol)
-	return err
+	return inspectClusterVolumeBinding(claim, pv, vol)
 }
 
 func (r *kubernetesClusterStepRunner) removalObject(ctx context.Context, path string) (map[string]any, error) {
@@ -171,57 +171,11 @@ func (r *kubernetesClusterStepRunner) verifyReplicaSurvivors(ctx context.Context
 	if !healthy {
 		return errors.New("removed node still present or surviving voters not ready")
 	}
+	standby, err := r.survivingReplica(ctx, nodes, pg, target, owner)
+	if err != nil {
+		return err
+	}
 	status := nestedMap(pg, "status")
-	remaining := map[string]bool{}
-	for _, n := range nodes {
-		if n.Name != target {
-			remaining[n.Name] = true
-		}
-	}
-	if len(remaining) != 2 {
-		return errors.New("expected two distinct survivors")
-	}
-	standby := ""
-	reported := nestedMap(status, "instancesReportedState")
-	primary := cleanText(status["currentPrimary"])
-	if len(reported) != 2 || primary == "" || status["targetPrimary"] != primary || nestedMap(reported, primary)["isPrimary"] != true {
-		return errors.New("stable surviving database primary unverified")
-	}
-	for name, raw := range reported {
-		if !clusterSSHStorageInstanceRE.MatchString(name) {
-			return errors.New("unrecognized surviving instance")
-		}
-		report, _ := raw.(map[string]any)
-		if name != status["currentPrimary"] {
-			if report["isPrimary"] != false {
-				return errors.New("ambiguous surviving database roles")
-			}
-			standby = name
-		}
-		pod, err := r.removalObject(ctx, "/api/v1/namespaces/borealis/pods/"+name)
-		if err != nil {
-			return err
-		}
-		node := cleanText(nestedMap(pod, "spec")["nodeName"])
-		id, ok := clusterSSHStorageMetadata(pod, "v1", "Pod", "borealis")
-		if !ok || id.Name != name || !remaining[node] || !clusterSSHStorageOwner(pod, owner) || !nodeConditionTrue(pod, "Ready") || nestedMap(pod, "status")["phase"] != "Running" {
-			return errors.New("surviving database Pod placement or readiness unverified")
-		}
-		delete(remaining, node)
-		claim, err := r.removalObject(ctx, clusterSSHStorageClaimsPath+"/"+name)
-		if err != nil {
-			return err
-		}
-		if nestedMap(claim, "metadata")["name"] != name || !clusterSSHStorageOwner(claim, owner) {
-			return errors.New("surviving replica claim owner mismatch")
-		}
-		if err = r.replicaVolume(ctx, claim, node, false); err != nil {
-			return fmt.Errorf("survivor %s: %w", name, err)
-		}
-	}
-	if standby == "" || len(remaining) != 0 {
-		return errors.New("incomplete surviving replica set")
-	}
 	var valid bool
 	err = r.db.QueryRowContext(ctx, `SELECT NOT pg_is_in_recovery() AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$10 AND current_setting('synchronous_commit')='on'
  AND (SELECT count(*)=1 AND bool_and(application_name=$1 AND state='streaming' AND sync_state IN ('quorum','sync') AND flush_lsn IS NOT NULL) FROM pg_stat_replication)
@@ -252,6 +206,8 @@ func (r *kubernetesClusterStepRunner) retireInactiveReplica(ctx context.Context,
 	// Re-observe after backup and after the conditional detach. Never retry a
 	// DELETE by name. A successor can only consume the original UID receipt.
 	var original removedReplica
+	var initialVolume clusterSSHStorageVolume
+	var backupUID string
 	scaled := false
 	var rejectedRevision string
 	// Backup, detach, scale, delete and at most one superseded scale request.
@@ -278,28 +234,43 @@ func (r *kubernetesClusterStepRunner) retireInactiveReplica(ctx context.Context,
 		if rejectedRevision != "" && v.cluster.Revision == rejectedRevision {
 			return errors.New("conditional database scale-down rejected at unchanged cluster revision")
 		}
-		if err = r.replicaVolume(ctx, claim, target, true); err != nil {
+		volume, err := r.replicaVolume(ctx, claim, target, true)
+		if err != nil {
 			return fmt.Errorf("retained replica %s: %w", name, err)
 		}
 		if stage > 0 {
+			if !sameReplicaBinding(initialVolume, volume) {
+				return errors.New("retired PV or Longhorn identity changed")
+			}
 			backupName := clusterActionJobName(op.ID, fmt.Sprintf("attempt:%d:snapshot", op.Attempt))
 			backup, err := r.removalObject(ctx, "/apis/postgresql.cnpg.io/v1/namespaces/borealis/backups/"+backupName)
 			if err != nil {
 				return err
 			}
-			if !replicaRecoveryBackup(backup, pg, op.ID, backupName) {
+			id := cleanText(nestedMap(backup, "metadata")["uid"])
+			if !replicaRecoveryBackup(backup, pg, op.ID, backupName) || (backupUID != "" && backupUID != id) {
 				return errors.New("completed survivor recovery snapshot unverified")
 			}
+			backupUID = id
 		}
 		if err = r.verifyReplicaSurvivors(ctx, op, nodes, pg, target, v.cluster); err != nil {
 			return err
 		}
 		if stage == 0 {
 			original = v
+			initialVolume = volume
 			if err = r.createCNPGBackup(ctx, op); err != nil {
 				return err
 			}
 			continue
+		}
+		if stage == 1 {
+			// Capture the verified binding before detachment. Never infer custody
+			// from the reused replica name during a subsequent replacement.
+			evidence := replicaCustody{Removal: op.ID, Node: target, NodeID: op.TargetNodeID, Attempt: op.Attempt, OwnerUID: v.cluster.UID, PodUID: v.pod.UID, SystemID: cleanText(nestedMap(pg, "status")["systemID"]), BackupUID: backupUID, Volume: volume}
+			if err := r.rememberReplicaCustody(ctx, op, evidence); err != nil {
+				return err
+			}
 		}
 		if !v.detached {
 			if stage != 1 || original.detached {
@@ -349,4 +320,59 @@ func replicaRecoveryBackup(backup, pg map[string]any, op, name string) bool {
 	}
 	e, _ := elements[0].(map[string]any)
 	return e["name"] == name && e["type"] == "PG_DATA"
+}
+
+func (r *kubernetesClusterStepRunner) survivingReplica(ctx context.Context, nodes []clusterControllerNode, pg map[string]any, target string, owner clusterSSHStorageIdentity) (string, error) {
+	status := nestedMap(pg, "status")
+	remaining := map[string]bool{}
+	for _, n := range nodes {
+		if n.Name != target {
+			remaining[n.Name] = true
+		}
+	}
+	if len(remaining) != 2 {
+		return "", errors.New("expected two distinct survivors")
+	}
+	standby := ""
+	reported := nestedMap(status, "instancesReportedState")
+	primary := cleanText(status["currentPrimary"])
+	if len(reported) != 2 || primary == "" || status["targetPrimary"] != primary || nestedMap(reported, primary)["isPrimary"] != true {
+		return "", errors.New("stable surviving database primary unverified")
+	}
+	for name, raw := range reported {
+		if !clusterSSHStorageInstanceRE.MatchString(name) {
+			return "", errors.New("unrecognized surviving instance")
+		}
+		report, _ := raw.(map[string]any)
+		if name != status["currentPrimary"] {
+			if report["isPrimary"] != false {
+				return "", errors.New("ambiguous surviving database roles")
+			}
+			standby = name
+		}
+		pod, err := r.removalObject(ctx, "/api/v1/namespaces/borealis/pods/"+name)
+		if err != nil {
+			return "", err
+		}
+		node := cleanText(nestedMap(pod, "spec")["nodeName"])
+		id, ok := clusterSSHStorageMetadata(pod, "v1", "Pod", "borealis")
+		if !ok || id.Name != name || !remaining[node] || !clusterSSHStorageOwner(pod, owner) || !nodeConditionTrue(pod, "Ready") || nestedMap(pod, "status")["phase"] != "Running" {
+			return "", errors.New("surviving database Pod placement or readiness unverified")
+		}
+		delete(remaining, node)
+		claim, err := r.removalObject(ctx, clusterSSHStorageClaimsPath+"/"+name)
+		if err != nil {
+			return "", err
+		}
+		if nestedMap(claim, "metadata")["name"] != name || !clusterSSHStorageOwner(claim, owner) {
+			return "", errors.New("surviving replica claim owner mismatch")
+		}
+		if _, err = r.replicaVolume(ctx, claim, node, false); err != nil {
+			return "", fmt.Errorf("survivor %s: %w", name, err)
+		}
+	}
+	if standby == "" || len(remaining) != 0 {
+		return "", errors.New("incomplete surviving replica set")
+	}
+	return standby, nil
 }

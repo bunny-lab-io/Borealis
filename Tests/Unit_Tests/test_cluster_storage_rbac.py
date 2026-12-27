@@ -25,20 +25,50 @@ class ClusterStorageRBACTests(unittest.TestCase):
         ))
 
     def validate(self, objects):
-        grants = [item for item in objects if item["metadata"]["name"] == "borealis-retain-removed-replica"]
+        grants = [item for item in objects if item["metadata"]["name"].startswith(("borealis-retain-removed-replica", "borealis-retired-replica-"))]
         controller = [item for item in objects if item not in grants]
         with mock.patch.object(policy.yaml, "safe_load_all", side_effect=[controller, grants]):
             policy.validate_cluster_controller_contract()
 
+    def test_replica_release_reads_reject_scope_drift(self):
+        for name, index in (("borealis-retain-removed-replica", 2),
+                            ("borealis-retired-replica-attachments", 0),
+                            ("borealis-retired-replica-tickets", 0)):
+            for change in ("write", "wildcard", "secret", "namespace", "subject", "missing"):
+                with self.subTest(name=name, change=change):
+                    objects = copy.deepcopy(self.objects)
+                    role, binding = [obj for obj in objects if obj["metadata"]["name"] == name]
+                    rule = role["rules"][index]
+                    if change == "write":
+                        rule["verbs"].append("patch")
+                    elif change == "wildcard":
+                        rule["verbs"] = ["*"]
+                    elif change == "secret":
+                        rule["resources"].append("secrets")
+                    elif change == "namespace":
+                        role["metadata"]["namespace"] = "default"
+                    elif change == "subject":
+                        binding["subjects"][0]["name"] = "other"
+                    else:
+                        objects.remove(role)
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                        self.validate(objects)
+
     def test_replica_retirement_rejects_broader_grants(self):
-        for change in ("namespace", "delete claim", "all pods", "other account", "extra name"):
+        for change in ("namespace", "deletecollection", "all claims", "other claim", "other resource", "all pods", "other account", "extra name"):
             with self.subTest(change=change):
                 objects = copy.deepcopy(self.objects)
                 role, binding = [obj for obj in objects if obj.get("metadata", {}).get("name") == "borealis-retain-removed-replica"]
                 if change == "namespace":
                     role["metadata"]["namespace"] = "default"
-                elif change == "delete claim":
-                    role["rules"][0]["verbs"].append("delete")
+                elif change == "deletecollection":
+                    role["rules"][0]["verbs"].append("deletecollection")
+                elif change == "all claims":
+                    del role["rules"][0]["resourceNames"]
+                elif change == "other claim":
+                    role["rules"][0]["resourceNames"].append("borealis-agent-artifacts")
+                elif change == "other resource":
+                    role["rules"][0]["resources"].append("persistentvolumes")
                 elif change == "all pods":
                     del role["rules"][1]["resourceNames"]
                 elif change == "other account":

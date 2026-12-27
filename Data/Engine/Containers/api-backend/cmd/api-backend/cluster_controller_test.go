@@ -762,7 +762,7 @@ func TestAdmissionCNPGStagedDurability(t *testing.T) {
 				}
 				return admissionReplicationFixture(policy != nil), nil
 			}
-			err := runner.expandCNPGForAdmission(ctx, false)
+			err := runner.expandCNPGForAdmission(ctx, false, nil)
 			switch mode {
 			case "delayed standbys and reload":
 				if err != nil || patches != 2 || beforeQuorum != 2 || afterQuorum != 2 || reads != 5 {
@@ -869,7 +869,7 @@ func TestAdmissionCNPGReplacement(t *testing.T) {
 				}
 				return rows, nil
 			}}
-			err := runner.expandCNPGForAdmission(ctx, true)
+			err := runner.expandCNPGForAdmission(ctx, true, nil)
 			wantSuccess := mode == "scale conflict" || mode == "status EOF" || mode == "already scaled"
 			wantWrites := 1
 			if mode == "scale conflict" {
@@ -1003,7 +1003,7 @@ func TestAdmissionCNPGReadInterruption(t *testing.T) {
 					return admissionReplicationFixture(policy != nil), nil
 				},
 			}
-			err := runner.expandCNPGForAdmission(ctx, false)
+			err := runner.expandCNPGForAdmission(ctx, false, nil)
 			if tc.name == "shared budget exhausted" && !strings.Contains(diagnostic, "check=admission_cnpg_required_quorum reason=cluster_status_http_503 reobservations=5") {
 				t.Fatalf("budget or phase lost: %s", diagnostic)
 			}

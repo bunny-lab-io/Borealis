@@ -7,11 +7,14 @@ rules:
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
     resourceNames: ["borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"]
-    verbs: ["patch"]
+    verbs: ["patch", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
     resourceNames: ["borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"]
     verbs: ["delete"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshots"]
+    verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -22,6 +25,52 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: borealis-retain-removed-replica
+subjects:
+  - kind: ServiceAccount
+    name: borealis-cluster-controller
+    namespace: borealis
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: borealis-retired-replica-attachments
+rules:
+  - apiGroups: ["storage.k8s.io"]
+    resources: ["volumeattachments"]
+    verbs: ["list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: borealis-retired-replica-attachments
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: borealis-retired-replica-attachments
+subjects:
+  - kind: ServiceAccount
+    name: borealis-cluster-controller
+    namespace: borealis
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: borealis-retired-replica-tickets
+  namespace: longhorn-system
+rules:
+  - apiGroups: ["longhorn.io"]
+    resources: ["volumeattachments"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: borealis-retired-replica-tickets
+  namespace: longhorn-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: borealis-retired-replica-tickets
 subjects:
   - kind: ServiceAccount
     name: borealis-cluster-controller

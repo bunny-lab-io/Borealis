@@ -160,19 +160,45 @@ def validate_worker_identity_review() -> None:
 
 
 
+def validate_replica_retirement_access(objects: list) -> None:
+    # This standalone manifest is also installed on upgrades. Verify it
+    # independently so bootstrap permissions cannot mask a missing grant.
+    replicas = ["borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"]
+    grants = [
+        ("borealis-retain-removed-replica", "borealis", [
+            {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "resourceNames": replicas, "verbs": ["patch", "delete"]},
+            {"apiGroups": [""], "resources": ["pods"], "resourceNames": replicas, "verbs": ["delete"]},
+            {"apiGroups": ["snapshot.storage.k8s.io"], "resources": ["volumesnapshots"], "verbs": ["get", "list"]},
+        ]),
+        ("borealis-retired-replica-attachments", None, [
+            {"apiGroups": ["storage.k8s.io"], "resources": ["volumeattachments"], "verbs": ["list"]},
+        ]),
+        ("borealis-retired-replica-tickets", "longhorn-system", [
+            {"apiGroups": ["longhorn.io"], "resources": ["volumeattachments"], "verbs": ["get"]},
+        ]),
+    ]
+    subject = {"kind": "ServiceAccount", "name": "borealis-cluster-controller", "namespace": "borealis"}
+    if len(objects) != 2 * len(grants):
+        fail("replica retirement requires exactly three scoped roles and bindings")
+    for name, namespace, rules in grants:
+        kind = "Role" if namespace else "ClusterRole"
+        metadata = {"name": name}
+        if namespace:
+            metadata["namespace"] = namespace
+        base = {"apiVersion": "rbac.authorization.k8s.io/v1", "metadata": metadata}
+        ref = {"apiGroup": "rbac.authorization.k8s.io", "kind": kind, "name": name}
+        if {**base, "kind": kind, "rules": rules} not in objects:
+            fail(f"unexpected replica retirement permissions for {name}")
+        if {**base, "kind": kind + "Binding", "roleRef": ref, "subjects": [subject]} not in objects:
+            fail(f"{name} must bind only the Borealis cluster controller")
+
+
 def validate_cluster_controller_contract() -> None:
     path = ROOT / "Data/Engine/K3s/cluster/controller.yaml"
     try:
         objects = [item for item in yaml.safe_load_all(path.read_text(encoding="utf-8")) if item]
         retirement_objects = list(yaml.safe_load_all(path.with_name("removed-replica.yaml").read_text(encoding="utf-8")))
-        if len(retirement_objects) != 2 or any(
-            not isinstance(item, dict) or item.get("apiVersion") != "rbac.authorization.k8s.io/v1"
-            or item.get("kind") not in {"Role", "RoleBinding"}
-            or item.get("metadata") != {"name": "borealis-retain-removed-replica", "namespace": "borealis"}
-            for item in retirement_objects
-        ):
-            fail("the upgrade manifest must contain only the replica retirement Role and RoleBinding")
-        objects.extend(retirement_objects)
+        validate_replica_retirement_access(retirement_objects)
     except (OSError, yaml.YAMLError) as exc:
         fail(f"cannot parse cluster controller manifest: {exc}")
     deployments = [
@@ -318,21 +344,8 @@ def validate_cluster_controller_contract() -> None:
     application_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-application-health"]
     if len(application_bindings) != 1 or application_bindings[0].get("metadata") != {"name": "borealis-cluster-application-health", "namespace": "borealis"} or application_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-application-health"} or application_bindings[0].get("subjects") != binding.get("subjects"):
         fail("application health RoleBinding must bind only controller ServiceAccount")
-    retirement = "borealis-retain-removed-replica"
-    retirement_metadata = {"name": retirement, "namespace": "borealis"}
-    replicas = ["borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"]
-    retirement_rules = [
-        {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "resourceNames": replicas, "verbs": ["patch"]},
-        {"apiGroups": [""], "resources": ["pods"], "resourceNames": replicas, "verbs": ["delete"]},
-    ]
-    roles = [obj for obj in objects if obj.get("metadata") == retirement_metadata and obj.get("kind") == "Role"]
-    bindings = [obj for obj in objects if obj.get("metadata") == retirement_metadata and obj.get("kind") == "RoleBinding"]
-    if len(roles) != 1 or roles[0].get("rules") != retirement_rules:
-        fail("replica retirement requires only named PVC patch and Pod delete permissions")
-    if len(bindings) != 1 or bindings[0].get("subjects") != binding.get("subjects") or bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": retirement}:
-        fail("replica retirement must bind only the controller in borealis")
-    if sum(item.get("kind") == "Role" for item in objects) != 9 or sum(item.get("kind") == "RoleBinding" for item in objects) != 9:
-        fail("controller must not gain additional namespaced permissions")
+    if sum(item.get("kind") == "Role" for item in objects) != 8 or sum(item.get("kind") == "RoleBinding" for item in objects) != 8:
+        fail("controller bootstrap must not gain additional namespaced permissions")
     storage_class_rules = [rule for rule in rules if "storageclasses" in (rule.get("resources") or [])]
     if storage_class_rules != [{"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ["get"]}]:
         fail("controller StorageClass access must remain GET-only")
