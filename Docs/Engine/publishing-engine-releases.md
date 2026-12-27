@@ -251,6 +251,8 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
     BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES=/var/lib/borealis-artifacts/candidates
     ```
 
+    Before inspecting a replacement host on a private build, verify the same serving generation on every surviving Engine that serves the API. Use the catalog import and managed rollout above for any survivor missing the generation or its read-only mount. The controller stages the release through the API service. A request can reach either survivor, even when the original controller holds the complete package. A missing catalog can stop staging before host preparation begins.
+
     Select the exact snapshot, review its source commit and type `DEPLOY DEVELOPMENT`. A one-member cluster requires an explicit outage acknowledgement. Rolling deployment retains the previous runtime image manifest and advances the serving manifest after workload promotion. The WebUI identifies a serving development snapshot as unsupported, with full release validation pending.
 
     To leave development, select a supported whole-cluster forward update whose published source includes the serving commit and meets the rolling, database and health gates. After successful promotion and completion of any distribution or recovery obligations, the administrator can remove the opt-in configuration on the next managed rollout. Live qualification of this path on the RC29 lab is outstanding.

@@ -610,7 +610,7 @@ In Cluster Management, confirm both required phrases:
 
 Borealis deletes the Node resource, verifies surviving etcd voters, scales PostgreSQL to two instances with one synchronous acknowledgement, and records `2 active / 3 desired` `Degraded Quorum`.
 
-Create one new invitation and approve its replacement admission to restore supported three-node membership.  Normal cluster-changing operations remain blocked during replacement recovery.
+Follow [clean replacement](#replace-an-externally-fenced-failed-node) to restore three-member operation. Choose one onboarding path. If you already started SSH inspection, select **View Host Inspection** to follow that operation. Do not create a separate invitation for the same replacement. Normal cluster-changing operations remain blocked during recovery.
 
 !!! danger "Never Fake Emergency Fencing"
     A missing Node does not prove that its old control plane has stopped. Keep the old installation fenced even after membership removal.

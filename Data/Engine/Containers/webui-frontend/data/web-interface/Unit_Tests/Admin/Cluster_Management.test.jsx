@@ -1426,6 +1426,24 @@ describe("Cluster Management", () => {
     expect(screen.getByRole("button", { name: "Request Pair Expansion" })).toBeEnabled();
   });
 
+  it("resumes an existing SSH replacement without offering another invitation", () => {
+    const id = "11111111-1111-4111-8111-111111111111";
+    state.activeSize = 2;
+    state.desiredSize = 3;
+    state.clusterStatus = "Degraded Quorum";
+    state.hmrState = "inactive";
+    state.admissions = [];
+    state.activeOperationID = id;
+    state.operations = [{ id, kind: "ssh_onboarding", state: "waiting", current_step: "qualify_ssh_targets" }];
+    renderClusterManagement();
+    fireEvent.click(screen.getByRole("tab", { name: "Maintenance" }));
+
+    expect(state.pageChrome.actions.find((action) => action.id === "cluster-inspect-cohort").label).toBe("View Host Inspection");
+    expect(screen.getByText(/View Host Inspection/)).toBeInTheDocument();
+    expect(screen.queryByText(/create and approve one replacement invitation/i)).toBeNull();
+    expect(screen.getByRole("button", { name: "Create Node Invitation" })).toBeDisabled();
+  });
+
   it("offers exactly one replacement path for degraded two-of-three membership", () => {
     state.hmrState = "inactive";
     state.activeSize = 2;
