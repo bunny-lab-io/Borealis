@@ -390,21 +390,25 @@ func (m *Manager) Health() RoleHealth {
 	}
 	if started {
 		serviceState = m.queryServiceState(context.Background(), service)
-		ready = m.listenerReady(port)
-		serviceReady := ready && isServiceRunning(serviceState)
+		listening := m.listenerReady(port)
 		listenerState = "not_listening"
-		if ready {
+		if listening {
 			listenerState = "listening"
 		}
 		m.mu.Lock()
-		m.lastReady = serviceReady
+		// Passive probes can invalidate readiness, never establish it. A
+		// surviving listener can answer while a new service is starting.
+		ready = m.lastReady && listening && isServiceRunning(serviceState)
+		if m.lastReady && !ready {
+			m.lastReconcileAt = 0
+		}
+		m.lastReady = ready
 		m.lastServiceState = serviceState
 		m.lastListenerState = listenerState
-		if serviceReady {
-			lastReadyAt = time.Now().Unix()
-			m.lastReadyAt = lastReadyAt
-			m.lastError = ""
+		if ready {
+			m.lastReadyAt = time.Now().Unix()
 		}
+		lastReadyAt, lastError = m.lastReadyAt, m.lastError
 		m.mu.Unlock()
 	}
 	displayTopology, displayVirtualBounds := m.displaySnapshot()
@@ -447,7 +451,7 @@ func (m *Manager) Health() RoleHealth {
 			Details:    details,
 		}
 	}
-	if m.recentlyReady(lastReadyAt) && isServiceRunning(serviceState) {
+	if lastError == "" && m.recentlyReady(lastReadyAt) && isServiceRunning(serviceState) {
 		details["listener_state"] = "recently_listening"
 		return RoleHealth{
 			Status:     "healthy",
@@ -631,6 +635,12 @@ func (m *Manager) ensureAlwaysOn(ctx context.Context, reason string) error {
 	}
 	reloadReason := ""
 	if configChanged {
+		// A file write does not establish that the service consumed the
+		// new settings. Preserve the reload obligation across failed starts.
+		m.mu.Lock()
+		m.serviceConfigLoaded = false
+		m.lastReady = false
+		m.mu.Unlock()
 		reloadReason = "config_changed"
 	} else if !serviceConfigLoaded {
 		reloadReason = "initial_config_sync"
@@ -835,6 +845,17 @@ func (m *Manager) stabilizeServiceState(ctx context.Context, service string, sta
 }
 
 func (m *Manager) startService(ctx context.Context, service string) error {
+	// A previous service child can outlive its parent. Check only at a
+	// start boundary, before a new RUNNING state obscures the conflict.
+	// SCM may also have started the service independently.
+	if port := m.currentPort(); port > 0 && m.listenerReady(port) {
+		if state := m.queryServiceState(ctx, service); !isServiceRunning(state) {
+			return fmt.Errorf("TCP port %d already accepts connections while %s is %s. Check the listener owner before retrying", port, service, displayServiceState(state))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	result, err := m.runner(ctx, 30*time.Second, "sc.exe", "start", service)
 	output := strings.TrimSpace(result.Stdout + "\n" + result.Stderr)
 	alreadyRunning := isServiceAlreadyRunning(result, output, err)
@@ -881,7 +902,12 @@ func (m *Manager) restartService(ctx context.Context, service string, reason str
 			m.logf("VNC service stop requested service=%s exit_code=%d output=%s", service, result.ExitCode, compactLogText(output))
 		}
 	}
-	m.waitForServiceNotRunning(ctx, service, 10*time.Second)
+	if !m.waitForServiceNotRunning(ctx, service, 10*time.Second) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("cannot confirm %s stopped for configuration reload", service)
+	}
 	return m.startService(ctx, service)
 }
 
@@ -889,7 +915,7 @@ func (m *Manager) waitForServiceNotRunning(ctx context.Context, service string, 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		state := m.queryServiceState(ctx, service)
-		if !isServiceRunning(state) && !isServicePending(state) {
+		if state == "STOPPED" {
 			return true
 		}
 		if !sleepRemaining(ctx, deadline, 250*time.Millisecond) {
@@ -897,7 +923,7 @@ func (m *Manager) waitForServiceNotRunning(ctx context.Context, service string, 
 		}
 	}
 	state := m.queryServiceState(ctx, service)
-	return !isServiceRunning(state) && !isServicePending(state)
+	return state == "STOPPED"
 }
 
 func (m *Manager) waitForServiceStable(ctx context.Context, service string, timeout time.Duration) string {

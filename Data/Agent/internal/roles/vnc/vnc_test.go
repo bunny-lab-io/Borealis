@@ -1055,9 +1055,16 @@ func TestEnsureAlwaysOnWaitsForDelayedListener(t *testing.T) {
 	if err := reserved.Close(); err != nil {
 		t.Fatal(err)
 	}
+	start := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		select {
+		case <-start:
+		case <-time.After(2 * time.Second):
+			t.Error("service start was never requested")
+			return
+		}
 		time.Sleep(50 * time.Millisecond)
 		listener, err := net.Listen("tcp", addr)
 		if err != nil {
@@ -1086,7 +1093,14 @@ func TestEnsureAlwaysOnWaitsForDelayedListener(t *testing.T) {
 			}
 			if name == "sc.exe" && len(args) > 0 {
 				switch args[0] {
+				case "start":
+					close(start)
 				case "query":
+					select {
+					case <-start:
+					default:
+						return commandResult{Stdout: "STATE : 1 STOPPED"}, nil
+					}
 					return commandResult{Stdout: "STATE              : 4  RUNNING", ExitCode: 0}, nil
 				case "config", "failure":
 					return commandResult{Stdout: "ok", ExitCode: 0}, nil
@@ -1186,5 +1200,70 @@ func TestTrackedVNCControlRetainsFastPathAndOriginalCommandCustody(t *testing.T)
 	raw, err := command(context.Background(), map[string]any{"agent_id": "agent-1"}, func(error) { t.Fatal("uncertain wait released capacity") })
 	if err != nil || raw.(map[string]any)["status"] != "pending" || raw.(map[string]any)["controller_password"] != nil {
 		t.Fatal("unknown completion exposed response")
+	}
+}
+
+func TestStoppedServiceCannotAdoptAnEarlierListener(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("BOREALIS_VNC_CONFIG_DIR", dir)
+	state := "STOPPED"
+	oldListener := true
+	starts := 0
+	m := &Manager{
+		supported: true, started: true, serviceName: serviceName, port: 5900,
+		serviceConfigLoaded: true, lastReadyAt: time.Now().Unix(),
+		logPath: filepath.Join(dir, "vnc.log"), vncExe: filepath.Join(dir, "winvnc.exe"),
+		controllerPassword: "fixture", credentialRevision: 42, allowedIPs: "10.255.0.1/32",
+		listenerProbe: func(port int) bool { return port == 5900 && (oldListener || state == "RUNNING") },
+		runner: func(_ context.Context, _ time.Duration, name string, args ...string) (commandResult, error) {
+			if name == "sc.exe" {
+				switch args[0] {
+				case "query":
+					return commandResult{Stdout: "STATE : 1 " + state}, nil
+				case "start":
+					starts++
+					state = "RUNNING"
+				case "stop":
+					t.Fatal("must not stop a listener on the basis of its port")
+				}
+			} else if name != "powershell.exe" {
+				t.Fatalf("unexpected command: %q", name)
+			}
+			return commandResult{}, nil
+		},
+	}
+	ctx := context.Background()
+	if err := m.ensureAlwaysOn(ctx, "agent_startup"); err == nil || !strings.Contains(err.Error(), "5900") || starts != 0 {
+		t.Fatalf("existing listener passed the service boundary: err=%v starts=%d", err, starts)
+	}
+	if m.serviceConfigLoaded || m.ready() || m.credentialFastPathReady() {
+		t.Fatal("unapplied service configuration or orphaned listener reported ready")
+	}
+	// Even a subsequent SCM status change is not proof of a config reload.
+	state = "RUNNING"
+	if h := m.Health(); h.Status == "healthy" || m.cachedReady() || m.credentialFastPathReady() {
+		t.Fatal("passive TCP observation replaced failed reconciliation")
+	}
+	state = "STOPPED"
+	oldListener = false
+	if err := m.ensureAlwaysOn(ctx, "vnc_establish"); err != nil || starts != 1 || !m.cachedReady() {
+		t.Fatalf("failed to recover after port release: err=%v starts=%d", err, starts)
+	}
+	if m.credentialRevision != 42 {
+		t.Fatal("unrelated credential rotation")
+	}
+}
+
+func TestServiceReloadRequiresConfirmedStop(t *testing.T) {
+	for _, state := range []string{"", "STOP_PENDING", "RUNNING", "STOPPED"} {
+		m := Manager{runner: func(context.Context, time.Duration, string, ...string) (commandResult, error) {
+			if state == "" {
+				return commandResult{}, errors.New("SCM unavailable")
+			}
+			return commandResult{Stdout: "STATE : 1 " + state}, nil
+		}}
+		if stopped := m.waitForServiceNotRunning(context.Background(), serviceName, 0); stopped != (state == "STOPPED") {
+			t.Fatalf("service status %q returned stopped=%t", state, stopped)
+		}
 	}
 }
