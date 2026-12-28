@@ -21,6 +21,7 @@ Device Auditing is the normal starting point for understanding a managed endpoin
 Device Summary shows the last reported inventory and available actions for one endpoint. Check the hostname, operating system, Site, Agent health and last contact before acting. A cached inventory can outlive a connection.
 
 - `Device Summary` shows high-level identity, OS, hardware, network, current user, uptime, and description.
+- If **Device Auditor** reports a Windows storage timeout, check whether the logical drive inventory completed. Capacity and free space can be current even when disk model or media details are missing. If the drive inventory itself timed out, the previous values can remain visible. Check Agent Health again after the next scheduled audit before relying on the data.
 - Storage usage warnings ignore `CD-ROM` drives so optical media does not count as disk pressure.
 - `Installed Software` lists installed software and lets you request a fresh inventory on Windows and Linux. Software actions require Windows.
 - `Patch Management` shows pending and installed Windows patch inventory and can open Scheduled Job drafts for ad-hoc Windows update installs. It is unavailable on Linux.
@@ -108,6 +109,8 @@ Operator-requested updates perform install-equivalent repair even when installed
     - Agent patch role: `Data/Agent/internal/roles/patch_management/`
 
     ### Runtime behavior
+
+    - Windows storage collection runs under the existing 15-second command deadline. PowerShell writes a complete logical-drive array before querying partition and media metadata. It queries partitions for the relevant drive letters together and requests physical disks at most once. A failed second stage preserves the first record and reports partial health. A missing or malformed first record cannot replace existing capacity information. The runtime reuses the snapshot for five minutes and refreshes it during a subsequent heartbeat.
 
     - Device Summary uses the selected Agent OS to enable Windows tools. A direct registry or patch link on another platform renders an explanation without mounting the tool. Desktop navigation reuses a matching device selection. A direct link resolves the target before the viewer reads sessions or credentials. These presentation checks do not grant access or replace Site and execution ownership checks.
 
