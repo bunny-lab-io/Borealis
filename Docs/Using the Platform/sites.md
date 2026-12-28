@@ -19,7 +19,11 @@ Each site has its own enrollment code. Agent enrollment uses the selected Engine
 
 On Windows, use a current `curl.exe` with Schannel for an Internal-Only installation. The Engine’s private certificates do not publish a revocation list. The copied command allows missing revocation information for this download only. It still checks the certificate chain, hostname, validity dates and known revocations. If verification fails, check the Engine name, device clock and CA. Never disable TLS verification or paste the full command into a support ticket.
 
-For an Internal-Only cluster, the Engine hostname must point to the cluster VIP from the device. A public DNS answer can send the installer to a different server even when the name lookup succeeds. Use an internal DNS record for the VIP, or a hosts-file entry on an individual test device, then retry the copied command.
+For an Internal-Only cluster, the Engine hostname must point to the cluster VIP from the device. A public DNS answer can send the installer to a different server even when the name lookup succeeds. Check name resolution on the device you are enrolling. A hosts-file entry on the workstation where you copied the command applies only to that workstation. Use internal DNS for the VIP or, if appropriate, a hosts-file entry on the individual device. Confirm the device no longer resolves the name to a different server before retrying.
+
+!!! tip
+
+    For a Linux download that reports `wrong version number`, check the destination and any HTTPS proxy first. A successful lookup can still point to the wrong listener. The copied command only uses the fallback for a failed lookup. Overriding the download destination alone leaves the running Agent using the original name resolution. Keep the Engine hostname and certificate checks intact.
 
 Choose the matching platform on an approved x64 endpoint. Use an elevated PowerShell session on Windows or a root-capable shell on a systemd Linux host. Confirm the Site and certificate trust before running the command. Check the [Agent runtime requirements](../Reference/Core%20Runtimes/agent-runtime.md), including WireGuard dependencies, before installing on an existing machine. Linux inventory and refresh work without enabling software changes or patching.
 

@@ -58,6 +58,9 @@ type AgentStateSection struct {
 }
 
 type AgentUpdateSection struct {
+	// Keep the local record across explicit enrollment without importing a
+	// former installation's finished hourly job into a new Engine.
+	PreviousEnrollment bool `json:"previous_enrollment,omitempty"`
 	// Correlate the local updater across a restart without copying its grant.
 	WorkerBinding        string             `json:"worker_binding,omitempty"`
 	OperationID          string             `json:"operation_id,omitempty"`
@@ -77,6 +80,21 @@ type AgentUpdateSection struct {
 	LastError            string             `json:"last_error,omitempty"`
 	RecoveryAttempts     int                `json:"recovery_attempts,omitempty"`
 	Events               []AgentUpdateEvent `json:"events,omitempty"`
+}
+
+func (u AgentUpdateSection) completedHourlyCheck() bool {
+	if u.Source != "hourly_update_checker" || u.WorkerBinding != "" || u.CompletedAt <= 0 {
+		return false
+	}
+	switch u.Status {
+	case "success", "failed", "timed_out":
+		return true
+	}
+	return false
+}
+
+func (u AgentUpdateSection) ReportInHeartbeat() bool {
+	return strings.TrimSpace(u.OperationID) != "" && !(u.PreviousEnrollment && u.completedHourlyCheck())
 }
 
 type AgentUpdateEvent struct {
@@ -568,8 +586,12 @@ func mergeNewerUpdateState(target *AgentUpdateSection, current AgentUpdateSectio
 	if target == nil {
 		return
 	}
+	historical := current.OperationID == target.OperationID && (current.PreviousEnrollment || target.PreviousEnrollment)
 	if current.UpdatedAt > target.UpdatedAt {
 		*target = current
+	}
+	if historical {
+		target.PreviousEnrollment = true
 	}
 }
 
@@ -607,6 +629,9 @@ func (c *AgentConfig) ApplyDefaults() {
 }
 
 func (c *AgentConfig) ResetAuthForEnrollment() {
+	if strings.TrimSpace(c.EnrollmentCode) != "" && c.Agent.Update.OperationID != "" && c.Agent.Update.completedHourlyCheck() {
+		c.Agent.Update.PreviousEnrollment = true
+	}
 	c.Tokens = TokenSection{}
 	c.RemoteOps = RemoteOpsSection{}
 }

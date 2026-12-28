@@ -1137,6 +1137,11 @@ func upsertSoftwareIconAssetsTx(ctx context.Context, tx *sql.Tx, assets []softwa
 	return nil
 }
 
+// Current Agents report source. Retain last_source for older payloads.
+func agentUpdateStatusSource(updateStatus map[string]any) string {
+	return firstText(cleanText(updateStatus["source"]), cleanText(updateStatus["last_source"]))
+}
+
 func applyAgentUpdateStatusSummary(summary map[string]any, updateStatus map[string]any) {
 	if len(updateStatus) == 0 {
 		return
@@ -1150,7 +1155,7 @@ func applyAgentUpdateStatusSummary(summary map[string]any, updateStatus map[stri
 	if value := cleanText(updateStatus["last_error"]); value != "" {
 		summary["agent_update_error"] = value
 	}
-	if value := cleanText(updateStatus["last_source"]); value != "" {
+	if value := agentUpdateStatusSource(updateStatus); value != "" {
 		summary["agent_update_source"] = value
 	}
 }

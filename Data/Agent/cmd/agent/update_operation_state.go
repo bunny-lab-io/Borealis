@@ -13,10 +13,7 @@ func markConfigUpdateOperation(configPath string, status string, detail string) 
 		return
 	}
 	_ = agentconfig.UpdateWithWriter(configPath, "updater:operation", func(cfg *agentconfig.AgentConfig) {
-		if strings.TrimSpace(cfg.Agent.Update.OperationID) == "" {
-			return
-		}
-		if status != "success" && status != "failed" && status != "timed_out" && !updateOperationIsActive(cfg.Agent.Update) {
+		if !updateOperationIsActive(cfg.Agent.Update) {
 			return
 		}
 		now := time.Now().Unix()

@@ -779,7 +779,7 @@ func (a *Agent) postHeartbeat(ctx context.Context) error {
 		installedBuildID = agentconfig.NormalizeBuildID(a.options.BuildID)
 	}
 	payload["installed_build_id"] = installedBuildID
-	if strings.TrimSpace(cfg.Agent.Update.OperationID) != "" {
+	if cfg.Agent.Update.ReportInHeartbeat() {
 		payload["agent_update_status"] = map[string]any{
 			"operation_id":           cfg.Agent.Update.OperationID,
 			"kind":                   cfg.Agent.Update.Kind,

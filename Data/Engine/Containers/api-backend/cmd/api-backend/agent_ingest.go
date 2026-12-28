@@ -453,7 +453,7 @@ func (s *postgresOperatorStore) updateAgentHeartbeat(ctx context.Context, device
 		updates["agent_update_target_build_id"] = cleanText(updateStatus["target_build_id"])
 		updates["agent_update_state"] = cleanText(updateStatus["state"])
 		updates["agent_update_error"] = cleanText(updateStatus["last_error"])
-		updates["agent_update_source"] = cleanText(updateStatus["last_source"])
+		updates["agent_update_source"] = agentUpdateStatusSource(updateStatus)
 	}
 	incomingRoleHealth, hasRoleHealth := payload["agent_role_health"]
 	incomingMetadataFields, hasMetadataFields := payload["metadata_fields"]
