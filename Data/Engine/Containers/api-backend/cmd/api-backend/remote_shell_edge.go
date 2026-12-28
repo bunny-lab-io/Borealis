@@ -46,6 +46,8 @@ func (r edgeShellRequest) grant(s *agentJWTSigner) (edgeShellGrant, error) {
 	return g, nil
 }
 
+// Match the Worker activity hostname as in schedulerAgentResult. The signed
+// device GUID, Agent ID, Site, operation and placement still bind the peer.
 // Read the placement, charge, device assignment and peer together. A replacement
 // with the same Pod name or address cannot inherit a previous worker's shell.
 func (g edgeShellGrant) peer(ctx context.Context, db *sql.DB, vpn *vpnTunnelService, port int, phase string) (vpnPeerLease, error) {
@@ -60,7 +62,7 @@ func (g edgeShellGrant) peer(ctx context.Context, db *sql.DB, vpn *vpnTunnelServ
  JOIN engine.device_vpn_sessions s ON s.agent_id=d.agent_id AND s.state='active'
  JOIN engine.device_vpn_key_leases k ON k.agent_id=s.agent_id
  JOIN engine.device_vpn_ip_leases ip ON ip.agent_id=s.agent_id AND ip.virtual_ip=s.virtual_ip
- JOIN engine.activity_history h ON h.id=$7 AND h.hostname=d.hostname AND h.status='Running'
+ JOIN engine.activity_history h ON h.id=$7 AND LOWER(h.hostname)=LOWER(d.hostname) AND h.status='Running'
  CROSS JOIN LATERAL (SELECT r.metadata_json::jsonb AS meta,h.metadata_json::jsonb->'worker_operation' AS op) j
  WHERE r.site_id=$1 AND r.worker_guid=$2 AND r.generation=$3 AND r.status='active'
  AND n.membership_state='Active' AND n.application_state='active'

@@ -84,6 +84,14 @@ func TestEdgeShellPostgresAssignment(t *testing.T) {
 		VALUES($1,$2,$3,$3,'/worker','fixture','http','10.43.12.3',60020,'active',1,$4,1,1)`, worker, f.siteID, name, mustJSON(meta))
 	f.exec(`INSERT INTO engine.job_scheduler_workers(worker_guid,container_name,site_id,status,started_at,last_seen_at,claimed_count,created_at,updated_at) VALUES($1,$2,$3,'running',1,1,1,1,1)`, worker, name, f.siteID)
 	g := edgeShellGrant{edgeShellRequest{Pod: pod, Job: r.Job, Token: r.Token}, r.Site, r.Generation, f.agentID, f.guid, worker}
+	// Worker activity and inventory can differ in hostname case. Only case
+	// may differ within the same signed assignment.
+	t.Cleanup(func() { f.exec(`DELETE FROM engine.activity_history WHERE id=$1`, r.Job) })
+	f.exec(`UPDATE engine.activity_history SET hostname=$1 WHERE id=$2`, "different-"+f.hostname, r.Job)
+	if _, err := g.peer(ctx, db, vpn, port, "stdin"); err == nil {
+		t.Fatal("accepted a shell activity for another hostname")
+	}
+	f.exec(`UPDATE engine.activity_history SET hostname=$1 WHERE id=$2`, strings.ToUpper(f.hostname), r.Job)
 	if _, err := g.peer(ctx, db, vpn, port, "stdin"); err != nil {
 		t.Fatal(err)
 	}

@@ -66,6 +66,7 @@ In a cluster the Site Worker and the Engine that owns the virtual IP (VIP) can r
     ### Runtime behavior
 
     - In a cluster, the Site Worker presents the signed Remote Shell approval and its Pod-bound identity to the VIP over HTTPS. Traefik routes only the shell upgrade to the active local API via the `worker-shell` Service. That replica verifies worker identity through the Operator, matches the scheduled shell operation to the current placement and device, and checks the assigned WireGuard key and address against the local listener. Only the Engine selects the destination and configured shell port. Standalone workers connect directly as before.
+    - The activity hostname and the inventory hostname can differ in case. The relay matches them case-insensitively, just like Worker results. Hostname alone never identifies the endpoint. The signed device GUID, Agent ID, Site, operation, current placement and WireGuard peer must still agree.
     - The relay checks placement and peer before forwarding input. It rechecks worker identity and ownership every three seconds even when idle. Loss of authority, identity expiry or a failed check closes both connections. An approved bind is required before input and the Agent still obtains the execution grant. The relay cannot select arbitrary ports or accept desktop sessions.
     - WireGuard tunnel is persistent and shared across operators.
     - Remote shell uses agent TCP shell listener on port `47002` by default.
