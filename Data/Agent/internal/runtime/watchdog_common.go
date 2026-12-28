@@ -49,26 +49,64 @@ func updateOperationActive(update agentconfig.AgentUpdateSection) bool {
 	}
 }
 
-func recoverExpiredUpdateOperation(configPath string, cfg agentconfig.AgentConfig, now time.Time) (bool, error) {
-	update := cfg.Agent.Update
-	status := strings.ToLower(strings.TrimSpace(update.Status))
-	if !strings.HasPrefix(status, "factory_reset_") {
-		if err := requestWatchdogUpdateRetry(configPath, "factory_reset_started", now); err != nil {
-			return true, err
-		}
-		return true, startLocalUpdater(configPath)
+// A restarted runtime can already be reporting the target build while one
+// required role is still recovering. Retrying installation cannot settle that
+// health check. Keep the original deadline, operation and failure evidence.
+func updateHasReportedHealth(cfg *agentconfig.AgentConfig) bool {
+	u := &cfg.Agent.Update
+	if u.Status != "awaiting_health" || u.TargetBuildID == "" ||
+		u.InstalledBuildAfter != u.TargetBuildID || cfg.Agent.InstalledBuildID != u.TargetBuildID {
+		return false
 	}
-	return false, nil
+	for _, event := range u.Events {
+		if event.ParentPhaseID == "verifying_post_update_health" && strings.HasPrefix(event.PhaseID, "role:") {
+			return true
+		}
+	}
+	return false
 }
 
-func requestWatchdogUpdateRetry(configPath string, status string, now time.Time) error {
-	return agentconfig.UpdateWithWriter(configPath, "watchdog:update_recovery", func(cfg *agentconfig.AgentConfig) {
-		cfg.Agent.Update.Status = strings.ToLower(strings.TrimSpace(status))
-		cfg.Agent.Update.UpdatedAt = now.Unix()
-		cfg.Agent.Update.DeadlineAt = now.Add(15 * time.Minute).Unix()
-		cfg.Agent.Update.LastError = ""
-		cfg.Agent.Update.RecoveryAttempts++
+func recoverExpiredUpdateOperation(configPath string, cfg agentconfig.AgentConfig, now time.Time) (bool, error) {
+	observed := cfg.Agent.Update
+	if strings.HasPrefix(observed.Status, "factory_reset_") {
+		return false, nil
+	}
+	var retry, timedOut bool
+	err := agentconfig.UpdateWithWriter(configPath, "watchdog:update_recovery", func(current *agentconfig.AgentConfig) {
+		u := &current.Agent.Update
+		// Another writer may have settled, replaced or advanced the operation.
+		if u.OperationID != observed.OperationID || u.WorkerBinding != observed.WorkerBinding ||
+			u.TargetBuildID != observed.TargetBuildID || u.Status != observed.Status ||
+			u.CompletedAt != 0 || u.PreviousEnrollment || !watchdogUpdateState(configPath, *current, now).Expired {
+			return
+		}
+		if updateHasReportedHealth(current) {
+			timeOutUpdateHealth(u, now.Unix())
+			timedOut = true
+			return
+		}
+		u.Status = "factory_reset_started"
+		u.UpdatedAt = now.Unix()
+		u.DeadlineAt = now.Add(15 * time.Minute).Unix()
+		u.LastError = ""
+		u.RecoveryAttempts++
+		retry = true
 	})
+	if err != nil {
+		return true, err
+	}
+	if timedOut {
+		logWatchdog(configPath, "watchdog", "update_health", "timed_out", "role_health_deadline", nil)
+		return false, nil // Continue independent service liveness checks.
+	}
+	if !retry {
+		return true, nil
+	}
+	err = startLocalUpdaterForRequest(configPath)
+	if err == nil {
+		logWatchdog(configPath, "watchdog", "update_recovery", "started", "operation_status="+observed.Status, nil)
+	}
+	return true, err
 }
 
 func updateFilesActive(configPath string, now time.Time) bool {

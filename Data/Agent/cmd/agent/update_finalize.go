@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -37,21 +36,14 @@ func finalizeDeferredUpdate(configPath string, buildID string, expectedSHA256 st
 		}
 		configPath = resolved
 	}
-	current, err := agentconfig.LoadOrCreate(configPath)
-	if err != nil {
-		return err
-	}
-	current.Agent.InstalledBuildID = normalizedBuildID
-	if current.Agent.Update.OperationID != "" {
-		now := time.Now().Unix()
-		current.Agent.Update.Status = "awaiting_reconnect"
-		current.Agent.Update.UpdatedAt = now
-		current.Agent.Update.CompletedAt = 0
-		current.Agent.Update.LastError = ""
-		current.Agent.Update.InstalledBuildAfter = normalizedBuildID
-	}
-	if err := os.MkdirAll(filepath.Dir(configPath), 0o755); err != nil {
-		return err
-	}
-	return agentconfig.Save(configPath, &current)
+	return agentconfig.UpdateWithWriter(configPath, "updater:installed_build", func(current *agentconfig.AgentConfig) {
+		current.Agent.InstalledBuildID = normalizedBuildID
+		if updateOperationIsActive(current.Agent.Update) {
+			current.Agent.Update.Status = "awaiting_reconnect"
+			current.Agent.Update.UpdatedAt = time.Now().Unix()
+			current.Agent.Update.CompletedAt = 0
+			current.Agent.Update.LastError = ""
+			current.Agent.Update.InstalledBuildAfter = normalizedBuildID
+		}
+	})
 }

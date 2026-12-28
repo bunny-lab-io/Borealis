@@ -49,3 +49,37 @@ func TestActiveUpdateRetainsFailure(t *testing.T) {
 		t.Fatalf("lost active failure: %+v", got)
 	}
 }
+
+func TestDeferredBuildReceiptCannotReopenSettledUpdate(t *testing.T) {
+	for _, status := range []string{"restarting", "success", "timed_out"} {
+		t.Run(status, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), agentconfig.FileName)
+			cfg := agentconfig.Default()
+			cfg.Agent.Update = agentconfig.AgentUpdateSection{OperationID: "once", Status: status, TargetBuildID: "new"}
+			if status != "restarting" {
+				cfg.Agent.Update.CompletedAt = 100
+			}
+			if err := agentconfig.Save(path, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := finalizeDeferredUpdate(path, "NEW", ""); err != nil {
+				t.Fatal(err)
+			}
+			got, err := agentconfig.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u := got.Agent.Update
+			if got.Agent.InstalledBuildID != "new" || u.OperationID != "once" || u.CompletedAt != cfg.Agent.Update.CompletedAt {
+				t.Fatal("build receipt changed update identity or completion")
+			}
+			if status == "restarting" {
+				if u.Status != "awaiting_reconnect" || u.InstalledBuildAfter != "new" {
+					t.Fatal("active update did not enter health gate")
+				}
+			} else if u.Status != status {
+				t.Fatal("reopened terminal outcome")
+			}
+		})
+	}
+}

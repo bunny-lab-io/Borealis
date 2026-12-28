@@ -38,7 +38,6 @@ func RunWatchdogCheck(configPath string) error {
 				logWatchdog(configPath, "watchdog", "update_recovery", "failed", updateState.Reason, recoverErr)
 				return recoverErr
 			}
-			logWatchdog(configPath, "watchdog", "update_recovery", "started", updateState.Reason, nil)
 			return nil
 		}
 	}

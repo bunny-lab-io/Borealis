@@ -338,7 +338,7 @@ func SaveWithWriter(path string, writer string, cfg *AgentConfig) error {
 		if cfg != nil {
 			if current, err := loadUnlocked(path); err == nil {
 				mergeNewerLiveness(&cfg.Agent.Liveness, current.Agent.Liveness)
-				mergeNewerUpdateState(&cfg.Agent.Update, current.Agent.Update)
+				mergeNewerUpdateState(&cfg.Agent, &current.Agent)
 				mergeNewerDependencyState(&cfg.Agent.DependencyState, current.Agent.DependencyState)
 				if current.Agent.State.Revision > cfg.Agent.State.Revision {
 					cfg.Agent.State.Revision = current.Agent.State.Revision
@@ -582,16 +582,21 @@ func mergeNewerDependencyState(target *map[string]DependencyStateSection, curren
 	}
 }
 
-func mergeNewerUpdateState(target *AgentUpdateSection, current AgentUpdateSection) {
-	if target == nil {
-		return
-	}
-	historical := current.OperationID == target.OperationID && (current.PreviousEnrollment || target.PreviousEnrollment)
-	if current.UpdatedAt > target.UpdatedAt {
-		*target = current
+func mergeNewerUpdateState(target, current *AgentSection) {
+	disk, pending := &current.Update, &target.Update
+	same := disk.OperationID != "" && disk.OperationID == pending.OperationID
+	historical := same && (disk.PreviousEnrollment || pending.PreviousEnrollment)
+	// A startup snapshot can predate several progress writes in one Unix
+	// second. Break ties within one operation using the serialized revision.
+	stale := same && current.State.Revision > target.State.Revision
+	if disk.UpdatedAt > pending.UpdatedAt || (stale && disk.UpdatedAt == pending.UpdatedAt) {
+		*pending = *disk
+		if stale && current.InstalledBuildID != "" && current.InstalledBuildID == disk.InstalledBuildAfter {
+			target.InstalledBuildID = current.InstalledBuildID
+		}
 	}
 	if historical {
-		target.PreviousEnrollment = true
+		pending.PreviousEnrollment = true
 	}
 }
 

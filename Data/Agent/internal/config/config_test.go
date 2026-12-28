@@ -581,7 +581,7 @@ func TestEnrollmentSeparatesSettledHourlyUpdateWithoutErasingHistory(t *testing.
 				t.Fatal(err)
 			}
 			// A writer still holding the former update cannot revive its receipt.
-			mergeNewerUpdateState(&stale.Agent.Update, cfg.Agent.Update)
+			mergeNewerUpdateState(&stale.Agent, &cfg.Agent)
 			if stale.Agent.Update.ReportInHeartbeat() {
 				t.Fatal("stale writer resurrected historical activity")
 			}
@@ -617,5 +617,14 @@ func TestEnrollmentPreservesOutstandingAndOwnedUpdateProgress(t *testing.T) {
 		if !cfg.Agent.Update.ReportInHeartbeat() {
 			t.Fatalf("suppressed %s", op.OperationID)
 		}
+	}
+}
+
+func TestStaleConfigurationRevisionDoesNotRejectNewUpdateRequest(t *testing.T) {
+	disk := AgentSection{State: AgentStateSection{Revision: 42}, Update: AgentUpdateSection{OperationID: "prior", UpdatedAt: 500, Status: "success", PreviousEnrollment: true}}
+	next := AgentSection{State: AgentStateSection{Revision: 41}, Update: AgentUpdateSection{OperationID: "next", UpdatedAt: 500, Status: "requested"}}
+	mergeNewerUpdateState(&next, &disk)
+	if next.Update.OperationID != "next" || next.Update.Status != "requested" || next.Update.PreviousEnrollment {
+		t.Fatal("previous operation overwrote new request")
 	}
 }

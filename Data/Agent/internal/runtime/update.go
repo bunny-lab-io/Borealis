@@ -181,23 +181,16 @@ func writeInstalledBuildID(configPath string, buildID string) error {
 	if buildID == "" || strings.EqualFold(buildID, "dev") {
 		return nil
 	}
-	cfg, err := agentconfig.LoadOrCreate(configPath)
-	if err != nil {
-		return err
-	}
-	cfg.Agent.InstalledBuildID = buildID
-	if updateOperationCanEnterHealthGate(cfg.Agent.Update) {
-		now := time.Now().Unix()
-		cfg.Agent.Update.Status = "awaiting_health"
-		cfg.Agent.Update.UpdatedAt = now
-		cfg.Agent.Update.CompletedAt = 0
-		cfg.Agent.Update.LastError = ""
-		cfg.Agent.Update.InstalledBuildAfter = buildID
-	}
-	if err := agentconfig.Save(configPath, &cfg); err != nil {
-		return err
-	}
-	return nil
+	return agentconfig.UpdateWithWriter(configPath, "runtime:installed_build", func(cfg *agentconfig.AgentConfig) {
+		cfg.Agent.InstalledBuildID = buildID
+		if updateOperationCanEnterHealthGate(cfg.Agent.Update) {
+			cfg.Agent.Update.Status = "awaiting_health"
+			cfg.Agent.Update.UpdatedAt = time.Now().Unix()
+			cfg.Agent.Update.CompletedAt = 0
+			cfg.Agent.Update.LastError = ""
+			cfg.Agent.Update.InstalledBuildAfter = buildID
+		}
+	})
 }
 
 func updateOperationCanEnterHealthGate(update agentconfig.AgentUpdateSection) bool {
