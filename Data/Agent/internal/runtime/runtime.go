@@ -338,7 +338,10 @@ func (a *Agent) socketLoop(ctx context.Context) error {
 			wasConnected = strings.EqualFold(strings.TrimSpace(socketState), "connected")
 			a.recordSocketState("disconnected")
 			a.logger.Printf("socket disconnected: %v", err)
-			if err := a.postStatus(context.Background(), "socket_disconnected", "degraded", err.Error()); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err := a.postStatus(ctx, "socket_disconnected", "degraded", err.Error()); err != nil {
 				a.logger.Printf("status post failed: %v", err)
 			}
 			if wasConnected {
