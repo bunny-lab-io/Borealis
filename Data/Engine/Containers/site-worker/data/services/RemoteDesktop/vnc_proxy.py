@@ -42,6 +42,7 @@ class ActiveVncConnection:
     role: str
     protocol: str
     revoked: threading.Event
+    operator_disconnected: threading.Event
     input_guard: Callable
 
 
@@ -193,6 +194,7 @@ class VncProxyServer:
             operator_id=session.operator_id or "",
             role=session.role or "",
             protocol=session.protocol, revoked=session.revoked, input_guard=session.input_guard,
+            operator_disconnected=session.operator_disconnected,
         )
         with self._active_connections_lock:
             self._active_connections[connection_id] = record
@@ -215,6 +217,9 @@ class VncProxyServer:
             targets = []
             for record in self._active_connections.values():
                 if predicate(record):
+                    # A later operator close cannot reclassify an Agent loss.
+                    if reason == "operator_disconnect" and not record.revoked.is_set():
+                        record.operator_disconnected.set()
                     record.revoked.set()
                     targets.append(record.websocket)
         if loop is None or loop.is_closed():

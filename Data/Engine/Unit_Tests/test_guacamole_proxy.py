@@ -975,3 +975,59 @@ def test_guacamole_cleanup_preserves_websocket_close_after_join(monkeypatch, cle
             await asyncio.gather(handle, return_exceptions=True)
 
     asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("protocol", ["vnc", "rdp"])
+@pytest.mark.parametrize("cause,expected", [
+    ("operator", "Completed"), ("agent", "Failed"), ("before_frame", "Failed"),
+    ("guard", "Failed"), ("agent_then_operator", "Failed"), ("writer", None),
+])
+def test_viewer_close_with_buffered_input(monkeypatch, protocol, cause, expected):
+    """The HTTP disconnect may reach the Worker before the last browser message."""
+    from contextlib import contextmanager
+    from Data.Engine.services.RemoteDesktop import vnc_proxy
+
+    async def exercise():
+        receipts = []
+        writer = _CleanupWriter("wait" if cause == "writer" else None)
+        writer.release_close.set()
+        registry = guacamole_proxy.GuacamoleSessionRegistry(ttl_seconds=120, logger=logging.getLogger("test.registry"))
+        proxy = vnc_proxy.VncProxyServer(host="unused.invalid", port=4823, guacamole_registry=registry,
+                                        logger=logging.getLogger("test.proxy"))
+        proxy._loop = asyncio.get_running_loop()
+
+        @contextmanager
+        def guard():
+            if cause == "guard" and session.revoked.is_set():
+                raise PermissionError("lost placement")
+            yield
+
+        session = registry.create(agent_id="agent", host="10.255.0.4", port=3389 if protocol == "rdp" else 5900,
+                                  protocol=protocol, password="fixture", operator_id="owner", session_id="viewer",
+                                  input_guard=guard, settled=receipts.append)
+
+        class Browser(_FakeWebSocket):
+            async def __anext__(self):
+                if cause in ("agent", "agent_then_operator"):
+                    proxy.disconnect_agent("agent")
+                if cause != "agent":
+                    proxy.disconnect(agent_id="agent", protocol=protocol, session_id="viewer",
+                                     participant_id="", operator_id="owner", close_session=False)
+                return await super().__anext__()
+
+            async def close(self, *, code, reason):
+                pass
+
+        async def ready(**_kwargs):
+            pending = [] if cause == "before_frame" else [("size", ["0", "800", "600"])]
+            return _FakeReader([]), writer, "fixture", pending
+
+        monkeypatch.setattr(guacamole_proxy, "_open_ready_guacd", ready)
+        browser = Browser([encode_instruction("key", 65, 1)])
+        await asyncio.wait_for(proxy._handle_client(
+            browser, f"/remote-desktop/vnc/guacamole?token={session.token}"), 1)
+        assert session.revoked.is_set() and not session.password and not writer.writes
+        assert writer.closed and not proxy._active_connections and registry.lookup(session.token) is None
+        assert receipts == ([] if expected is None else [expected])
+
+    asyncio.run(exercise())

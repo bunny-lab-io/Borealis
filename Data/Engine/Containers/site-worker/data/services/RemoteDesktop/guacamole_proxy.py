@@ -134,6 +134,7 @@ class GuacamoleVncSession:
     settled: Optional[Callable[[str], None]] = None
     revoked: threading.Event = field(default_factory=threading.Event)
     confirmed: bool = False
+    operator_disconnected: threading.Event = field(default_factory=threading.Event)
 
     def dispose(self, status: str) -> None:
         self.revoked.set()
@@ -283,13 +284,19 @@ class GuacamoleSessionRegistry:
             return len(tokens)
 
 
-def _authorized_write(session: GuacamoleVncSession, writer: Any, data: bytes) -> None:
+def _authorized_write(session: GuacamoleVncSession, writer: Any, data: bytes, *, displayed: bool = False) -> bool:
     # Order the actual buffer write with route withdrawal. Never hold a
     # database lock across network backpressure or a browser read.
     with session.input_guard():
         if session.revoked.is_set():
+            # HTTP disconnect and the browser's last WebSocket message can
+            # arrive out of order. Drop that input without failing a viewer
+            # that reached a frame and was explicitly closed by its operator.
+            if displayed and session.operator_disconnected.is_set():
+                return False
             raise PermissionError("desktop_session_revoked")
         writer.write(data)
+        return True
 
 
 def encode_instruction(opcode: Any, *args: Any) -> str:
@@ -865,11 +872,10 @@ async def proxy_guacamole_vnc_session(
                 for args in ping_args:
                     await websocket.send(encode_instruction("", *args))
 
-                if forward_text:
-                    _authorized_write(session, writer, forward_text.encode("utf-8"))
-                    await writer.drain()
-                elif raw_bytes and not ping_args:
-                    _authorized_write(session, writer, raw_bytes)
+                payload = forward_text.encode("utf-8") if forward_text or ping_args else raw_bytes
+                if payload:
+                    if not _authorized_write(session, writer, payload, displayed=first_frame_reported):
+                        return
                     await writer.drain()
 
                 if disconnect_requested:
