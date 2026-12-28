@@ -224,7 +224,7 @@ Safe K3s removal writes root-only persistent fence marker and schedules local `k
 - Agent runtime also rejects broad tunnel routes in received session material.
 - Engine listener reconcile always installs `BOREALIS-WG-INPUT` and `BOREALIS-WG-FWD` iptables chains. No environment flag disables those chains.
 - Firewall chains drop invalid packets, allow established/related return traffic, drop new agent-originated host ingress over the tunnel, drop agent-to-agent forwarding, and drop agent-originated forwarding toward other networks.
-- Agent-local firewall rules allow only Engine `/32` access to explicitly issued tunnel ports. Defaults are `47002`, `5900`, and `22`; additional ports are added only when a session or scheduled transport requires them.
+- The Windows Agent configures an inbound rule scoped to the Engine WireGuard `/32` and issued tunnel ports (defaults `47002`, `5900` and `22`). On Linux, the operator manages the endpoint firewall. Restrict [Remote Shell](../Using%20the%20Platform/remote-shell.md) to the Engine peer on the tunnel and keep other interfaces closed to shell traffic.
 - The WireGuard control socket accepts only expected `wg`, `wg-quick`, `ip`, and `iptables` operations for Borealis tunnel setup.
 
 ### Containment and Revocation

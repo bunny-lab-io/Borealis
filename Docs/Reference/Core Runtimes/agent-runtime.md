@@ -55,7 +55,7 @@ Linux agents require the `wireguard-tools` package for `wg` and `wg-quick`. When
 
 If the configured repository is unavailable or excludes `wireguard-tools`, the WireGuard role remains `Recovering` and reports the package-manager error. Automatic install attempts are limited to once every 15 minutes. A manual package install is detected on the next ensure cycle without waiting for that cooldown.
 
-Linux WireGuard health requires a recent peer handshake; an active interface alone is not Healthy. Agent tries Engine FQDN endpoint first. When that interface produces no handshake, Agent tries private Engine host endpoint supplied by authenticated tunnel session. This supports Engine-hosted devices that cannot reach UDP forwarding through their own public address. Agent restores primary configuration and reports recovery error if neither path handshakes.
+Linux WireGuard health requires a recent peer handshake. Check host firewall policy separately if [Remote Shell](../../Using%20the%20Platform/remote-shell.md) times out on a healthy tunnel. Agent tries Engine FQDN endpoint first. When that interface produces no handshake, Agent tries private Engine host endpoint supplied by authenticated tunnel session. This supports Engine-hosted devices that cannot reach UDP forwarding through their own public address. Agent restores primary configuration and reports recovery error if neither path handshakes.
 
 ## Troubleshoot Agent Token Rejections
 
@@ -84,7 +84,7 @@ Use [Agent CLI Flags](agent-cli-flags.md) for Windows `Agent.exe` and Linux `Age
     - `POST /api/agent/details` (Device Authenticated) - hardware, inventory, and cached service payloads.
     - `POST /api/agent/script/request` (Device Authenticated) - request work or receive idle signal.
     - `POST /api/agent/vpn/ensure` (Device Authenticated) - persistent WireGuard tunnel bootstrap.
-    - `POST /api/agent/vpn/ready` (Device Authenticated) - active WireGuard tunnel readiness after service/config/firewall apply and, on Linux, fresh peer handshake.
+    - `POST /api/agent/vpn/ready` (Device Authenticated) - tunnel readiness after configuration and service setup, with Windows firewall reconciliation or a fresh Linux peer handshake. Linux readiness does not test inbound TCP reachability.
     - `POST /api/agent/vnc/ensure` (Device Authenticated) - advertise VNC readiness and reconcile always-on VNC state without returning the VNC password.
     - `POST /api/agent/rdp/ensure` (Device Authenticated) - return WireGuard firewall scope and reconcile native Windows RDP readiness without returning login credentials.
     - `GET /api/agent/files/transfers/<transfer_id>/upload-item/<item_id>` (Device Authenticated) - fetch one Engine-staged upload item for the File Management role.

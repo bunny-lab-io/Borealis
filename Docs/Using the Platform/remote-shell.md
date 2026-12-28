@@ -25,6 +25,7 @@ In a cluster the Site Worker and the Engine that owns the virtual IP (VIP) can r
 - `Agent Onboarding Underway` means the SYSTEM agent socket is not ready yet. Wait for onboarding to finish, then retry.
 - If the Site Worker is temporarily unreachable, Borealis tries the connection up to three times. If it still fails, check the worker on the Sites page.
 - If the Site Worker connects but cannot open the Agent shell over WireGuard, check the tunnel and the Agent listener. In a cluster, check which Engine hosts the worker and which owns the VIP.
+- On Linux, a healthy tunnel and a listening Agent can still coexist with a blocked shell connection. Check the host firewall policy for traffic from the Engine’s WireGuard address to the Agent’s shell port over the tunnel. Keep the port closed to the LAN and the internet.
 - Quiet shell sessions stay connected through keepalive pings even when no visible output is flowing.
 
 ## When To Use Other Tools
@@ -69,7 +70,7 @@ In a cluster the Site Worker and the Engine that owns the virtual IP (VIP) can r
     - The activity hostname and the inventory hostname can differ in case. The relay matches them case-insensitively, just like Worker results. Hostname alone never identifies the endpoint. The signed device GUID, Agent ID, Site, operation, current placement and WireGuard peer must still agree.
     - The relay checks placement and peer before forwarding input. It rechecks worker identity and ownership every three seconds even when idle. Loss of authority, identity expiry or a failed check closes both connections. An approved bind is required before input and the Agent still obtains the execution grant. The relay cannot select arbitrary ports or accept desktop sessions.
     - WireGuard tunnel is persistent and shared across operators.
-    - Remote shell uses agent TCP shell listener on port `47002` by default.
+    - Remote Shell uses the Agent TCP listener on port `47002` by default. Linux tunnel setup does not manage host firewall rules. For a timeout before input, correlate the Worker connect result with the current handshake, Agent listener and process identity. Check the effective interface and source zones, services, rich rules and policies. A single negative port query cannot establish the effective verdict.
     - Engine and Agent log a shared shell `session_id` for cross-runtime correlation.
     - A worker that loses its placement rejects further input on an open shell. A failed connection releases its activity slot if the Agent has received no execution grant. Once the Agent has received a grant, its terminal receipt settles the operation.
     - Only an explicit `vpn_shell_close` on a bound session adds `reason: close_request` to the internal close frame. For the matching session, the Agent stops input by closing stdin and allows up to one second for the interpreter to exit on EOF. No command is injected. Supersession, lost authority, older unmarked frames and transport failures retain immediate teardown. Concurrent cancellation can interrupt the grace period. The deadline triggers the existing teardown, never a success receipt. The original process `Wait` supplies the actual result, including any nonzero exit. An unconfirmed exit keeps the operation charged.

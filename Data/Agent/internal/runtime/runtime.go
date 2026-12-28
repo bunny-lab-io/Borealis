@@ -51,7 +51,7 @@ type Agent struct {
 	hostname      string
 	bootID        string
 	dispatcher    *currentuser.Dispatcher
-	auditor       *deviceaudit.Auditor
+	audit         func(context.Context) deviceaudit.Snapshot
 	files         *filemanagement.Manager
 	patches       *patchmanagement.Manager
 	processes     *processmanagement.Manager
@@ -68,6 +68,7 @@ type Agent struct {
 	auditMu       sync.Mutex
 	auditCache    deviceaudit.Snapshot
 	auditAt       time.Time
+	auditReady    chan struct{}
 	roleMu        sync.Mutex
 	roleStates    map[string]string
 	roleDetails   map[string]string
@@ -157,7 +158,7 @@ func New(options Options, logger *log.Logger) (*Agent, error) {
 		hostname:    hostname,
 		bootID:      fmt.Sprintf("%d", time.Now().Unix()),
 		dispatcher:  dispatcher,
-		auditor:     auditor,
+		audit:       auditor.Collect,
 		files:       fileManager,
 		patches:     patchManager,
 		processes:   processManager,
@@ -587,6 +588,9 @@ func (a *Agent) postHeartbeat(ctx context.Context) error {
 		currentUserHealth = a.dispatcher.RoleHealth()
 	}
 	auditSnapshot := a.cachedAuditSnapshot(ctx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	fileHealth := filemanagement.RoleHealth{
 		Status:     "unsupported",
 		StatusCode: "unsupported",
@@ -850,22 +854,43 @@ func (a *Agent) cachedAuditSnapshot(ctx context.Context) deviceaudit.Snapshot {
 			},
 		},
 	}
-	if a.auditor == nil {
+	if a.audit == nil {
 		return fallback
 	}
-	a.auditMu.Lock()
-	if !a.auditAt.IsZero() && time.Since(a.auditAt) < 5*time.Minute {
-		snapshot := a.auditCache
+	// Periodic and WireGuard heartbeats can arrive together. Share the
+	// refresh and let each waiter leave on its own deadline.
+	for ctx.Err() == nil {
+		a.auditMu.Lock()
+		if !a.auditAt.IsZero() && time.Since(a.auditAt) < 5*time.Minute {
+			snapshot := a.auditCache
+			a.auditMu.Unlock()
+			return snapshot
+		}
+		if ready := a.auditReady; ready != nil {
+			a.auditMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return fallback
+			case <-ready:
+				continue
+			}
+		}
+		a.auditReady = make(chan struct{})
+		a.auditMu.Unlock()
+
+		snapshot := a.audit(ctx)
+		a.auditMu.Lock()
+		// Keep genuine partial results. Discard work abandoned by its caller.
+		if ctx.Err() == nil {
+			a.auditCache = snapshot
+			a.auditAt = time.Now()
+		}
+		close(a.auditReady)
+		a.auditReady = nil
 		a.auditMu.Unlock()
 		return snapshot
 	}
-	a.auditMu.Unlock()
-	snapshot := a.auditor.Collect(ctx)
-	a.auditMu.Lock()
-	a.auditCache = snapshot
-	a.auditAt = time.Now()
-	a.auditMu.Unlock()
-	return snapshot
+	return fallback
 }
 
 func (a *Agent) recordRoleHealthTransitions(payload map[string]any) {
