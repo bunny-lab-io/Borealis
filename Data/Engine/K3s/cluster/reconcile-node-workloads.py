@@ -508,9 +508,10 @@ class WorkerRolloutPending(RuntimeError):
     """A complete target cohort still has a transitional Kubernetes observation."""
 
 
-def advance_worker_image(revision: str, images: dict[str, str], incumbent: str) -> None:
-    target = staged_site_worker_image(images)
+def ready_worker_members(*, require_settled: bool = False) -> set[str]:
     cluster = json.loads(kubectl("-n", NAMESPACE, "get", "borealiscluster/borealis", "-o", "json"))["spec"]
+    if require_settled and cluster.get("desiredSize") != cluster["activeSize"]:
+        raise WorkerRolloutPending("Engine membership is changing")
     nodes = worker_engine_nodes()
     members = {n["metadata"]["name"] for n in nodes}
     if len(members) != cluster["activeSize"] or len(members) not in (1, 3):
@@ -519,6 +520,46 @@ def advance_worker_image(revision: str, images: dict[str, str], incumbent: str) 
            for c in n["status"].get("conditions", [])) for n in nodes):
         raise WorkerRolloutPending("an Engine is not Ready")
 
+    return members
+
+
+def agent_redeploy_schedulers() -> list[str]:
+    """Keep drained member schedulers in the handoff, never target withdrawn templates."""
+    members = ready_worker_members(require_settled=True)
+    names = set()
+    for obj in worker_roles("deployments"):
+        meta = obj["metadata"]
+        labels = meta["labels"]
+        if labels["app.kubernetes.io/name"] != "job-scheduler":
+            continue
+        if meta["name"] == "job-scheduler" and obj["spec"].get("replicas") == 0:
+            continue
+        node = labels.get("borealis.io/engine-node")
+        if node not in members and inactive_worker_deployment(obj):
+            continue
+        if (node not in members or meta["name"] != deployment_name("job-scheduler", node)
+                or labels.get("borealis.io/node-workload") != "true"
+                or labels.get("app.kubernetes.io/managed-by") != "Engine.sh"
+                or labels.get(CANDIDATE_LABEL) != "false" or meta.get("deletionTimestamp")):
+            raise WorkerRolloutPending("unexpected scheduler Deployment during Agent redeployment")
+        names.add(meta["name"])
+    if len(names) != len(members):
+        raise WorkerRolloutPending("missing member scheduler during Agent redeployment")
+    # A zero-replica template alone cannot establish that a predecessor stopped.
+    for pod in worker_roles("pods"):
+        labels = pod["metadata"]["labels"]
+        if labels["app.kubernetes.io/name"] != "job-scheduler":
+            continue
+        node = labels.get("borealis.io/engine-node")
+        if (node not in members or pod["spec"].get("nodeName") != node
+                or labels.get(CANDIDATE_LABEL) != "false" or pod["metadata"].get("deletionTimestamp")):
+            raise WorkerRolloutPending("unexpected or terminating scheduler Pod during Agent redeployment")
+    return sorted(names)
+
+
+def advance_worker_image(revision: str, images: dict[str, str], incumbent: str) -> None:
+    target = staged_site_worker_image(images)
+    members = ready_worker_members()
     expected = {(base, node) for base in SITE_WORKER_IMAGE_ENV for node in members}
     deployments = {}
     generic = {}

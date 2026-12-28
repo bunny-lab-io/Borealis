@@ -1648,6 +1648,56 @@ agent_redeploy_wait_for_worker_registration worker-guid site-worker-candidate 2
             self.assertIn("-v container_name=site-worker-candidate", commands)
             self.assertNotIn("postgres-db-0", commands)
 
+    def test_agent_redeploy_reads_only_admitted_scheduler_images_after_shrink(self):
+        # The old CLI compared the stopped template's stale selection to the
+        # survivor. Use the production discovery path with a private K3s fixture.
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = pathlib.Path(directory)
+            k3s = fixture / "k3s"
+            k3s.write_text("""#!/usr/bin/env python3
+import json, os, sys
+resource = sys.argv[sys.argv.index("get") + 1]
+if resource == "borealiscluster/borealis":
+    print(json.dumps({"spec": {"activeSize": 1, "desiredSize": 1}}))
+elif resource == "nodes":
+    print(json.dumps({"items": [{"metadata": {"name": "one"}, "status": {
+        "conditions": [{"type": "Ready", "status": "True"}]}}]}))
+elif resource in ("deployments", "pods"):
+    print(os.environ[resource.upper()])
+else:
+    sys.exit(1)
+""", encoding="utf-8")
+            k3s.chmod(0o700)
+            deployments = []
+            for node, desired in [("one", 1), ("old", 0)]:
+                labels = {"app.kubernetes.io/name": "job-scheduler", "app.kubernetes.io/managed-by": "Engine.sh",
+                          "borealis.io/node-workload": "true", "borealis.io/update-candidate": "false",
+                          "borealis.io/engine-node": node}
+                deployments.append({"metadata": {"name": "job-scheduler-" + node, "generation": 1, "labels": labels},
+                                    "spec": {"replicas": desired}, "status": {"observedGeneration": 1, "replicas": desired}})
+            pod = {"metadata": {"labels": deployments[0]["metadata"]["labels"]}, "spec": {"nodeName": "one"}}
+            result = self.run_engine_library(
+                r"""
+BUILD_LOG="$BOREALIS_TEST_BUILD_LOG"
+cluster_mode_enabled() { return 0; }
+k3s_kubectl() {
+  case "$*" in
+    *'get deployments -l '*) printf '%s\\n' job-scheduler-one job-scheduler-old ;;
+    *'get deployment/job-scheduler-one '*) printf current ;;
+    *'get deployment/job-scheduler-old '*) printf retired ;;
+    *) return 1 ;;
+  esac
+}
+agent_redeploy_scheduler_desired_image
+""",
+                extra_env={"PATH": directory + os.pathsep + os.environ["PATH"],
+                           "DEPLOYMENTS": json.dumps({"items": deployments}),
+                           "PODS": json.dumps({"items": [pod]}),
+                           "BOREALIS_TEST_BUILD_LOG": str(fixture / "build.log")},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), "current")
+
     def test_agent_redeploy_pauses_and_restores_named_cluster_schedulers(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             build_log = pathlib.Path(temp_dir) / "build.log"
@@ -1655,13 +1705,12 @@ agent_redeploy_wait_for_worker_registration worker-guid site-worker-candidate 2
             result = self.run_engine_library(
                 r'''
 BUILD_LOG="$BOREALIS_TEST_BUILD_LOG"
-cluster_mode_enabled() { return 0; }
+agent_redeploy_scheduler_deployments() {
+  printf '%s\n' job-scheduler-engine-01 job-scheduler-engine-02
+}
 k3s_kubectl() {
   printf '%s\n' "$*" >>"$BOREALIS_TEST_COMMAND_LOG"
   case "$*" in
-    *'get deployments -l app.kubernetes.io/name=job-scheduler,borealis.io/node-workload=true,borealis.io/update-candidate=false'*)
-      printf '%s\n' job-scheduler-engine-01 job-scheduler-engine-02
-      ;;
     *'get deployment/job-scheduler-engine-01 -o jsonpath={.spec.replicas}'*) printf '%s' '1' ;;
     *'get deployment/job-scheduler-engine-02 -o jsonpath={.spec.replicas}'*) printf '%s' '0' ;;
     *) return 0 ;;

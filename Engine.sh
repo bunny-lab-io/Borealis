@@ -11425,14 +11425,14 @@ PY
 
 agent_redeploy_scheduler_deployments() {
   if cluster_mode_enabled; then
-    local names=""
-    names="$(
-      k3s_kubectl -n "${K3S_NAMESPACE}" get deployments \
-        -l 'app.kubernetes.io/name=job-scheduler,borealis.io/node-workload=true,borealis.io/update-candidate=false' \
-        -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2>>"${BUILD_LOG}"
-    )" || return 1
-    [[ -n "${names}" ]] || return 1
-    printf '%s\n' "${names}" | awk 'NF && !seen[$0]++'
+    python3 - "${K3S_CLUSTER_ASSET_DIR}/reconcile-node-workloads.py" <<'PYCOHORT' || return 1
+import runpy, sys
+try:
+    names = runpy.run_path(sys.argv[1])["agent_redeploy_schedulers"]()
+except (KeyError, ValueError, RuntimeError) as exc:
+    sys.exit(f"Cannot establish Agent redeployment scheduler ownership: {exc}")
+print(*names, sep="\n")
+PYCOHORT
     return 0
   fi
   printf '%s\n' job-scheduler

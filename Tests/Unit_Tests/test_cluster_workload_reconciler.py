@@ -481,6 +481,48 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 self.assertEqual(environment["BOREALIS_CLUSTER_ACTION_IMAGE"], image)
                 self.assertEqual(environment["BOREALIS_CLUSTER_CONTROLLER_ELIGIBLE"], "false")
 
+    def test_agent_redeploy_keeps_drained_members_and_skips_only_proven_retirements(self):
+        def scheduler(node, replicas):
+            labels = {"app.kubernetes.io/name": "job-scheduler", "app.kubernetes.io/managed-by": "Engine.sh",
+                      "borealis.io/node-workload": "true", MODULE.CANDIDATE_LABEL: "false",
+                      "borealis.io/engine-node": node}
+            return {"metadata": {"name": MODULE.deployment_name("job-scheduler", node),
+                                 "labels": labels, "generation": 3},
+                    "status": {"observedGeneration": 3, "replicas": replicas}, "spec": {"replicas": replicas}}
+
+        def member(node):
+            return {"metadata": {"name": node}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+
+        def discover(retired, pods=(), cohort=("one",), active=1):
+            deployments = [scheduler(n, int(n == "one")) for n in cohort] + [retired]
+            cluster = json.dumps({"spec": {"activeSize": active, "desiredSize": active}})
+            with mock.patch.object(MODULE, "kubectl", return_value=cluster), \
+                    mock.patch.object(MODULE, "worker_engine_nodes", return_value=list(map(member, cohort))), \
+                    mock.patch.object(MODULE, "worker_roles", side_effect={"deployments": deployments, "pods": list(pods)}.__getitem__):
+                return MODULE.agent_redeploy_schedulers()
+
+        retired = scheduler("old", 0)
+        self.assertEqual(discover(retired), ["job-scheduler-one"])
+        self.assertEqual(discover(retired, cohort=("one", "two", "three"), active=3),
+                         ["job-scheduler-one", "job-scheduler-three", "job-scheduler-two"])
+        with self.assertRaises(MODULE.WorkerRolloutPending):
+            discover(retired, active=3)
+        for key, value in [("observedGeneration", 2), ("terminatingReplicas", 1), ("replicas", 1)]:
+            with self.subTest(key=key), self.assertRaises(MODULE.WorkerRolloutPending):
+                stale = copy.deepcopy(retired)
+                stale["status"][key] = value
+                discover(stale)
+        foreign = copy.deepcopy(retired)
+        foreign["metadata"]["labels"]["app.kubernetes.io/managed-by"] = "external"
+        with self.assertRaises(MODULE.WorkerRolloutPending):
+            discover(foreign)
+        for node in ("old", "one"):
+            with self.subTest(node=node), self.assertRaises(MODULE.WorkerRolloutPending):
+                pod = scheduler("old", 1)
+                pod["spec"]["nodeName"] = node
+                pod["metadata"]["deletionTimestamp"] = "still terminating"
+                discover(retired, pods=[pod])
+
     def test_worker_image_handoff_waits_for_every_original_member(self):
         revision = "a" * 40
         legacy = "borealis-engine/site-worker:sha-" + "b" * 12
