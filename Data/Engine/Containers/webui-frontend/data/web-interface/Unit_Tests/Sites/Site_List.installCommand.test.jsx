@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildInstallCommand,
   insertExpandedInstallLinkRows,
+  normalizeInstallEngineCA,
   siteInstallLinkForOS,
   siteInstallLinkGridRows,
   siteInstallLinkSummary,
@@ -65,6 +66,40 @@ describe("site install command builder", () => {
     expect(build(url, { required: true })).toBe("");
     expect(build("http://engine.test:8443/binary", ca)).toBe("");
     expect(build("https://other.test/binary", ca)).toBe("");
+  });
+
+  it("limits Schannel best-effort revocation to required Internal-Only Windows downloads", () => {
+    const metadata = {
+      deployment_profile: "internal-only",
+      engine_ca_required: true,
+      engine_ca: { pem_b64: "cGVt" },
+    };
+    const ca = normalizeInstallEngineCA(metadata);
+    const commandFor = (os, trust) => buildInstallCommand(
+      os, "https://engine.test", "SITE", trust, "192.0.2.2",
+      { downloads: { [os]: { path: "/api/agent/install/download/" + os + "-amd64" } } }
+    );
+    const command = commandFor("windows", ca);
+    const downloads = command.match(/curl\.exe [^;]+/g);
+    expect(downloads).toHaveLength(2);
+    for (const fetch of downloads) {
+      expect(fetch).toContain("--ssl-revoke-best-effort");
+      expect(fetch).toContain("--cacert $caFile");
+      expect(fetch).toContain("--max-redirs 0");
+      expect(fetch).not.toMatch(/--insecure|--ssl-no-revoke| -k\b/);
+    }
+    expect(command).toContain("if ($LASTEXITCODE -eq 6)");
+    expect(command).not.toContain("-eq 60");
+    expect(commandFor("linux", ca)).not.toContain("--ssl-revoke");
+    for (const trust of [
+      null,
+      "cGVt",
+      normalizeInstallEngineCA({ ...metadata, engine_ca_required: false }),
+      normalizeInstallEngineCA({ ...metadata, deployment_profile: "public" }),
+      normalizeInstallEngineCA({ engine_ca: metadata.engine_ca, engine_ca_required: true }),
+    ]) {
+      expect(commandFor("windows", trust)).not.toContain("--ssl-revoke");
+    }
   });
 
   it.skipIf(process.platform === "win32")("retries only DNS failure and never launches a partial Linux download", () => {

@@ -1192,7 +1192,7 @@ function deriveInstallServerUrl(payload) {
   }
 }
 
-function normalizeInstallEngineCA(payload) {
+export function normalizeInstallEngineCA(payload) {
   const caPayload = payload?.engine_ca || payload?.public_edge?.local_ca || payload?.local_ca || null;
   const pemB64 = String(caPayload?.pem_b64 || "").trim();
   if (!pemB64) {
@@ -1201,6 +1201,7 @@ function normalizeInstallEngineCA(payload) {
   return {
     pem_b64: pemB64,
     required: Boolean(payload?.engine_ca_required || caPayload?.enabled),
+    internalOnly: payload?.deployment_profile === "internal-only",
   };
 }
 
@@ -2129,7 +2130,11 @@ export function buildInstallCommand(osId, serverUrl, enrollmentCode, engineCA = 
     if (!engineCAB64) {
       return agent + `Invoke-WebRequest -ErrorAction Stop -UseBasicParsing -Uri ${url} -OutFile $borealisAgent; & $borealisAgent ${args}`;
     }
-    const fetch = 'curl.exe -q -fsSL --max-redirs 0 --cacert $caFile';
+    // Engine-local certificates have no revocation distribution point. Schannel
+    // still rejects known revocations and other certificate failures.
+    const revocation = engineCA?.internalOnly === true && engineCA.required === true
+      ? " --ssl-revoke-best-effort" : "";
+    const fetch = `curl.exe -q -fsSL --max-redirs 0 --cacert $caFile${revocation}`;
     const fallback = resolveTarget
       ? `if ($LASTEXITCODE -eq 6) { ${fetch} --resolve ${quotePowerShellValue(resolveTarget)} -o $borealisAgent -- $url }; ` : "";
     const fallbackArg = normalizedServerIPFallback ? ` --server-ip-fallback ${quotePowerShellValue(normalizedServerIPFallback)}` : "";
