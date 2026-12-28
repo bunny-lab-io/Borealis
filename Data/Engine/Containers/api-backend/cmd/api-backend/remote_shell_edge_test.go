@@ -266,6 +266,14 @@ func TestEdgeShellRejectsUnboundFrames(t *testing.T) {
 	if valid() {
 		t.Fatal("session switched")
 	}
+	frame = map[string]any{"type": "close", "session_id": sid, "reason": "close_request"}
+	if !valid() {
+		t.Fatal("bound orderly disconnect rejected")
+	}
+	frame["session_id"] = strings.Repeat("0", 32)
+	if valid() {
+		t.Fatal("orderly disconnect switched sessions")
+	}
 }
 
 func TestEdgeShellWithdrawal(t *testing.T) {

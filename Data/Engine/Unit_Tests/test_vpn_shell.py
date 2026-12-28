@@ -677,3 +677,21 @@ def test_shell_session_suppresses_expected_read_error_after_close_request() -> N
 
     assert not any("vpn_shell_read_error" in message for message, _level in logs)
     assert any("vpn_shell_closed agent_id=agent-1 sid=sid-1 reason=close_request" in message for message, _level in logs)
+
+
+@pytest.mark.parametrize("reason,bound", [
+    ("close_request", True), ("close_request", False),
+    ("shell_input_authority_lost", True), ("superseded_open", True),
+    ("operator_socket_disconnect", True), ("agent_socket_disconnected", True),
+])
+def test_only_bound_explicit_close_requests_orderly_exit(reason, bound):
+    tcp = _DummySocket()
+    session = ShellSession(sid="s", agent_id="agent", socketio=_DummySocketIO(), tcp=tcp)
+    if bound:
+        _bind_session(session)
+    session.close_with_reason(reason)
+    expected = {"type": "close", "session_id": session.session_id}
+    if bound and reason == "close_request":
+        expected["reason"] = "close_request"
+    assert json.loads(tcp.sent[-1]) == expected
+    assert tcp.closed

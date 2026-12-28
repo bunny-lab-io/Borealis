@@ -6,10 +6,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -461,5 +463,89 @@ func TestTrackedShellUnknownWaitRetainsCharge(t *testing.T) {
 	}
 	if !session.isClosed() {
 		t.Fatal("failed transport not closed")
+	}
+}
+
+// A real pipe and the same flags as the installed role. Closing an idle
+// terminal must let Wait observe its actual exit, not an Agent-induced kill.
+func TestBoundShellDisconnect(t *testing.T) {
+	kind, bin, input := "bash", "/bin/sh", "printf 'ready%s\\n' 239\n"
+	if runtime.GOOS == "windows" {
+		kind, bin, input = "powershell", "powershell.exe", "Write-Output ('ready' + '239')\r\n"
+	}
+	agent, peer := net.Pipe()
+	defer peer.Close()
+	_ = peer.SetDeadline(time.Now().Add(15 * time.Second))
+	s := newShellSession(agent, "fixture", kind, bin, nil, nil, nil)
+	terminal := make(chan error, 1)
+	s.requireOperation = true
+	s.bindOperation = func(context.Context, map[string]any) (func(error), error) {
+		return func(err error) { terminal <- err }, nil
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); s.start() }()
+	defer s.close()
+	reader := bufio.NewReader(peer)
+	writeJSON(t, peer, map[string]any{"type": "worker_operation_bind", "session_id": "original", "job_id": 7, "context": map[string]any{"worker_operation": map[string]any{"version": 1, "token": strings.Repeat("a", 32)}}})
+	if readJSON(t, reader)["type"] != "worker_operation_bound" {
+		t.Fatal("binding not acknowledged")
+	}
+	writeJSON(t, peer, map[string]any{"type": "stdin", "session_id": "original", "data": base64.StdEncoding.EncodeToString([]byte(input))})
+	var out strings.Builder
+	for !strings.Contains(out.String(), "ready239") {
+		frame := readJSON(t, reader)
+		raw, err := base64.StdEncoding.DecodeString(frame["data"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(raw)
+	}
+	writeJSON(t, peer, map[string]any{"type": "close", "session_id": "original", "reason": "close_request"})
+	_ = peer.Close()
+	restartSignal(t, done)
+	if err := restartResult(t, terminal); err != nil || s.proc.ProcessState == nil || !s.proc.ProcessState.Success() {
+		t.Fatalf("expected clean, confirmed shell exit, got %v (%v)", err, s.proc.ProcessState)
+	}
+}
+
+func TestBoundShellCloseStillRequiresWait(t *testing.T) {
+	for _, tc := range []struct {
+		name, frame string
+		orderly     bool
+	}{
+		{"explicit", `{"type":"close","session_id":"original","reason":"close_request"}`, true},
+		{"mismatch", `{"type":"close","session_id":"other","reason":"close_request"}`, false},
+		{"fence", `{"type":"close","session_id":"original"}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent, peer := net.Pipe()
+			defer peer.Close()
+			s := newShellSession(agent, "fixture", "bash", "", nil, nil, nil)
+			defer s.close()
+			r, w := io.Pipe()
+			defer r.Close()
+			s.bound, s.proc, s.stdin, s.engineSessionID = true, &exec.Cmd{}, w, "original"
+			terminal := make(chan error, 1)
+			s.complete = func(err error) { terminal <- err }
+			done := make(chan struct{})
+			go func() { defer close(done); s.handleLine([]byte(tc.frame)) }()
+			if _, err := r.Read(make([]byte, 1)); err != io.EOF {
+				t.Fatal(err)
+			}
+			if s.isClosed() == tc.orderly {
+				t.Fatal("wrong teardown path")
+			}
+			select {
+			case <-terminal:
+				t.Fatal("premature success on EOF")
+			default:
+			}
+			failure := errors.New("real exit failure")
+			s.waitForTerminal(func() (error, bool) { return failure, true })
+			restartSignal(t, done)
+			if err := restartResult(t, terminal); err != failure {
+				t.Fatalf("lost exit failure: %v", err)
+			}
+		})
 	}
 }

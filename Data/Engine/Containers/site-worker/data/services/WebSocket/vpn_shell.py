@@ -537,7 +537,11 @@ class ShellSession:
         self._close_reason = close_reason
         self._closed = True
         try:
-            data = json.dumps({"type": "close", "session_id": self.session_id})
+            frame = {"type": "close", "session_id": self.session_id}
+            # A supersession, broken socket or loss of authority still fences immediately.
+            if close_reason == "close_request" and self._operation_bound.is_set():
+                frame["reason"] = "close_request"
+            data = json.dumps(frame)
             self.tcp.sendall(data.encode("utf-8") + b"\n")
         except Exception:
             pass

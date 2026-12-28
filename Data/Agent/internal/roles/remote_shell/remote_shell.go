@@ -740,7 +740,29 @@ func (s *shellSession) handleLine(line []byte) {
 		s.handleStdin(msg)
 	case "close":
 		s.logf("Shell close requested by engine session_id=%s", s.sessionID())
+		if id, ok := msg["session_id"].(string); ok && id != "" && id == s.sessionID() && msg["reason"] == "close_request" {
+			s.finishInput()
+		}
 		s.close()
+	}
+}
+
+// Only the bound session's reader can request an orderly disconnect. Stop
+// accepting input and let an idle interpreter exit on EOF. A concurrent fence
+// can still close immediately. Wait remains the only source of process outcome.
+func (s *shellSession) finishInput() {
+	s.procMu.Lock()
+	bound, stdin := s.bound, s.stdin
+	s.procMu.Unlock()
+	if !bound || stdin == nil || stdin.Close() != nil {
+		return
+	}
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-s.closed:
+	case <-timer.C:
+		s.logf("Shell did not exit on EOF before disconnect deadline session_id=%s", s.sessionID())
 	}
 }
 

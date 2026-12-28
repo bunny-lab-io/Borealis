@@ -15,9 +15,9 @@ Remote Shell opens an interactive PowerShell session on Windows or a Bash or sh 
 4. Wait for the tunnel and shell readiness check.
 5. Run commands in the terminal area.
 
-Use `Disconnect` when finished.
+Use `Disconnect` after the command finishes. If a shell closes during a command, check its effects before running it again. Activity History reports how the shell exited. It cannot confirm the result of every command.
 
-In a cluster the Site Worker and the Engine that owns the virtual IP (VIP) can run on different machines. If either owner changes or the worker’s temporary identity expires, open a new shell after the device reconnects. Check whether an interrupted command completed before repeating it.
+In a cluster the Site Worker and the Engine that owns the virtual IP (VIP) can run on different machines. If either owner changes or the worker’s temporary identity expires, open a new shell after the device reconnects.
 
 ## Read Status
 
@@ -72,6 +72,7 @@ In a cluster the Site Worker and the Engine that owns the virtual IP (VIP) can r
     - Remote shell uses agent TCP shell listener on port `47002` by default.
     - Engine and Agent log a shared shell `session_id` for cross-runtime correlation.
     - A worker that loses its placement rejects further input on an open shell. A failed connection releases its activity slot if the Agent has received no execution grant. Once the Agent has received a grant, its terminal receipt settles the operation.
+    - Only an explicit `vpn_shell_close` on a bound session adds `reason: close_request` to the internal close frame. For the matching session, the Agent stops input by closing stdin and allows up to one second for the interpreter to exit on EOF. No command is injected. Supersession, lost authority, older unmarked frames and transport failures retain immediate teardown. Concurrent cancellation can interrupt the grace period. The deadline triggers the existing teardown, never a success receipt. The original process `Wait` supplies the actual result, including any nonzero exit. An unconfirmed exit keeps the operation charged.
     - One active shell per browser/session owner is kept; superseded sessions close explicitly.
     - Tracked shell restart owns a separate operation from each shell. It joins the old listener generation, pending binds, superseded sessions and confirmed child exits before acknowledging a replacement listener. Concurrent restart requests reject before effects; uncertain exits remain charged. Every new shell still needs its own bound operation. Startup and supervisor recovery cannot enable unbound stdin before the first Agent socket connection.
     - Dispatch acknowledgement and TCP readiness are transport observations, not terminal receipts or proof that prior work stopped. Reconnect retries exact persisted completion; process-crash recovery cannot infer completion from listener absence or replay uncertain restart.
