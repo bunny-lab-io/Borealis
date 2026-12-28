@@ -2228,7 +2228,7 @@ def test_site_worker_shell_bridges_valid_session_to_agent_tcp(tmp_path: Path, mo
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     runtime, token = _runtime(tmp_path)
     agent_client = runtime.socketio.test_client(runtime.app, headers={"Authorization":f"Bearer {token}"})
-    assert agent_client.emit("connect_agent", {"agent_id":AGENT_ID,"hostname":AGENT_HOSTNAME,"service_mode":"system","worker_operation_version":1}, callback=True)["status"] == "ok"
+    assert agent_client.emit("connect_agent", {"agent_id":AGENT_ID,"hostname":"untrusted-hint","service_mode":"system","worker_operation_version":1}, callback=True)["status"] == "ok"
     _seed_vpn_lease(runtime)
     operation_token = _issue_shell_token(runtime)
 
@@ -2277,6 +2277,9 @@ def test_site_worker_shell_bridges_valid_session_to_agent_tcp(tmp_path: Path, mo
     receipt = {"job_id":binding["job_id"],"status":"Completed","stdout":"","stderr":"","context":binding["context"]}
     assert agent_client.emit("quick_job_result",receipt,callback=True)["status"] == "committed"
     assert _claim_count(runtime) == 0
+    with runtime.db_conn_factory() as conn:
+        row = conn.execute("SELECT hostname FROM activity_history WHERE id=?", (binding["job_id"],)).fetchone()
+    assert row[0] == AGENT_HOSTNAME
     agent_client.disconnect()
 
 
@@ -3071,7 +3074,8 @@ def test_desktop_bridges_one_viewer_and_joins_before_settlement(tmp_path, monkey
     runtime.reconcile_agent_connections()
     assert not runtime._desktop_receipts and _claim_count(runtime) == 0
     with runtime.db_conn_factory() as conn:
-        row = conn.execute("SELECT stdout,stderr,metadata_json,status FROM activity_history WHERE script_name='desktop'").fetchone()
+        row = conn.execute("SELECT stdout,stderr,metadata_json,status,hostname FROM activity_history WHERE script_name='desktop'").fetchone()
+    assert row[4] == AGENT_HOSTNAME
     assert row[3].lower() == "success" and all(value not in str(row) for value in ("privTEST", token, data["operation_token"]))
 
 

@@ -1943,7 +1943,7 @@ class SiteWorkerSocketRuntime:
                 guid = str(agent.get("guid") or "").upper()
                 if not guid or guid != str(claims.get("device_guid") or "").upper():
                     return {"error": "device_mismatch"}
-                ticket = self.admission.admit(kind="shell", hostname=str(agent.get("hostname") or ""),
+                ticket = self.admission.admit(kind="shell", hostname=agent["registered_hostname"],
                                               agent_guid=guid, route_generation=claims.get("route_generation"))
             except AdmissionError as exc:
                 return {"error":_worker_error_code(exc)}
@@ -2003,7 +2003,7 @@ class SiteWorkerSocketRuntime:
                 or not peer or peer.address != host or type(claims.get("exp")) is not int
                 or self._registered_generations.get(sid) != generation):
             raise AdmissionError("worker_placement_changed")
-        ticket = self.admission.admit(kind="desktop", hostname=hostname, route_generation=generation)
+        ticket = self.admission.admit(kind="desktop", hostname=agent["registered_hostname"], route_generation=generation)
 
         @contextmanager
         def guard(expected_generation=generation, expected_guid=guid):

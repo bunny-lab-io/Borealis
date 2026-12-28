@@ -97,7 +97,9 @@ class AgentSocketRegistry:
                     self._sid_by_host_mode.pop(route, None)
             self._sid_by_agent[agent_id] = sid
             self._agent_by_sid[sid] = agent_id
-            host_key = normalize_host_key(hostname or infer_hostname_from_agent_id(agent_id))
+            # Routing folds case. Activity History uses the registered device name verbatim.
+            registered_hostname = hostname or infer_hostname_from_agent_id(agent_id)
+            host_key = normalize_host_key(registered_hostname)
             mode_key = normalize_service_mode(service_mode)
             previous_route = self._host_mode_by_sid.pop(sid, None)
             if previous_route and self._sid_by_host_mode.get(previous_route) == sid:
@@ -112,6 +114,7 @@ class AgentSocketRegistry:
             self._meta_by_sid[sid] = {
                 "guid": str(guid or infer_guid_from_agent_id(agent_id)).strip().upper(),
                 "hostname": host_key,
+                "registered_hostname": registered_hostname,
                 "service_mode": mode_key,
                 "helper_contexts": normalize_helper_contexts(helper_contexts),
             }
@@ -135,6 +138,7 @@ class AgentSocketRegistry:
                 "sid": str(sid),
                 "guid": str(meta.get("guid") or ""),
                 "hostname": str(meta.get("hostname") or ""),
+                "registered_hostname": str(meta.get("registered_hostname") or ""),
                 "service_mode": str(meta.get("service_mode") or ""),
                 "helper_contexts": list(normalize_helper_contexts(meta.get("helper_contexts"))),
             }
