@@ -140,12 +140,7 @@ func TestPreparedAdmissionCommandStopsDescendants(t *testing.T) {
 				t.Fatal("command did not join stop")
 			}
 			if pidfd >= 0 {
-				fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
-				_, err = unix.Poll(fds, 0)
-				if err != nil {
-					t.Fatal(err)
-				}
-				stopped := fds[0].Revents&unix.POLLIN != 0
+				stopped := preparedAdmissionCommandExited(t, pidfd)
 				if stopped == (mode == "legacy direct-child control") {
 					t.Fatal("descendant stop proof", stopped)
 				}
@@ -165,6 +160,27 @@ func TestPreparedAdmissionCommandStopsDescendants(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A signal can interrupt even a nonblocking poll. Repeat only that missing
+// observation on the same held pidfd. Never infer exit from a polling error.
+func preparedAdmissionCommandExited(t *testing.T, pidfd int) bool {
+	t.Helper()
+	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+	n, err := unix.Poll(fds, 0)
+	if err == unix.EINTR && n == -1 && fds[0].Revents == 0 {
+		n, err = unix.Poll(fds, 0)
+	}
+	if err != nil {
+		t.Fatal("pidfd poll", err)
+	}
+	if n == 0 && fds[0].Revents == 0 {
+		return false
+	}
+	if n != 1 || fds[0].Revents&unix.POLLIN == 0 {
+		t.Fatalf("unexpected pidfd poll result: n=%d revents=%#x", n, fds[0].Revents)
+	}
+	return true
 }
 
 func pollPreparedAdmissionCommandWait(fds []unix.PollFd, timeout int) (int, error) {
@@ -264,9 +280,8 @@ func TestPreparedAdmissionCommandStaleProcessSnapshot(t *testing.T) {
 	if calls < 2 {
 		t.Fatal("pre-stop snapshot was accepted as final absence proof")
 	}
-	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
-	if _, err := unix.Poll(fds, 0); err != nil || fds[0].Revents&unix.POLLIN == 0 {
-		t.Fatal("missed descendant survived group stop", err)
+	if !preparedAdmissionCommandExited(t, pidfd) {
+		t.Fatal("missed descendant survived group stop")
 	}
 	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
 		t.Fatal(err)
@@ -339,9 +354,8 @@ libc.pthread_exit(None)
 		case <-time.After(10 * time.Millisecond):
 		}
 	}
-	fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
-	if _, err := unix.Poll(fds, 0); err != nil || fds[0].Revents&unix.POLLIN != 0 {
-		t.Fatal("fixture did not retain a live thread group", err)
+	if preparedAdmissionCommandExited(t, pidfd) {
+		t.Fatal("fixture did not retain a live thread group")
 	}
 	if live, err := preparedAdmissionGroupLive(pid); err != nil || !live {
 		t.Fatalf("zombie leader hid live producer: live=%v err=%v", live, err)
@@ -349,8 +363,8 @@ libc.pthread_exit(None)
 	if err := stopPreparedAdmissionGroup(pid, preparedAdmissionGroupLive); !errors.Is(err, errPreparedAdmission) {
 		t.Fatal("escaped live producer was not rejected", err)
 	}
-	if _, err := unix.Poll(fds, 0); err != nil || fds[0].Revents&unix.POLLIN == 0 {
-		t.Fatal("stop proof returned before every thread exited", err)
+	if !preparedAdmissionCommandExited(t, pidfd) {
+		t.Fatal("stop proof returned before every thread exited")
 	}
 	if err := os.WriteFile(filepath.Join(dir, "release"), nil, 0600); err != nil {
 		t.Fatal(err)
