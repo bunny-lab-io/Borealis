@@ -19,7 +19,9 @@ Each site has its own enrollment code. Agent enrollment uses the selected Engine
 
 For an Internal-Only cluster, the Engine hostname must point to the cluster VIP from the device. A public DNS answer can send the installer to a different server even when the name lookup succeeds. Use an internal DNS record for the VIP, or a hosts-file entry on an individual test device, then retry the copied command.
 
-The install-link drawer uses current Engine-compiled Agent artifact only. Engine deploys rebuild that artifact from checked-out `Data/Agent` source on Engine host. Links use signed, non-enumerable Engine download URLs. Agent binaries are never fetched from GitHub.
+Choose the matching platform on an approved x64 endpoint. Use an elevated PowerShell session on Windows or a root-capable shell on a systemd Linux host. Confirm the Site and certificate trust before running the command. Check the [Agent runtime requirements](../Reference/Core%20Runtimes/agent-runtime.md), including WireGuard dependencies, before installing on an existing machine. Linux inventory and refresh work without enabling software changes or patching.
+
+The install-link drawer uses the current Engine-compiled Agent artifact only. Engine deploys rebuild that artifact from checked-out `Data/Agent` source on Engine host. Links use signed, non-enumerable Engine download URLs. Agent binaries are never fetched from GitHub.
 
 In a cluster, every serving Engine uses the original Engine’s published build to generate the Windows and Linux links. If the selected archive is missing or differs from the published build, the drawer shows the installer as unavailable.
 

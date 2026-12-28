@@ -6,9 +6,21 @@ import {
   getSoftwareInstallDateSortValue,
 } from "@/Devices/Tabs/Installed_Software.jsx";
 
-import { sourceFilterCategory } from "@/Software/Software_List.jsx";
+import { buildDisplayRows, sourceFilterCategory } from "@/Software/Software_List.jsx";
 
 describe("Installed Software helpers", () => {
+  it("keeps identically named Linux packages out of Windows bulk actions", () => {
+    const rows = ["windows", "linux"].map((platform) => ({
+      hostname: platform, platform, name: "Sample", version: "1", uninstall: { supported: true },
+    }));
+    const result = buildDisplayRows(rows, true);
+    expect(result).toHaveLength(2);
+    const windows = result.find((row) => row.platform === "windows");
+    expect(windows.childRows).toEqual([rows[0]]);
+    expect(windows.uninstall.supported).toBe(true);
+    expect(result.find((row) => row.platform === "linux").uninstall.supported).toBe(false);
+  });
+
   it("keeps pacman packages selectable in Software Audit", () => {
     expect(sourceFilterCategory("pacman")).toBe("pacman");
     expect(sourceFilterCategory("registry")).toBe("locally_installed");

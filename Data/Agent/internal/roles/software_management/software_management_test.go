@@ -12,7 +12,7 @@ import (
 )
 
 func TestParseLinuxPackagesDedupeAndSort(t *testing.T) {
-	rows := parseLinuxPackages("zlib\t1.2\nbash\t5.2\nbash\t5.2\n", "dpkg")
+	rows := parseLinuxPackages("zlib\t1.2\tinstalled\nbash\t5.2\tinstalled\nbash\t5.2\tinstalled\nremoved\t3\tconfig-files\npending\t2\tunpacked\ntruncated\t1\n", "dpkg")
 	if len(rows) != 2 {
 		t.Fatalf("row count = %d, want 2: %#v", len(rows), rows)
 	}
@@ -115,9 +115,9 @@ func TestRefreshPublishesLinuxInventory(t *testing.T) {
 		t.Skip("Linux inventory command wiring")
 	}
 	for _, tc := range []struct{ tool, source, command, output string }{
-		{"dpkg-query", "dpkg", "dpkg-query -W -f=${Package}\t${Version}", "bash\t5.2\ncoreutils\t9.1\n"},
+		{"dpkg-query", "dpkg", "dpkg-query -W -f=${Package}\t${Version}\t${db:Status-Status}", "bash\t5.2\tinstalled\ncoreutils\t9.1\tinstalled\nremoved\t2\tconfig-files\n"},
 		{"rpm", "rpm", "rpm -qa --qf %{NAME}\t%{VERSION}-%{RELEASE}", "bash\t5.2\ncoreutils\t9.1\n"},
-		{"pacman", "pacman", "pacman -Q", "bash 5.2\ncoreutils 9.1\n"},
+		{"pacman", "pacman", "pacman -Q", "bash 5.2\ncoreutils 1:9.1-2\n"},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
 			dir := t.TempDir()
@@ -144,7 +144,11 @@ func TestRefreshPublishesLinuxInventory(t *testing.T) {
 			}
 			select {
 			case rows := <-published:
-				if len(rows) != 2 || rows[0].Name != "bash" || rows[0].Version != "5.2" || rows[0].Source != tc.source {
+				version := "9.1"
+				if tc.source == "pacman" {
+					version = "1:9.1-2"
+				}
+				if len(rows) != 2 || rows[1].Name != "coreutils" || rows[1].Version != version || rows[1].Source != tc.source || rows[0].Name != "bash" || rows[0].Version != "5.2" || rows[0].Source != tc.source {
 					t.Fatalf("published rows = %#v", rows)
 				}
 			case <-time.After(2 * time.Second):

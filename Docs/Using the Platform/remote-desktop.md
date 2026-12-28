@@ -1,6 +1,6 @@
 # Remote Desktop
 
-Remote Desktop opens Windows endpoint in browser through Borealis-managed WireGuard and Apache Guacamole. UltraVNC remains default protocol. Windows RDP provides native alternative when endpoint and credential support it.
+Remote Desktop opens a Windows endpoint in the browser through Borealis-managed WireGuard and Apache Guacamole. UltraVNC remains default protocol. Windows RDP provides native alternative when endpoint and credential support it.
 
 <figure class="bo-screenshot">
   <img src="../Reference/images/repo_screenshots/Remote_Desktop.png" alt="Borealis Remote Desktop session" loading="lazy">
@@ -90,6 +90,8 @@ UltraVNC keeps shared collaboration behavior. Windows RDP creates separate nativ
     - Agent RDP role: `Data/Agent/internal/roles/rdp/`
 
     ### Runtime behavior
+
+    - The viewer is Windows-only. Device Summary passes the selected Windows Agent through navigation state. For a missing or mismatched selection, the route resolves device details and checks identity and platform before mounting the viewer. A Linux or unresolved endpoint cannot start viewer discovery through this path. This check is outside the protocol connection budget. Server authorization still applies.
 
     Guacamole bridge cleanup owns both forwarding tasks and each current guacd writer, including interrupted handshakes and retry attempts. Outer cancellation cancels and joins owned forwarding work, then joins writer closure through one shielded cleanup task; repeated cancellation cannot abandon that task. An independently canceled forwarding task fails bridge completion after cleanup. Expected WebSocket closure retains the existing caller classification, while other forwarding or stream-cleanup failures use fixed internal errors and cannot log successful bridge completion. This cleanup establishes the local transport outcome only. The proxy uses that evidence to settle the viewer’s separate admission as described below. Closing a viewer does not establish endpoint desktop termination.
 

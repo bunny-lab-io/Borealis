@@ -23,12 +23,13 @@ Status means productized support in current Borealis codebase and docs, not long
     | Inventory Collection | Collect hardware, OS, software, services, sessions, status, and health payloads from endpoint. | Full | Full | - |
     | WireGuard Tunnel | Maintain outbound WireGuard transport for remote operations and Engine-side automation reachability. | Full | Full | - |
     | Remote Shell Host | Expose interactive shell over managed WireGuard tunnel. | Full | Full | - |
-    | Remote Desktop | Share an UltraVNC desktop or open a separate Windows RDP session in the browser over managed WireGuard. | Full | - | - |
+    | Remote Desktop | Share an UltraVNC desktop or open a separate Windows RDP session in the browser over managed WireGuard. | Full | Unsupported | - |
     | File Operations | Browse, upload, folder-upload, download, cancel transfers, copy, cut, paste, rename, move, delete, create folders, create text files, and edit text files remotely. | Full | Full | - |
-    | Registry Operations | Browse and edit Windows registry keys and values from Device Summary. | Full | - | - |
+    | Registry Operations | Browse and edit Windows registry keys and values from Device Summary. | Full | Not applicable | - |
     | Process Operations | Report live process data and accept process-control actions such as End Task. | Full | Full | - |
     | Service Operations | Report service inventory and accept start, stop, and restart actions. | Full | Full | - |
-    | Software Operations | Report installed software, refresh inventory, and support software-management actions. | Full | Full | - |
+    | Software Operations | Report installed software and refresh inventory on both platforms. Run supported uninstall actions on Windows. | Full | Inventory and refresh only | - |
+    | Patch Management | Review applicable Windows updates, manage policies and schedule installations. | Full | Unsupported | - |
     | Signed Script Execution | Validate signed payloads and run scripts in supported contexts. | Full | Full | - |
     | Watchdog Inputs and Remediation | Provide endpoint telemetry used by watchdogs and execute remediation assemblies when dispatched. | Full | Full | - |
     | Device Identity and Tunnel Trust | Use Ed25519 device identity, short-lived tunnel tokens, and public CA/hostname validation. | Full | Full | - |

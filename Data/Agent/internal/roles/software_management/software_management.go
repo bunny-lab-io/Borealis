@@ -402,7 +402,7 @@ func linuxInventoryCommand() (tool, source string, args []string) {
 		tool, source string
 		args         []string
 	}{
-		{"dpkg-query", "dpkg", []string{"-W", "-f=${Package}\t${Version}\n"}},
+		{"dpkg-query", "dpkg", []string{"-W", "-f=${Package}\t${Version}\t${db:Status-Status}\n"}},
 		{"rpm", "rpm", []string{"-qa", "--qf", "%{NAME}\t%{VERSION}-%{RELEASE}\n"}},
 		{"pacman", "pacman", []string{"-Q"}},
 	} {
@@ -529,20 +529,23 @@ func parseLinuxPackages(output string, source string) []Software {
 		if line == "" {
 			continue
 		}
-		parts := strings.SplitN(line, "\t", 2)
-		if source == "pacman" {
-			parts = strings.Fields(line)
-			if len(parts) != 2 {
+		parts := strings.Split(line, "\t")
+		switch source {
+		case "dpkg":
+			// dpkg-query also lists residual configuration and incomplete installs.
+			if len(parts) != 3 || parts[2] != "installed" {
 				continue
 			}
+			parts = parts[:2]
+		case "pacman":
+			parts = strings.Fields(line)
 		}
-		name := cleanText(parts[0])
-		if name == "" {
+		if len(parts) != 2 {
 			continue
 		}
-		version := ""
-		if len(parts) > 1 {
-			version = cleanText(parts[1])
+		name, version := cleanText(parts[0]), cleanText(parts[1])
+		if name == "" || version == "" {
+			continue
 		}
 		rows = append(rows, Software{Name: name, Version: version, Source: source})
 	}

@@ -11,7 +11,7 @@ It combines RMM-style endpoint operations, Ansible/AWX-style automation, schedul
 
 ## Standout Capabilities
 - Linux-hosted Engine with Dockerized API, WebUI, PostgreSQL, Traefik, WireGuard, and Guacamole services.
-- Cross-platform Agent runtime with Windows and Linux support for inventory, telemetry, remote shell, file operations, process/service/software management, signed script execution, and watchdog inputs.
+- Cross-platform Agent runtime with Windows and Linux support for inventory, telemetry, remote shell, file operations, process and service management, signed script execution, and watchdog inputs.
 - Managed WireGuard tunnel for remote operations without inbound endpoint exposure.
 - Browser-based remote desktop for Windows endpoints through Apache Guacamole.
 - Scheduled jobs, quick jobs, reusable assemblies, workflow automation, and Engine-side Ansible over SSH or WinRM.
@@ -32,8 +32,11 @@ Status reflects productized support in current Borealis code and docs. See the [
 | Hardware, OS, software, service, session, status, and health inventory | Full | Full | - |
 | Managed WireGuard tunnel | Full | Full | - |
 | Remote shell | Full | Full | - |
-| Remote desktop | Full | - | - |
-| File, process, service, and software operations | Full | Full | - |
+| Remote desktop | Full | Unsupported | - |
+| File, process and service operations | Full | Full | - |
+| Registry operations | Full | Not applicable | - |
+| Software operations | Full | Inventory and refresh only | - |
+| Patch management | Full | Unsupported | - |
 | Signed script execution | Full | Full | - |
 | Watchdog inputs and remediation execution | Full | Full | - |
 | Device identity and tunnel trust | Full | Full | - |

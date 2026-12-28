@@ -14,25 +14,27 @@ Software Management helps operators audit installed applications, refresh softwa
 - Use filters and sorting to find package name, version, source, publisher, or installation metadata.
 - Device-level `Installed Software` shows `Install Date` when endpoint inventory includes that metadata. Some dates are exact, and some are estimated from endpoint timestamps when installer metadata is missing.
 
+**Linux supports inventory and refresh only.** Package installation, removal and updating are deferred. Windows uninstall actions and overrides are unavailable on Linux.
+
 On Linux, Installed Software lists native packages from dpkg, RPM or pacman. On Arch Linux and CachyOS, the Agent reads package names and versions with `pacman -Q`. Select **pacman** in Software Audit's source filter to see those packages across devices.
 
 ## Refresh Inventory
 
-Use `Query Software Changes` when you need a fresh software snapshot after install, uninstall, override, or remediation work.
+Select `Query Software Changes` on either platform. Wait for the device to report a new snapshot before checking the results. A queued request alone does not confirm a refresh.
 
 ## Uninstall Software
 
-1. Open a device.
+1. Open a Windows device.
 2. Open `Installed Software`.
-3. Right-click supported software row.
-4. Select `Uninstall`.
+3. Select `Uninstall` on an eligible row.
+4. Review the target and confirm the action.
 5. Track output in Activity History and refresh software inventory after completion.
 
 Borealis only exposes uninstall when it can build a supported unattended uninstall plan.
 
 ## Manage Global Overrides
 
-Right-click software rows to create:
+Right-click a Windows software row to create the following overrides.
 
 - Global icon overrides.
 - Global uninstall overrides.
@@ -71,6 +73,9 @@ These hotload immediately in the Engine. Commit file-backed rules later when the
     - Agent software role: `Data/Agent/internal/roles/software_management/`
 
     ### Runtime behavior
+
+    - Linux publishes names, versions and the native package source. The Agent reads the installed state from dpkg, the version and release from RPM or the version string from pacman. It excludes residual configuration and incomplete dpkg installations. Compare the refreshed rows with native output from the same endpoint.
+    - Device Summary keeps the refresh path on Linux and omits uninstall, history polling for uninstall jobs and Windows row overrides. Fleet grouping separates platforms even when displayed names match. The API independently rejects non-Windows uninstall requests before creating an activity or dispatching work.
 
     - Agent publishes raw software blobs for device detail display.
     - Windows Agent software inventory stores install dates as `metadata.install_date` with `metadata.install_date_source` and `metadata.install_date_confidence`.

@@ -10,6 +10,7 @@ describe("remote shell output formatting", () => {
   it("infers PowerShell for Windows devices and Bash for Linux devices", () => {
     expect(inferShellKind({ operating_system: "Microsoft Windows 11 Pro" })).toBe("powershell");
     expect(inferShellKind({ summary: { operating_system: "Ubuntu 24.04 LTS" } })).toBe("bash");
+    expect(inferShellKind({ agent_operating_system: "CachyOS" })).toBe("bash");
     expect(inferShellKind({})).toBe("powershell");
   });
 

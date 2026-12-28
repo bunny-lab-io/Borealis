@@ -18,13 +18,13 @@ Device Auditing is the normal starting point for understanding a managed endpoin
 
 ## Read Device Summary
 
-Device Summary collects the last-known inventory and action tabs for one endpoint.
+Device Summary shows the last reported inventory and available actions for one endpoint. Check the hostname, operating system, Site, Agent health and last contact before acting. A cached inventory can outlive a connection.
 
 - `Device Summary` shows high-level identity, OS, hardware, network, current user, uptime, and description.
 - Storage usage warnings ignore `CD-ROM` drives so optical media does not count as disk pressure.
-- `Installed Software` shows software inventory and software actions.
-- `Patch Management` shows pending and installed Windows patch inventory and can open Scheduled Job drafts for ad-hoc Windows update installs.
-- `Services`, `Processes`, `File Management`, `Registry`, `Remote Shell`, and `Remote Desktop` are live operations tabs.
+- `Installed Software` lists installed software and lets you request a fresh inventory on Windows and Linux. Software actions require Windows.
+- `Patch Management` shows pending and installed Windows patch inventory and can open Scheduled Job drafts for ad-hoc Windows update installs. It is unavailable on Linux.
+- `Services`, `Processes`, `File Management` and `Remote Shell` work on both platforms. `Remote Desktop` requires Windows. Linux has no Windows Registry.
 - `Agent Updates` under Backend Tools starts install-equivalent Agent repair and shows live or historical update timeline, status, duration, failure detail, and Scheduled Job links beside full-height history grid.
 - `Activity History` shows quick job and automation output tied to the device, with scheduled-job activity names linking back to the job history and task timelines showing start, finish, and compact duration.
 - `Watchdogs` shows active incidents, effective watchdog assignments, and device-level suppressions.
@@ -58,7 +58,7 @@ Device Summary collects the last-known inventory and action tabs for one endpoin
 
 1. Open `Backend Tools > Agent Updates` from Device Summary.
 2. Select `Update Now`.
-3. Confirm service interruption. Borealis may restart Agent, UltraVNC, and WireGuard managed services. Native Windows RDP remains running unless its health path requires recovery.
+3. Confirm service interruption. Borealis may restart the Agent and its WireGuard services. On Windows it may also restart UltraVNC. Native RDP stays running unless it needs recovery.
 4. Keep Agent Updates open to follow live progress. Selecting historical row loads its timeline; Scheduled Job link opens authoritative run history.
 
 Operator-requested updates perform install-equivalent repair even when installed binary already matches Engine artifact. Device identity, enrollment, trust, and Engine association stay preserved. Hourly checks remain non-disruptive when no newer artifact exists.
@@ -108,6 +108,8 @@ Operator-requested updates perform install-equivalent repair even when installed
     - Agent patch role: `Data/Agent/internal/roles/patch_management/`
 
     ### Runtime behavior
+
+    - Device Summary uses the selected Agent OS to enable Windows tools. A direct registry or patch link on another platform renders an explanation without mounting the tool. Desktop navigation reuses a matching device selection. A direct link resolves the target before the viewer reads sessions or credentials. These presentation checks do not grant access or replace Site and execution ownership checks.
 
     - `worker_operation_activity_deletion.go` locks the exact targeted activity IDs before validating private execution custody. Device history clearing, scheduled activity deletion and device purge share this guard; unresolved or malformed bindings roll back the caller transaction. Valid committed receipt tombstones may be deleted. A lost Agent commit acknowledgement followed by explicit terminal-history deletion can leave its local receipt pending because missing history cannot prove the original digest; it never authorizes re-execution. `parseActivityMetadata` excludes private worker correlation from public activity payloads.
 

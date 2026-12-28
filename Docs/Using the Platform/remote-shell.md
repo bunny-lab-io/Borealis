@@ -1,6 +1,6 @@
 # Remote Shell
 
-Remote Shell opens an interactive PowerShell or shell session over the managed WireGuard tunnel. Use it for focused diagnostics, command-line repairs, and quick inspection when full automation is unnecessary.
+Remote Shell opens an interactive PowerShell session on Windows or a Bash or sh session on Linux over the managed WireGuard tunnel. Use it for focused diagnostics, command-line repairs, and quick inspection when full automation is unnecessary.
 
 <figure class="bo-screenshot">
   <img src="../Reference/images/repo_screenshots/Device_Remote_Shell.png" alt="Borealis Remote Shell" loading="lazy">

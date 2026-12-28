@@ -16,6 +16,8 @@ Start each month at revision 1. Increase the revision for each normal release. S
 
 For the first clustering release, state the fresh-install requirement in both the candidate and stable release notes. Link to [Updating the Engine](updating-the-engine.md). Keep the original standalone installation and backups intact. Subsequent releases must retain compatible upgrade paths within this generation.
 
+Link the [platform support matrix](../index.md) in both sets of notes. Windows supports UltraVNC, RDP, Registry, patching and eligible uninstall actions. Linux supports package inventory and refresh only. Linux package modification and patching are deferred, Remote Desktop is unsupported and Registry does not apply.
+
 Before merge, verify an eligible current-generation source and immutable target, update order, interruption and supported retry. Check schema expansion and deferred finalization. After authorized stable publication, promote the entire qualification cluster and verify every active node reaches the stable tag and commit before schema finalization. Verify data, identity and service continuity and test a separate clean stable install.
 
 === "Prepare via GitHub"
