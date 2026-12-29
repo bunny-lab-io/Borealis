@@ -523,6 +523,40 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 pod["metadata"]["deletionTimestamp"] = "still terminating"
                 discover(retired, pods=[pod])
 
+    @staticmethod
+    def stopped_role(base, phase="Succeeded"):
+        return {
+            "metadata": {"name": base + "-old", "uid": base + "-uid",
+                         "labels": {"app.kubernetes.io/name": base}},
+            "spec": {"nodeName": "a", "containers": [{"name": base}]},
+            "status": {"phase": phase, "containerStatuses": [
+                {"name": base, "ready": False, "state": {"terminated": {
+                    "exitCode": 0 if phase == "Succeeded" else 1, "finishedAt": "2026-12-29T05:07:03Z"}}}]},
+        }
+
+    def test_role_inventory_keeps_uncertain_predecessors_and_never_counts_history_as_live(self):
+        for base in MODULE.SITE_WORKER_IMAGE_ENV:
+            with self.subTest(base=base):
+                old = self.stopped_role(base)
+                uncertain = [self.stopped_role(base, phase) for phase in ("Running", "Pending", "Unknown")]
+                for field in ("terminating", "missing status", "waiting", "sidecar"):
+                    pod = copy.deepcopy(old)
+                    if field == "terminating":
+                        pod["metadata"]["deletionTimestamp"] = "now"
+                    elif field == "missing status":
+                        pod["status"].pop("containerStatuses")
+                    elif field == "waiting":
+                        pod["status"]["containerStatuses"][0]["state"] = {"waiting": {}}
+                    else:
+                        pod["spec"]["initContainers"] = [{"name": "sidecar", "restartPolicy": "Always"}]
+                    uncertain.append(pod)
+                with mock.patch.object(MODULE, "kubectl", return_value=json.dumps({
+                        "items": [old, *uncertain, self.stopped_role(base, "Failed")]})) as get:
+                    self.assertEqual(MODULE.worker_roles("pods"), uncertain)
+                    get.assert_called_once()
+                with mock.patch.object(MODULE, "kubectl", return_value=json.dumps({"items": [old]})):
+                    self.assertEqual(MODULE.worker_roles("pods"), [])
+
     def test_worker_image_handoff_waits_for_every_original_member(self):
         revision = "a" * 40
         legacy = "borealis-engine/site-worker:sha-" + "b" * 12
@@ -532,7 +566,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             for service in ("job-scheduler", "borealis-operator")}}
         self.assertEqual(MODULE.worker_image_policy("job-scheduler", images, legacy), legacy)
         self.assertEqual(MODULE.worker_image_policy("borealis-operator", images, legacy), f"{legacy},{target}")
-        for mode in ("ready", "old member", "absent member", "old terminating pod", "missing image",
+        for mode in ("ready", "restart history", "old member", "absent member", "old terminating pod", "missing image",
                      "unready operator", "interrupted handoff", "generic still eligible",
                      "removed", "removed and survivor drained", "removed stale", "removed active", "removed terminating", "removed pod", "removed foreign"):
             with self.subTest(mode=mode):
@@ -591,6 +625,11 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                             meta["name"] += "-other"
                         if mode == "removed pod":
                             pods.append({"metadata": meta, "spec": obj["spec"]["template"]["spec"], "status": {}})
+                if mode == "restart history":
+                    # Retained standalone Pods must not choose the incumbent, block the
+                    # member census or outlive the second, post-rollout scheduler read.
+                    pods.insert(0, self.stopped_role("borealis-operator"))
+                    pods.append(self.stopped_role("job-scheduler"))
                 if mode == "absent member":
                     nodes.pop()
                 if mode == "old terminating pod":
@@ -613,6 +652,8 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                     return json.dumps({"items": values})
 
                 with mock.patch.object(MODULE, "kubectl", side_effect=kube) as calls:
+                    if mode == "restart history":
+                        self.assertEqual(MODULE.current_worker_images(revision, images, False), (old, old))
                     if mode in ("removed", "removed and survivor drained"):
                         if resume:
                             # A single-member update drains the surviving scheduler.
@@ -658,7 +699,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                             for suffix in ("-a", "-b", "-c", "")]
                 if mode == "removed" or resume:
                     expected = [x for x in expected if not x.endswith(("-b", "-c"))]
-                self.assertEqual(patched, expected if mode in ("ready", "removed") or resume else
+                self.assertEqual(patched, expected if mode in ("ready", "restart history", "removed") or resume else
                                  expected[1:] if mode == "interrupted handoff" else [])
 
     def test_only_recognized_legacy_image_gets_the_original_worker_mount(self):
@@ -862,7 +903,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
         guard = mock.Mock()
         guard.items.return_value = [{"metadata": {"name": role}} for role in roles]
         guard.capture.return_value = {"replicas": 1}
-        with mock.patch.dict("sys.modules", conversion_writers=guard), mock.patch.object(MODULE, "legacy_worker_login_image", side_effect=lambda image: image), mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
+        with mock.patch.object(MODULE, "guard", guard), mock.patch.object(MODULE, "legacy_worker_login_image", side_effect=lambda image: image), mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
                 mock.patch.object(MODULE, "kubectl", side_effect=kubectl), \
                 mock.patch.object(MODULE, "reconcile_one", side_effect=reconcile), \
                 mock.patch.object(MODULE, "finish_worker_rollout") as finish:
@@ -886,7 +927,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 if fail_at == "restore":
                     guard.verify_deployment.side_effect = RuntimeError("unavailable")
                 expected = {"restore": "restoration incomplete", "conflicting-owner": "ambiguous"}.get(fail_at, "unknown")
-                with mock.patch.dict("sys.modules", conversion_writers=guard), mock.patch.object(
+                with mock.patch.object(MODULE, "guard", guard), mock.patch.object(
                         MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value={}), mock.patch.object(
                         MODULE, "local_image_digest"), mock.patch.object(MODULE, "staged_site_worker_image"), mock.patch.object(
                         MODULE, "current_worker_images", return_value=(None, None)), mock.patch.object(

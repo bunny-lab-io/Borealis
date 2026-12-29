@@ -7,6 +7,7 @@ import argparse
 import base64
 import copy
 import hashlib
+import importlib.util
 import ipaddress
 import json
 import pathlib
@@ -17,6 +18,13 @@ import sys
 import time
 from typing import Any
 
+
+# Engine.sh also loads this file with runpy, without the script directory on sys.path.
+_WRITER_SPEC = importlib.util.spec_from_file_location(
+    "conversion_writers", pathlib.Path(__file__).with_name("conversion_writers.py")
+)
+guard = importlib.util.module_from_spec(_WRITER_SPEC)
+_WRITER_SPEC.loader.exec_module(guard)
 
 NAMESPACE = "borealis"
 DEPLOYMENT_SERVICES = {
@@ -416,7 +424,12 @@ def worker_env(obj: dict, base: str, *, pod: bool = False) -> str:
 
 def worker_roles(kind: str) -> list[dict]:
     selector = "app.kubernetes.io/name in (borealis-operator,job-scheduler)"
-    return json.loads(kubectl("-n", NAMESPACE, "get", kind, "-l", selector, "-o", "json"))["items"]
+    roles = json.loads(kubectl("-n", NAMESPACE, "get", kind, "-l", selector, "-o", "json"))["items"]
+    # Retained pre-restart executions cannot launch Workers or renew leases.
+    # Keep terminating and uncertain predecessors in every handoff observation.
+    if kind == "pods":
+        return [pod for pod in roles if not guard.terminal(pod)]
+    return roles
 
 
 def worker_engine_nodes() -> list[dict]:
@@ -1332,7 +1345,6 @@ def main() -> int:
         exclusive.update(SITE_WORKER_IMAGE_ENV)
     stopped = {}
     if initializing:
-        import conversion_writers as guard
         inventory = {d["metadata"]["name"]: d for d in guard.items("deployments")}
         originals = {base: guard.capture(inventory[base]) for base in selected_bases}
         for base in exclusive:
