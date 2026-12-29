@@ -1802,10 +1802,10 @@ verify_cnpg_cutover_runtime "$cnpg_url"
         workflow = (
             REPO_ROOT / "Data/Engine/K3s/cluster/cluster-node-workflow.sh"
         ).read_text(encoding="utf-8")
-        discovery = workflow.index('get "${worker}" >/dev/null 2>&1')
-        readiness = workflow.index('wait --for=condition=Ready "${worker}"')
-        self.assertLess(discovery, readiness)
-        self.assertIn("Site worker %s was not recreated after database cutover", workflow)
+        self.assertLess(workflow.index("trap restore_cluster_services EXIT"), workflow.index("writer_guard drain"))
+        self.assertLess(workflow.index("writer_guard commit"), workflow.rindex("writer_guard restore"))
+        guard = (REPO_ROOT / "Data/Engine/K3s/cluster/conversion_writers.py").read_text()
+        self.assertIn('wait_for(lambda: workers_ready(state["workers"]), 300', guard)
 
     def test_root_cluster_workflow_uses_scoped_pinned_git_revision(self):
         workflow = (

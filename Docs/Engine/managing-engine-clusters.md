@@ -119,7 +119,9 @@ After first-host preparation succeeds, open **Admin Settings → Cluster Managem
 
 Enablement creates the cluster CRDs, controller RBAC, node manager, fixed Cluster Virtual IP resources, per-node workloads, application availability policies, and CloudNativePG migration workflow.  Existing standalone PostgreSQL remains authoritative until logical import validates and traffic cuts over. CloudNativePG inherits the deployed database CPU/memory requests and limits, including profile-derived limits and explicit overrides. Missing, unsupported or changing resource bounds stop enablement; repair the source deployment before retrying.
 
-During database cutover, Borealis stops scheduler and operator assignments, gracefully drains site workers, and then pauses remaining database clients before the dump.  The old PVC and encrypted dump remain retained after the old StatefulSet scales down.
+During database cutover, Borealis pauses the API, operator, scheduler and controller, then drains the operator’s Site Workers before copying data. Pods that finished during an earlier restart can remain visible. Leave them in place. Borealis checks whether their containers can still run. The old volume and encrypted dump remain after cutover.
+
+If shutdown or import fails before the database switch, Borealis restores the original replica counts and verifies readiness against the original database. A restored API may need an Aegis unlock. If database routes disagree or restoration fails, keep the installation intact and check the failed operation before retrying. For a first conversion on an older build that stopped only the API, see [Recover a stopped API](engine-maintenance-commands.md#recover-a-stopped-api-after-an-interrupted-first-conversion).
 
 !!! warning "One-Way Database Cutover"
     Cluster enablement does not automatically move database traffic back into the standalone StatefulSet.  Restoring from the retained old PVC or encrypted dump is explicit recovery work.

@@ -32,6 +32,20 @@ sudo bash Engine.sh --network-mode local --service wireguard-tunnel reconcile
 !!! tip "WebUI HMR"
     Use [WebUI HMR Development](webui-hmr-development.md) for standalone frontend edit loops. Enabled clusters reject dev service commands, including restart/reload; existing isolation recovery stays available through Cluster Management. `webui-frontend rebuild dev` syncs staged WebUI source into the runtime HMR copy and reconciles only the WebUI workload when WebUI inputs changed.
 
+## Recover a stopped API after an interrupted first conversion
+
+Use this only when the first Enable Cluster operation failed before the database dump, leaving just the original API at zero replicas. Keep conversion stopped. Confirm there is one original Engine, no remaining action, a verified off-host restore of the standalone database and an empty CNPG application database. Compare the running installation with the pre-conversion record, including the API image, bridge configuration, Deployment UID and PostgreSQL system identifier.
+
+From the original installation root, use the reviewed recovery helper from a corrected source checkout. For an older installation, supply the helper separately without changing installed release files. Set the four shell variables from the verified helper path and your independent records.
+
+```sh
+sudo python3 -IB "$helper" recover-api "$failed_operation" "$api_deployment_uid" "$database_system_id" check
+# Only after the check passes and the outage is still confined to the API.
+sudo python3 -IB "$helper" recover-api "$failed_operation" "$api_deployment_uid" "$database_system_id" restore
+```
+
+The helper checks again and conditionally restores the original single replica. Confirm login, Site data, database routing and the unchanged failed operation. If any result is uncertain, inspect the live Deployment and endpoints before further action. Do not replay conversion, remove completed Pods or restore an empty pre-import backup.
+
 ## Restart an Engine
 
 | Situation | What to do |
@@ -90,6 +104,8 @@ Traefik dynamic routes keep same ClusterIP target. No Traefik reload or route-fi
     ```
 
 ??? example "Detailed Codex Breakdown"
+
+    `Data/Engine/K3s/cluster/conversion_writers.py` provides the one-time pre-dump API repair. The narrow legacy case requires the initial applied single-replica template, one scale to zero, the failed original action and an idle standalone database. It does not resume the operation or change its history.
 
     ### Related documentation
 

@@ -173,30 +173,26 @@ migration_dump="${migration_dir}/standalone-to-cnpg-$(date -u +%Y%m%dT%H%M%SZ).d
 engine_secret="${repo_root}/Engine/Services/api-backend/secrets/engine_secret.txt"
 [[ -s "${engine_secret}" ]] || { printf 'Engine secret missing; encrypted migration dump cannot be created.\n' >&2; exit 1; }
 
-if k3s kubectl -n "${namespace}" get statefulset/postgres-db >/dev/null 2>&1 && [[ "$(k3s kubectl -n "${namespace}" get statefulset/postgres-db -o jsonpath='{.spec.replicas}')" != "0" ]]; then
-  declare -A original_replicas=()
-  mapfile -t original_site_workers < <(k3s kubectl -n "${namespace}" get pod \
-    -l "app.kubernetes.io/name=site-worker,app.kubernetes.io/managed-by=borealis-operator" \
-    -o name)
-  for deployment in api-backend borealis-operator job-scheduler borealis-cluster-controller; do
-    if k3s kubectl -n "${namespace}" get "deployment/${deployment}" >/dev/null 2>&1; then
-      original_replicas["${deployment}"]="$(k3s kubectl -n "${namespace}" get "deployment/${deployment}" -o jsonpath='{.spec.replicas}')"
-      k3s kubectl -n "${namespace}" scale "deployment/${deployment}" --replicas=0
-      k3s kubectl -n "${namespace}" wait --for=delete pod -l "app.kubernetes.io/name=${deployment}" --timeout=3m
-    fi
-  done
-  # Site workers are intentionally bare, operator-owned Pods. Stop operator first,
-  # then let each worker's preStop/readiness contract drain it before database dump.
-  k3s kubectl -n "${namespace}" delete pod \
-    -l "app.kubernetes.io/name=site-worker,app.kubernetes.io/managed-by=borealis-operator" \
-    --ignore-not-found=true --wait=true --timeout=5m
+# Keep the intent and its compensation under the same exclusive host owner.
+exec {writer_lock}>"${migration_dir}/writers.lock"
+flock -n "${writer_lock}" || { printf 'Another writer handoff is active.\n' >&2; exit 1; }
+writer_guard() { python3 -B "${script_dir}/conversion_writers.py" "$@"; }
+writer_mode="$(writer_guard prepare)"
+if [[ "${writer_mode}" == standalone ]]; then
   restore_cluster_services() {
-    local deployment=""
-    for deployment in "${!original_replicas[@]}"; do
-      k3s kubectl -n "${namespace}" scale "deployment/${deployment}" --replicas="${original_replicas[${deployment}]}" >/dev/null 2>&1 || true
-    done
+    local result=$?
+    trap - EXIT TERM INT HUP
+    if ! writer_guard restore; then
+      printf 'Writer recovery incomplete (original exit %s). Inspect database routing and writers.json before retry.\n' "${result}" >&2
+      exit 1
+    fi
+    exit "${result}"
   }
   trap restore_cluster_services EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT
+  trap 'exit 129' HUP
+  writer_guard drain
   k3s kubectl -n "${namespace}" exec postgres-db-0 -- env PGPASSWORD="${postgres_password}" pg_dump -Fc -U "${postgres_user}" -d "${postgres_database}" \
     | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:"${engine_secret}" -out "${migration_dump}"
   primary_pod="$(k3s kubectl -n "${namespace}" get endpointslice \
@@ -225,37 +221,21 @@ PY
   [[ "${new_database_url}" == *"@borealis-postgres-rw"* || "${new_database_url}" == *"//borealis-postgres-rw"* ]] \
     || { printf 'Unable to construct CloudNativePG database URL.\n' >&2; exit 1; }
   encoded_database_url="$(printf '%s' "${new_database_url}" | base64 -w0)"
+  writer_guard switch "${primary_pod}"
   for runtime_secret in borealis-api-backend-runtime-env borealis-job-scheduler-runtime-env borealis-site-worker-runtime-env; do
-    if k3s kubectl -n "${namespace}" get "secret/${runtime_secret}" >/dev/null 2>&1; then
-      k3s kubectl -n "${namespace}" patch "secret/${runtime_secret}" --type=merge -p "{\"data\":{\"BOREALIS_DATABASE_URL\":\"${encoded_database_url}\"}}"
-    fi
+    k3s kubectl -n "${namespace}" patch "secret/${runtime_secret}" --type=merge -p "{\"data\":{\"BOREALIS_DATABASE_URL\":\"${encoded_database_url}\"}}"
   done
   runtime_temp="$(mktemp)"
   awk -v value="${new_database_url}" 'BEGIN {written=0} /^BOREALIS_DATABASE_URL=/ {print "BOREALIS_DATABASE_URL=" value; written=1; next} {print} END {if (!written) print "BOREALIS_DATABASE_URL=" value}' "${repo_root}/Engine/Deploy/runtime.env" > "${runtime_temp}"
   install -m 0600 "${runtime_temp}" "${repo_root}/Engine/Deploy/runtime.env"
   find "$(dirname -- "${runtime_temp}")" -maxdepth 1 -type f -name "$(basename -- "${runtime_temp}")" -delete
 
-  k3s kubectl -n "${namespace}" scale statefulset/postgres-db --replicas=0
-  restore_cluster_services
-  trap - EXIT
-  for deployment in api-backend borealis-operator job-scheduler borealis-cluster-controller; do
-    if [[ -n "${original_replicas[${deployment}]:-}" && "${original_replicas[${deployment}]}" != "0" ]]; then
-      k3s kubectl -n "${namespace}" rollout status "deployment/${deployment}" --timeout=5m
-    fi
-  done
-  for worker in "${original_site_workers[@]}"; do
-    # Operator recreates bare named Pods asynchronously. kubectl wait returns
-    # NotFound when issued before replacement Pod exists, so bound discovery
-    # separately before applying normal Ready deadline.
-    for attempt in {1..150}; do
-      if k3s kubectl -n "${namespace}" get "${worker}" >/dev/null 2>&1; then
-        break
-      fi
-      [[ "${attempt}" -lt 150 ]] || { printf 'Site worker %s was not recreated after database cutover.\n' "${worker}" >&2; exit 1; }
-      sleep 2
-    done
-    k3s kubectl -n "${namespace}" wait --for=condition=Ready "${worker}" --timeout=5m
-  done
+  writer_guard commit
+  trap - EXIT TERM INT HUP
+  writer_guard restore
+elif [[ "${writer_mode}" != converted ]]; then
+  printf 'Unverified migration state.\n' >&2
+  exit 1
 fi
 
 [[ -n "${api_image}" ]] || { printf 'BOREALIS_CLUSTER_API_IMAGE required to seed shared Agent artifacts.\n' >&2; exit 64; }

@@ -1326,46 +1326,73 @@ def main() -> int:
         # selecting its existing immutable image while the new voters join.
         local_image_digest(incumbent)
         images["site-worker"] = incumbent
-    stopped_generic_host_workloads: list[tuple[str, int]] = []
+    initializing = args.initialize and not args.candidate and not args.promote_candidate
+    exclusive = HOST_PORT_DEPLOYMENTS.intersection(selected_bases)
+    if set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases):
+        exclusive.update(SITE_WORKER_IMAGE_ENV)
+    stopped = {}
+    if initializing:
+        import conversion_writers as guard
+        inventory = {d["metadata"]["name"]: d for d in guard.items("deployments")}
+        originals = {base: guard.capture(inventory[base]) for base in selected_bases}
+        for base in exclusive:
+            if originals[base]["replicas"] and deployment_name(base, node) in inventory:
+                raise RuntimeError(f"{base}: ambiguous generic and node ownership")
+
+        def withdraw(base):
+            original = originals[base]
+            if original["replicas"]:
+                stopped[base] = original  # record before dispatch, including uncertain scale outcomes
+                guard.scale("deployment/" + base, original, 0)
+            guard.wait_stopped(f"{guard.NAME}={base},!borealis.io/node-workload",
+                               300 if base in HOST_PORT_DEPLOYMENTS else 120)
+
     try:
-        if args.initialize and set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases):
+        if initializing:
             for base in SITE_WORKER_IMAGE_ENV:
-                generic = json.loads(kubectl("-n", NAMESPACE, "get", f"deployment/{base}", "-o", "json"))
-                replicas = generic["spec"].get("replicas", 1)
-                if replicas:
-                    kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")
-                    stopped_generic_host_workloads.append((base, replicas))
-                kubectl("-n", NAMESPACE, "wait", "--for=delete", "pod", "-l",
-                        f"app.kubernetes.io/name={base},!borealis.io/node-workload", "--timeout=2m")
+                if base in exclusive:
+                    withdraw(base)
         for base in selected_bases:
             service = DEPLOYMENT_SERVICES[base]
-            if args.initialize and not args.candidate and not args.promote_candidate and base in HOST_PORT_DEPLOYMENTS:
-                generic = load_json(f"deployment/{base}") or {}
-                replicas = int(((generic.get("spec") or {}).get("replicas")) or 0)
-                if replicas > 0:
-                    kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")
-                    kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{base}", "--timeout=5m")
-                    stopped_generic_host_workloads.append((base, replicas))
+            if initializing and base in HOST_PORT_DEPLOYMENTS:
+                withdraw(base)
             if args.promote_candidate:
                 reconciled.append(promote_one(base, node, revision, images, network=network, incumbent=incumbent, legacy_login_image=legacy_login_image))
             else:
                 reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate, network=network, incumbent=incumbent, previous=previous, legacy_login_image=legacy_login_image))
-    except Exception:
-        for base, replicas in reversed(stopped_generic_host_workloads):
-            active_name = deployment_name(base, node)
-            if load_json(f"deployment/{active_name}"):
-                try:
-                    kubectl("-n", NAMESPACE, "scale", f"deployment/{active_name}", "--replicas=0")
-                except RuntimeError:
-                    pass
+    except Exception as failure:
+        if not stopped:
+            raise
+        # This is post-cutover. Never start generic writers until the same CNPG
+        # route is established and the replacement execution has really stopped.
+        guard.verify_route(args.image_manifest.resolve().parents[2], guard.TARGET)
+        current = {d["metadata"]["name"]: d for d in guard.items("deployments")}
+        errors = []
+        for base, original in reversed(stopped.items()):
             try:
-                kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", f"--replicas={replicas}")
-            except RuntimeError:
-                pass
+                active = deployment_name(base, node)
+                if active in current:
+                    obj = current[active]
+                    meta = obj["metadata"]
+                    labels = meta["labels"]
+                    guard.require(labels.get("borealis.io/engine-node") == node
+                                  and labels.get("borealis.io/node-workload") == "true"
+                                  and labels.get(guard.NAME) == base
+                                  and meta["annotations"].get("borealis.io/revision") == revision,
+                                  f"{active}: unverified replacement owner")
+                    guard.scale("deployment/" + active, guard.capture(obj), 0)
+                guard.wait_stopped(f"{guard.NAME}={base},borealis.io/node-workload=true", 120)
+                guard.scale("deployment/" + base, original, original["replicas"])
+                guard.verify_deployment(base, original)
+            except (RuntimeError, KeyError, ValueError) as exc:
+                errors.append(f"{base}: {exc}")
+        if errors:
+            raise RuntimeError(f"Node initialization failed ({failure}); restoration incomplete: " + "; ".join(errors)) from failure
         raise
-    if args.initialize and not args.candidate and not args.promote_candidate:
+    if initializing:
         for base in selected_bases:
-            kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")
+            if base not in exclusive:
+                guard.scale("deployment/" + base, originals[base], 0)
     if initialize_edge and not local_edge:
         subprocess.run([*tls_setup, "configure", runtime], check=True)
     if ("borealis-cluster-controller" in selected_bases and (args.initialize or args.promote_candidate)

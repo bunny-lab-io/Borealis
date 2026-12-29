@@ -608,13 +608,13 @@ def validate_pinned_dependency_adoption_contract() -> None:
         fail("cluster bootstrap must restart CNPG after installing snapshot CRDs")
     if 'k3s crictl inspecti "${api_image}"' not in workflow or "k3s ctr images list -q" in workflow:
         fail("cluster redeploy must resolve normalized image references through CRI")
-    operator_stop = workflow.find("for deployment in api-backend borealis-operator job-scheduler borealis-cluster-controller")
-    worker_stop = workflow.find("# Site workers are intentionally bare")
-    database_dump = workflow.find("pg_dump -Fc")
-    if min(operator_stop, worker_stop, database_dump) < 0 or not operator_stop < worker_stop < database_dump:
-        fail("cluster database migration must stop operator and drain site workers before dump")
-    if 'wait --for=condition=Ready "${worker}"' not in workflow:
-        fail("cluster database migration must wait for drained site workers to return after cutover")
+    guard = (ROOT / "Data/Engine/K3s/cluster/conversion_writers.py").read_text(encoding="utf-8")
+    if not (0 <= workflow.find("trap restore_cluster_services EXIT") < workflow.find("writer_guard drain")
+            < workflow.find("pg_dump -Fc") < workflow.find("writer_guard switch")):
+        fail("cluster conversion must arm recovery and drain before dump and routing switch")
+    if not (0 <= guard.find("for name in WRITERS:") < guard.find('stop_workers(state["workers"])')
+            and "wait_stopped(NAME +" in guard and 'wait_for(lambda: workers_ready(' in guard):
+        fail("cluster conversion must drain writers, then Workers, and verify their restoration")
     if "get endpointslice" not in workflow or "get endpoints borealis-postgres-rw" in workflow:
         fail("cluster database migration must resolve ready PostgreSQL primary through EndpointSlice")
     if 'pg_restore --clean --if-exists --no-owner -h 127.0.0.1' not in workflow:
@@ -820,9 +820,9 @@ def validate_cluster_workload_handoff_contract() -> None:
     except OSError as exc:
         fail(f"cannot read cluster workload reconciler: {exc}")
     required = {
-        "stopped_generic_host_workloads": "standalone host-port handoff tracking",
-        'kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")': "standalone host-port withdrawal",
-        "for base, replicas in reversed(stopped_generic_host_workloads)": "failed initialization restoration",
+        "stopped[base] = original": "standalone host-port handoff tracking",
+        'guard.scale("deployment/" + base, original, 0)': "standalone host-port withdrawal",
+        "for base, original in reversed(stopped.items())": "failed initialization restoration",
         'kubectl("-n", NAMESPACE, "scale", f"deployment/{candidate_name}", "--replicas=0")': "candidate host-port withdrawal before promotion",
         "existing_selector = promotion_selector(base, node, candidate, active)": "first member candidate promotion without prior active workload",
         "if active:": "immutable existing Deployment selector preservation",

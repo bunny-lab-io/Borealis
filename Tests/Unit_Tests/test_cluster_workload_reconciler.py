@@ -855,16 +855,47 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             self.assertEqual(legacy_login_image, "")
             self.assertEqual(previous, old)
             self.assertEqual(incumbent, images["site-worker"])
-            self.assertEqual(sum("wait" in call for call in calls), 2)
+            self.assertEqual(guard.wait_stopped.call_count, 2)
             return base
         argv = ["reconcile", "--node", "engine-01", "--revision", revision, "--initialize",
                 "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
-        with mock.patch.object(MODULE, "legacy_worker_login_image", side_effect=lambda image: image), mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
+        guard = mock.Mock()
+        guard.items.return_value = [{"metadata": {"name": role}} for role in roles]
+        guard.capture.return_value = {"replicas": 1}
+        with mock.patch.dict("sys.modules", conversion_writers=guard), mock.patch.object(MODULE, "legacy_worker_login_image", side_effect=lambda image: image), mock.patch.object(MODULE, "local_image_digest"), mock.patch.object(MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value=images), \
                 mock.patch.object(MODULE, "kubectl", side_effect=kubectl), \
                 mock.patch.object(MODULE, "reconcile_one", side_effect=reconcile), \
                 mock.patch.object(MODULE, "finish_worker_rollout") as finish:
             self.assertEqual(MODULE.main(), 0)
             finish.assert_called_once_with(revision, images, images["site-worker"])
+
+    def test_initialization_compensates_even_first_uncertain_withdrawal(self):
+        roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
+        argv = ["reconcile", "--node", "engine-01", "--revision", "a" * 40, "--initialize",
+                "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
+        for fail_at in ("first", "second", "restore", "conflicting-owner"):
+            with self.subTest(fail_at=fail_at):
+                guard = mock.Mock()
+                guard.items.return_value = [{"metadata": {"name": role}} for role in roles]
+                guard.capture.return_value = {"replicas": 1}
+                if fail_at == "conflicting-owner":
+                    guard.items.return_value.append({"metadata": {"name": MODULE.deployment_name(roles[0], "engine-01")}})
+                guard.wait_stopped.side_effect = [RuntimeError("unknown"), None]
+                if fail_at == "second":
+                    guard.wait_stopped.side_effect = [None, RuntimeError("unknown"), None, None]
+                if fail_at == "restore":
+                    guard.verify_deployment.side_effect = RuntimeError("unavailable")
+                expected = {"restore": "restoration incomplete", "conflicting-owner": "ambiguous"}.get(fail_at, "unknown")
+                with mock.patch.dict("sys.modules", conversion_writers=guard), mock.patch.object(
+                        MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value={}), mock.patch.object(
+                        MODULE, "local_image_digest"), mock.patch.object(MODULE, "staged_site_worker_image"), mock.patch.object(
+                        MODULE, "current_worker_images", return_value=(None, None)), mock.patch.object(
+                        MODULE, "reconcile_one") as create, self.assertRaisesRegex(RuntimeError, expected):
+                    MODULE.main()
+                create.assert_not_called()
+                count = {"second": 2, "conflicting-owner": 0}.get(fail_at, 1)
+                self.assertEqual(guard.verify_deployment.call_count, count)
+                self.assertEqual([c.args[2] for c in guard.scale.call_args_list], [0] * count + [1] * count)
 
     def test_site_worker_image_requires_the_immutable_worker_reference(self):
         for ref in ("", "borealis-engine/site-worker:latest", "docker.io/other/site-worker@sha256:" + "a" * 64,
