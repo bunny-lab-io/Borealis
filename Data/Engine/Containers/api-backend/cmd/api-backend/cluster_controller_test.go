@@ -1159,16 +1159,19 @@ func TestSafeRemovalPostgresPodObservationRequiresUsableEvidence(t *testing.T) {
 }
 
 func TestSafeRemovalPostgresDepartureFailureStopsBeforeFencing(t *testing.T) {
-	for _, failure := range []string{"occupied_deadline", "lease_cancelled", "observation_failed"} {
+	for _, failure := range []string{"occupied_deadline", "lease_cancelled", "observation_failed", "lost_backing"} {
 		t.Run(failure, func(t *testing.T) {
 			nodes := []clusterControllerNode{
 				{ID: "11111111-1111-4111-8111-111111111111", Name: "borealis-engine-01", ApplicationState: "active"},
 				{ID: "22222222-2222-4222-8222-222222222222", Name: "borealis-engine-02", ApplicationState: "active"},
 				{ID: "33333333-3333-4333-8333-333333333333", Name: "borealis-engine-03", ApplicationState: "active"},
 			}
-			operation := clusterControllerOperation{Kind: "node_remove", TargetNodeID: nodes[1].ID, Payload: map[string]any{
+			operation, objects, point, _ := recoveryFixture(t)
+			operation.Kind, operation.TargetNodeID = "node_remove", nodes[1].ID
+			operation.Payload = map[string]any{
 				"emergency": false, "removal_node_ids": []any{nodes[1].ID, nodes[2].ID}, "target_size": int64(1),
-			}}
+			}
+			var lostBacking atomic.Bool
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			ctx, loseLease := context.WithCancelCause(ctx)
@@ -1178,12 +1181,19 @@ func TestSafeRemovalPostgresDepartureFailureStopsBeforeFencing(t *testing.T) {
 			instances.Store(3)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 				switch {
-				case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/clusters/borealis-postgres"):
+				case request.Method == http.MethodPost && request.URL.Path == strings.TrimSuffix(recoveryBackups, "/"):
+					w.WriteHeader(http.StatusConflict)
+				case request.Method == http.MethodGet && request.URL.Path == recoveryLonghorn+"snapshots/"+point && lostBacking.Load():
+					http.NotFound(w, request)
+				case request.Method == http.MethodGet && request.URL.Path == clusterSSHStoragePostgresPath:
+					pg := objects[clusterSSHStoragePostgresPath]
 					_ = json.NewEncoder(w).Encode(map[string]any{
+						"apiVersion": pg["apiVersion"], "kind": pg["kind"], "metadata": pg["metadata"],
 						"spec": map[string]any{"instances": instances.Load()},
 						"status": map[string]any{
 							"currentPrimary": "borealis-postgres-1", "targetPrimary": "borealis-postgres-1",
-							"instances": instances.Load(), "readyInstances": instances.Load(), "phase": "Cluster in healthy state",
+							"instancesReportedState": nestedMap(pg, "status")["instancesReportedState"],
+							"instances":              instances.Load(), "readyInstances": instances.Load(), "phase": "Cluster in healthy state",
 						},
 					})
 				case request.Method == http.MethodGet && strings.HasSuffix(request.URL.Path, "/pods") && request.URL.Query().Get("fieldSelector") != "":
@@ -1213,6 +1223,8 @@ func TestSafeRemovalPostgresDepartureFailureStopsBeforeFencing(t *testing.T) {
 						"spec":     map[string]any{"nodeName": "borealis-engine-02"},
 						"status":   map[string]any{"phase": "Running"},
 					}}})
+				case request.Method == http.MethodGet && objects[request.RequestURI] != nil:
+					_ = json.NewEncoder(w).Encode(objects[request.RequestURI])
 				default:
 					t.Errorf("unexpected Kubernetes mutation/request %s %s", request.Method, request.URL.String())
 					http.Error(w, "unexpected request", http.StatusBadRequest)
@@ -1223,11 +1235,21 @@ func TestSafeRemovalPostgresDepartureFailureStopsBeforeFencing(t *testing.T) {
 				kube:      &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()},
 				namespace: "borealis", jobPollInterval: time.Millisecond,
 			}
-			err := runner.Run(ctx, operation, clusterControllerStep{Name: "prepare_postgres_removal"}, nodes)
+			if err := runner.Run(ctx, operation, clusterControllerStep{Name: operation.CurrentStep}, nodes); err != nil {
+				t.Fatal(err)
+			}
+			lostBacking.Store(failure == "lost_backing")
+			operation.CurrentStep = "prepare_postgres_removal"
+			err := runner.Run(ctx, operation, clusterControllerStep{Name: operation.CurrentStep}, nodes)
 			if err == nil {
 				t.Fatal("unproven PostgreSQL departure allowed removal to advance")
 			}
 			switch failure {
+			case "lost_backing":
+				if !strings.Contains(err.Error(), "required recovery object missing") || patches.Load() != 0 || instances.Load() != 3 || observations.Load() != 0 {
+					t.Fatalf("lost recovery point must stop before scale or departure checks: patches=%d instances=%d observations=%d err=%v", patches.Load(), instances.Load(), observations.Load(), err)
+				}
+				return
 			case "occupied_deadline":
 				if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "borealis-engine-02") {
 					t.Fatalf("missing occupied-target deadline diagnostic: %v", err)
