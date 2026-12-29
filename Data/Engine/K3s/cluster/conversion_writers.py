@@ -135,7 +135,11 @@ def ready(obj):
 def verify_deployment(name, original):
     resource = "deployment/" + name
     run("rollout", "status", resource, "--timeout=5m", timeout=315)
-    obj = get(resource)
+    verify_ready_replicas(get(resource), name, original)
+
+
+def verify_ready_replicas(obj, name, original):
+    resource = "deployment/" + name
     status = obj["status"]
     require(identity(obj) == original["uid"] and obj["spec"]["replicas"] == original["replicas"]
             and status.get("observedGeneration") == obj["metadata"]["generation"]
@@ -213,9 +217,7 @@ def active_owner(primary=None):
     return owner
 
 
-def stopped_api(root, operation, uid, db_id):
-    """Only the initial, failed, pre-dump conversion of an unconverted single Engine."""
-    require(not any((root / "Engine/Backups/ClusterMigration").iterdir()), "Migration artifacts exist")
+def verify_failed_action(operation):
     nodes = items("nodes")
     require(len(nodes) == 1 and ready(nodes[0]), "Expected one ready original Engine")
     jobs = items("jobs", "-l", NAME + "=borealis-node-action")
@@ -223,9 +225,44 @@ def stopped_api(root, operation, uid, db_id):
             and not jobs[0]["status"].get("active") and not jobs[0]["status"].get("terminating")
             and any(c["type"] == "Failed" and c["status"] == "True" for c in jobs[0]["status"]["conditions"])
             and not executions(NAME + "=borealis-node-action"), "Conversion execution not settled")
+
+
+def verify_empty_target():
     primary = endpoint(TARGET)
-    require(sql("SELECT to_regnamespace('engine') IS NULL AND NOT pg_is_in_recovery()", primary["name"]) == "t",
+    cluster = get("clusters.postgresql.cnpg.io/borealis-postgres")
+    pod = get("pod/" + primary["name"])
+    require(cluster["spec"]["instances"] == 1 and cluster["status"]["currentPrimary"] == primary["name"]
+            and identity(pod) == primary["uid"] and ready(pod)
+            and any(ref.get("controller") and ref["uid"] == identity(cluster)
+                    for ref in pod["metadata"]["ownerReferences"]),
+            "Unverified CNPG primary")
+    require(sql("SELECT to_regnamespace('engine') IS NULL AND NOT pg_is_in_recovery()"
+                " AND NOT EXISTS (SELECT FROM pg_stat_user_tables)", primary["name"]) == "t",
             "CNPG may already contain application data")
+
+
+def verify_failed_source(operation, db_id):
+    result = sql("""SELECT o.id || ':' || p.system_identifier FROM engine.cluster_state s
+                    JOIN engine.cluster_operations o ON o.kind='cluster_enable'
+                    CROSS JOIN pg_control_system() p
+                    WHERE s.id=1 AND s.enabled=0 AND s.active_size=1 AND s.desired_size=1
+                      AND coalesce(s.active_operation_id,'')='' AND s.hmr_state='inactive'
+                      AND o.state='failed' AND o.current_step='apply_cluster_foundation'
+                      AND o.attempt=1 AND o.finished_at IS NOT NULL AND NOT pg_is_in_recovery()
+                      AND NOT EXISTS (SELECT FROM engine.cluster_operations WHERE state NOT IN ('failed','cancelled','succeeded'))
+                      AND NOT EXISTS (SELECT FROM engine.activity_history WHERE finished_at IS NULL)
+                      AND NOT EXISTS (SELECT FROM engine.job_scheduler_workers WHERE claimed_count<>0)
+                      AND NOT EXISTS (SELECT FROM engine.job_scheduler_work_items
+                                      WHERE status NOT IN ('succeeded','failed','cancelled','agent_result_committed'))
+                      AND NOT EXISTS (SELECT FROM pg_prepared_xacts)""")
+    require(result == operation + ":" + db_id, "Standalone authority or failed operation differs")
+
+
+def stopped_api(root, operation, uid, db_id):
+    """Only the initial, failed, pre-dump conversion of an unconverted single Engine."""
+    require(not any((root / "Engine/Backups/ClusterMigration").iterdir()), "Migration artifacts exist")
+    verify_failed_action(operation)
+    verify_empty_target()
     source = verify_route(root, SOURCE)
     api = get("deployment/api-backend")
     current = capture(api)
@@ -243,18 +280,7 @@ def stopped_api(root, operation, uid, db_id):
         obj = get("deployment/" + name)
         require(obj["spec"]["replicas"] > 0 and obj["status"]["readyReplicas"] == obj["spec"]["replicas"],
                 f"{name}: not an API-only interruption")
-    result = sql("""SELECT o.id || ':' || p.system_identifier FROM engine.cluster_state s
-                    JOIN engine.cluster_operations o ON o.kind='cluster_enable'
-                    CROSS JOIN pg_control_system() p
-                    WHERE s.id=1 AND s.enabled=0 AND s.active_size=1 AND s.desired_size=1
-                      AND coalesce(s.active_operation_id,'')='' AND s.hmr_state='inactive'
-                      AND o.state='failed' AND o.current_step='apply_cluster_foundation'
-                      AND o.attempt=1 AND o.finished_at IS NOT NULL AND NOT pg_is_in_recovery()
-                      AND NOT EXISTS (SELECT FROM engine.cluster_operations WHERE state NOT IN ('failed','cancelled','succeeded'))
-                      AND NOT EXISTS (SELECT FROM engine.activity_history WHERE finished_at IS NULL)
-                      AND NOT EXISTS (SELECT FROM engine.job_scheduler_workers WHERE claimed_count<>0)
-                      AND NOT EXISTS (SELECT FROM pg_prepared_xacts)""")
-    require(result == operation + ":" + db_id, "Standalone authority or failed operation differs")
+    verify_failed_source(operation, db_id)
     return dict(current, replicas=1, generation=1), source
 
 
@@ -397,6 +423,61 @@ def restore(root, state):
         state.pop("cluster", None)
 
 
+def verify_untouched_drain(root, state):
+    """The exclusive writer lock is held. No effects may be adopted or compensated here."""
+    path = root / "Engine/Backups/ClusterMigration"
+    require(state["phase"] == "draining" and not state.get("cluster") and not state.get("target")
+            and {p.name for p in path.iterdir()} == {"writers.json", "writers.lock"},
+            "Cannot establish a pre-dump drain")
+    require(state["workers"] == {} and not executions(NAME + "=" + WORKER),
+            "Site Worker execution requires reconciliation")
+    require(set(state["deployments"]) == set(WRITERS), "Incomplete writer recovery record")
+    for name, original in state["deployments"].items():
+        obj = get("deployment/" + name)
+        require(original["replicas"] > 0 and capture(obj) == original, f"{name}: original scale or owner changed")
+        verify_ready_replicas(obj, name, original)
+    require(capture(get("statefulset/postgres-db")) == state["postgres"]
+            and verify_route(root, SOURCE) == state["source"], "Standalone database identity or route changed")
+    verify_empty_target()
+
+
+def retry_untouched_drain(root, state):
+    owner = active_owner()
+    if owner == state["owner"]:
+        return False  # Same attempt still owns normal partial-drain compensation.
+    operation, attempt = owner.rsplit(":", 1)
+    previous, number = state["owner"].rsplit(":", 1)
+    require(operation and operation == previous and int(attempt) > int(number) > 0, "Different or stale conversion owner")
+    verify_untouched_drain(root, state)
+    require(active_owner() == owner, "Conversion authority changed during reconciliation")
+    print(f"Verified unchanged drain {state['owner']} for retry {owner}", file=sys.stderr)
+    state["owner"] = owner
+    return True
+
+
+def settle_untouched_drain(root, operation, db_id, expected_digest, apply=False):
+    """Older installations cannot reconcile this intent on Retry. Only settle an inert local checkpoint."""
+    import fcntl
+    import hashlib
+
+    path = root / "Engine/Backups/ClusterMigration/writers.json"
+    require(not path.is_symlink() and not path.with_suffix(".lock").is_symlink(), "Unexpected writer journal link")
+    with open(path.with_suffix(".lock"), "rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raw = path.read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == expected_digest, "Writer receipt differs from retained copy")
+        state = json.loads(raw)
+        require(state["owner"] == operation + ":1", "Not the initial failed conversion")
+        verify_failed_action(operation)
+        verify_untouched_drain(root, state)
+        verify_failed_source(operation, db_id)
+        require(path.read_bytes() == raw, "Writer receipt changed during reconciliation")
+        print("Verified unchanged original writers and standalone authority", operation, flush=True)
+        if apply:
+            save(path, state, "restored")
+            print("No scale or database change. Conversion remains failed.")
+
+
 def handoff(root, action, primary=None):
     path = root / "Engine/Backups/ClusterMigration/writers.json"
     state = json.loads(path.read_text()) if path.exists() else None
@@ -405,6 +486,10 @@ def handoff(root, action, primary=None):
                 "Missing completed database handoff")
         verify_route(root, TARGET, checkpoint=state)
     elif action == "prepare":
+        if state and state["phase"] == "draining" and retry_untouched_drain(root, state):
+            save(path, state, "draining")
+            print("standalone")
+            return
         if state and state["phase"] in ("draining", "switching", "cutover"):
             restore(root, state)
             save(path, state, "restored")
@@ -448,7 +533,10 @@ def handoff(root, action, primary=None):
 if __name__ == "__main__":
     if len(sys.argv) == 6 and sys.argv[1] == "recover-api" and sys.argv[5] in ("check", "restore"):
         recover_api(Path.cwd(), *sys.argv[2:5], apply=sys.argv[5] == "restore")
+    elif len(sys.argv) == 6 and sys.argv[1] == "reconcile-drain" and sys.argv[5] in ("check", "settle"):
+        settle_untouched_drain(Path.cwd(), *sys.argv[2:5], apply=sys.argv[5] == "settle")
     elif len(sys.argv) in (2, 3):
         handoff(Path(__file__).resolve().parents[4], *sys.argv[1:])
     else:
-        raise SystemExit("Expected recover-api FAILED_OPERATION API_UID DATABASE_SYSTEM_ID check|restore")
+        raise SystemExit("Expected recover-api FAILED_OPERATION API_UID DATABASE_SYSTEM_ID check|restore "
+                         "or reconcile-drain FAILED_OPERATION DATABASE_SYSTEM_ID WRITER_SHA256 check|settle")

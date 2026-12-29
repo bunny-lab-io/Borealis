@@ -46,6 +46,23 @@ sudo python3 -IB "$helper" recover-api "$failed_operation" "$api_deployment_uid"
 
 The helper checks again and conditionally restores the original single replica. Confirm login, Site data, database routing and the unchanged failed operation. If any result is uncertain, inspect the live Deployment and endpoints before further action. Do not replay conversion, remove completed Pods or restore an empty pre-import backup.
 
+## Recover an interrupted conversion before the first scale
+
+If the first conversion stopped before **any** writer changed, wait for the original Engine, database and services to recover. Confirm that the conversion failed and the original action finished. On a corrected installation, have an administrator retry that same operation through the cluster operation API. Borealis checks the original writer counts, ownership, routing and empty destination before accepting the previous shutdown intent.
+
+For an older installation that cannot reconcile the previous attempt, keep other administration paused. Confirm a verified off-host restore, the original standalone PostgreSQL system identifier and a single failed first attempt. Preserve the original writer receipt off-host and compute its SHA-256 there. Use a reviewed copy of the corrected helper separately from the installed files. From the original installation root, supply the failed operation ID, database identifier and retained receipt digest.
+
+```sh
+sudo python3 -IB "$helper" reconcile-drain "$failed_operation" "$database_system_id" "$writer_sha256" check
+# Only with the same failed operation, evidence and exclusive access.
+sudo python3 -IB "$helper" reconcile-drain "$failed_operation" "$database_system_id" "$writer_sha256" settle
+```
+
+Verify the local receipt now records restored writers and the operation still shows failed. Use the administrator retry for that operation only. Some versions show no Retry button for conversion in Cluster Events. If the command result is unclear, read back both records before continuing.
+
+!!! warning
+    Stop if the database route, ownership or replica generation changed, any writer is unready, a Site Worker was present, or a dump or import might have started. Preserve the receipt and investigate the actual state. Never edit an operation, discard migration files or start a second conversion to clear this condition.
+
 ## Restart an Engine
 
 | Situation | What to do |
@@ -106,6 +123,10 @@ Traefik dynamic routes keep same ClusterIP target. No Traefik reload or route-fi
 ??? example "Detailed Codex Breakdown"
 
     `Data/Engine/K3s/cluster/conversion_writers.py` provides the one-time pre-dump API repair. The narrow legacy case requires the initial applied single-replica template, one scale to zero, the failed original action and an idle standalone database. It does not resume the operation or change its history.
+
+    Submit `POST /api/server/cluster/operations/{id}/retry` once with the original failed conversion UUID and `{"confirmation":"RETRY OPERATION"}` in an authenticated administrator session. Reconcile a lost response against the current operation and attempt in Cluster Events. A queued attempt still needs fresh preflight and writer checks.
+
+    The separate `reconcile-drain` mode takes the same nonblocking writer lock as conversion, binds the local receipt to the retained bytes and first failed action, and checks the disabled cluster with no active operation, unresolved work or prepared transaction. Only the unchanged pre-dump case can transition the local writer phase to `restored`. It never scales, imports, switches routes, changes database history or retries an action.
 
     ### Related documentation
 

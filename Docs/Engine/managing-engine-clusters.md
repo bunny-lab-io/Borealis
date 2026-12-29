@@ -123,6 +123,8 @@ During database cutover, Borealis pauses the API, operator, scheduler and contro
 
 If shutdown or import fails before the database switch, Borealis restores the original replica counts and verifies readiness against the original database. A restored API may need an Aegis unlock. If database routes disagree or restoration fails, keep the installation intact and check the failed operation before retrying. For a first conversion on an older build that stopped only the API, see [Recover a stopped API](engine-maintenance-commands.md#recover-a-stopped-api-after-an-interrupted-first-conversion).
 
+If the original Engine stopped after recording the shutdown intent but before scaling any writer, see [Recover an interrupted conversion before the first scale](engine-maintenance-commands.md#recover-an-interrupted-conversion-before-the-first-scale).
+
 !!! warning "One-Way Database Cutover"
     Cluster enablement does not automatically move database traffic back into the standalone StatefulSet.  Restoring from the retained old PVC or encrypted dump is explicit recovery work.
 
@@ -1186,6 +1188,7 @@ Before upgrading from a release without this ownership protocol, let active work
 
     ### Conversion recovery and pre-change snapshots
 
+    - Under the same host lock, a newer running attempt of the same conversion can adopt an untouched drain only after verifying the original standalone route and Pod, unchanged controller UIDs, generations, desired and ready counts, no Worker or dump, and an empty CNPG primary. Recheck active operation ownership before saving. Same-attempt compensation and completed cutover verification remain separate paths.
     - `Data/Engine/K3s/cluster/cluster-node-workflow.sh` holds the original host lock and arms exit compensation before the first scale. `conversion_writers.py` saves operation and attempt, controller UIDs, generations, counts, Worker identities and database Pod identity atomically in `Engine/Backups/ClusterMigration/writers.json`. The helper never stores connection strings. It reconciles an interrupted drain on entry. A changed authority or mixed route stops recovery. Inspect this receipt alongside the original Job and operation. Never edit the receipt to resume.
     - After cutover, a retry checks the original stopped StatefulSet UID, absence of executing standalone Pods, the CloudNativePG cluster UID, current primary, database routes and active conversion operation. A new primary Pod can serve the same verified cluster. A missing receipt for a stopped source or a different operation blocks continuation. The host repeats this proof after node workloads start, before it releases the lock. The cluster controller independently requires a single ready primary. Its service account does not need StatefulSet access.
     - A failed first initialization can leave a stopped node Deployment after the generic service returns. Reuse it only when the Engine, template and revision match, the observed generation is fully withdrawn and no executing or uncertain node Pod remains. Recheck its UID and use the latest resource version as a write precondition before applying the replacement.

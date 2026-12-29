@@ -1,4 +1,5 @@
 """Replays of conversion after standalone restart. No Kubernetes or host writes."""
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -22,6 +23,17 @@ def pod(name, phase="Succeeded"):
 def deployment(name, count=1):
     return {"metadata": {"name": name, "uid": name, "generation": 1}, "spec": {"replicas": count},
             "status": {"readyReplicas": count}}
+
+
+def target_objects():
+    return {
+        "clusters.postgresql.cnpg.io/borealis-postgres": {
+            "metadata": {"name": "pg", "uid": "cluster"}, "spec": {"instances": 1},
+            "status": {"currentPrimary": "primary"}},
+        "pod/primary": {"metadata": {"name": "primary", "uid": "pg",
+                                     "ownerReferences": [{"uid": "cluster", "controller": True}]},
+                        "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+    }
 
 
 class ConversionTests(unittest.TestCase):
@@ -79,8 +91,8 @@ class ConversionTests(unittest.TestCase):
                "status": {"conditions": [{"type": "Failed", "status": "True"}]}}
         with TemporaryDirectory() as directory, patch.object(writers, "items", side_effect=lambda k, *a:
                 [node] if k == "nodes" else [job] if k == "jobs" else [pod("api")]), patch.object(
-                writers, "get", side_effect=lambda k: api if k == "deployment/api-backend" else deployment(k)), patch.object(
-                writers, "endpoint", return_value={"name": "shadow"}), patch.object(
+                writers, "get", side_effect=lambda k: api if k == "deployment/api-backend" else target_objects().get(k, deployment(k))), patch.object(
+                writers, "endpoint", return_value={"name": "primary", "uid": "pg"}), patch.object(
                 writers, "verify_route", return_value="source"), patch.object(writers, "sql") as sql, patch.object(
                 writers, "scale") as scale:
             root = Path(directory)
@@ -216,9 +228,105 @@ writer_guard() {
                 writers.stop_workers({})
             run.assert_not_called()
 
+    def drain_fixture(self, root):
+        directory = root / "Engine/Backups/ClusterMigration"
+        directory.mkdir(parents=True)
+        (directory / "writers.lock").touch()
+        original = {n: deployment(n, 2 if n == "borealis-cluster-controller" else 1) for n in writers.WRITERS}
+        for d in original.values():
+            d["status"].update(observedGeneration=1, **{k: d["spec"]["replicas"] for k in
+                               ("availableReplicas", "updatedReplicas", "replicas")})
+        objects = {"deployment/" + k: v for k, v in original.items()}
+        objects["statefulset/postgres-db"] = deployment("postgres-db")
+        state = dict(phase="draining", owner="operation:1", source="standalone", workers={},
+                     deployments={n: writers.capture(v) for n, v in original.items()},
+                     postgres=writers.capture(objects["statefulset/postgres-db"]))
+        journal = directory / "writers.json"
+        journal.write_text(json.dumps(state))
+        objects.update(target_objects())
+        return journal, objects
+
+    def test_retry_after_intent_before_first_scale(self):
+        with TemporaryDirectory() as folder, patch.object(writers, "active_owner", return_value="operation:2"), patch.object(
+                writers, "verify_route", return_value="standalone"), patch.object(
+                writers, "endpoint", return_value={"name": "primary", "uid": "pg"}), patch.object(
+                writers, "sql", return_value="t"), patch.object(writers, "executions", return_value=[]), patch.object(
+                writers, "scale") as scale:
+            root = Path(folder)
+            journal, objects = self.drain_fixture(root)
+            with patch.object(writers, "get", side_effect=objects.__getitem__):
+                writers.handoff(root, "prepare")
+            self.assertEqual(json.loads(journal.read_text())["owner"], "operation:2")
+            self.assertEqual(json.loads(journal.read_text())["phase"], "draining")
+            scale.assert_not_called()
+
+    def test_no_rebinding_on_partial_drain_or_uncertain_ownership(self):
+        for fault in ("different", "stale", "uid", "partial", "unready", "route", "dump",
+                      "worker", "import", "owner changed", "target", "generation"):
+            with self.subTest(fault=fault), TemporaryDirectory() as folder, patch.object(
+                    writers, "active_owner", side_effect=[{"different": "another:2", "stale": "operation:0"}.get(
+                        fault, "operation:2"), "another:1" if fault == "owner changed" else "operation:2"]), patch.object(
+                    writers, "verify_route", return_value="other" if fault == "route" else "standalone"), patch.object(
+                    writers, "endpoint", return_value={"name": "primary", "uid": "pg"}), patch.object(
+                    writers, "sql", return_value="f" if fault == "import" else "t"), patch.object(
+                    writers, "executions", return_value=[{}] if fault == "worker" else []), patch.object(
+                    writers, "scale") as scale:
+                root = Path(folder)
+                journal, objects = self.drain_fixture(root)
+                before = journal.read_bytes()
+                if fault == "uid":
+                    objects["deployment/api-backend"]["metadata"]["uid"] = "replacement"
+                if fault == "target":
+                    objects["pod/primary"]["metadata"]["uid"] = "other"
+                if fault == "generation":
+                    objects["deployment/job-scheduler"]["metadata"]["generation"] += 1
+                if fault == "partial":
+                    objects["deployment/job-scheduler"]["spec"]["replicas"] = 0
+                if fault == "unready":
+                    objects["deployment/borealis-operator"]["status"]["availableReplicas"] = 0
+                if fault == "dump":
+                    (journal.parent / "standalone-to-cnpg-unknown.dump.enc").touch()
+                with patch.object(writers, "get", side_effect=objects.__getitem__), self.assertRaises(RuntimeError):
+                    writers.handoff(root, "prepare")
+                self.assertEqual(journal.read_bytes(), before)
+                scale.assert_not_called()
+
+    def test_older_inert_checkpoint_requires_verified_settlement(self):
+        import fcntl
+
+        with TemporaryDirectory() as folder, patch.object(writers, "verify_failed_action") as action, patch.object(
+                writers, "verify_route", return_value="standalone"), patch.object(
+                writers, "endpoint", return_value={"name": "primary", "uid": "pg"}), patch.object(
+                writers, "sql", side_effect=lambda query, primary=None: "t" if primary else "operation:db"), patch.object(
+                writers, "executions", return_value=[]), patch.object(writers, "scale") as scale:
+            root = Path(folder)
+            journal, objects = self.drain_fixture(root)
+            before = journal.read_bytes()
+            digest = hashlib.sha256(before).hexdigest()
+            with patch.object(writers, "get", side_effect=objects.__getitem__):
+                for op, db, sha in [("other", "db", digest), ("operation", "other", digest), ("operation", "db", "bad")]:
+                    with self.assertRaises(RuntimeError):
+                        writers.settle_untouched_drain(root, op, db, sha, apply=True)
+                args = (root, "operation", "db", digest)
+                with journal.with_suffix(".lock").open("rb") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    with self.assertRaises(BlockingIOError):
+                        writers.settle_untouched_drain(*args, apply=True)
+                action.side_effect = RuntimeError("Job still active")
+                with self.assertRaisesRegex(RuntimeError, "Job still active"):
+                    writers.settle_untouched_drain(*args, apply=True)
+                action.side_effect = None
+                writers.settle_untouched_drain(*args)
+                self.assertEqual(journal.read_bytes(), before)
+                writers.settle_untouched_drain(*args, apply=True)
+                self.assertEqual(json.loads(journal.read_bytes()), dict(json.loads(before), phase="restored"))
+                with self.assertRaises(RuntimeError):
+                    writers.settle_untouched_drain(*args, apply=True)
+            scale.assert_not_called()
+
     def test_interrupted_drain_restores_original_counts_before_new_capture(self):
-        with TemporaryDirectory() as folder, patch.object(writers, "ensure_source"), patch.object(
-                writers, "scale") as scale, patch.object(writers, "verify_deployment"), patch.object(
+        with TemporaryDirectory() as folder, patch.object(writers, "active_owner", return_value="operation:1"), patch.object(
+                writers, "ensure_source"), patch.object(writers, "scale") as scale, patch.object(writers, "verify_deployment"), patch.object(
                 writers, "verify_route", return_value="source"), patch.object(
                 writers, "get", return_value=deployment("db")), patch.object(writers, "capture_writers") as capture:
             root = Path(folder)
