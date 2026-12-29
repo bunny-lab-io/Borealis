@@ -131,6 +131,76 @@ class EngineClusterRecoveryTests(unittest.TestCase):
             check=False,
         )
 
+    def test_controller_baseline_respects_conversion_scale_ownership(self):
+        # The initializer's guarded patch owns replicas=0. Applying the
+        # standalone count fails before a later scale command can run.
+        script = r"""
+DEPLOY_DIR="$FIXTURE"
+BUILD_LOG="$DEPLOY_DIR/build.log"
+service_image_tag_or_previous() { echo "borealis-engine/$1:sha-0123456789ab"; }
+cluster_mode_enabled() { [[ "$MODE" != standalone ]]; }
+ensure_cluster_wireguard_routes() { echo routes >>"$FIXTURE/calls"; }
+k3s_kubectl() {
+  echo "$*" >>"$FIXTURE/calls"
+  case "$*" in
+    *"get borealiscluster/borealis"*)
+      case "$MODE" in
+        unavailable) return 1 ;;
+        absent|standalone) ;;
+        invalid) echo "borealis:2:" ;;
+        deleting) echo "borealis:1:pending" ;;
+        three) echo "borealis:3:" ;;
+        *) echo "borealis:1:" ;;
+      esac ;;
+    *"get deployment "*)
+      case "$MODE" in
+        unready) echo "node-01 0" ;;
+        retiring) echo "node-01 1 pending" ;;
+        missing) echo "node-01  2026-12-29T00:00:00Z" ;;
+        unreadable) return 1 ;;
+        *) echo "node-01 1" ;;
+      esac ;;
+    *"cluster-controller."*".yaml")
+      cp "${!#}" "$FIXTURE/manifest"
+      if [[ "$MODE" == conflict || "$MODE" != standalone && "$(grep '^  replicas:' "${!#}")" != '  replicas: 0' ]]; then
+        echo 'conflict with "kubectl-patch" using apps/v1: .spec.replicas' >&2
+        return 1
+      fi ;;
+    *" apply "*|apply*|*"rollout status "*) ;;
+    *) return 3 ;;
+  esac
+}
+ensure_cluster_controller_baseline "$ENTRY"
+"""
+        for mode in ("standalone", "converted", "three", "absent", "invalid",
+                     "deleting", "unavailable", "unready", "retiring", "missing", "unreadable", "conflict"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                entry = "" if mode in ("standalone", "three") else "after-handoff"
+                result = self.run_engine_library(script, extra_env={
+                    "FIXTURE": directory, "MODE": mode, "ENTRY": entry,
+                })
+                calls = (root / "calls").read_text()
+                self.assertNotIn("--force-conflicts", calls)
+                if mode == "conflict":
+                    self.assertIn("Controller baseline apply failed", result.stderr)
+                manifest = root / "manifest"
+                if mode not in ("standalone", "converted", "three"):
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(manifest.exists(), mode == "conflict")
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr + (root / "build.log").read_text())
+                rendered = manifest.read_text()
+                expected = (REPO_ROOT / "Data/Engine/K3s/cluster/controller.yaml").read_text()
+                expected = expected.replace("api-backend:sha-000000000000", "api-backend:sha-0123456789ab")
+                if mode != "standalone":
+                    expected = expected.replace("  replicas: 2", "  replicas: 0")
+                    self.assertIn("routes", calls)
+                    self.assertIn("worker-shell.yaml", calls)
+                self.assertEqual(rendered, expected)
+                self.assertNotIn("scale deployment/", calls)
+                self.assertEqual("rollout status deployment/borealis-cluster-controller" in calls, mode == "standalone")
+
     def test_conversion_selects_images_from_the_installed_channel(self):
         # Exercise the production selector without creating tags, pulling media
         # or relying on the release history of the test runner's checkout.

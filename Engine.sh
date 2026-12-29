@@ -11962,7 +11962,9 @@ schedule_borealis_node_manager_refresh() {
 }
 
 ensure_cluster_wireguard_routes() {
-  cluster_mode_enabled || return 0
+  if [[ "${1:-}" != clustered ]]; then
+    cluster_mode_enabled || return 0
+  fi
   local route_image=""
   route_image="$(service_image_tag_or_previous wireguard-tunnel borealis-engine/wireguard-tunnel:local)"
   [[ "${route_image}" =~ :sha-[0-9a-f]{12,64}$ || "${route_image}" =~ @sha256:[0-9a-f]{64}$ ]] \
@@ -11989,24 +11991,43 @@ ensure_cluster_controller_baseline() {
   [[ "${api_image}" =~ :sha-[0-9a-f]{12,64}$ || "${api_image}" =~ @sha256:[0-9a-f]{64}$ ]] \
     || die "Cluster controller requires immutable API image; saw ${api_image}."
   k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/crds.yaml" >> "${BUILD_LOG}" 2>&1
+  # The initializer already transferred ownership to per-node controllers.
+  # Never request the standalone count and try to undo it after apply.
+  local membership="" controller_replicas=2 controller_clones=""
+  membership="$(k3s_kubectl --request-timeout=10s -n "${K3S_NAMESPACE}" get borealiscluster/borealis --ignore-not-found \
+    -o jsonpath='{.metadata.name}:{.spec.activeSize}:{.metadata.deletionTimestamp}' 2>>"${BUILD_LOG}")" \
+    || die "Controller ownership unavailable. See ${BUILD_LOG}."
+  case "${membership}" in
+    borealis:1:|borealis:3:)
+      controller_clones="$(k3s_kubectl -n "${K3S_NAMESPACE}" get deployment \
+        -l 'borealis.io/node-workload=true,app.kubernetes.io/name=borealis-cluster-controller' \
+        -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.availableReplicas}{" "}{.metadata.deletionTimestamp}{"\n"}{end}' 2>>"${BUILD_LOG}")" \
+        || die "Per-node controller observation failed. See ${BUILD_LOG}."
+      awk 'NF == 2 && $2 ~ /^[1-9][0-9]*$/ { ready = 1 } END { exit !ready }' <<< "${controller_clones}" \
+        || die "Enabled cluster has no available per-node controller replica. See ${BUILD_LOG}."
+      controller_replicas=0
+      ;;
+    "")
+      [[ "${1:-}" != after-handoff ]] || die "Cluster resource missing after controller handoff."
+      ;;
+    *) die "Cannot establish cluster controller ownership. See ${BUILD_LOG}." ;;
+  esac
   local manifest_file=""
   manifest_file="$(mktemp "${DEPLOY_DIR}/cluster-controller.XXXXXX.yaml")"
-  sed "s|borealis-engine/api-backend:sha-000000000000|${api_image}|g" "${K3S_CLUSTER_ASSET_DIR}/controller.yaml" > "${manifest_file}"
-  k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${manifest_file}" >> "${BUILD_LOG}" 2>&1
+  sed -e "s|borealis-engine/api-backend:sha-000000000000|${api_image}|g" \
+      -e "s/^  replicas: 2$/  replicas: ${controller_replicas}/" \
+      "${K3S_CLUSTER_ASSET_DIR}/controller.yaml" > "${manifest_file}"
+  [[ "$(grep '^  replicas:' "${manifest_file}")" == "  replicas: ${controller_replicas}" ]] \
+    || die "Unexpected controller replica declaration."
+  k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${manifest_file}" >> "${BUILD_LOG}" 2>&1 \
+    || die "Controller baseline apply failed at ${controller_replicas} generic replicas. See ${BUILD_LOG}."
   find "$(dirname -- "${manifest_file}")" -maxdepth 1 -type f -name "$(basename -- "${manifest_file}")" -delete
   k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/removed-replica.yaml" >> "${BUILD_LOG}" 2>&1
   k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/application-availability.yaml" >> "${BUILD_LOG}" 2>&1
-  if cluster_mode_enabled; then
+  if ((controller_replicas == 0)); then
     k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/worker-identity-review.yaml" >> "${BUILD_LOG}" 2>&1
     k3s_kubectl apply --server-side --field-manager=borealis-engine -f "${K3S_CLUSTER_ASSET_DIR}/worker-shell.yaml" >> "${BUILD_LOG}" 2>&1
-    ensure_cluster_wireguard_routes
-    k3s_kubectl -n "${K3S_NAMESPACE}" scale deployment/borealis-cluster-controller --replicas=0 >> "${BUILD_LOG}" 2>&1
-    local controller_clones=""
-    controller_clones="$(k3s_kubectl -n "${K3S_NAMESPACE}" get deployment \
-      -l 'borealis.io/node-workload=true,app.kubernetes.io/name=borealis-cluster-controller' \
-      -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status.availableReplicas}{"\n"}{end}' 2>>"${BUILD_LOG}" || true)"
-    awk '$2 + 0 >= 1 { ready = 1 } END { exit !ready }' <<< "${controller_clones}" \
-      || die "Enabled cluster has no available per-node controller replica. See ${BUILD_LOG}."
+    ensure_cluster_wireguard_routes clustered
     return 0
   fi
   k3s_kubectl -n "${K3S_NAMESPACE}" rollout status deployment/borealis-cluster-controller --timeout=180s >> "${BUILD_LOG}" 2>&1 \
@@ -12287,7 +12308,7 @@ PY
     api_image="${IMAGE_TAGS[api-backend]}"
   fi
   BOREALIS_CLUSTER_API_IMAGE="${api_image}" BOREALIS_CLUSTER_ACTIVE_SIZE=1 "${K3S_CLUSTER_ASSET_DIR}/cluster-node-workflow.sh" enable "${CLUSTER_VIP}"
-  ensure_cluster_controller_baseline
+  ensure_cluster_controller_baseline after-handoff
 }
 
 ensure_cluster_node_host_dependencies() {
