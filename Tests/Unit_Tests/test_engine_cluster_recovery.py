@@ -131,6 +131,38 @@ class EngineClusterRecoveryTests(unittest.TestCase):
             check=False,
         )
 
+    def test_conversion_selects_images_from_the_installed_channel(self):
+        # Exercise the production selector without creating tags, pulling media
+        # or relying on the release history of the test runner's checkout.
+        script = r"""
+git() {
+    [[ "$*" == *" tag --points-at $REVISION" ]] || return 2
+    printf '%s\n' "$FIXTURE_TAGS"
+}
+die() { printf '%s\n' "$*" >&2; exit 1; }
+cluster_image_release "$REVISION" "$BASELINE"
+"""
+        rev = "a" * 40
+        rc = "2026.01.1-rc.1"
+        stable = "2026.01.1"
+        for baseline, tags, expected in (
+                ("dev-" + rev[:12], "", ""),
+                ("dev-" + "b" * 64, rc, ""),
+                ("", "unrelated", ""),
+                ("", "unrelated\n" + rc, rc),
+                (rc, stable, rc),
+                (stable, "", stable),
+                ("", rc + "\n" + stable, None)):
+            with self.subTest(baseline=baseline, tags=tags):
+                result = self.run_engine_library(script, extra_env={
+                    "REVISION": rev, "BASELINE": baseline, "FIXTURE_TAGS": tags})
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Multiple published release tags", result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.strip(), expected)
+
     def test_initial_cluster_peer_prompt(self):
         for answer, expected in (
             ("192.168.3.18,192.168.3.19,192.168.3.20", "192.168.3.18/32,192.168.3.19/32,192.168.3.20/32"),

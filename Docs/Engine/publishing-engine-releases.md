@@ -267,6 +267,14 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
 
     To leave development, select a supported whole-cluster forward update whose published source includes the serving commit and meets the rolling, database and health gates. After successful promotion and completion of any distribution or recovery obligations, the administrator can remove the opt-in configuration on the next managed rollout. Live qualification of this path on the RC29 lab is outstanding.
 
+    ### Rehearse the installation lifecycle privately
+
+    1. On a clean host, follow [development installation](deploying-the-engine.md#install-from-a-development-branch) at the validated base commit with the catalog enabled. Use the intended production network mode. Complete first-run setup and record the original database, application and trust identities.
+    2. Restart the standalone host normally. Verify the same storage, authenticated access and workload readiness. Leave completed Pods in place. Enable clustering through the ordinary one-member workflow and check database routing, original identities, Site Worker readiness and Healthy 1/1.
+    3. Promote the verified descendant through the local catalog. Recheck the serving revision, pinned images and data before expanding. For development media, follow [manual preparation and inspection](managing-engine-clusters.md#provision-a-minimal-joining-host) for the two clean targets. Confirm the pinned plan, the three voters, replication, storage placement and sustained application health.
+
+    The initial private conversion uses locally built images. A published installation stages the release images. Both use the same conversion workflow when their implementation matches. Preserve the image and source identities at each transition. Private results cannot establish published download integrity, release staging or **Prepare prerequisites and inspect** on Minimal hosts. Exercise those paths on the authorized immutable build.
+
     ### Provision the isolated image worker
 
     Enable this worker only on an explicitly authorized development Engine. The coordinating Engine can keep its existing cluster and HMR settings while the worker builds inert artifacts.
