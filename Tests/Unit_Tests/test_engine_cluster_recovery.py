@@ -138,11 +138,15 @@ class EngineClusterRecoveryTests(unittest.TestCase):
 DEPLOY_DIR="$FIXTURE"
 BUILD_LOG="$DEPLOY_DIR/build.log"
 service_image_tag_or_previous() { echo "borealis-engine/$1:sha-0123456789ab"; }
-cluster_mode_enabled() { [[ "$MODE" != standalone ]]; }
-ensure_cluster_wireguard_routes() { echo routes >>"$FIXTURE/calls"; }
+cluster_mode_enabled() { echo redundant >>"$FIXTURE/calls"; return 1; }
 k3s_kubectl() {
   echo "$*" >>"$FIXTURE/calls"
   case "$*" in
+    *"get borealiscluster/borealis"*clusterVIP*)
+      if [[ "$MODE" == lost_vip ]]; then return 1; fi
+      echo "192.0.2.31" ;;
+    *"wireguard-route-daemon."*".yaml") cp "${!#}" "$FIXTURE/route" ;;
+    *"rollout status daemonset/borealis-wireguard-routes"*) [[ "$MODE" != rollout_failed ]] ;;
     *"get borealiscluster/borealis"*)
       case "$MODE" in
         unavailable) return 1 ;;
@@ -173,7 +177,8 @@ k3s_kubectl() {
 ensure_cluster_controller_baseline "$ENTRY"
 """
         for mode in ("standalone", "converted", "three", "absent", "invalid",
-                     "deleting", "unavailable", "unready", "retiring", "missing", "unreadable", "conflict"):
+                     "deleting", "unavailable", "unready", "retiring", "missing", "unreadable", "conflict",
+                     "lost_vip", "rollout_failed"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 root = pathlib.Path(directory)
                 entry = "" if mode in ("standalone", "three") else "after-handoff"
@@ -182,12 +187,19 @@ ensure_cluster_controller_baseline "$ENTRY"
                 })
                 calls = (root / "calls").read_text()
                 self.assertNotIn("--force-conflicts", calls)
+                self.assertNotIn("redundant", calls)
                 if mode == "conflict":
                     self.assertIn("Controller baseline apply failed", result.stderr)
+                route = root / "route"
+                self.assertEqual(route.exists(), mode in ("converted", "three", "rollout_failed"))
+                if route.exists():
+                    self.assertIn("wireguard-tunnel:sha-0123456789ab", route.read_text())
+                    self.assertIn('value: "192.0.2.31"', route.read_text())
+                    self.assertIn("rollout status daemonset/borealis-wireguard-routes", calls)
                 manifest = root / "manifest"
                 if mode not in ("standalone", "converted", "three"):
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertEqual(manifest.exists(), mode == "conflict")
+                    self.assertEqual(manifest.exists(), mode in ("conflict", "lost_vip", "rollout_failed"))
                     continue
                 self.assertEqual(result.returncode, 0, result.stderr + (root / "build.log").read_text())
                 rendered = manifest.read_text()
@@ -195,7 +207,6 @@ ensure_cluster_controller_baseline "$ENTRY"
                 expected = expected.replace("api-backend:sha-000000000000", "api-backend:sha-0123456789ab")
                 if mode != "standalone":
                     expected = expected.replace("  replicas: 2", "  replicas: 0")
-                    self.assertIn("routes", calls)
                     self.assertIn("worker-shell.yaml", calls)
                 self.assertEqual(rendered, expected)
                 self.assertNotIn("scale deployment/", calls)
@@ -1935,6 +1946,10 @@ verify_cnpg_cutover_runtime "$cnpg_url"
             controller,
         )
         self.assertIn('"BOREALIS_CLUSTER_BASELINE_SHA="+baselineSHA', manager)
+        engine = (REPO_ROOT / "Engine.sh").read_text(encoding="utf-8")
+        enable = engine.split("cluster_enable_engine() {", 1)[1].split("ensure_cluster_node_host_dependencies()", 1)[0]
+        self.assertLess(enable.index('cluster-node-workflow.sh" enable'),
+                        enable.index("ensure_cluster_controller_baseline after-handoff"))
 
     def test_cluster_redeploy_refreshes_host_node_manager_after_candidate_exists(self):
         engine = (REPO_ROOT / "Engine.sh").read_text(encoding="utf-8")
