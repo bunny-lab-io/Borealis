@@ -255,6 +255,43 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                         with self.assertRaises(RuntimeError):
                             MODULE.verify_running_images("engine-01", [base], {"api-backend": image})
 
+    def test_promoted_images_ignore_only_definitive_reboot_history(self):
+        base = "api-backend"
+        image = "repo/api@sha256:" + "b" * 64
+        live = self.stopped_role(base, "Running")
+        live["metadata"].update(name="current", uid="current")
+        live["status"].update(conditions=[{"type": "Ready", "status": "True"}],
+                              containerStatuses=[{"name": base, "ready": True,
+                                                  "state": {"running": {}}, "imageID": image}])
+
+        def verify(*pods):
+            with mock.patch.object(MODULE, "kubectl", return_value=json.dumps({"items": pods})) as read:
+                MODULE.verify_running_images("a", [base], {base: image})
+                read.assert_called_once()
+
+        for phase in ("Succeeded", "Failed"):
+            old = self.stopped_role(base, phase)
+            verify(old, live)
+            verify(live, old)
+            with self.assertRaisesRegex(RuntimeError, "Missing ready"):
+                verify(old)
+            for change in ("unknown", "no UID", "incomplete", "terminating", "wrong digest"):
+                with self.subTest(phase=phase, change=change):
+                    candidate = copy.deepcopy(old)
+                    if change == "unknown":
+                        candidate["status"]["phase"] = "Unknown"
+                    elif change == "no UID":
+                        candidate["metadata"].pop("uid")
+                    elif change == "incomplete":
+                        candidate["spec"]["initContainers"] = [{"name": "sidecar"}]
+                    elif change == "terminating":
+                        candidate["metadata"]["deletionTimestamp"] = "now"
+                    else:
+                        candidate = copy.deepcopy(live)
+                        candidate["status"]["containerStatuses"][0]["imageID"] = image[:-1] + "c"
+                    with self.assertRaises(RuntimeError):
+                        verify(candidate, live)
+
     def test_development_mount_requires_local_opt_in(self):
         pod, container = {}, {}
         for enabled in (True, True, False, True):
@@ -892,7 +929,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             if "borealiscluster/borealis" in args:
                 return json.dumps({"spec": {"activeSize": 1}})
             return json.dumps({"spec": {"replicas": 1}})
-        def reconcile(base, service, node, rev, selected, candidate, *, network, incumbent, previous, legacy_login_image):
+        def reconcile(base, service, node, rev, selected, candidate, *, network, incumbent, previous, legacy_login_image, withdrawn_uid=None):
             self.assertEqual(legacy_login_image, "")
             self.assertEqual(previous, old)
             self.assertEqual(incumbent, images["site-worker"])
@@ -909,6 +946,54 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 mock.patch.object(MODULE, "finish_worker_rollout") as finish:
             self.assertEqual(MODULE.main(), 0)
             finish.assert_called_once_with(revision, images, images["site-worker"])
+
+    def test_initialization_recognizes_compensated_node_template_only(self):
+        node = "engine-01"
+        revision = "c" * 40
+        roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
+        argv = ["reconcile", "--node", node, "--revision", revision, "--initialize",
+                "--image-manifest", "manifest", "--service", roles[0], "--service", roles[1]]
+        for role in roles:
+            for case in ("withdrawn", "pending", "different revision", "different holder",
+                         "stale generation", "active", "not observed", "terminating"):
+                with self.subTest(role=role, case=case):
+                    name = MODULE.deployment_name(role, node)
+                    metadata = MODULE.clean_metadata({"labels": {"app.kubernetes.io/managed-by": "Engine.sh"}},
+                                                     name, node, revision, role, False)
+                    metadata.update(uid="original", generation=2, resourceVersion="33")
+                    inactive = {"metadata": metadata, "spec": {"replicas": 0}, "status": {"observedGeneration": 2}}
+                    if case == "different revision":
+                        metadata["annotations"]["borealis.io/revision"] = "b" * 40
+                    if case == "different holder":
+                        metadata["labels"]["borealis.io/engine-node"] = "engine-02"
+                    if case == "stale generation":
+                        inactive["status"]["observedGeneration"] = 1
+                    if case == "active":
+                        inactive["spec"]["replicas"] = 1
+                    if case == "not observed":
+                        inactive["status"]["replicas"] = 1
+                    if case == "terminating":
+                        metadata["deletionTimestamp"] = "now"
+                    inventory = [{"metadata": {"name": item}} for item in roles] + [inactive]
+                    guard = mock.Mock()
+                    guard.items.return_value = inventory
+                    guard.capture.return_value = {"replicas": 1}
+                    guard.executions.return_value = [self.stopped_role(role, "Pending")] if case == "pending" else []
+                    with mock.patch.object(MODULE, "guard", guard), mock.patch.object(
+                            MODULE.sys, "argv", argv), mock.patch.object(MODULE, "load_images", return_value={}), mock.patch.object(
+                            MODULE, "local_image_digest"), mock.patch.object(MODULE, "staged_site_worker_image"), mock.patch.object(
+                            MODULE, "current_worker_images", return_value=(None, None)), mock.patch.object(
+                            MODULE, "reconcile_one", return_value=name) as create:
+                        if case == "withdrawn":
+                            self.assertEqual(MODULE.main(), 0)
+                            self.assertEqual(create.call_count, 2)
+                            self.assertEqual(guard.scale.call_count, 2)
+                            guard.executions.assert_called_once()
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, "ambiguous"):
+                                MODULE.main()
+                            guard.scale.assert_not_called()
+                            create.assert_not_called()
 
     def test_initialization_compensates_even_first_uncertain_withdrawal(self):
         roles = list(MODULE.SITE_WORKER_IMAGE_ENV)
@@ -978,6 +1063,7 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 },
             }
 
+        retained = None
         calls: list[tuple[tuple[str, ...], str | None]] = []
 
         def fake_load(resource: str) -> dict | None:
@@ -986,6 +1072,10 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
             if resource == "deployment/borealis-operator-engine-01":
                 active = deployment(stale_image)
                 active["spec"]["selector"]["matchLabels"]["borealis.io/node-workload"] = "true"
+                if retained is not None:
+                    active["metadata"] = retained
+                    active["spec"]["replicas"] = 0
+                    active["status"] = {"observedGeneration": 2}
                 return active
             if resource == "deployment/borealis-operator":
                 return deployment(template_image)
@@ -1006,6 +1096,19 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 {"borealis-operator": "borealis-engine/borealis-operator:sha-" + "d" * 12, "site-worker": current_image},
                 False,
             )
+
+            base, node, revision = "borealis-operator", "engine-01", "c" * 40
+            retained = MODULE.clean_metadata({"labels": {"app.kubernetes.io/managed-by": "Engine.sh"}},
+                                             MODULE.deployment_name(base, node), node, revision, base, False)
+            retained.update(uid="owned", resourceVersion="314", generation=2)
+            images = {base: "repo/engine:sha-" + "d" * 12, "site-worker": current_image}
+            before = len(calls)
+            with self.assertRaisesRegex(RuntimeError, "withdrawn deployment changed"):
+                MODULE.reconcile_one(base, base, node, revision, images, False, withdrawn_uid="other")
+            self.assertEqual(len(calls), before)
+            MODULE.reconcile_one(base, base, node, revision, images, False, withdrawn_uid="owned")
+            applied = next(stdin for args, stdin in calls[before:] if args[0] == "apply")
+            self.assertEqual(json.loads(applied)["metadata"]["resourceVersion"], "314")
 
         manifest = json.loads(next(stdin for args, stdin in calls if args[:2] == ("apply", "--server-side")))
         apply_args = next(args for args, _stdin in calls if args[:2] == ("apply", "--server-side"))

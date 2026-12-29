@@ -437,8 +437,8 @@ def worker_engine_nodes() -> list[dict]:
 
 
 def inactive_worker_deployment(obj: dict) -> bool:
-    # Shrink retains node templates. A desired zero alone does not prove
-    # withdrawal. Both callers still inspect Pods, including terminating ones.
+    # Shrink and compensated initialization retain node templates. Desired
+    # zero alone is insufficient. Callers must still check actual Pods.
     meta, status = obj["metadata"], obj.get("status", {})
     labels = meta["labels"]
     node = labels.get("borealis.io/engine-node")
@@ -453,6 +453,18 @@ def inactive_worker_deployment(obj: dict) -> bool:
                         ("replicas", "readyReplicas", "availableReplicas", "updatedReplicas", "terminatingReplicas")))
 
 
+def withdrawn_initial_template(obj: dict, base: str, node: str, revision: str) -> bool:
+    meta = obj.get("metadata", {})
+    labels = meta.get("labels", {})
+    annotations = meta.get("annotations", {})
+    return bool(meta.get("uid") and labels.get("borealis.io/engine-node") == node
+                and labels.get("app.kubernetes.io/name") == base
+                and labels.get(TRAFFIC_LABEL) == "active"
+                and annotations.get("borealis.io/cluster-template") == base
+                and annotations.get("borealis.io/revision") == revision
+                and inactive_worker_deployment(obj))
+
+
 def current_worker_images(revision: str, images: dict, initialize: bool) -> tuple[str, str]:
     target = staged_site_worker_image(images)
     policies = set()
@@ -464,6 +476,10 @@ def current_worker_images(revision: str, images: dict, initialize: bool) -> tupl
             meta = role["metadata"]
             base = meta["labels"]["app.kubernetes.io/name"]
             if kind == "deployments" and inactive_worker_deployment(role):
+                # Initialization verifies any retained node template against
+                # the original revision and checks for remaining executions.
+                if initialize:
+                    continue
                 # A drained member still owns its launch policy. Only shrink
                 # leaves a withdrawn template outside the Engine cohort.
                 if members is None:
@@ -750,6 +766,7 @@ def clean_metadata(
 def reconcile_one(
     base: str, service: str, node: str, revision: str, images: dict[str, str], candidate: bool,
     *, network: bytes | None = None, incumbent: str | None = None, previous: str | None = None, legacy_login_image: str = "",
+    withdrawn_uid: str | None = None,
 ) -> str:
     active_name = deployment_name(base, node)
     name = candidate_deployment_name(base, node) if candidate else active_name
@@ -767,6 +784,12 @@ def reconcile_one(
         "metadata": clean_metadata(source.get("metadata") or {}, name, node, revision, base, candidate),
         "spec": copy.deepcopy(source.get("spec") or {}),
     }
+    if withdrawn_uid:
+        if (not active or not withdrawn_initial_template(active, base, node, revision)
+                or active["metadata"]["uid"] != withdrawn_uid):
+            raise RuntimeError(f"{name}: withdrawn deployment changed before initialization")
+        # Use the fresh read, not the earlier inventory version, as the write precondition.
+        manifest["metadata"]["resourceVersion"] = active["metadata"]["resourceVersion"]
     spec = manifest["spec"]
     # Host-port candidates cannot run beside active workload on same node.
     # Keep both stopped during normal candidate staging. Traefik receives bounded
@@ -1190,8 +1213,12 @@ def verify_running_images(node: str, bases: list[str], images: dict[str, str]) -
     for pod in pods["items"]:
         meta = pod["metadata"]
         base = meta.get("labels", {}).get("app.kubernetes.io/name")
-        if base not in bases or meta.get("deletionTimestamp"):
+        # The same selector can return both a pre-restart execution and
+        # the live replacement, including on replay after candidate cleanup.
+        if base not in bases or guard.terminal(pod):
             continue
+        if meta.get("deletionTimestamp"):
+            raise RuntimeError(f"{base} on {node} has a terminating predecessor")
         status = pod["status"]
         name = "controller" if base == "borealis-cluster-controller" else base
         expected = images.get(DEPLOYMENT_SERVICES[base], "")
@@ -1344,12 +1371,17 @@ def main() -> int:
     if set(SITE_WORKER_IMAGE_ENV).issubset(selected_bases):
         exclusive.update(SITE_WORKER_IMAGE_ENV)
     stopped = {}
+    withdrawn = {}
     if initializing:
         inventory = {d["metadata"]["name"]: d for d in guard.items("deployments")}
         originals = {base: guard.capture(inventory[base]) for base in selected_bases}
         for base in exclusive:
-            if originals[base]["replicas"] and deployment_name(base, node) in inventory:
-                raise RuntimeError(f"{base}: ambiguous generic and node ownership")
+            clone = inventory.get(deployment_name(base, node))
+            if originals[base]["replicas"] and clone is not None:
+                if (not withdrawn_initial_template(clone, base, node, revision)
+                        or guard.executions(f"{guard.NAME}={base},borealis.io/node-workload=true")):
+                    raise RuntimeError(f"{base}: ambiguous generic and node ownership")
+                withdrawn[base] = clone["metadata"]["uid"]
 
         def withdraw(base):
             original = originals[base]
@@ -1371,7 +1403,10 @@ def main() -> int:
             if args.promote_candidate:
                 reconciled.append(promote_one(base, node, revision, images, network=network, incumbent=incumbent, legacy_login_image=legacy_login_image))
             else:
-                reconciled.append(reconcile_one(base, service, node, revision, images, args.candidate, network=network, incumbent=incumbent, previous=previous, legacy_login_image=legacy_login_image))
+                reconciled.append(reconcile_one(
+                    base, service, node, revision, images, args.candidate, network=network,
+                    incumbent=incumbent, previous=previous, legacy_login_image=legacy_login_image,
+                    withdrawn_uid=withdrawn.get(base)))
     except Exception as failure:
         if not stopped:
             raise
@@ -1387,7 +1422,8 @@ def main() -> int:
                     obj = current[active]
                     meta = obj["metadata"]
                     labels = meta["labels"]
-                    guard.require(labels.get("borealis.io/engine-node") == node
+                    guard.require((base not in withdrawn or meta.get("uid") == withdrawn[base])
+                                  and labels.get("borealis.io/engine-node") == node
                                   and labels.get("borealis.io/node-workload") == "true"
                                   and labels.get(guard.NAME) == base
                                   and meta["annotations"].get("borealis.io/revision") == revision,

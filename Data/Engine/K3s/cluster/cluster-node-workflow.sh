@@ -348,4 +348,7 @@ python3 "${script_dir}/reconcile-node-workloads.py" \
   --image-manifest "${repo_root}/Engine/Deploy/image-manifest.json" \
   --initialize
 
-printf 'Cluster foundation active. Old PostgreSQL PVC and encrypted dump retained at %s.\n' "${migration_dump}"
+# While the conversion lock is still held, verify both sides of the handoff
+# after workload initialization. The controller cannot read StatefulSets.
+writer_guard verify
+printf 'Cluster foundation active. Original PostgreSQL PVC and encrypted migration dump retained.\n'

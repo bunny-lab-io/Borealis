@@ -4288,3 +4288,38 @@ func TestCNPGScaleDeadlineReportsOnlyValidatedFailedInstance(t *testing.T) {
 		t.Fatalf("writes=%d reads=%d error=%v", writes.Load(), reads.Load(), err)
 	}
 }
+
+func TestClusterConversionVerifiesSingleCNPGWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		obj   string
+		valid bool
+	}{
+		{"ready", `{"spec":{"instances":1},"status":{"instances":1,"readyInstances":1,"currentPrimary":"borealis-postgres-1"}}`, true},
+		{"missing primary", `{"spec":{"instances":1},"status":{"instances":1,"readyInstances":1}}`, false},
+		{"wrong cohort", `{"spec":{"instances":3},"status":{"instances":1,"readyInstances":1,"currentPrimary":"borealis-postgres-1"}}`, false},
+		{"pending", `{"spec":{"instances":1},"status":{"instances":1,"readyInstances":0,"currentPrimary":"borealis-postgres-1"}}`, false},
+		{"deleting", `{"metadata":{"deletionTimestamp":"now"},"spec":{"instances":1},"status":{"instances":1,"readyInstances":1,"currentPrimary":"borealis-postgres-1"}}`, false},
+		{"unavailable", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.Method != http.MethodGet || req.URL.Path != "/apis/postgresql.cnpg.io/v1/namespaces/borealis/clusters/borealis-postgres" {
+					t.Errorf("unexpected controller request %s %s", req.Method, req.URL.Path)
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				if tc.obj == "" {
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = io.WriteString(w, tc.obj)
+			}))
+			defer server.Close()
+			r := &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{baseURL: server.URL, token: "test", httpClient: server.Client()}, namespace: "borealis"}
+			if err := r.verifyCNPGMigration(context.Background()); (err == nil) != tc.valid {
+				t.Fatalf("verification error=%v, want success=%v", err, tc.valid)
+			}
+		})
+	}
+}

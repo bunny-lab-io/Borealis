@@ -167,7 +167,7 @@ def verify_settings(root, service):
                 f"{name}: database route differs from host")
 
 
-def verify_route(root, service):
+def verify_route(root, service, *, checkpoint=None):
     verify_settings(root, service)
     ref = endpoint(service)
     pod = get("pod/" + ref["name"])
@@ -183,6 +183,16 @@ def verify_route(root, service):
                 and ref["name"] == cluster["status"]["currentPrimary"]
                 and any(o["uid"] == identity(cluster) for o in pod["metadata"]["ownerReferences"]),
                 "PostgreSQL cutover incomplete")
+        if checkpoint is not None:
+            # A restarted primary may have a new Pod UID. Bind the database
+            # owner, original stopped controller and current conversion instead.
+            require(identity(sts) == checkpoint["postgres"]["uid"]
+                    and identity(cluster) == checkpoint["cluster"],
+                    "Converted database ownership changed")
+            operation, attempt = active_owner(ref["name"]).rsplit(":", 1)
+            original, previous = checkpoint["owner"].rsplit(":", 1)
+            require(operation == original and int(attempt) >= int(previous),
+                    "Converted database has a different active operation")
     return ref["uid"]
 
 
@@ -381,19 +391,30 @@ def restore(root, state):
         wait_for(lambda: workers_ready(state["workers"]), 300, "Site Workers not restored")
     require(verify_route(root, service) == state["source" if service == SOURCE else "target"],
             "Restored database route changed")
+    if service == SOURCE:
+        # The intent to switch did not commit. Source authority was verified
+        # before and after restoring the original writer counts.
+        state.pop("cluster", None)
 
 
 def handoff(root, action, primary=None):
     path = root / "Engine/Backups/ClusterMigration/writers.json"
     state = json.loads(path.read_text()) if path.exists() else None
-    if action == "prepare":
+    if action == "verify":
+        require(state and state["phase"] == "restored" and state.get("cluster"),
+                "Missing completed database handoff")
+        verify_route(root, TARGET, checkpoint=state)
+    elif action == "prepare":
         if state and state["phase"] in ("draining", "switching", "cutover"):
             restore(root, state)
             save(path, state, "restored")
-        if get("statefulset/postgres-db")["spec"]["replicas"] == 0:
-            verify_route(root, TARGET)
+        if state and state.get("cluster"):
+            require(state["phase"] == "restored", "Unsettled database handoff")
+            verify_route(root, TARGET, checkpoint=state)
             print("converted")
             return
+        require(get("statefulset/postgres-db")["spec"]["replicas"] == 1,
+                "Missing completed database handoff for stopped standalone PostgreSQL")
         state = capture_writers(root)
         save(path, state, "draining")
         print("standalone")
@@ -407,6 +428,7 @@ def handoff(root, action, primary=None):
         require(ref["name"] == primary and active_owner(primary) == state["owner"],
                 "Import target or copied conversion authority differs")
         state["target"] = ref["uid"]
+        state["cluster"] = identity(get("clusters.postgresql.cnpg.io/borealis-postgres"))
         save(path, state, "switching")
     elif action == "commit":
         require(state["phase"] == "switching", "No routing switch intent")

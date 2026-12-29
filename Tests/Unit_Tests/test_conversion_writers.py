@@ -106,6 +106,7 @@ class ConversionTests(unittest.TestCase):
                 names = (*writers.WRITERS, "postgres-db")
                 original = {n: deployment(n, 2 if n == writers.WRITERS[-1] else 1) for n in names}
                 current = deepcopy(original)
+                current["borealis-postgres"] = deployment("borealis-postgres")
                 history = [pod(n) for n in writers.WRITERS]
                 history.append(pod(writers.WRITERS[-1]))
                 scaled = []
@@ -235,3 +236,49 @@ writer_guard() {
             capture.side_effect = inventory
             writers.handoff(root, "prepare")
             self.assertEqual(json.loads(journal.read_text())["phase"], "draining")
+
+    def test_converted_retry_verifies_authority_without_reimport(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            journal = root / "Engine/Backups/ClusterMigration/writers.json"
+            journal.parent.mkdir(parents=True)
+            state = dict(owner="op:1", phase="restored", target="pre-restart",
+                         postgres={"uid": "postgres-db"}, cluster="original")
+            cluster = {"metadata": {"name": "borealis-postgres", "uid": "original"},
+                       "status": {"currentPrimary": "writer"}}
+            live = pod("writer", "Running")
+            live["metadata"]["ownerReferences"] = [{"uid": "original"}]
+            live["status"]["conditions"] = [{"type": "Ready", "status": "True"}]
+            for failure in ("", "changed database", "old writer active", "foreign operation",
+                            "uncertain execution", "lost route", "missing receipt", "replaced source"):
+                with self.subTest(failure=failure):
+                    journal.write_text(json.dumps(state if failure != "missing receipt" else None))
+                    old = deployment("postgres-db", int(failure == "old writer active"))
+                    if failure == "replaced source":
+                        old["metadata"]["uid"] = "foreign"
+                    history = pod("postgres-db", "Pending" if failure == "uncertain execution" else "Succeeded")
+                    resources = {"statefulset/postgres-db": old, "pod/writer": live,
+                                 "clusters.postgresql.cnpg.io/borealis-postgres": cluster}
+                    if failure == "changed database":
+                        resources["clusters.postgresql.cnpg.io/borealis-postgres"] = {
+                            **cluster, "metadata": {"uid": "replaced", "name": "borealis-postgres"}}
+                    ref = {"name": "writer", "uid": "writer"}
+                    owner = "other:2" if failure == "foreign operation" else "op:2"
+                    with patch.object(writers, "get", side_effect=resources.__getitem__), patch.object(
+                            writers, "items", return_value=[history]), patch.object(
+                            writers, "verify_settings", side_effect=RuntimeError("route") if failure == "lost route" else None), patch.object(
+                            writers, "endpoint", return_value=ref), patch.object(
+                            writers, "active_owner", return_value=owner), patch.object(
+                            writers, "capture_writers", side_effect=AssertionError("migration replay")), patch.object(
+                            writers, "scale", side_effect=AssertionError("unexpected mutation")), redirect_stdout(StringIO()) as output:
+                        if failure:
+                            with self.assertRaises(RuntimeError):
+                                writers.handoff(root, "verify")
+                            with self.assertRaises(RuntimeError):
+                                writers.handoff(root, "prepare")
+                        else:
+                            writers.handoff(root, "prepare")
+                            writers.handoff(root, "verify")
+                            self.assertEqual(output.getvalue(), "converted\n")

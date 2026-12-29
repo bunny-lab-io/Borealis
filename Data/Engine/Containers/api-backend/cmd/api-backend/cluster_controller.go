@@ -5057,21 +5057,26 @@ func (r *kubernetesClusterStepRunner) cleanupK3sUpgradeOperationPlans(ctx contex
 }
 
 func (r *kubernetesClusterStepRunner) verifyCNPGMigration(ctx context.Context) error {
-	var cluster map[string]any
+	// EnrollCluster verifies the original StatefulSet and actual executions
+	// under the conversion lock after workload initialization. This controller
+	// has no StatefulSet read grant. Independently verify the destination here.
+	var cluster struct {
+		Metadata struct{ DeletionTimestamp string }
+		Spec     struct{ Instances int }
+		Status   struct {
+			Instances, ReadyInstances int
+			CurrentPrimary            string
+		}
+	}
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
 	if err := r.kube.getJSON(ctx, path, &cluster); err != nil {
 		return err
 	}
-	status := nestedMap(cluster, "status")
-	instances := coerceInt64(status["instances"])
-	ready := coerceInt64(status["readyInstances"])
-	if instances < 1 || ready != instances {
-		return fmt.Errorf("CloudNativePG migration not ready: instances=%d ready=%d", instances, ready)
-	}
-	var oldStatefulSet map[string]any
-	oldPath := fmt.Sprintf("/apis/apps/v1/namespaces/%s/statefulsets/postgres-db", r.namespace)
-	if err := r.kube.getJSON(ctx, oldPath, &oldStatefulSet); err == nil && coerceInt64(nestedMap(oldStatefulSet, "spec")["replicas"]) != 0 {
-		return errors.New("standalone PostgreSQL StatefulSet remains active after cluster cutover")
+	status := cluster.Status
+	if cluster.Metadata.DeletionTimestamp != "" || cluster.Spec.Instances != 1 ||
+		status.Instances != 1 || status.ReadyInstances != 1 || strings.TrimSpace(status.CurrentPrimary) == "" {
+		return fmt.Errorf("CloudNativePG migration requires a single ready primary: desired=%d instances=%d ready=%d primary_present=%t deleting=%t",
+			cluster.Spec.Instances, status.Instances, status.ReadyInstances, strings.TrimSpace(status.CurrentPrimary) != "", cluster.Metadata.DeletionTimestamp != "")
 	}
 	return nil
 }
