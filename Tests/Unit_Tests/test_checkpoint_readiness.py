@@ -88,6 +88,47 @@ class Readiness(unittest.TestCase):
             with self.assertRaises(r.Blocked):
                 r.stopped(self.saved, self.now, db, workloads, True)
 
+    def test_only_confirmed_pre_capture_application_history_survives_both_checks(self):
+        def reference(kind, name, uid):
+            return {"apiVersion": "apps/v1", "kind": kind, "name": name, "uid": uid, "controller": True}
+
+        rs = {"metadata": {"uid": "set", "ownerReferences": [reference("Deployment", "api", "app")]}}
+        pod = {"metadata": {"name": "old-api", "uid": "prior",
+                            "ownerReferences": [reference("ReplicaSet", "api-rs", "set")]},
+               "spec": {"containers": [{"name": "api"}]},
+               "status": {"phase": "Succeeded", "containerStatuses": [{
+                   "name": "api", "ready": False, "state": {"terminated": {
+                       "finishedAt": "2026-12-29T05:07:03Z", "exitCode": 0}}}]}}
+        with patch.object(r, "pod_list", return_value=([pod], "initial")), \
+                patch.object(r, "items", return_value={"api-rs": rs}):
+            self.saved["history"] = r.application_history(self.saved)
+            self.assertIn("prior", self.saved["history"])
+            with patch.dict(rs["metadata"], uid="replaced"):
+                self.assertEqual(r.application_history(self.saved), {})
+            with patch.dict(rs["metadata"]["ownerReferences"][0], uid="other"):
+                self.assertEqual(r.application_history(self.saved), {})
+            with patch.dict(pod["status"], phase="Running"):
+                self.assertEqual(r.application_history(self.saved), {})
+
+        db = {"status": {"conditions": [{"type": "cnpg.io/hibernation", "status": "True", "reason": "Hibernated"}]}}
+        workloads = {"api": {"spec": {"replicas": 0}, "status": {}}}
+        for final in (False, True):
+            with self.subTest(final=final), patch.object(r, "items", return_value={}), \
+                    patch.object(r, "pod_list", return_value=([pod], "end")):
+                self.assertEqual(r.stopped(self.saved, self.now, db, workloads, final), (set(), "end"))
+                for obj, changes in (
+                    (self.saved, {"history": {}}),
+                    (pod["metadata"], {"uid": "new"}),
+                    (pod["metadata"]["ownerReferences"][0], {"uid": "other"}),
+                    (pod["metadata"]["ownerReferences"][0], {"kind": "Job", "apiVersion": "batch/v1"}),
+                    (pod["metadata"], {"deletionTimestamp": "now"}),
+                    (pod["status"], {"phase": "Unknown"}),
+                    (pod["status"], {"containerStatuses": []}),
+                    (pod["spec"], {"ephemeralContainers": [{"name": "debug"}]}),
+                ):
+                    with patch.dict(obj, changes), self.assertRaisesRegex(r.Blocked, "Pod remains|identity or exit changed"):
+                        r.stopped(self.saved, self.now, db, workloads, final)
+
     def test_native_collection(self):
         for count in (0, 1, 3):
             rows = [dict(metadata=dict(name=f"p{i}", uid=str(i), namespace="borealis")) for i in range(count)]
@@ -168,9 +209,10 @@ class Readiness(unittest.TestCase):
         restored["generations"]["api"] += 2
         workload = {"api": {"spec": {"replicas": 2}, "status": {"readyReplicas": 2}}}
         db = {"status": {"conditions": [{"type": "Ready", "status": "True"}]}}
-        with patch.object(r, "observe", return_value=(restored, db, workload, {})), patch("builtins.print") as out:
+        with patch.object(r, "observe", return_value=(restored, db, workload, {})), \
+             patch.object(r, "pod_list", return_value=([], "initial")), patch("builtins.print") as out:
             r.run(argparse.Namespace(action="capture", record=None))
-            self.assertEqual(json.loads(out.call_args.args[0]), restored)
+            self.assertEqual(json.loads(out.call_args.args[0]), dict(restored, history={}))
         restored["members"]["node"][1] = True
         with self.assertRaises(r.Blocked):
             r.compare(self.saved, restored)

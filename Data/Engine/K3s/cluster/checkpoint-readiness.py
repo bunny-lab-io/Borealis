@@ -3,11 +3,13 @@ import argparse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import json
 import pathlib
+import runpy
 import subprocess
 import sys
 import time
 from urllib.parse import urlencode
 
+terminal = runpy.run_path(str(pathlib.Path(__file__).with_name("conversion_writers.py")))["terminal"]
 DB = "postgres-db"
 CNPG = "borealis-postgres"
 
@@ -160,6 +162,33 @@ def pod_list():
     return pods["items"], version
 
 
+def controller(obj, kind):
+    owners = [ref for ref in obj["metadata"].get("ownerReferences", []) if ref.get("controller") is True]
+    if len(owners) == 1 and owners[0].get("apiVersion") == "apps/v1" and owners[0].get("kind") == kind:
+        return owners[0]
+    return {}
+
+
+def application_history(record):
+    # Only pre-existing exits owned by the captured Deployments can be history.
+    history = {}
+    replicas = None
+    for pod in pod_list()[0]:
+        owner = controller(pod, "ReplicaSet")
+        if not owner or not terminal(pod):
+            continue
+        if replicas is None:
+            replicas = items("replicasets")
+        rs = replicas.get(owner["name"])
+        if not rs or uid(rs) != owner["uid"]:
+            continue
+        parent = controller(rs, "Deployment")
+        name = parent.get("name")
+        if name and name != DB and name in record["workloads"] and parent["uid"] == record["workloads"][name][0]:
+            history[uid(pod)] = [pod["metadata"]["name"], owner["name"], owner["uid"]]
+    return history
+
+
 def pod_history(version):
     query = urlencode(dict(watch="true", resourceVersion=version,
                            allowWatchBookmarks="true", timeoutSeconds=WATCH_SECONDS))
@@ -218,6 +247,12 @@ def stopped(saved, current, db, workloads, final):
     database_pods = set()
     for pod in pods:
         meta = pod["metadata"]
+        previous = saved.get("history", {}).get(meta.get("uid"))
+        if previous is not None:
+            replica = controller(pod, "ReplicaSet")
+            require(replica and terminal(pod) and previous == [meta["name"], replica["name"], replica["uid"]],
+                    "historical application Pod identity or exit changed")
+            continue
         owner = next((v for v in meta.get("ownerReferences", []) if v.get("controller")), {})
         if owner.get("kind") == "Job" and pod["status"]["phase"] in ("Succeeded", "Failed"):
             continue
@@ -287,6 +322,7 @@ def run(args):
                 "capture before stopping the database")
         for name, obj in workloads.items():
             require(obj["status"].get("readyReplicas", 0) == obj["spec"]["replicas"], "rollout " + name)
+        record["history"] = application_history(record)
         print(json.dumps(record, sort_keys=True, indent=2))
         return
     saved = json.loads(pathlib.Path(args.record).read_text())
