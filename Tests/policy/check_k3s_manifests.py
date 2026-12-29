@@ -172,9 +172,10 @@ def validate_replica_retirement_access(objects: list) -> None:
         ]),
         ("borealis-retired-replica-attachments", None, [
             {"apiGroups": ["storage.k8s.io"], "resources": ["volumeattachments"], "verbs": ["list"]},
+            {"apiGroups": ["snapshot.storage.k8s.io"], "resources": ["volumesnapshotcontents"], "verbs": ["get"]},
         ]),
         ("borealis-retired-replica-tickets", "longhorn-system", [
-            {"apiGroups": ["longhorn.io"], "resources": ["volumeattachments"], "verbs": ["get"]},
+            {"apiGroups": ["longhorn.io"], "resources": ["volumeattachments", "snapshots", "engines"], "verbs": ["get"]},
         ]),
     ]
     subject = {"kind": "ServiceAccount", "name": "borealis-cluster-controller", "namespace": "borealis"}

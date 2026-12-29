@@ -248,7 +248,10 @@ func (r *kubernetesClusterStepRunner) retireInactiveReplica(ctx context.Context,
 				return err
 			}
 			id := cleanText(nestedMap(backup, "metadata")["uid"])
-			if !replicaRecoveryBackup(backup, pg, op.ID, backupName) || (backupUID != "" && backupUID != id) {
+			if _, err = r.proveRecoveryPoint(ctx, op, backup, pg, nil, nil); err != nil {
+				return fmt.Errorf("survivor recovery point: %w", err)
+			}
+			if backupUID != "" && backupUID != id {
 				return errors.New("completed survivor recovery snapshot unverified")
 			}
 			backupUID = id

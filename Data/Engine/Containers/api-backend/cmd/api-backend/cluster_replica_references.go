@@ -143,6 +143,9 @@ func (r *kubernetesClusterStepRunner) unreferencedReplica(ctx context.Context, v
 				return fmt.Errorf("retired PostgreSQL claim %s still referenced by %s", v.Volume.Claim, q.kind)
 			}
 			if q.kind == "VolumeSnapshot" && v.backupReady(pg, backup, item) {
+				if _, err = r.proveRecoveryPoint(ctx, clusterControllerOperation{ID: v.Removal, Attempt: v.Attempt}, backup, pg, item, nil); err != nil {
+					return fmt.Errorf("retirement recovery point: %w", err)
+				}
 				snapshotReady = true
 			}
 		}

@@ -1732,6 +1732,13 @@ func (c *clusterController) advanceOperation(ctx context.Context, operation clus
 		return err
 	}
 	now := c.now().UTC().Unix()
+	// Bind the verified identity atomically to step advancement. Never replace
+	// other operation fields or treat this receipt as live storage evidence.
+	if operation.CurrentStep == "pre_change_snapshot" && operation.Payload[snapshotReceiptKey] != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{verified_recovery_point}',$1::jsonb)::text WHERE id=$2 AND attempt=$3 AND current_step='pre_change_snapshot'`, marshalClusterJSON(operation.Payload[snapshotReceiptKey]), operation.ID, operation.Attempt); err != nil {
+			return err
+		}
+	}
 	result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step=$1, updated_at=$2
 		WHERE id=$3 AND state='running' AND attempt=$4 AND current_step=$5
 		AND EXISTS(SELECT 1 FROM engine.cluster_state WHERE id=1 AND active_operation_id=$3)`,
@@ -2229,6 +2236,11 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			}
 		}
 		return r.createCNPGBackup(ctx, operation)
+	}
+	if snapshotBoundary(operation, step.Name) {
+		if err := r.recheckRecoveryPoint(ctx, operation); err != nil {
+			return fmt.Errorf("pre-change recovery check: %w", err)
+		}
 	}
 	if step.Name == "prepare_postgres_removal" {
 		return r.preparePostgresRemoval(ctx, operation, nodes)
@@ -5875,23 +5887,34 @@ func (r *kubernetesClusterStepRunner) createCNPGBackup(ctx context.Context, oper
 		"metadata": map[string]any{"name": name, "namespace": r.namespace, "labels": map[string]string{"borealis.io/operation-id": operation.ID}},
 		"spec":     map[string]any{"method": "volumeSnapshot", "cluster": map[string]any{"name": "borealis-postgres"}},
 	}
-	var output map[string]any
-	if err := r.kube.doJSON(ctx, http.MethodPost, path, manifest, "application/json", &output, 30*time.Second); err != nil {
-		// Idempotent retry: existing named backup is accepted and inspected below.
-		if err := r.kube.getJSON(ctx, path+"/"+name, &output); err != nil {
-			return err
-		}
-	}
+	// A conflict or lost reply must be reconciled by exact operation ownership.
+	// Never merge an earlier response into a later incomplete observation.
+	var created map[string]any
+	createErr := r.kube.doJSON(ctx, http.MethodPost, path, manifest, "application/json", &created, 30*time.Second)
+	boundUID := cleanText(nestedMap(created, "metadata")["uid"])
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
-		if err := r.kube.getJSON(ctx, path+"/"+name, &output); err != nil {
-			return err
+		output, err := r.backingObject(ctx, path+"/"+name)
+		if err != nil {
+			return errors.Join(err, maintenanceRestoreReportedError(createErr))
 		}
+		createErr = nil
+		meta := nestedMap(output, "metadata")
+		uid := cleanText(meta["uid"])
+		if !clusterUUIDRE.MatchString(uid) || (boundUID != "" && boundUID != uid) || meta["deletionTimestamp"] != nil ||
+			meta["name"] != name || nestedMap(meta, "labels")["borealis.io/operation-id"] != operation.ID {
+			return errors.New("pre-change PostgreSQL backup owner or identity differs")
+		}
+		boundUID = uid
 		phase := strings.ToLower(cleanText(nestedMap(output, "status")["phase"]))
 		switch phase {
 		case "completed":
-			return nil
+			receipt, err := r.proveRecoveryPoint(ctx, operation, output, nil, nil, nil)
+			if err == nil && operation.Payload != nil && operation.CurrentStep == "pre_change_snapshot" {
+				operation.Payload[snapshotReceiptKey] = receipt
+			}
+			return err
 		case "failed":
 			return errors.New("pre-change CloudNativePG backup failed")
 		}

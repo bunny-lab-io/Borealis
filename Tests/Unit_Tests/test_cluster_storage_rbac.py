@@ -33,6 +33,7 @@ class ClusterStorageRBACTests(unittest.TestCase):
     def test_replica_release_reads_reject_scope_drift(self):
         for name, index in (("borealis-retain-removed-replica", 2),
                             ("borealis-retired-replica-attachments", 0),
+                            ("borealis-retired-replica-attachments", 1),
                             ("borealis-retired-replica-tickets", 0)):
             for change in ("write", "wildcard", "secret", "namespace", "subject", "missing"):
                 with self.subTest(name=name, change=change):

@@ -38,6 +38,9 @@ rules:
   - apiGroups: ["storage.k8s.io"]
     resources: ["volumeattachments"]
     verbs: ["list"]
+  - apiGroups: ["snapshot.storage.k8s.io"]
+    resources: ["volumesnapshotcontents"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -59,7 +62,7 @@ metadata:
   namespace: longhorn-system
 rules:
   - apiGroups: ["longhorn.io"]
-    resources: ["volumeattachments"]
+    resources: ["volumeattachments", "snapshots", "engines"]
     verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -999,6 +999,9 @@ For published releases, use one of these paths.
 * A published stable GitHub release through "**Update Node**" or "**Update All One at a Time**"
 * An approved GitHub prerelease through "**Deploy Qualification One Node at a Time**"
 
+!!! warning "A completed snapshot can lose its backing storage"
+    A completed PostgreSQL backup records a past event. Before relying on it for a destructive change, Borealis checks the current storage binding and the snapshot on the active Longhorn engine. If storage is temporarily unavailable, let the bounded checks finish. If the recovery point is missing, preserve the operation and check the available recovery material. Do not delete records, bypass the check or substitute a backup made before application import.
+
 ### Update Engine Nodes
 
 `Update Node` and `Update All` use the same node workflow:
@@ -1178,6 +1181,13 @@ Before upgrading from a release without this ownership protocol, let active work
 ## Detailed Implementation Reference
 
 ??? example "Detailed Codex Breakdown"
+
+    ### Conversion recovery and pre-change snapshots
+
+    - `Data/Engine/K3s/cluster/cluster-node-workflow.sh` holds the original host lock and arms exit compensation before the first scale. `conversion_writers.py` saves operation and attempt, controller UIDs, generations, counts, Worker identities and database Pod identity atomically in `Engine/Backups/ClusterMigration/writers.json`. The helper never stores connection strings. It reconciles an interrupted drain on entry. A changed authority or mixed route stops recovery. Inspect this receipt alongside the original Job and operation. Never edit the receipt to resume.
+    - Both conversion and `reconcile-node-workloads.py --initialize` require a complete Pod listing. Ignore only non-deleting terminal Pods with all declared container statuses terminated. Worker deletion uses UID and resource version preconditions. Node initialization withdraws generic scheduler, operator and host-port services before taking ownership. Restore generic replicas only after confirming the replacement is absent or withdrawn and CNPG routing is intact.
+    - In the API backend, `cluster_snapshot_backing.go` follows the operation's CNPG Backup through the PG_DATA VolumeSnapshot, snapshot content, bound PVC, PV, Longhorn volume, Snapshot, active replica and Engine inventory. The controller records stable identities as `verified_recovery_point` with step advancement. Recovery can cross attempts. A later schema, promotion, upgrade, planned removal or switchover step verifies backing again. Replica retirement and name release validate the survivor recovery point as part of their existing custody checks.
+    - `removed-replica.yaml` grants only the controller additional GET access to VolumeSnapshotContents and to Longhorn snapshots and engines in longhorn-system. Engine names come from the scoped replica inventory. Missing backing, incomplete inventories or identity changes prevent reliance. Temporary Longhorn observation failures receive bounded read retries. An independent application restore remains the proof of usable data.
 
     ### Paired installation and recovery boundaries
 
