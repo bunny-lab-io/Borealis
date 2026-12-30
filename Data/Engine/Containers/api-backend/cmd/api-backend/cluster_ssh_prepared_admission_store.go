@@ -82,9 +82,22 @@ func readClusterSSHPreparedStoreBinding(ctx context.Context, db *sql.DB, a clust
 // Same controller -> cluster -> operation -> Aegis -> sorted credentials ->
 // targets -> source member order serves both read-only custody and transition.
 func (b clusterSSHPreparedStoreBinding) lock(ctx context.Context, tx *sql.Tx) (int64, error) {
+	return b.lockBinding(ctx, tx, nil)
+}
+
+func (b clusterSSHPreparedStoreBinding) lockForExpansion(ctx context.Context, tx *sql.Tx, origin expansionFence) (int64, error) {
+	if b.operation.CurrentStep != "apply_membership" || b.operation.State != "running" || b.operation.Kind != "ssh_onboarding" ||
+		b.requiredMarker != clusterSSHPreparedAdmissionRunning || b.authority.authorization.Version != 2 || len(b.targets) != 2 ||
+		b.authority.queue.ActiveOperationID != b.operation.ID || b.authority.queue.ClusterID != origin.Installation {
+		return 0, errClusterConflict
+	}
+	return b.lockBinding(ctx, tx, &origin)
+}
+
+func (b clusterSSHPreparedStoreBinding) lockBinding(ctx context.Context, tx *sql.Tx, origin *expansionFence) (int64, error) {
 	a, operation := b.authority, b.operation
 	if lockClusterSSHQualification(ctx, tx, operation.ID, b.targets) != nil ||
-		checkClusterSSHSourceBinding(ctx, tx, clusterSSHQualificationWork{Proof: a.proof, Source: a.queue}, a.authorization.Version) != nil {
+		verifyClusterSSHSourceBinding(ctx, tx, clusterSSHQualificationWork{Proof: a.proof, Source: a.queue}, a.authorization.Version, origin) != nil {
 		return 0, errClusterConflict
 	}
 	for i, target := range a.proof.Cohort.Targets {

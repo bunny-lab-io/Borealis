@@ -40,6 +40,24 @@ func (s *postgresOperatorStore) ensureAgentInstallLinkSchema(ctx context.Context
 		return errors.Join(errOperatorStoreDown, err)
 	}
 	defer conn.Close()
+	// The protected application has no schema ownership. Verify the actual
+	// columns and active-link uniqueness before reusing the bootstrap result.
+	if _, protected := s.db.Driver().(protectedDriver); protected {
+		var ready bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(
+  SELECT 1 FROM pg_catalog.pg_index i
+  WHERE i.indrelid='engine.site_agent_install_links'::regclass
+  AND i.indexrelid='engine.idx_site_agent_install_links_active'::regclass
+  AND i.indisvalid AND i.indisunique AND i.indisready
+  AND pg_get_indexdef(i.indexrelid,1,true)='site_id' AND pg_get_indexdef(i.indexrelid,2,true)='platform'
+  AND i.indnkeyatts=2 AND pg_get_expr(i.indpred,i.indrelid)='(revoked_at = 0)')
+  AND NOT EXISTS(SELECT id,site_id,platform,artifact_id,link_nonce,issued_at,expires_at,revoked_at,download_count,last_downloaded_at
+    FROM engine.site_agent_install_links WHERE false)`).Scan(&ready); err != nil || !ready {
+			return errAgentInstallLinkSchemaPending
+		}
+		s.agentInstallLinkSchemaOK = true
+		return nil
+	}
 	if _, err := conn.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS engine`); err != nil {
 		return err
 	}

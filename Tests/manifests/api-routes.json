@@ -2,7 +2,7 @@
   {
     "pattern": "/",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 202,
+    "line": 215,
     "class": "fallback",
     "authentication": "shared-public-gate",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -56,7 +56,7 @@
   {
     "pattern": "/api/auth/me",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 343,
+    "line": 390,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -65,7 +65,7 @@
   {
     "pattern": "/api/auth/mfa/reset",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 344,
+    "line": 391,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -74,7 +74,7 @@
   {
     "pattern": "/api/auth/passkeys",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 346,
+    "line": 393,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -83,7 +83,7 @@
   {
     "pattern": "/api/auth/passkeys/",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 351,
+    "line": 398,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -488,7 +488,7 @@
   {
     "pattern": "/api/system/go-backend/status",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 152,
+    "line": 165,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -551,7 +551,7 @@
   {
     "pattern": "/health",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 150,
+    "line": 163,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -578,7 +578,7 @@
   {
     "pattern": "/live",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 594,
+    "line": 611,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/probe_contracts_test.go",
@@ -596,7 +596,7 @@
   {
     "pattern": "/ready",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 595,
+    "line": 612,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/probe_contracts_test.go",
@@ -614,7 +614,7 @@
   {
     "pattern": "/startup",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 593,
+    "line": 610,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/probe_contracts_test.go",
@@ -731,7 +731,7 @@
   {
     "pattern": "GET /api/bootstrap/state",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 334,
+    "line": 381,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -974,7 +974,7 @@
   {
     "pattern": "GET /api/tunnel/active",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vpn_tunnel.go",
-    "line": 334,
+    "line": 400,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/vpn_tunnel_test.go",
@@ -983,7 +983,7 @@
   {
     "pattern": "GET /api/tunnel/connect/status",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vpn_tunnel.go",
-    "line": 333,
+    "line": 399,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/vpn_tunnel_test.go",
@@ -992,7 +992,7 @@
   {
     "pattern": "GET /api/tunnel/status",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vpn_tunnel.go",
-    "line": 332,
+    "line": 398,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/vpn_tunnel_test.go",
@@ -1019,7 +1019,7 @@
   {
     "pattern": "GET /live",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 416,
+    "line": 425,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller_test.go",
@@ -1028,7 +1028,7 @@
   {
     "pattern": "GET /ready",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 419,
+    "line": 428,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller_test.go",
@@ -1037,7 +1037,7 @@
   {
     "pattern": "GET /startup",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 413,
+    "line": 422,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller_test.go",
@@ -1172,7 +1172,7 @@
   {
     "pattern": "POST /api/agent/token/refresh",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/agent_tokens.go",
-    "line": 94,
+    "line": 101,
     "class": "agent",
     "authentication": "device-token-dpop",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1217,7 +1217,7 @@
   {
     "pattern": "POST /api/auth/login",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 340,
+    "line": 387,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1226,7 +1226,7 @@
   {
     "pattern": "POST /api/auth/logout",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 341,
+    "line": 388,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1235,7 +1235,7 @@
   {
     "pattern": "POST /api/auth/mfa/verify",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 342,
+    "line": 389,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1244,7 +1244,7 @@
   {
     "pattern": "POST /api/auth/passkeys/authenticate/options",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 349,
+    "line": 396,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1253,7 +1253,7 @@
   {
     "pattern": "POST /api/auth/passkeys/authenticate/verify",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 350,
+    "line": 397,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1262,7 +1262,7 @@
   {
     "pattern": "POST /api/auth/passkeys/register/options",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 347,
+    "line": 394,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1271,7 +1271,7 @@
   {
     "pattern": "POST /api/auth/passkeys/register/verify",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 348,
+    "line": 395,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1280,7 +1280,7 @@
   {
     "pattern": "POST /api/auth/password/reset",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 345,
+    "line": 392,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1289,7 +1289,7 @@
   {
     "pattern": "POST /api/bootstrap/admin/mfa/verify",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 339,
+    "line": 386,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1298,7 +1298,7 @@
   {
     "pattern": "POST /api/bootstrap/admin/recover",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 338,
+    "line": 385,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1307,7 +1307,7 @@
   {
     "pattern": "POST /api/bootstrap/admin/setup",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 337,
+    "line": 384,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1316,7 +1316,7 @@
   {
     "pattern": "POST /api/bootstrap/aegis/setup",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 335,
+    "line": 382,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1325,7 +1325,7 @@
   {
     "pattern": "POST /api/bootstrap/aegis/unlock",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/auth.go",
-    "line": 336,
+    "line": 383,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -1856,7 +1856,7 @@
   {
     "pattern": "POST /api/tunnel/connect",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/vpn_tunnel.go",
-    "line": 331,
+    "line": 397,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/vpn_tunnel_test.go",
@@ -1910,7 +1910,7 @@
   {
     "pattern": "POST /internal/cluster/aegis-key",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/aegis_cluster_fanout.go",
-    "line": 49,
+    "line": 52,
     "class": "internal-cluster",
     "authentication": "mutual-tls",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/aegis_cluster_fanout_test.go",
@@ -1919,7 +1919,7 @@
   {
     "pattern": "POST /internal/cluster/existing-identity-custody",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 407,
+    "line": 416,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-existing-member-phase-lease",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_existing_identity_custody_broker_test.go",
@@ -1928,7 +1928,7 @@
   {
     "pattern": "POST /internal/cluster/existing-identity-plan",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 405,
+    "line": 414,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-controller-reservation",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_existing_identity_broker_test.go",
@@ -1937,7 +1937,7 @@
   {
     "pattern": "POST /internal/cluster/k3s-join-result",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 403,
+    "line": 412,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-pending-native-job-receipt",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_join_source_test.go",
@@ -1964,7 +1964,7 @@
   {
     "pattern": "POST /internal/cluster/ssh-k3s-join",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 402,
+    "line": 411,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-confirmed-source-preparation-lease",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_join_broker_test.go",
@@ -1973,7 +1973,7 @@
   {
     "pattern": "POST /internal/cluster/ssh-prejoin-custody",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 409,
+    "line": 418,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-preparation-phase-lease",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_prejoin_custody_broker_test.go",
@@ -1991,7 +1991,7 @@
   {
     "pattern": "POST /internal/cluster/ssh-preparation-source",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 400,
+    "line": 409,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-target-lease",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_source_broker_test.go",
@@ -2000,7 +2000,7 @@
   {
     "pattern": "POST /internal/cluster/ssh-vip-check",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 412,
+    "line": 421,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-target-lease",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_vip_broker_test.go",
@@ -2009,7 +2009,7 @@
   {
     "pattern": "POST /internal/cluster/ssh-vip-scope",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
-    "line": 411,
+    "line": 420,
     "class": "internal-cluster",
     "authentication": "operator-derived-aead-and-target-lease",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_ssh_vip_broker_test.go",

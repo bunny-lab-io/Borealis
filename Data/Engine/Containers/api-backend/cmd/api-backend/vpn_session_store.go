@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"time"
 
@@ -73,6 +72,11 @@ type vpnSessionRow struct {
 }
 
 func (s *vpnTunnelService) ensurePersistentSessionStore(ctx context.Context) error {
+	if protectedWireGuard(s.auth) {
+		// The installer owns DDL. Persistent SQL operations fail on missing tables.
+		_, err := s.protectedPeerRuntime()
+		return err
+	}
 	s.mu.Lock()
 	ready := s.sessionStoreReady
 	s.mu.Unlock()
@@ -337,6 +341,11 @@ func (s *vpnTunnelService) savePersistentSession(ctx context.Context, session *v
 }
 
 func (s *vpnTunnelService) mutatePersistentSession(ctx context.Context, agentID string, mutate func(*vpnSession) bool) (*vpnSession, error) {
+	if protectedWireGuard(s.auth) {
+		if _, err := s.protectedPeerRuntime(); err != nil {
+			return nil, err
+		}
+	}
 	for attempt := 0; attempt < vpnSessionStoreRetryLimit; attempt++ {
 		session, err := s.loadPersistentSession(ctx, agentID)
 		if err != nil || session == nil {
@@ -505,10 +514,18 @@ func (s *vpnTunnelService) getOrCreatePersistentVirtualIP(ctx context.Context, a
 }
 
 func (s *vpnTunnelService) connectPersistent(ctx context.Context, request vpnConnectRequest) (map[string]any, error) {
-	agentID := cleanText(request.AgentID)
-	if err := s.ensurePersistentSessionStore(ctx); err != nil {
+	if protectedWireGuard(s.auth) {
+		w, err := s.verifyProtectedEdge(ctx, vpnDB(s.auth))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.daemonReady(ctx); err != nil {
+			return nil, err
+		}
+	} else if err := s.ensurePersistentSessionStore(ctx); err != nil {
 		return nil, err
 	}
+	agentID := cleanText(request.AgentID)
 	keys, err := s.getOrCreatePersistentClientKeys(ctx, agentID)
 	if err != nil {
 		return nil, err
@@ -581,7 +598,7 @@ func (s *vpnTunnelService) connectPersistent(ctx context.Context, request vpnCon
 		s.cachePersistentSession(session)
 		// The API can serve on any Engine. Once committed, the elected edge
 		// reconciles the peer even if the API handling this request goes away.
-		if !clusterWireGuardEnabled() {
+		if !clusterWireGuardAPI(s.auth) {
 			if err := s.upsertListenerPeer(session); err != nil {
 				_, _ = s.mutatePersistentSession(ctx, agentID, func(current *vpnSession) bool {
 					if current.TunnelID != session.TunnelID {
@@ -601,7 +618,7 @@ func (s *vpnTunnelService) connectPersistent(ctx context.Context, request vpnCon
 }
 
 func (s *vpnTunnelService) sharedSession(ctx context.Context, agentID string) *vpnSession {
-	if s != nil && s.persistent && vpnDB(s.auth) != nil {
+	if s.persistentSessions() {
 		if err := s.ensurePersistentSessionStore(ctx); err != nil {
 			return nil
 		}
@@ -618,7 +635,7 @@ func (s *vpnTunnelService) sharedSession(ctx context.Context, agentID string) *v
 }
 
 func (s *vpnTunnelService) sharedSessions(ctx context.Context) []*vpnSession {
-	if s != nil && s.persistent && vpnDB(s.auth) != nil {
+	if s.persistentSessions() {
 		if err := s.ensurePersistentSessionStore(ctx); err == nil {
 			if sessions, loadErr := s.loadPersistentSessions(ctx); loadErr == nil {
 				for _, session := range sessions {
@@ -671,7 +688,7 @@ func confirmPersistentPeerHealth(ctx context.Context, db *sql.DB, peers []vpnPee
 }
 
 func (s *vpnTunnelService) sharedOwnerTransportConfirmed(session *vpnSession, now time.Time) bool {
-	if s == nil || session == nil || !s.persistent || cleanText(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")) == "" || session.LastTransportConfirmedAt.IsZero() {
+	if s == nil || session == nil || !s.persistent || !clusterWireGuardAPI(s.auth) || session.LastTransportConfirmedAt.IsZero() {
 		return false
 	}
 	age := now.Sub(session.LastTransportConfirmedAt)

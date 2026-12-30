@@ -85,6 +85,9 @@ func initialSetupOnly(gateway http.Handler, current func(context.Context) bool) 
 			case "GET /ready", "GET /api/bootstrap/state", "POST /api/bootstrap/aegis/setup", "POST /api/bootstrap/aegis/unlock",
 				"POST /api/bootstrap/admin/setup", "POST /api/bootstrap/admin/mfa/verify":
 				if current(r.Context()) && r.Context().Err() == nil {
+					if r.Method == "POST" && textInSet(r.URL.Path, "/api/bootstrap/aegis/setup", "/api/bootstrap/aegis/unlock") {
+						r = r.WithContext(context.WithValue(r.Context(), pendingFanoutKey{}, current))
+					}
 					gateway.ServeHTTP(w, r)
 					return
 				}
@@ -92,4 +95,18 @@ func initialSetupOnly(gateway http.Handler, current func(context.Context) bool) 
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "reason": "initial_setup_only"})
 	})
+}
+
+// Only the two restricted setup requests carry this recheck through the
+// existing self-fanout. It has no effect on ordinary API or SQL admission.
+type pendingFanoutKey struct{}
+
+func verifyKeyFanout(ctx context.Context, auth *authService) error {
+	if current, ok := ctx.Value(pendingFanoutKey{}).(func(context.Context) bool); ok {
+		if ctx.Err() != nil || current == nil || !current(ctx) {
+			return errBootstrapPassive
+		}
+		return ctx.Err()
+	}
+	return verifyProtectedEffect(ctx, auth)
 }

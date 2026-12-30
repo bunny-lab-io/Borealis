@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"fmt"
+	"os"
 	"strings"
 
 	"golang.org/x/crypto/curve25519"
@@ -71,3 +72,26 @@ func observeInitialWireGuard(secret map[string]any, owner, digest string) (initi
 }
 
 const initialOwnerAnnotation = "engine.borealis.io/initial-owner"
+
+// Verify the immutable Secret projection in the API process. Missing keys
+// can never fall through to local generation, even on an address without VIP.
+func (b initialWireGuardBinding) mounted() bool {
+	if !b.bound() {
+		return false
+	}
+	priv, err := wireGuardServerPrivateKeyPath()
+	if err != nil {
+		return false
+	}
+	pub, err := wireGuardServerPublicKeyPath()
+	if err != nil {
+		return false
+	}
+	p, err := os.ReadFile(priv)
+	defer clear(p)
+	if err != nil {
+		return false
+	}
+	q, err := os.ReadFile(pub)
+	return err == nil && b.projected(p, q)
+}

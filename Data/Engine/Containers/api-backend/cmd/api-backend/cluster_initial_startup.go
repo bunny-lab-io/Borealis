@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log"
 	"net/http"
@@ -21,9 +22,14 @@ type initialControllerBoundary interface {
 // receipt records past work. It cannot replace current runtime authority.
 type initialControllerStartup struct {
 	boundary      initialControllerBoundary
+	pendingDB     *sql.DB
+	holder        string
+	activated     func(context.Context) (bool, error)
+	refreshGrant  func(context.Context) error
 	pending       func(*clusterController, bool) (initialBoundary, error)
 	deploymentUID string
 	current       func(context.Context) bool
+	acquire       func(context.Context) bool
 }
 type controllerStage struct{ sealed, claimed, completed bool }
 
@@ -35,11 +41,35 @@ func (s *initialControllerStartup) stage(ctx context.Context) (controllerStage, 
 	if err != nil || (!sealed && claim) || (!claim && done) {
 		return controllerStage{}, errors.Join(errBootstrapPassive, err)
 	}
+	if done && s.activated != nil {
+		done, err = s.activated(ctx)
+		if err != nil {
+			return controllerStage{}, errors.Join(errBootstrapPassive, err)
+		}
+	}
 	return controllerStage{sealed, claim, done}, nil
+}
+
+func (s *initialControllerStartup) refresh(ctx context.Context) error {
+	if s.refreshGrant != nil {
+		return s.refreshGrant(ctx)
+	}
+	return ctx.Err()
 }
 
 func (s *initialControllerStartup) serving(ctx context.Context) bool {
 	return s.current != nil && ctx.Err() == nil && s.current(ctx)
+}
+
+// Acquiring the ordinary controller lease must not require already holding
+// it. It does require a completed handoff, the live target and a current
+// admission decision. Serving rechecks the actual owner after acquisition.
+func (s *initialControllerStartup) mayAcquire(ctx context.Context) bool {
+	if s.acquire == nil {
+		return s.serving(ctx)
+	}
+	stage, err := s.stage(ctx)
+	return err == nil && stage.completed && s.acquire(ctx) && ctx.Err() == nil
 }
 
 func (s *initialControllerStartup) openStore(cfg gatewayConfig) (operatorStore, func(), error) {
@@ -52,7 +82,15 @@ func (s *initialControllerStartup) openStore(cfg gatewayConfig) (operatorStore, 
 	if err != nil {
 		return nil, nil, err
 	}
-	return &postgresOperatorStore{db: db}, func() { _ = db.Close() }, nil
+	// The ordinary pool retains the runtime writer guard. An initializing
+	// singleton cannot satisfy that guard. Give only the sealed pending-lease
+	// routines a separate bounded control connection, never the general
+	// operator store, dispatch loop or controller broker.
+	pending := sql.OpenDB(&postgresControlConnector{dsn: normalizePostgresDriverURL(cfg)})
+	pending.SetMaxOpenConns(1)
+	pending.SetMaxIdleConns(0)
+	s.pendingDB = pending
+	return &postgresOperatorStore{db: db}, func() { _ = pending.Close(); _ = db.Close() }, nil
 }
 
 func (s *initialControllerStartup) reconcile(ctx context.Context, c *clusterController, claimed bool) error {

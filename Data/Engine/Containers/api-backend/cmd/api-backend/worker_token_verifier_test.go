@@ -71,3 +71,31 @@ func TestWorkerBearerPreservesInternalProtocol(t *testing.T) {
 		t.Fatal("empty Engine secret accepted")
 	}
 }
+
+func TestProtectedWorkerIdentity(t *testing.T) {
+	root := t.TempDir()
+	signer, err := newAgentJWTSignerFromKey(ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("isolated-fixture")
+	if verifyExistingWorkerCredentials(root, signer, secret) == nil {
+		t.Fatal("missing accepted")
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatal("missing files created")
+	}
+	// The fixture, not protected startup, supplies both existing files.
+	if err := publishWorkerCredentials(root, signer, secret); err != nil {
+		t.Fatal(err)
+	}
+	if verifyExistingWorkerCredentials(root, signer, secret) != nil || verifyExistingWorkerCredentials(root, signer, []byte("foreign")) == nil || verifyExistingWorkerCredentials(root, signer, secret) != nil {
+		t.Fatal("identity mismatch or replacement")
+	}
+	if err := os.Link(filepath.Join(root, engineidentity.WorkerVerifierFile), filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if verifyExistingWorkerCredentials(root, signer, secret) == nil {
+		t.Fatal("unsafe alias")
+	}
+}

@@ -663,7 +663,7 @@ func emitWorkerHostServiceEvent(ctx context.Context, auth *authService, route *a
 	// Retain the caller's transport/settings without replaying to another route.
 	client := *http.DefaultClient
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	resp, err := client.Do(req)
+	resp, err := sendApplicationRequest(&client, req, auth, route)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, map[string]any{"error": "site_worker_unavailable", "message": "The site-worker route did not answer."}
 	}

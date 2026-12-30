@@ -996,7 +996,7 @@ func (m *goSchedulerManager) postSiteWorkerJSON(ctx context.Context, route *agen
 	if client == nil {
 		client = http.DefaultClient
 	}
-	resp, err := client.Do(req)
+	resp, err := m.sendSchedulerRequest(client, req, path, body, route)
 	if err != nil {
 		return nil, map[string]any{"error": "site_worker_unavailable", "message": err.Error()}
 	}

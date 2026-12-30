@@ -1,0 +1,396 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// A short-lived observation of the existing controller lease, not another
+// lease issuer. There is no persistent local grant. Replacing the pointer
+// invalidates concurrent refreshes, including one delayed across a close.
+type expansionRuntime struct {
+	latest atomic.Pointer[expansionSample]
+}
+type expansionSample struct {
+	grant                 expansionGrant
+	observed, until       time.Time
+	address, policy       string
+	size, renewal, expiry int64
+}
+type expansionMember struct{ nodeID, member, address string }
+
+func (r *expansionRuntime) revoke() { r.latest.Store(&expansionSample{until: time.Now()}) }
+
+func (w expansionWriter) currentRuntimeGrant() (expansionGrant, error) {
+	if w.runtime != nil {
+		x := w.runtime.latest.Load()
+		if x != nil && x.size > 0 && time.Now().Before(x.until) && !x.grant.fence.Closed &&
+			x.grant.fence.Installation == w.origin.Installation && x.grant.fence.Database == w.origin.Database &&
+			x.grant.fence.System == w.origin.System && x.grant.fence.Projection == w.origin.Projection {
+			return x.grant, nil
+		}
+	}
+	return expansionGrant{}, errExpansionHeld
+}
+
+func (s expansionSample) matches(row expansionSQL) bool {
+	g := s.grant
+	return row.idle && row.active == s.size && row.desired == s.size && row.address == s.address && row.policy == s.policy &&
+		row.receipt == expansionWire(g.fence) && row.updated == s.renewal && row.expires == s.expiry && row.expires >= g.until.Unix() &&
+		row.now.Before(g.until) && row.now.Before(s.until)
+}
+
+// A successful refresh can overlap an in-flight transaction. Preserve only
+// its original deadline and only while all material evidence is continuous.
+// No overlap, holder change or revocation can be bridged by a later sample.
+func (s expansionSample) continues(old *expansionSample, now time.Time) bool {
+	return old != nil && old.grant.scope != nil && now.Before(old.until) &&
+		!s.observed.Before(old.observed) && s.grant.owner == old.grant.owner &&
+		s.grant.fence == old.grant.fence && s.grant.lineup == old.grant.lineup &&
+		s.size == old.size && s.address == old.address && s.policy == old.policy &&
+		s.renewal >= old.renewal && s.renewal < old.expiry && s.expiry >= old.expiry
+}
+
+func (g expansionGrant) coversGrant(previous expansionGrant, now time.Time) bool {
+	return g.scope != nil && g.scope == previous.scope && now.Before(g.until) && now.Before(previous.until) &&
+		g.owner == previous.owner && g.fence == previous.fence && g.lineup == previous.lineup
+}
+
+// Caller holds the shared installation lock on this READ COMMITTED transaction.
+// Use only SQL and the current in-process controller observation before and
+// after work. The SQL receipt and lease rows stay locked until settlement.
+func (w expansionWriter) runtimeCheck(ctx context.Context, tx *sql.Tx, grant expansionGrant) error {
+	return w.runtimeCheckOptions(ctx, tx, grant, sql.TxOptions{})
+}
+
+func (w expansionWriter) runtimeCheckOptions(ctx context.Context, tx *sql.Tx, grant expansionGrant, opts sql.TxOptions) error {
+	if w.runtime == nil {
+		return errExpansionHeld
+	}
+	s := w.runtime.latest.Load()
+	if s == nil || !s.grant.coversGrant(grant, time.Now()) {
+		return errExpansionHeld
+	}
+	row, err := readExpansionSQLOptions(ctx, tx, w.origin, grant.lineup.primary, grant.owner.Holder, opts)
+	if err != nil || !s.matches(row) {
+		// A restored SQL value cannot revive an observation already disproved.
+		if err == nil || errors.Is(err, sql.ErrNoRows) {
+			w.runtime.latest.CompareAndSwap(s, &expansionSample{until: time.Now()})
+		}
+		return errors.Join(errExpansionHeld, err)
+	}
+	if live, e := w.currentRuntimeGrant(); e != nil || !row.now.Before(grant.until) || !live.coversGrant(grant, time.Now()) {
+		return errExpansionHeld
+	}
+	return nil
+}
+
+// A successor must see the original operation and both exact, applied request
+// stamps. A completed SQL operation or an open veto alone is insufficient.
+func (w expansionWriter) appliedExpansion(o expansionObservation) bool {
+	for action, obj := range map[string]map[string]any{"open quorum": o.cluster, "protect replicas": o.database} {
+		var m expansionMutation
+		raw := expansionAnnotation(obj, expansionReceiptKey)
+		if len(raw) > 4096 || json.Unmarshal([]byte(raw), &m) != nil || m.Action != action || m.From != w.origin ||
+			m.Owner.ID != w.proof.operation.ID || m.Owner.Attempt != w.proof.operation.Attempt || m.Owner.Attempt < 1 ||
+			m.Owner.Holder == "" || m.Owner.Generation < 1 || m.Before == "" || m.outcome(obj) != "applied" {
+			return false
+		}
+	}
+	return true
+}
+
+// Short, bounded SQL reads of active work. A terminal work item can still
+// carry an unresolved dispatch. Its status alone cannot release the drain.
+// External and native receipts remain required in gate.settled.
+func settledExpansionEffects(ctx context.Context, tx *sql.Tx, installation string) error {
+	var settled bool
+	err := tx.QueryRowContext(ctx, `SELECT
+ NOT EXISTS(SELECT FROM engine.cluster_onboarding_targets WHERE cluster_id=$1 AND
+ (lease_holder<>'' OR lease_expires_at<>0 OR state='recovery_required'))
+ AND NOT EXISTS(SELECT FROM engine.job_scheduler_workers WHERE claimed_count<>0)
+ AND NOT EXISTS(SELECT FROM engine.job_scheduler_work_items w
+ CROSS JOIN LATERAL jsonb_each(COALESCE(w.payload_json::jsonb->'executions','{}'::jsonb)) e
+ WHERE COALESCE(e.value->>'state','') NOT IN ('prepared','acknowledged'))`, installation).Scan(&settled)
+	if err != nil || !settled {
+		return errors.Join(errExpansionHeld, err)
+	}
+	// Retired and lost routes retain the same charges as current ones.
+	rows, err := tx.QueryContext(ctx, `SELECT metadata_json FROM engine.job_scheduler_worker_routes ORDER BY worker_guid FOR SHARE NOWAIT`)
+	if err != nil {
+		return errors.Join(errExpansionHeld, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil || !schedulerAdmissionEmpty(raw) {
+			return errors.Join(errExpansionHeld, err)
+		}
+	}
+	return rows.Err()
+}
+
+// Check every previous operation, including abandoned attempts. Only a later
+// terminal observation of the identical target-specific intent settles it.
+// The admission runner holds the exclusive installation lock when appending
+// these events. It must still be able to reconcile a pending request.
+func settledExpansionIntents(ctx context.Context, tx *sql.Tx, installation string) error {
+	var settled bool
+	err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
+ SELECT FROM engine.cluster_operation_events p
+ WHERE p.cluster_id=$1 AND p.event_type='expansion_mutation'
+ AND (p.state NOT IN ('pending','applied','invalidated') OR (p.state='pending' AND NOT EXISTS (
+   SELECT FROM engine.cluster_operation_events r
+   WHERE r.operation_id=p.operation_id AND r.id>p.id AND r.cluster_id=p.cluster_id
+   AND r.event_type=p.event_type AND r.state IN ('applied','invalidated')
+   AND r.details_json::jsonb->>'intent'=NULLIF(p.details_json::jsonb->>'intent','')))))`, installation).Scan(&settled)
+	if err != nil || !settled {
+		return errors.Join(errExpansionHeld, err)
+	}
+	return nil
+}
+
+// Reconstruct only from durable effects under the existing operation ID and
+// attempt. Settled membership, fresh authority and replication remain separate.
+func (w expansionWriter) completedExpansion(ctx context.Context, tx *sql.Tx) error {
+	var confirmed bool
+	err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM engine.cluster_operations o
+ JOIN engine.cluster_operation_events e ON e.operation_id=o.id
+ WHERE o.id=$1 AND o.attempt=$2 AND o.kind='ssh_onboarding' AND o.state='succeeded' AND o.current_step='complete'
+ AND o.finished_at IS NOT NULL AND COALESCE(o.error_text,'')='' AND e.cluster_id=$3
+ AND e.event_type='operation_succeeded' AND e.state='succeeded' AND e.details_json::jsonb->>'step'=$4
+ AND e.details_json::jsonb->>'attempt'=o.attempt::text)`, w.proof.operation.ID, w.proof.operation.Attempt, w.origin.Installation, clusterActivateMemberBoot).Scan(&confirmed)
+	if err != nil || !confirmed {
+		return errors.Join(errExpansionHeld, err)
+	}
+	return nil
+}
+
+// Called by the controller observation boundary, never an ordinary writer.
+// Read the two targets and named publication once, then verify current policy,
+// SQL receipt and ownership on the actual database. Any failed observation
+// revokes the previous sample. A new observation can resume without a retry
+// of either mutation or the original administrative operation.
+func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topologyEvidence, members []expansionMember) error {
+	if w.runtime == nil {
+		return errExpansionHeld
+	}
+	previous := w.runtime.latest.Load()
+	defer func() { w.runtime.latest.CompareAndSwap(previous, &expansionSample{until: time.Now()}) }()
+	if previous != nil && (e.ObservedAt.Before(previous.observed) || (previous.size == 0 && !e.ObservedAt.After(previous.until))) {
+		return errExpansionHeld
+	}
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	defer cancel()
+	tx, err := w.begin(ctx, db, false)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	o, err := w.observe(ctx, tx)
+	if err != nil {
+		return errors.Join(errExpansionHeld, err)
+	}
+	row, err := readExpansionSQL(ctx, tx, w.origin, o.gate.primary, e.CurrentOwner.Holder)
+	if err != nil {
+		return err
+	}
+	g := o.gate
+	if !g.settled || g.pending != nil || g.current != nil {
+		return errExpansionHeld
+	}
+	if err := settledExpansionIntents(ctx, tx, w.origin.Installation); err != nil {
+		return err
+	}
+	senders, err := readExpansionSenders(ctx, tx)
+	if err != nil {
+		return err
+	}
+	sample, ok := w.runtimeSample(e, members, o, row, senders)
+	if !ok {
+		return errExpansionHeld
+	}
+	// Only the transfer boundary needs the historical dispatch census. New
+	// work can remain in flight under the same independently verified owner.
+	continuous := sample.continues(previous, row.now)
+	if continuous {
+		sample.grant.scope = previous.grant.scope
+	} else {
+		if err := settledExpansionEffects(ctx, tx, w.origin.Installation); err != nil {
+			return err
+		}
+		if e.State.DesiredSize == 3 {
+			if err := w.completedExpansion(ctx, tx); err != nil {
+				return err
+			}
+		}
+	}
+	if tx.Rollback() != nil || ctx.Err() != nil || !time.Now().Before(sample.until) ||
+		(continuous && !time.Now().Before(previous.until)) ||
+		!w.runtime.latest.CompareAndSwap(previous, &sample) {
+		return errExpansionHeld
+	}
+	return nil
+}
+
+// Match the exact Ready placements and server addresses independently of
+// Kubernetes Ready counts. Unavailable members retain their assigned identity
+// but cannot count as available senders or satisfy an acknowledgement.
+func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMember, o expansionObservation, row expansionSQL, senders []expansionSender) (expansionSample, bool) {
+	none := expansionSample{}
+	g := o.gate
+	f, valid := readExpansionClosure(o.cluster, o.database, w.origin)
+	size := e.State.DesiredSize
+	if !valid || f.Closed || w.origin.Closed || w.origin.Epoch == 0 || w.origin.Epoch+2 <= w.origin.Epoch ||
+		!projectTopology(e, row.now).RuntimeCandidate || e.Seed.ClusterID != f.Installation || e.Seed.OperationID != w.origin.Operation ||
+		e.ProjectionUID != f.Projection || e.Database.ClusterUID != f.Database || e.Database.SystemID != f.System ||
+		g.actor != controller || !g.votes || !g.lease || !g.sqlCommits || !g.settled || g.pending != nil || g.current != nil ||
+		g.owner != e.CurrentOwner || !row.now.Before(g.until) || row.updated <= 0 || row.updated > row.now.Unix() || row.expires != e.LeaseUntil.Unix() ||
+		g.primary.system != f.System || g.primary.history == "" || g.primary.timeline == 0 || g.primary.storage == "" ||
+		len(members) != int(size) {
+		return none, false
+	}
+	until := e.ObservedAt.Add(clusterControllerLeaseRenewInterval)
+	for _, end := range []time.Time{e.ValidUntil, e.LeaseUntil, g.until} {
+		if end.Before(until) {
+			until = end
+		}
+	}
+	sample := expansionSample{grant: expansionGrant{owner: e.CurrentOwner, fence: f, until: until, lineup: g.lineup(), scope: new(byte)}, observed: e.ObservedAt, until: until, renewal: row.updated, expiry: row.expires, size: size, address: row.address, policy: row.policy}
+	if !sample.matches(row) {
+		return none, false
+	}
+	spec := nestedMap(o.cluster, "spec")
+	if !sourceJSONEqual(spec["activeSize"], size) || !sourceJSONEqual(spec["desiredSize"], size) ||
+		spec["baselineSHA"] != e.ServingSHA || spec["baselineRelease"] != e.ServingRelease {
+		return none, false
+	}
+	enrolled, ready := map[string]bool{}, map[string]bool{}
+	for _, m := range e.Enrolled {
+		enrolled[m.NodeID] = true
+	}
+	for _, id := range e.Database.ReadyNodes {
+		ready[id] = true
+	}
+	send, assigned := map[string]string{}, map[string]string{}
+	storage, addresses := map[string]bool{}, map[string]bool{}
+	for i, m := range members {
+		r := g.replicas[i]
+		_, duplicate := assigned[m.member]
+		if !enrolled[m.nodeID] || !clusterSSHStorageInstanceRE.MatchString(m.member) || r.member != m.member ||
+			duplicate || r.storage == "" || storage[r.storage] || addresses[m.address] {
+			return none, false
+		}
+		delete(enrolled, m.nodeID)
+		assigned[r.member], storage[r.storage], addresses[m.address] = m.address, true, true
+		if !ready[m.nodeID] {
+			continue
+		}
+		if m.address == "" || r.system != f.System || r.timeline != g.primary.timeline ||
+			r.history != g.primary.history || !r.fencedOldPrimary || (size == 3 && !r.covers(w.proof)) {
+			return none, false
+		}
+		if m.nodeID == e.Database.PrimaryNodeID {
+			if m.member != g.primary.member || r.storage != g.primary.storage || m.address != row.address {
+				return none, false
+			}
+		} else {
+			send[r.member] = m.address
+		}
+	}
+	if size == 1 {
+		status, spec := nestedMap(o.database, "status"), nestedMap(o.database, "spec")
+		_, configured := nestedMap(spec, "postgresql")["synchronous"]
+		if f != w.origin || len(senders) != 0 || row.policy != "" || configured || !sourceJSONEqual(spec["instances"], 1) ||
+			!sourceJSONEqual(status["readyInstances"], 1) || status["currentPrimary"] != g.primary.member || status["targetPrimary"] != g.primary.member ||
+			g.replicas[1] != (expansionReplica{}) || g.replicas[2] != (expansionReplica{}) {
+			return none, false
+		}
+		return sample, true
+	}
+	if f != w.origin.transition(w.proof.operation.ID, false) || w.proof.uid != f.Database || w.proof.operation.ID == w.origin.Operation ||
+		!g.protected || g.canary != g.lineup() || !w.appliedExpansion(o) {
+		return none, false
+	}
+	eligible, ok := publishedExpansionStandbys(o.database, o.publication, f, g.primary.member, len(ready))
+	if !ok || !synchronousExpansion(row.policy, g.primary.member, eligible, assigned, send, senders, w.proof.flush) {
+		return none, false
+	}
+	return sample, true
+}
+
+type expansionSender struct {
+	name, address, state, sync string
+	flush                      sql.NullString
+}
+
+func readExpansionSenders(ctx context.Context, tx *sql.Tx) ([]expansionSender, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT application_name,host(client_addr),state,sync_state,flush_lsn::text
+ FROM pg_catalog.pg_stat_replication LIMIT 3`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []expansionSender
+	for rows.Next() {
+		var r expansionSender
+		if err := rows.Scan(&r.name, &r.address, &r.state, &r.sync, &r.flush); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func synchronousExpansion(policy, primary string, eligible map[string]bool, assigned, ready map[string]string, senders []expansionSender, witness uint64) bool {
+	if len(policy) > 512 || len(ready) < 1 || len(senders) < len(ready) || len(senders) > 2 || witness == 0 {
+		return false
+	}
+	parts := recoveryDatabaseStandbys.FindStringSubmatch(policy)
+	if parts == nil {
+		return false
+	}
+	effective := map[string]bool{}
+	for _, raw := range strings.Split(parts[1], ",") {
+		name := strings.Trim(raw, " \t")
+		if len(name) >= 2 && name[0] == '"' && name[len(name)-1] == '"' {
+			name = name[1 : len(name)-1]
+		}
+		_, known := assigned[name]
+		if name != primary && (!known || !eligible[name]) || effective[name] {
+			return false
+		}
+		effective[name] = true
+	}
+	// CNPG 1.30.3 failoverQuorumStatusOf removes the current primary from
+	// the effective configuration. Never count its name as a standby.
+	delete(effective, primary)
+	if len(effective) != len(eligible) {
+		return false
+	}
+	seen := map[string]bool{}
+	valid := 0
+	for _, s := range senders {
+		if s.address == "" || assigned[s.name] != s.address || s.name == primary || seen[s.name] {
+			return false
+		}
+		seen[s.name] = true
+		// A returning sender can be catching up alongside the verified
+		// synchronous one. Its existence alone neither adds nor removes a vote.
+		if ready[s.name] == "" && textInSet(s.state, "catchup", "streaming") && textInSet(s.sync, "async", "quorum") {
+			continue
+		}
+		flush, ok := recoveryDatabaseWAL(s.flush)
+		if !effective[s.name] || ready[s.name] != s.address ||
+			s.state != "streaming" || s.sync != "quorum" || !ok || flush < witness {
+			return false
+		}
+		valid++
+	}
+	return valid == len(ready)
+}

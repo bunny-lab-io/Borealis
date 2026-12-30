@@ -50,6 +50,8 @@ func (n *initialNamedObservation) readMissing(path string, body io.Reader) error
 	prefix, kind, group := initialSecretPrefix, "secrets", ""
 	if path == clusterSSHStoragePostgresPath {
 		prefix, kind, group = strings.TrimSuffix(path, "borealis-postgres"), "clusters", "postgresql.cnpg.io"
+	} else if path == expansionProjection {
+		prefix, kind, group = strings.TrimSuffix(path, "borealis"), "borealisclusters", "engine.borealis.io"
 	} else if path != initialSecretPrefix+initialWireGuardName {
 		return errInitialNative
 	}
@@ -60,7 +62,7 @@ func (n *initialNamedObservation) readMissing(path string, body io.Reader) error
 
 func (p initialNativePlan) named(ctx context.Context, path string) (map[string]any, error) {
 	var observed initialNamedObservation
-	if (path != initialSecretPrefix+initialWireGuardName && path != clusterSSHStoragePostgresPath) ||
+	if (path != initialSecretPrefix+initialWireGuardName && path != clusterSSHStoragePostgresPath && path != expansionProjection) ||
 		p.kube.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, &observed) != nil || ctx.Err() != nil ||
 		observed.missing != (observed.clusterNativeObservationObject == nil) {
 		return nil, errInitialNative
@@ -123,7 +125,7 @@ func (p initialNativePlan) keys(ctx context.Context, owner string) (initialWireG
 // journal. The host still owns preflight, K3s and dependency delivery, native
 // settlement, schema Job evidence, controller creation and each live fence.
 // The returned boundary cannot claim controller authority.
-func protectedInitialInstaller(host initialCustody, p initialNativePlan) (initialBoundary, error) {
+func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initialCustody, error) {
 	if !host.Intent.valid() || host.Intent.ManifestDigest != p.manifestDigest || host.Read == nil || host.Apply == nil ||
 		host.Resolve == nil || host.Authorize == nil || host.Signal == nil || host.Clock == nil || p.voter == nil ||
 		p.selectedKeys == nil || p.kube == nil || p.kube.httpClient == nil || p.osVersion == "" {

@@ -1012,7 +1012,7 @@ func postWatchdogWorkerJSON(ctx context.Context, auth *authService, route *agent
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := sendApplicationRequest(http.DefaultClient, req, auth, route)
 	if err != nil {
 		return nil, map[string]any{"error": "site_worker_unavailable", "message": err.Error()}
 	}

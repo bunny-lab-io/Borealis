@@ -1,0 +1,335 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+
+	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+// Resolved by the trusted first host, before the journal is entered. Keep
+// machine paths, raw archive bytes and host clients out of controller requests.
+// The authenticated archive descriptor and expected recipe come from the
+// release authority, never from inspecting the candidate archive.
+type initialHostMedia struct {
+	intent   initialIntent
+	archive  clusterbootstrap.InitialPostgresArchive
+	open     func(context.Context) (*os.File, error)
+	scratch  string
+	start    func(context.Context, string, func(context.Context) error) error
+	prepare  func(context.Context, *clusterbootstrap.PostgresImage, clusterbootstrap.PostgresImageDemand, func(context.Context) error) error
+	consumed func(context.Context) (clusterbootstrap.ExternalImageProof, error)
+}
+
+func (m initialHostMedia) prepareDependencies(ctx context.Context, check func(context.Context) error) (result error) {
+	if ctx.Err() != nil || check == nil || check(ctx) != nil {
+		return clusterbootstrap.ErrSessionAuthority
+	}
+	file, err := m.open(ctx)
+	if err != nil || file == nil {
+		return clusterbootstrap.ErrImageArchive
+	}
+	defer func() { result = errors.Join(result, file.Close()) }()
+	image, err := m.archive.Stage(ctx, m.scratch, file, check)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, image.Close()) }()
+	demand, err := image.StorageDemand(ctx, check)
+	if err != nil {
+		return err
+	}
+	if ctx.Err() != nil || check(ctx) != nil {
+		return clusterbootstrap.ErrSessionAuthority
+	}
+	return m.prepare(ctx, image, demand, check)
+}
+
+func reconcileProtectedFirstBoot(ctx context.Context, host initialCustody, media initialHostMedia, plan initialNativePlan) error {
+	boundary, err := media.installer(host, plan)
+	if err != nil {
+		return err
+	}
+	return reconcileInitial(ctx, installer, boundary, host.Clock)
+}
+
+// Exactly one bounded installer action. On interruption the journal and live
+// effect determine the next step. Reapplication after seal cannot even open
+// the archive. A successful import response is not a consumption receipt.
+func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan) (*initialCustody, error) {
+	if m.intent != host.Intent || m.start == nil || m.prepare == nil || m.open == nil || m.consumed == nil || m.scratch == "" ||
+		host.Apply == nil || !m.archive.Valid() || m.archive.Reference != plan.postgresIndex ||
+		!validClusterBaselineRelease(m.intent.Release, m.intent.Seed.SourceSHA) {
+		return nil, errInitialNative
+	}
+	original := host.Apply
+	host.Apply = func(ctx context.Context, step bootstrapAction, r initialRead, check func(context.Context) error) error {
+		switch step {
+		case initialServer:
+			if check(ctx) != nil {
+				return clusterbootstrap.ErrSessionAuthority
+			}
+			// Only this drop-in is allowed, alongside the existing base
+			// settings. Never supply a join address, token, VIP or SQL DSN.
+			return m.start(ctx, "cluster-init: true\n", check)
+		case initialDependencies:
+			return m.prepareDependencies(ctx, check)
+		case bootstrapCreateCR:
+			return plan.createInitialProjection(ctx, m.intent, r, check)
+		case initialController:
+			owner := plan.owner(m.intent, r.Bootstrap.KubeSystemUID)
+			if err := prepareInitialClosure(ctx, plan.kube, plan.rw, r, owner, check); err != nil {
+				return err
+			}
+		case initialSchema:
+		default:
+			return clusterbootstrap.ErrSessionAuthority
+		}
+		if check(ctx) != nil {
+			return clusterbootstrap.ErrSessionAuthority
+		}
+		return original(ctx, step, r, check)
+	}
+	boundary, err := protectedInitialInstaller(host, plan)
+	if err != nil {
+		return nil, err
+	}
+	authorize := boundary.Authorize
+	boundary.Authorize = func(ctx context.Context, actor initialActor, r initialRead) error {
+		if actor != installer {
+			return clusterbootstrap.ErrSessionAuthority
+		}
+		if err := authorize(ctx, actor, r); err != nil {
+			return err
+		}
+		if initialStep(r, host.Clock()) == bootstrapSeal {
+			profile, err := host.Signal(ctx)
+			if err != nil || !profile.matches(r.Bootstrap) {
+				return errInitialSignalProfile
+			}
+			return verifyInitialClosure(ctx, plan.kube, plan.rw, r, plan.owner(m.intent, r.Bootstrap.KubeSystemUID))
+		}
+		return ctx.Err()
+	}
+	read := boundary.Read
+	boundary.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+		r, id, err := read(ctx, actor)
+		if err != nil || !r.DependenciesReady || r.Dependencies != observationPresent {
+			return r, id, err
+		}
+		proof, err := m.consumed(ctx)
+		if err != nil || !m.archive.Matches(proof) {
+			return initialRead{}, initialIdentity{}, clusterbootstrap.ErrImageArchive
+		}
+		if err := plan.observeInitialProjection(ctx, m.intent, &r.Bootstrap); err != nil {
+			return initialRead{}, initialIdentity{}, err
+		}
+		return r, id, ctx.Err()
+	}
+	return boundary, nil
+}
+
+func pendingProjection(intent initialIntent, b bootstrapDecision) (map[string]any, error) {
+	if !intent.valid() || b.Seed != intent.Seed {
+		return nil, errInitialNative
+	}
+	spec, _, err := initialClusterResource(clusterControllerState{
+		ClusterID: b.Seed.ClusterID, BaselineSHA: b.Seed.SourceSHA, BaselineRelease: intent.Release,
+		ActiveSize: 1, DesiredSize: 1, HMRState: "inactive", Status: "Initializing",
+	}, b)
+	return spec, err
+}
+
+func (p initialNativePlan) createInitialProjection(ctx context.Context, intent initialIntent, r initialRead, check func(context.Context) error) error {
+	o := r.Bootstrap
+	spec, err := pendingProjection(intent, o.Receipt)
+	if err != nil || r.Actor != installer || nextBootstrapStep(o).Action != bootstrapCreateCR ||
+		check == nil || check(ctx) != nil || ctx.Err() != nil {
+		return clusterbootstrap.ErrSessionAuthority
+	}
+	obj := map[string]any{
+		"apiVersion": "engine.borealis.io/v1alpha1", "kind": "BorealisCluster", "spec": spec,
+		"metadata": map[string]any{
+			"name": "borealis", "namespace": "borealis",
+			"labels":      map[string]string{"app.kubernetes.io/name": "borealis-cluster", "app.kubernetes.io/part-of": "borealis"},
+			"annotations": map[string]string{initialOwnerAnnotation: p.owner(intent, o.KubeSystemUID)},
+		},
+	}
+	var result json.RawMessage
+	if p.kube.clusterSSHPrivateJSON(ctx, http.MethodPost, strings.TrimSuffix(expansionProjection, "/borealis"), obj, &result) != nil {
+		return clusterbootstrap.ErrMutationUnknown
+	}
+	return ctx.Err()
+}
+
+func (p initialNativePlan) observeInitialProjection(ctx context.Context, intent initialIntent, o *bootstrapObservation) error {
+	obj, err := p.named(ctx, expansionProjection)
+	if err != nil {
+		return err
+	}
+	seen := bootstrapObject{Read: observationAbsent}
+	if obj != nil {
+		id, ok := clusterSSHStorageMetadata(obj, "engine.borealis.io/v1alpha1", "BorealisCluster", "borealis")
+		b := bootstrapDecision{Seed: intent.Seed, KubeSystemUID: o.KubeSystemUID, DatabaseUID: o.Database.UID}
+		expected, err := pendingProjection(intent, b)
+		meta := clusterSSHStorageMap(obj, "metadata")
+		labels := clusterSSHStorageMap(meta, "labels")
+		a := clusterSSHStorageMap(meta, "annotations")
+		spec := clusterSSHStorageMap(obj, "spec")
+		if !ok || err != nil || id.Name != "borealis" || !clusterNativeObservationExactKeys(obj) ||
+			labels["app.kubernetes.io/name"] != "borealis-cluster" || labels["app.kubernetes.io/part-of"] != "borealis" ||
+			a[initialOwnerAnnotation] != p.owner(intent, b.KubeSystemUID) || !clusterSSHStorageEmptyList(meta["ownerReferences"]) ||
+			spec["accessMode"] != "Direct" || spec["clusterVIP"] != nil || spec["hmrNodeID"] != nil ||
+			spec["activeSize"] != json.Number("1") || spec["desiredSize"] != json.Number("1") ||
+			spec["baselineSHA"] != expected["baselineSHA"] || spec["baselineRelease"] != expected["baselineRelease"] ||
+			spec["releaseChannel"] != expected["releaseChannel"] {
+			return errInitialNative
+		}
+		seen = bootstrapObject{observationPresent, intent.Seed, id.UID, true}
+	}
+	if o.Projection != (bootstrapObject{}) && o.Projection != seen {
+		return errInitialNative
+	}
+	o.Projection = seen
+	return nil
+}
+
+// These adapters are fixed by the local, authenticated host. The controller
+// receives the one constrained create method, never a shell or file path.
+type protectedFirstBootHost struct {
+	create        func(context.Context, clusterbootstrap.InitialWorkload, func(context.Context) error) error
+	custody       initialCustody
+	controller    initialControllerPlan
+	clusterDigest string
+	runtime       func(context.Context) (topologyEvidence, []expansionMember, error)
+}
+
+func (h *protectedFirstBootHost) bindExecutor(e clusterbootstrap.InitialWorkloadExecutor) error {
+	if e.Resolve == nil || e.Observe == nil || e.Command == nil || h.custody.Workload != nil || h.create != nil {
+		return clusterbootstrap.ErrSessionAuthority
+	}
+	intent, plan := h.custody.Intent, h.controller
+	images := maps.Clone(plan.images)
+	resolve := e.Resolve
+	e.Resolve = func(ctx context.Context, r clusterbootstrap.InitialWorkload) (clusterbootstrap.InitialRecipe, error) {
+		s := intent.Seed
+		if r.Cluster != s.ClusterID || r.NodeID != s.OriginalNodeID || r.Node != plan.member.Name || r.ControllerUID != plan.deploymentUID ||
+			r.Operation != s.OperationID || r.Revision != s.SourceSHA || r.Generation != s.Generation || r.ReleaseDigest != intent.ManifestDigest {
+			return clusterbootstrap.InitialRecipe{}, clusterbootstrap.ErrSessionAuthority
+		}
+		p, err := resolve(ctx, r)
+		if err != nil || p.Image != images[r.Role] {
+			return clusterbootstrap.InitialRecipe{}, clusterbootstrap.ErrSessionAuthority
+		}
+		return p, nil
+	}
+	h.create = e.Create
+	return nil
+}
+
+func (h protectedFirstBootHost) startup(w *expansionWriter) (*initialControllerStartup, error) {
+	if h.create == nil || h.custody.Workload != nil || w == nil || w.runtime == nil || w.observe == nil || h.runtime == nil || h.controller.probes == nil ||
+		!clusterBootstrapDigestPattern.MatchString(h.clusterDigest) || !validClusterBaselineRelease(h.custody.Intent.Release, h.custody.Intent.Seed.SourceSHA) ||
+		w.origin.Closed || w.origin.Epoch != 1 || w.origin.Installation != h.custody.Intent.Seed.ClusterID ||
+		w.origin.Operation != h.custody.Intent.Seed.OperationID || w.origin.System == 0 || !vipScopeUUID(w.origin.Projection) ||
+		!vipScopeUUID(w.origin.Database) || w.origin.Database == w.origin.Projection {
+		return nil, errBootstrapPassive
+	}
+	h.custody.Workload = h.create
+	h.custody.verifyClaim = func(p initialReceipt) bool {
+		return p.Binding.Seed == h.custody.Intent.Seed && p.Binding.ProjectionUID == w.origin.Projection &&
+			p.Binding.DatabaseUID == w.origin.Database && p.Storage.SystemID == w.origin.System
+	}
+	h.controller.clusterDigest = h.clusterDigest
+	h.controller.origin = w.origin
+	start, err := protectedInitialController(h.custody, h.controller, func(context.Context) bool { return false })
+	if err != nil {
+		return nil, err
+	}
+	start.current = func(ctx context.Context) bool {
+		g, err := w.currentRuntimeGrant()
+		return err == nil && start.holder != "" && g.owner.Holder == start.holder && ctx.Err() == nil
+	}
+	// The first lease can precede its own runtime grant. It cannot confer
+	// application authority. The fresh sample and protected pool enforce that
+	// at dispatch and again before committing the transaction.
+	start.acquire = func(ctx context.Context) bool {
+		e, _, err := h.runtime(ctx)
+		if err != nil || e.Seed != h.custody.Intent.Seed || e.Database.ClusterUID != w.origin.Database ||
+			e.Database.SystemID != w.origin.System || e.ProjectionUID != w.origin.Projection || !e.State.Enabled ||
+			!e.Fenced || !e.Quorum || e.State.HMRState != "inactive" {
+			return false
+		}
+		v := projectTopology(e, h.custody.Clock())
+		return v.DatabaseReady && (v.Phase == topologySettled || v.Phase == topologyDegraded || v.Phase == topologyTransition)
+	}
+	start.refreshGrant = func(ctx context.Context) error {
+		e, members, err := h.runtime(ctx)
+		if err != nil || e.Seed != h.custody.Intent.Seed || start.holder == "" || e.CurrentOwner.Holder != start.holder || start.pendingDB == nil {
+			w.runtime.revoke()
+			return errors.Join(errBootstrapPassive, err)
+		}
+		return w.refreshRuntime(ctx, start.pendingDB, e, members)
+	}
+	var settled atomic.Bool
+	start.activated = func(ctx context.Context) (bool, error) {
+		if settled.Load() {
+			return true, nil
+		}
+		if start.pendingDB == nil {
+			return false, errBootstrapPassive
+		}
+		// This read can only defer completed startup. It never grants a
+		// lease. The binding and runtime topology are checked separately.
+		var enabled bool
+		err := start.pendingDB.QueryRowContext(ctx, `SELECT enabled=1 FROM engine.cluster_state
+ WHERE id=1 AND cluster_id=$1 AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$2
+ AND NOT pg_is_in_recovery()`, w.origin.Installation, strconv.FormatUint(w.origin.System, 10)).Scan(&enabled)
+		if err == nil && enabled {
+			settled.Store(true)
+		}
+		return enabled, err
+	}
+	return start, nil
+}
+
+// The protected selector cannot fall through to ordinary startup on failure.
+func runProtectedInitialController(ctx context.Context, cfg gatewayConfig, host protectedFirstBootHost) error {
+	start, err := host.startup(cfg.protected)
+	if err != nil || ctx.Err() != nil {
+		return errors.Join(errBootstrapPassive, err, ctx.Err())
+	}
+	return runClusterControllerWithStartup(ctx, cfg, start)
+}
+
+// Construct the ordinary private API configuration only after the controller
+// claimed the host and enabled the corresponding database. The journal pins
+// provenance; an independently refreshed grant is still required.
+func (h protectedFirstBootHost) applicationConfig(ctx context.Context, cfg gatewayConfig, w *expansionWriter) (gatewayConfig, error) {
+	if w == nil || w.runtime == nil || cfg.protected != nil || h.custody.Intent.Seed.ClusterID != w.origin.Installation || h.custody.Intent.Seed.OperationID != w.origin.Operation {
+		return gatewayConfig{}, errBootstrapPassive
+	}
+	err := h.custody.locked(ctx, false, func(j *clusterbootstrap.InitialJournal, p initialReceipt) error {
+		if !p.reached(initialReady) || p.Binding.ProjectionUID != w.origin.Projection || p.Binding.DatabaseUID != w.origin.Database || p.Storage.SystemID != w.origin.System ||
+			!p.Identity.WireGuard.mounted() || j.Check(ctx) != nil {
+			return errBootstrapPassive
+		}
+		if _, err := w.currentRuntimeGrant(); err != nil {
+			return err
+		}
+		cfg.protected = w
+		cfg.initialWireGuard = p.Identity.WireGuard
+		return ctx.Err()
+	})
+	if err != nil {
+		return gatewayConfig{}, err
+	}
+	return cfg, nil
+}

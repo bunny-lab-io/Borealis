@@ -84,12 +84,19 @@ func registerAgentTokenRoutes(mux *http.ServeMux, auth *authService, broadcaster
 	if err != nil {
 		return fmt.Errorf("failed to initialise agent JWT signer: %w", err)
 	}
-	if err := publishWorkerCredentials(filepath.Dir(engineSecretPath), signer, auth.verifier.secret); err != nil {
+	check := publishWorkerCredentials
+	if protectedBuild {
+		check = verifyExistingWorkerCredentials
+	}
+	if err := check(filepath.Dir(engineSecretPath), signer, auth.verifier.secret); err != nil {
 		return fmt.Errorf("cannot publish Site Worker credentials: %w", err)
 	}
 	auth.workerInventorySigner = signer
 	registerRecoveryArtifactRead(mux, auth, signer)
-	scriptSigner, _ := loadOrCreateScriptSigner()
+	scriptSigner, err := loadOrCreateScriptSigner()
+	if protectedBuild && err != nil {
+		return errBootstrapPassive
+	}
 	verifier := &dpopVerifier{seenJTI: map[string]time.Time{}}
 	mux.HandleFunc("POST "+agentTokenRefreshRoutePath, agentTokenRefreshHandler(auth, signer, verifier))
 	registerAgentEnrollmentRoutes(mux, auth, signer, scriptSigner)
@@ -481,7 +488,7 @@ func loadOrCreateAgentJWTSigner() (*agentJWTSigner, error) {
 	}
 	if signer, err := readAgentJWTSigner(keyPath); err == nil {
 		return signer, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if protectedBuild || !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 

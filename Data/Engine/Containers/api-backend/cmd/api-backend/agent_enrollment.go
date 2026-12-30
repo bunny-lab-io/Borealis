@@ -1303,6 +1303,9 @@ func loadOrCreateScriptSigner() (*agentScriptSigner, error) {
 		}
 		return newAgentScriptSignerFromKey(key)
 	}
+	if protectedBuild {
+		return nil, errBootstrapPassive
+	}
 	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err

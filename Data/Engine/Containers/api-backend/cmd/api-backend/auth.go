@@ -76,6 +76,7 @@ type postgresOperatorStore struct {
 }
 
 type authService struct {
+	initialWireGuard      initialWireGuardBinding
 	workerInventorySigner *agentJWTSigner
 	verifier              *tokenVerifier
 	store                 operatorStore
@@ -116,8 +117,39 @@ func (f authFailure) write(w http.ResponseWriter) {
 	writeJSON(w, f.status, f.body)
 }
 
+// Private API and scheduler share the same already-projected identity.
+// An unavailable projection never authorizes replacement, chmod or creation.
+func protectedEngineSecret(cfg gatewayConfig) (string, error) {
+	if cfg.protected == nil {
+		return "", errBootstrapPassive
+	}
+	if _, err := cfg.protected.currentRuntimeGrant(); err != nil {
+		return "", err
+	}
+	if secret := strings.TrimSpace(os.Getenv("SECRET_KEY")); secret != "" {
+		return secret, nil
+	}
+	data, err := os.ReadFile(cfg.EngineSecretPath)
+	defer clear(data)
+	secret := strings.TrimSpace(string(data))
+	if err != nil || secret == "" {
+		return "", errBootstrapPassive
+	}
+	return secret, nil
+}
+
 func newAuthService(cfg gatewayConfig) (*authService, func(), error) {
-	secret, err := loadOrCreateEngineSecret(cfg.EngineSecretPath)
+	var secret string
+	var err error
+	if cfg.protected != nil {
+		// The private API consumes only an existing secret and verified projection.
+		if !cfg.initialWireGuard.mounted() {
+			return nil, nil, errBootstrapPassive
+		}
+		secret, err = protectedEngineSecret(cfg)
+	} else {
+		secret, err = loadOrCreateEngineSecret(cfg.EngineSecretPath)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -133,6 +165,7 @@ func newAuthService(cfg gatewayConfig) (*authService, func(), error) {
 	}
 
 	return &authService{
+		initialWireGuard: cfg.initialWireGuard,
 		verifier: &tokenVerifier{
 			secret: []byte(secret),
 			maxAge: cfg.AuthTokenTTL,
@@ -171,6 +204,12 @@ func openPostgresPool(cfg gatewayConfig, control bool) (*sql.DB, error) {
 			return nil, err
 		}
 	}
+	if cfg.protected != nil {
+		// One layer owns idle connection reuse. The outer pool pins a connection
+		// for a complete caller session, including advisory locks.
+		db.SetMaxIdleConns(0)
+		db = sql.OpenDB(protectedConnector{pool: db, writer: *cfg.protected, own: true})
+	}
 	db.SetMaxOpenConns(cfg.DBMaxOpenConns)
 	db.SetMaxIdleConns(cfg.DBMaxIdleConns)
 	db.SetConnMaxIdleTime(5 * time.Minute)
@@ -178,6 +217,14 @@ func openPostgresPool(cfg gatewayConfig, control bool) (*sql.DB, error) {
 }
 
 func openPostgresOperatorStore(cfg gatewayConfig, control bool) (operatorStore, func(), error) {
+	if cfg.protected != nil {
+		// Only verified bootstrap and upgrade own DDL in the private build.
+		db, err := openPostgresPool(cfg, control)
+		if err != nil {
+			return nil, func() {}, err
+		}
+		return &postgresOperatorStore{db: db}, func() { _ = db.Close() }, nil
+	}
 	// Bootstrap DDL can wait longer than an ownership transaction. Finish it
 	// through the ordinary pool before exposing a bounded controller store.
 	db, err := openPostgresPool(cfg, false)

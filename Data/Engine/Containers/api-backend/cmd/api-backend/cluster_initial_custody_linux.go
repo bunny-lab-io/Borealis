@@ -114,13 +114,18 @@ func (p initialReceipt) observed(r initialRead, id initialIdentity) bool {
 // Apply is synchronous and must check immediately before the fixed effect.
 // It may not detach work or leave a child capable of writing after return.
 type initialCustody struct {
-	Path   string
-	Intent initialIntent
-	Clock  func() time.Time
-	Read   func(context.Context, initialActor) (initialRead, initialIdentity, error)
-	Signal func(context.Context) (initialSignalProfile, error)
+	verifyClaim func(initialReceipt) bool
+	Path        string
+	Intent      initialIntent
+	Clock       func() time.Time
+	Read        func(context.Context, initialActor) (initialRead, initialIdentity, error)
+	Signal      func(context.Context) (initialSignalProfile, error)
 	// Protected pending startup only. Recheck the request against the
 	// durable seal and observed identity before acquiring the SQL lease.
+	// Completion is recorded before SQL can leave Initializing. On an
+	// interrupted transition the controller must re-establish the same
+	// authority and live readiness before resuming the conditional update.
+	Complete     func(context.Context, initialRead, func(context.Context) error) error
 	PendingLease func(context.Context, initialRead) (time.Time, error)
 	Authorize    func(context.Context, initialActor, initialRead) error
 	Resolve      func(context.Context, bootstrapAction, initialRead) (observedResource, error)
@@ -176,7 +181,7 @@ func (c *initialCustody) controllerOwnership(ctx context.Context, deploymentUID 
 		if !p.reached(bootstrapSeal) {
 			return nil
 		}
-		if deploymentUID != p.ControllerUID {
+		if deploymentUID != p.ControllerUID || c.verifyClaim != nil && !c.verifyClaim(p) {
 			return clusterbootstrap.ErrSessionAuthority
 		}
 		sealed, claimed, completed = true, p.reached(initialClaim), p.reached(initialReady)
@@ -259,7 +264,7 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 		if (actor == installer && sealed) || (actor == controller && !sealed) {
 			return clusterbootstrap.ErrSessionAuthority
 		}
-		if p.reached(initialReady) {
+		if p.reached(initialReady) && c.Complete == nil {
 			return nil
 		}
 		r, id, err := c.Read(ctx, actor)
@@ -332,6 +337,12 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			}
 			return c.Workload(ctx, req, check)
 		}
+		if p.reached(initialReady) {
+			if actor != controller || step != initialReady || c.Complete == nil {
+				return clusterbootstrap.ErrSessionAuthority
+			}
+			return c.Complete(ctx, r, check)
+		}
 		if !replay {
 			if initialOrder[p.Sequence] != step {
 				return clusterbootstrap.ErrMutationUnknown
@@ -347,6 +358,12 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			if err := j.Advance(ctx, raw, check); err != nil {
 				return err
 			}
+		}
+		if step == initialReady && c.Complete != nil {
+			if actor != controller {
+				return clusterbootstrap.ErrSessionAuthority
+			}
+			return c.Complete(ctx, r, check)
 		}
 		if !initialExternal(step) {
 			return nil

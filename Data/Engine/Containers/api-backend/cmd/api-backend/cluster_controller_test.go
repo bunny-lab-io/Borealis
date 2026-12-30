@@ -2423,6 +2423,14 @@ func TestClusterActionJobUsesPinnedNodeAndRestrictedContainer(t *testing.T) {
 	manifest := clusterActionJobManifest("cluster-action", "borealis", "engine-2", "registry.example/borealis@sha256:"+strings.Repeat("a", 64), []string{"client", "--verb", "InspectHealth"}, "operation", "inspect")
 	spec := nestedMap(nestedMap(manifest, "spec"), "template")
 	podSpec := nestedMap(spec, "spec")
+	if podSpec["serviceAccountName"] != "borealis-cluster-controller" {
+		t.Fatal("unexpected node job identity")
+	}
+	for _, volume := range podSpec["volumes"].([]any) {
+		if _, projected := volume.(map[string]any)["projected"]; projected {
+			t.Fatal("action job gained projected credentials")
+		}
+	}
 	if cleanText(podSpec["nodeName"]) != "engine-2" || podSpec["automountServiceAccountToken"] != false {
 		t.Fatalf("job not pinned/restricted: %#v", podSpec)
 	}

@@ -27,7 +27,12 @@ func preparedAdmissionCompletionMemberCleanup(t *testing.T, f sshPreparationAuth
 
 func preparedAdmissionCompletionFixture(t *testing.T, replacement bool, requireBoot ...bool) (sshPreparationAuthorityFixture, clusterSSHPreparationAuthority, clusterSSHPreparedAuthority, map[string]string) {
 	t.Helper()
-	f, source, targets := newSSHPreparedAuthorityFixture(t, replacement)
+	return preparedAdmissionWithOrigin(t, replacement, nil, requireBoot...)
+}
+
+func preparedAdmissionWithOrigin(t *testing.T, replacement bool, origin *expansionFence, requireBoot ...bool) (sshPreparationAuthorityFixture, clusterSSHPreparationAuthority, clusterSSHPreparedAuthority, map[string]string) {
+	t.Helper()
+	f, source, targets := newSSHPreparedAuthorityFixture(t, replacement, origin)
 	if len(requireBoot) > 0 && requireBoot[0] {
 		f.exec(t, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{require_member_boot}','true')::text WHERE id=$1`, f.op.ID)
 		var err error
@@ -273,6 +278,7 @@ func TestClusterSSHPreparedAdmissionCompletionPostgresLifecycle(t *testing.T) {
 }
 
 func TestClusterSSHPreparedAdmissionCompletionPostgresReservation(t *testing.T) {
+	t.Run("protected pair lost close response", exerciseProtectedPairAdmission)
 	for _, mode := range []string{"running fence", "blocked fence"} {
 		t.Run(mode, func(t *testing.T) {
 			f, _, original, _ := preparedAdmissionCompletionFixture(t, false)

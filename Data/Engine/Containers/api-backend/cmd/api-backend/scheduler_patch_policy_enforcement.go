@@ -1176,6 +1176,9 @@ func (m *goSchedulerManager) readPatchPolicyRoute(ctx context.Context, intent pa
 		!clusterUUIDRE.MatchString(str("pod_uid")) || !schedulerPlacementName(str("node_name")) {
 		return proof, errors.New("policy worker placement invalid")
 	}
+	if m.cfg.protected != nil {
+		proof.Route.podUID = str("pod_uid")
+	}
 	proof.Dispatch = patchPolicyEnforcementDispatch{WorkerGUID: proof.Route.WorkerGUID, RouteGeneration: proof.Route.Generation, PodUID: str("pod_uid"), NodeName: str("node_name")}
 	return proof, nil
 }

@@ -12,7 +12,10 @@ import (
 // Supplied by the trusted host, under the same verified release as the
 // create-only executor. None of these inputs are accepted via HTTP or a flag.
 type initialControllerPlan struct {
+	probes                       func(context.Context, topologyMember) (map[string]any, error)
 	member                       topologyMember
+	clusterDigest                string
+	origin                       expansionFence
 	manifestDigest               string
 	deploymentUID, podUID        string
 	apiServiceUID, webServiceUID string
@@ -42,7 +45,7 @@ func protectedInitialController(host initialCustody, plan initialControllerPlan,
 	start := &initialControllerStartup{boundary: &host, deploymentUID: plan.deploymentUID, current: current}
 	start.pending = func(c *clusterController, claimed bool) (initialBoundary, error) {
 		runner, ok := c.runner.(*kubernetesClusterStepRunner)
-		if !ok || runner == nil || runner.namespace != "borealis" || runner.kube == nil || runner.kube.httpClient == nil || c.holder == "" ||
+		if !ok || runner == nil || start.pendingDB == nil || start.pendingDB == runner.db || runner.namespace != "borealis" || runner.kube == nil || runner.kube.httpClient == nil || c.holder == "" ||
 			runner.controllerHolder != c.holder || c.store == nil || c.store.db == nil || c.store.db != runner.db {
 			return nil, errBootstrapPassive
 		}
@@ -64,9 +67,9 @@ func protectedInitialController(host initialCustody, plan initialControllerPlan,
 				return initialRead{}, initialIdentity{}, err
 			}
 			if claimed && r.WorkerInventory && r.Unlocked && r.Keys && r.Scheduler && r.Hosting && r.Edge {
-				r.Sites, err = readClusterSSHWorkerCensus(ctx, runner.db, plan.workerWindow)
+				r.Sites, err = readClusterSSHWorkerCensus(ctx, start.pendingDB, plan.workerWindow)
 				if err == nil {
-					r.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, runner.db)
+					r.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, start.pendingDB)
 				}
 				if err != nil {
 					return initialRead{}, initialIdentity{}, err
@@ -83,7 +86,15 @@ func protectedInitialController(host initialCustody, plan initialControllerPlan,
 			if !initialLeaseEligible(r, claimed, plan.deploymentUID) {
 				return time.Time{}, errBootstrapPassive
 			}
-			return initialMemberLease(ctx, runner.db, seed, host.Intent.Release, m, c.holder, r.Bootstrap.First.SystemID, true)
+			origin, err := initialExpansionOrigin(r)
+			if err != nil || origin != plan.origin {
+				return time.Time{}, errBootstrapPassive
+			}
+			owner := (initialNativePlan{clusterDigest: plan.clusterDigest}).owner(host.Intent, r.Bootstrap.KubeSystemUID)
+			if err := verifyInitialClosure(ctx, runner.kube, start.pendingDB, r, owner); err != nil {
+				return time.Time{}, err
+			}
+			return initialMemberLease(ctx, start.pendingDB, seed, host.Intent.Release, m, c.holder, r.Bootstrap.First.SystemID, true)
 		}
 		bound.Authorize = func(ctx context.Context, actor initialActor, r initialRead) error {
 			if actor != controller || !r.Exclusive || r.Owner.Holder != c.holder || ctx.Err() != nil {
@@ -94,8 +105,21 @@ func protectedInitialController(host initialCustody, plan initialControllerPlan,
 			if err := host.Authorize(ctx, actor, r); err != nil {
 				return err
 			}
-			_, err := initialMemberLease(ctx, runner.db, host.Intent.Seed, host.Intent.Release, m, c.holder, r.Bootstrap.First.SystemID, false)
+			_, err := initialMemberLease(ctx, start.pendingDB, host.Intent.Seed, host.Intent.Release, m, c.holder, r.Bootstrap.First.SystemID, false)
 			return err
+		}
+		bound.Complete = func(ctx context.Context, r initialRead, check func(context.Context) error) error {
+			if !claimed || !initialLeaseEligible(r, true, plan.deploymentUID) || check(ctx) != nil {
+				return errBootstrapPassive
+			}
+			if plan.probes == nil {
+				return errBootstrapPassive
+			}
+			probes, err := plan.probes(ctx, m)
+			if err != nil || !clusterProbeSetHealthy(probes) || check(ctx) != nil {
+				return errors.Join(errBootstrapPassive, err)
+			}
+			return enableInitialMember(ctx, start.pendingDB, r, host.Intent.Release, m, c.holder, probes)
 		}
 		return &bound, nil
 	}

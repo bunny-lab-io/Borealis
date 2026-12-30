@@ -11,9 +11,9 @@ import (
 	"time"
 )
 
-func newSSHPreparedAuthorityFixture(t *testing.T, replacement bool) (sshPreparationAuthorityFixture, clusterSSHPreparationAuthority, map[string]string) {
+func newSSHPreparedAuthorityFixture(t *testing.T, replacement bool, origin ...*expansionFence) (sshPreparationAuthorityFixture, clusterSSHPreparationAuthority, map[string]string) {
 	t.Helper()
-	f, legacy := newSSHPreparationCompletionFixture(t, replacement)
+	f, legacy := newSSHPreparationCompletionFixture(t, replacement, origin...)
 	var completions []clusterSSHPrejoinCompletion
 	uids := map[string]string{}
 	for i, value := range legacy {

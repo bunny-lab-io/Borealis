@@ -15,7 +15,7 @@ import (
 // The headless peer Service also selects the first API. Test that setup and a
 // later cold unlock can each reach that API's own mandatory mTLS listener.
 // Refuse nonempty storage before the real setup handler can migrate anything.
-func exerciseInitialSetupSelfFanout(t *testing.T, db *sql.DB) {
+func exerciseInitialSetupSelfFanout(t *testing.T, db *sql.DB, current func(context.Context) bool) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -38,7 +38,7 @@ func exerciseInitialSetupSelfFanout(t *testing.T, db *sql.DB) {
 		auth := &authService{store: store, aegis: service, aegisTLS: projection.loader, timeout: 10 * time.Second,
 			bootstrapGate: &goBootstrapGate{store: store, aegis: service}}
 		t.Setenv("BOREALIS_AEGIS_CLUSTER_PORT", "0")
-		server, exited, err := startAegisClusterKeyServer(auth)
+		server, exited, err := startScopedAegisServer(auth, current)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -53,7 +53,7 @@ func exerciseInitialSetupSelfFanout(t *testing.T, db *sql.DB) {
 			t.Fatal(err)
 		}
 		t.Setenv("BOREALIS_AEGIS_CLUSTER_PORT", port)
-		gateway := initialSetupGateway(auth, func(context.Context) bool { return true })
+		gateway := initialSetupGateway(auth, current)
 		state := httptest.NewRecorder()
 		gateway.ServeHTTP(state, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/bootstrap/state", nil))
 		var status struct {

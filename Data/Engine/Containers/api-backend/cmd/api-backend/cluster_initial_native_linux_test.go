@@ -28,6 +28,7 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 	f := newSSHStorageFixture(t, false)
 	m := f.a.Source.Members[0]
 	host.Intent.Seed.MachineID = m.MachineID
+	host.Intent.Release = "2026.12.1-rc.13"
 	source := host.Read
 	host.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
 		r, id, err := source(ctx, actor)
@@ -144,6 +145,8 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 			name, kind, group := initialWireGuardName, "secrets", ""
 			if path == clusterSSHStoragePostgresPath {
 				name, kind, group = "borealis-postgres", "clusters", "postgresql.cnpg.io"
+			} else if path == expansionProjection {
+				name, kind, group = "borealis", "borealisclusters", "engine.borealis.io"
 			} else if path != secretPath {
 				t.Fatal("unexpected read", path)
 			}
@@ -189,10 +192,10 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 			t.Fatal("invalid bootstrap recipe")
 		}
 	}
-	for i := range 4 {
-		if err := run(); err != nil {
-			t.Fatal("before key publishing", i, err)
-		}
+	exerciseInitialHostMedia(t, ctx, *host, plan, root, media)
+	// Dependency installation is an external effect in the disk fixture.
+	if err := run(); err != nil {
+		t.Fatal("dependency receipt", err)
 	}
 	deny = true
 	if err := run(); !errors.Is(err, errInitialNative) || strings.Contains(err.Error(), pair.Private) || posts != 0 {

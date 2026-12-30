@@ -113,6 +113,7 @@ type topologyView struct {
 
 	DatabaseReady, ApplicationReady bool
 	Redundant, Eligible, CanResume  bool
+	RuntimeCandidate                bool // ordinary SQL work only, subject to the current write veto and grant
 }
 
 func (v topologyView) blocked(phase topologyPhase, reason string) topologyView {
@@ -262,9 +263,22 @@ func projectTopology(e topologyEvidence, now time.Time) topologyView {
 	if !s.Enabled {
 		return v.blocked(topologyInitializing, "verify first-run setup")
 	}
-	if s.DesiredSize != s.ActiveSize || int64(len(members)) != s.DesiredSize || v.Nodes != len(members) ||
-		v.Votes != len(members) || !e.Quorum || !v.DatabaseReady || len(placements) != len(members) ||
-		(s.DesiredSize == 3 && (!e.Database.Synchronous || vip == "")) {
+	// Membership changes still require the full settled topology. Ordinary
+	// work may survive one unavailable member only after the expansion
+	// receipt, synchronous protection and controller authority are verified.
+	complete := s.DesiredSize == s.ActiveSize && int64(len(members)) == s.DesiredSize &&
+		v.Votes == len(members) && e.Quorum && v.DatabaseReady &&
+		(s.DesiredSize == 1 || (e.Database.Synchronous && vip != ""))
+	for id := range placements {
+		if uids[members[id].UID] {
+			complete = false // no current Node observation for this Ready database
+		}
+	}
+	v.RuntimeCandidate = complete && len(placements) > len(members)/2 && v.ApplicationReady &&
+		e.Fenced && s.HMRState == "inactive" && now.Before(e.LeaseUntil) &&
+		e.ExpectedOwner == e.CurrentOwner && e.CurrentOwner.Holder != "" && e.CurrentOwner.Generation > 0 &&
+		e.CurrentOwner.ID == "" && e.CurrentOwner.Attempt == 0
+	if !complete || v.Nodes != len(members) || len(placements) != len(members) {
 		return v.blocked(topologyDegraded, "degraded membership or database protection")
 	}
 	v.Phase = topologySettled
@@ -275,8 +289,7 @@ func projectTopology(e topologyEvidence, now time.Time) topologyView {
 		return v.blocked(v.Phase, "verify release, workloads, edge and trust")
 	}
 	v.Redundant = s.DesiredSize == 3 && e.Fenced && s.HMRState == "inactive"
-	v.Eligible = e.Fenced && s.HMRState == "inactive" && now.Before(e.LeaseUntil) &&
-		e.ExpectedOwner == e.CurrentOwner && e.CurrentOwner.Holder != "" && e.CurrentOwner.Generation > 0 && e.CurrentOwner.ID == "" && e.CurrentOwner.Attempt == 0
+	v.Eligible = v.RuntimeCandidate
 	if !v.Eligible {
 		v.Reason = "verify execution authority"
 	}

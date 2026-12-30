@@ -9,9 +9,9 @@ import (
 	"testing"
 )
 
-func newSSHPreparationCompletionFixture(t *testing.T, replacement bool) (sshPreparationAuthorityFixture, []clusterSSHPreparationCompletion) {
+func newSSHPreparationCompletionFixture(t *testing.T, replacement bool, origin ...*expansionFence) (sshPreparationAuthorityFixture, []clusterSSHPreparationCompletion) {
 	t.Helper()
-	f, snapshot, confirmation, proof := newSSHPreparationApprovalFixture(t, replacement)
+	f, snapshot, confirmation, proof := newSSHPreparationApprovalFixture(t, replacement, origin...)
 	if err := f.c.commitClusterSSHPreparationApproval(f.ctx, snapshot, confirmation, proof); err != nil {
 		t.Fatal("approve completion fixture", err)
 	}

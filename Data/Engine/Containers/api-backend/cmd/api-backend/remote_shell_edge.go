@@ -88,13 +88,13 @@ func (g edgeShellGrant) peer(ctx context.Context, db *sql.DB, vpn *vpnTunnelServ
 
 // The existing control socket returns standby on a non-owner. Require the live
 // kernel peer and the exact host route, not just a surviving database lease.
-func edgeShellPeerPresent(ctx context.Context, peer vpnPeerLease) bool {
+func edgeShellPeerPresent(ctx context.Context, peer vpnPeerLease, listener *wireGuardRuntime) bool {
 	socket := os.Getenv("BOREALIS_WIREGUARD_CONTROL_SOCKET")
-	if socket == "" {
+	if socket == "" || listener != nil && (!listener.verifiedSocket() || socket != listener.socket) {
 		return false
 	}
 	code, out, _, err := runWireGuardControlSocketCommand(ctx, socket, "status", 2*time.Second)
-	if err != nil || code != 0 {
+	if err != nil || code != 0 || listener != nil && !listener.matchesListener(out) {
 		return false
 	}
 	current := ""

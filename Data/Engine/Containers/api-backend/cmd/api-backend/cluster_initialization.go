@@ -6,6 +6,8 @@ import (
 	"errors"
 	"strconv"
 	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 // Disconnected from startup. Inputs are obtained under the same host lock.
@@ -187,4 +189,65 @@ func initialRWMatches(ctx context.Context, tx clusterAutomaticRecoveryReader, sy
       AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')
       AND current_setting('transaction_read_only')='off' AND current_setting('synchronous_commit')='on'`).Scan(&actual) == nil &&
 		system != 0 && actual == strconv.FormatUint(system, 10)
+}
+
+// This is strictly the last pending-controller effect. The protected ready
+// receipt precedes it and survives process loss. On uncertain commit the next
+// tick observes enabled on the bound RW database before considering a retry.
+func enableInitialMember(ctx context.Context, db *sql.DB, r initialRead, release string, member topologyMember, holder string, probes map[string]any) error {
+	f, err := initialExpansionOrigin(r)
+	if err != nil || db == nil || holder == "" || r.Owner.Holder != holder || initialStep(r, time.Now()) != initialReady {
+		return errBootstrapPassive
+	}
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if !initialRWMatches(ctx, tx, f.System) {
+		return errBootstrapPassive
+	}
+	if err := finishInitialMembership(ctx, tx, r.Bootstrap.Receipt.Seed, release, member, holder, r.LeaseUntil, f, probes); err != nil {
+		return err
+	}
+	return commitExpansion(tx)
+}
+
+func finishInitialMembership(ctx context.Context, tx *sql.Tx, seed installationSeed, release string, member topologyMember, holder string, lease time.Time, f expansionFence, probes map[string]any) error {
+	if !clusterProbeSetHealthy(probes) || f.Closed || f.Epoch != 1 || f.Installation != seed.ClusterID || f.Operation != seed.OperationID {
+		return errBootstrapPassive
+	}
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes, engine.cluster_operations IN SHARE ROW EXCLUSIVE MODE NOWAIT"); err != nil {
+		return err
+	}
+	expires, err := pendingMemberLease(ctx, tx, seed, release, member, holder, false)
+	if err != nil || !expires.Equal(lease) || !time.Now().Before(expires) {
+		return errors.Join(errBootstrapPassive, err)
+	}
+	// Preserve only the actual nine Engine observations. Transport timing
+	// and additional diagnostic fields are neither persisted nor a veto.
+	observed := make(map[string]any, 9)
+	for _, k := range []string{"startup", "readiness", "liveness", "direct_endpoint", "service", "database", "scheduler", "agent_path", "wireguard"} {
+		observed[k] = cleanText(probes[k])
+	}
+	var updated string
+	err = tx.QueryRowContext(ctx, `UPDATE engine.cluster_nodes SET membership_state='Active',application_state='active',probe_health_json=$2,
+ updated_at=floor(extract(epoch FROM clock_timestamp()))::bigint
+ WHERE id=$1 AND membership_state='Pending Quorum' AND application_state='standby' AND COALESCE(drain_reason,'')=''
+ RETURNING id`, member.NodeID, marshalClusterJSON(observed)).Scan(&updated)
+	if err != nil || updated != member.NodeID {
+		return errors.Join(errBootstrapPassive, err)
+	}
+	err = tx.QueryRowContext(ctx, `UPDATE engine.cluster_state SET enabled=1,status='Healthy',
+ config_json=jsonb_set(config_json::jsonb,'{k3s_version}',to_jsonb($4::text),true)::text,
+ updated_at=floor(extract(epoch FROM clock_timestamp()))::bigint
+ WHERE id=1 AND enabled=0 AND status='Initializing' AND cluster_id=$1 AND config_json::jsonb->>'expansion_drain'=$2
+ AND extract(epoch FROM clock_timestamp())<$3 AND (NOT(config_json::jsonb ? 'k3s_version') OR config_json::jsonb->>'k3s_version'=$4)
+ RETURNING cluster_id`, seed.ClusterID, expansionWire(f), expires.Unix(), clusterbootstrap.K3sPins().Version).Scan(&updated)
+	if err != nil || updated != seed.ClusterID {
+		return errors.Join(errBootstrapPassive, err)
+	}
+	return ctx.Err()
 }

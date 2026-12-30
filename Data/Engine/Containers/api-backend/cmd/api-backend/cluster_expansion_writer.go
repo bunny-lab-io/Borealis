@@ -15,9 +15,12 @@ import (
 // locked operation/grant and actual primary, replication and target evidence
 // anew. No snapshot retained by the caller constitutes execution authority.
 type expansionWriter struct {
-	proof   expansionProof
-	origin  expansionFence
-	observe func(context.Context, *sql.Tx) (expansionObservation, error)
+	witness    func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
+	proof      expansionProof
+	origin     expansionFence
+	runtime    *expansionRuntime
+	localCheck func(context.Context, *sql.Tx) error
+	observe    func(context.Context, *sql.Tx) (expansionObservation, error)
 }
 
 type expansionObservation struct {
@@ -53,7 +56,7 @@ func (k *kubernetesAPIClient) expansionTargets(ctx context.Context, g expansionG
 			return expansionObservation{}, err
 		}
 	}
-	if err := read("/apis/engine.borealis.io/v1alpha1/namespaces/borealis/borealisclusters/borealis", &o.cluster); err != nil {
+	if err := read(expansionProjection, &o.cluster); err != nil {
 		return expansionObservation{}, err
 	}
 	return o, nil
@@ -92,32 +95,82 @@ func (w expansionWriter) begin(ctx context.Context, db *sql.DB, drain bool) (*sq
 	return tx, nil
 }
 
+// The controller and application adapters share one SQL authority read.
+// Renewal cannot race an admitted transaction holding these row locks.
+type expansionSQL struct {
+	now                               time.Time
+	receipt, policy, address          string
+	updated, expires, active, desired int64
+	idle                              bool
+}
+
+func readExpansionSQL(ctx context.Context, tx *sql.Tx, origin expansionFence, primary expansionPrimary, holder string) (expansionSQL, error) {
+	return readExpansionSQLOptions(ctx, tx, origin, primary, holder, sql.TxOptions{})
+}
+
+// Only read-only application scopes may omit the row locks. They cannot
+// reserve dispatch or issue grants. At stricter writable isolation FOR SHARE
+// refuses a stale snapshot (40001) if a protected row changed before locking.
+func readExpansionSQLOptions(ctx context.Context, tx *sql.Tx, origin expansionFence, primary expansionPrimary, holder string, opts sql.TxOptions) (expansionSQL, error) {
+	var row expansionSQL
+	var isolation string
+	switch opts.Isolation {
+	case sql.LevelDefault, sql.LevelReadCommitted:
+		isolation = "read committed"
+	case sql.LevelRepeatableRead:
+		isolation = "repeatable read"
+	case sql.LevelSerializable:
+		isolation = "serializable"
+	default:
+		return row, errExpansionHeld
+	}
+	lock := " FOR SHARE OF s,l NOWAIT"
+	if opts.ReadOnly {
+		lock = ""
+	}
+	if tx == nil || !clusterUUIDRE.MatchString(origin.Installation) || holder == "" || primary.system == 0 ||
+		primary.system != origin.System || primary.timeline == 0 || primary.timeline > 1<<32-1 || primary.member == "" || primary.storage == "" || primary.history == "" {
+		return row, errExpansionHeld
+	}
+	err := tx.QueryRowContext(ctx, `SELECT s.config_json::jsonb->>'expansion_drain',clock_timestamp(),
+ l.updated_at,l.expires_at,s.active_size,s.desired_size,s.active_operation_id IS NULL,
+ current_setting('synchronous_standby_names'),COALESCE(host(inet_server_addr()),'')
+ FROM engine.cluster_state s CROSS JOIN engine.cluster_application_leases l
+ WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND s.hmr_state='inactive'
+ AND l.name=$2 AND l.holder=$3 AND l.expires_at>extract(epoch FROM clock_timestamp())
+ AND NOT pg_is_in_recovery() AND current_setting('synchronous_commit')='on'
+ AND current_setting('transaction_read_only')::boolean=$6 AND current_setting('transaction_isolation')=$7
+ AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$4
+ AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$5`+lock, origin.Installation, clusterControllerLeaseName, holder, strconv.FormatUint(origin.System, 10), fmt.Sprintf("%08X", primary.timeline), opts.ReadOnly, isolation).
+		Scan(&row.receipt, &row.now, &row.updated, &row.expires, &row.active, &row.desired, &row.idle, &row.policy, &row.address)
+	if err != nil || ctx.Err() != nil {
+		return expansionSQL{}, errors.Join(errExpansionHeld, err, ctx.Err())
+	}
+	return row, nil
+}
+
 func (w expansionWriter) check(ctx context.Context, tx *sql.Tx) (expansionGate, time.Time, error) {
 	o, err := w.observe(ctx, tx)
 	if err != nil {
 		return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, err)
 	}
+	return w.checkObservation(ctx, tx, o)
+}
+
+// Reuse the three target observations at this decision boundary. An operation
+// generation is supplied by the existing execution owner, never reconstructed
+// from lease updated_at, a Kubernetes revision or a completed operation.
+func (w expansionWriter) checkObservation(ctx context.Context, tx *sql.Tx, o expansionObservation) (expansionGate, time.Time, error) {
 	g := o.gate
 	veto, ok := readExpansionClosure(o.cluster, o.database, w.origin)
 	if !ok || g.primary.system != w.origin.System || g.primary.timeline == 0 || g.primary.timeline > 1<<32-1 || g.primary.member == "" || g.primary.history == "" {
 		return expansionGate{}, time.Time{}, errExpansionHeld
 	}
 	g.quorum = veto
-	// Read the SQL receipt, identity and current lease on this connection.
-	// The lease cannot be transferred out from under an admitted transaction.
-	// No read can renew the lease. A missing receipt is never "initially open".
-	var recorded string
-	var now time.Time
-	err = tx.QueryRowContext(ctx, `SELECT s.config_json::jsonb->>'expansion_drain',clock_timestamp()
- FROM engine.cluster_state s CROSS JOIN engine.cluster_application_leases l
- WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND s.hmr_state='inactive'
- AND l.name=$2 AND l.holder=$3 AND l.expires_at>extract(epoch FROM clock_timestamp())
- AND NOT pg_is_in_recovery() AND current_setting('synchronous_commit')='on'
- AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$4
- AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$5
- FOR SHARE OF s,l NOWAIT`, w.origin.Installation, clusterControllerLeaseName, w.proof.operation.Holder, strconv.FormatUint(w.origin.System, 10), fmt.Sprintf("%08X", g.primary.timeline)).Scan(&recorded, &now)
-	if err != nil || ctx.Err() != nil || !g.controls(w.proof, w.origin, now) {
-		return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, err, ctx.Err())
+	row, err := readExpansionSQL(ctx, tx, w.origin, g.primary, w.proof.operation.Holder)
+	now, recorded := row.now, row.receipt
+	if err != nil || !g.controls(w.proof, w.origin, now) {
+		return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, err)
 	}
 	g.sql = expansionFence{}
 	for _, receipt := range []expansionFence{w.origin, w.origin.transition(g.owner.ID, true), w.origin.transition(g.owner.ID, false)} {
@@ -130,6 +183,25 @@ func (w expansionWriter) check(ctx context.Context, tx *sql.Tx) (expansionGate, 
 		return expansionGate{}, time.Time{}, errExpansionHeld
 	}
 	g.protected = g.protected && expansionPublication(o.database, o.publication, w.origin, g.primary.member, g.replicas)
+	if w.runtime != nil {
+		var active bool
+		err = tx.QueryRowContext(ctx, `SELECT TRUE FROM engine.cluster_operations o
+  JOIN engine.cluster_state s ON s.active_operation_id=o.id
+  WHERE s.id=1 AND s.cluster_id=$1 AND o.id=$2 AND o.attempt=$3 AND o.kind='ssh_onboarding'
+  AND o.state='running' AND o.current_step IN ('apply_membership','verify_quorum')
+  AND o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}'=$4
+  FOR SHARE OF o NOWAIT`, w.origin.Installation, g.owner.ID, g.owner.Attempt, g.owner.Holder).Scan(&active)
+		if err != nil || !active || row.idle || g.until.Unix() > row.expires {
+			return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, err)
+		}
+		if g.protected {
+			senders, e := readExpansionSenders(ctx, tx)
+			if e != nil {
+				return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, e)
+			}
+			g.protected = alignedExpansionSenders(g, row, senders, w.proof.flush)
+		}
+	}
 	return g, now, nil
 }
 
@@ -148,9 +220,20 @@ func (w expansionWriter) write(ctx context.Context, db *sql.DB, grant expansionG
 	}
 	defer tx.Rollback()
 	for i := 0; i < 2; i++ {
-		g, now, e := w.check(ctx, tx)
-		if e != nil || !g.permits(w.proof, w.origin, grant, now) {
-			return errors.Join(errExpansionHeld, e)
+		if w.runtime != nil {
+			if err := w.runtimeCheck(ctx, tx, grant); err != nil {
+				return err
+			}
+		} else {
+			g, now, e := w.check(ctx, tx)
+			if e != nil || !g.permits(w.proof, w.origin, grant, now) {
+				return errors.Join(errExpansionHeld, e)
+			}
+		}
+		if w.localCheck != nil {
+			if err := w.localCheck(ctx, tx); err != nil {
+				return err
+			}
 		}
 		if i == 0 {
 			if err = apply(ctx, tx); err != nil {
@@ -166,6 +249,9 @@ func (w expansionWriter) write(ctx context.Context, db *sql.DB, grant expansionG
 // quorum transition is a separate conditional operation. Never regenerate a
 // receipt from absence or overwrite unrelated state.
 func (w expansionWriter) receipt(ctx context.Context, db *sql.DB, reopen bool) error {
+	if w.runtime != nil {
+		w.runtime.revoke()
+	}
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
 	tx, err := w.begin(ctx, db, true)
@@ -183,6 +269,9 @@ func (w expansionWriter) receipt(ctx context.Context, db *sql.DB, reopen bool) e
 	}
 	if g.next(w.proof, w.origin, now) != step || g.current != nil {
 		return errExpansionHeld
+	}
+	if err := settledExpansionEffects(ctx, tx, w.origin.Installation); err != nil {
+		return err
 	}
 	next := w.origin.transition(g.owner.ID, !reopen)
 	change, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state
@@ -218,15 +307,61 @@ func (w expansionWriter) reserveDispatch(ctx context.Context, m *goSchedulerMana
 	if !ok || m == nil || m.store == nil || m.store.db == nil || w.observe == nil {
 		return errSchedulerOwnershipLost
 	}
-	read := w.observe
-	w.observe = func(ctx context.Context, tx *sql.Tx) (expansionObservation, error) {
-		obs, err := read(ctx, tx)
-		if err != nil {
-			return expansionObservation{}, err
-		}
-		return obs, requireSchedulerWork(ctx, tx, item)
-	}
+	w.localCheck = func(ctx context.Context, tx *sql.Tx) error { return requireSchedulerWork(ctx, tx, item) }
 	return w.write(ctx, m.ownershipPool(), grant, func(ctx context.Context, tx *sql.Tx) error {
 		return reserveSchedulerDispatchTx(ctx, tx, item, resultID)
 	})
+}
+
+// Only the protected controller has Kubernetes observation access. Its
+// provider must return verified current custody, quorum, operation generation,
+// placement, effect and witness evidence, never derive authority from an open
+// veto. Standalone runtime has no previous expansion operation to manufacture.
+func protectedExpansionWriter(k *kubernetesAPIClient, origin expansionFence, proof expansionProof, read func(context.Context, *sql.Tx) (expansionGate, error)) (expansionWriter, error) {
+	if k == nil || k.httpClient == nil || read == nil || !vipScopeUUID(origin.Installation) || !vipScopeUUID(origin.Projection) ||
+		!vipScopeUUID(origin.Database) || !vipScopeUUID(origin.Operation) || origin.Database == origin.Projection ||
+		origin.System == 0 || origin.Closed || origin.Epoch == 0 || origin.Epoch+3 <= origin.Epoch {
+		return expansionWriter{}, errExpansionHeld
+	}
+	p := proof.operation
+	if proof != (expansionProof{}) && (!vipScopeUUID(p.ID) || p.ID == origin.Operation || p.Holder == "" || p.Attempt <= 0 ||
+		p.Generation <= 0 || proof.system != origin.System || proof.timeline == 0 || proof.flush == 0 || proof.marker == "" ||
+		proof.uid != origin.Database || proof.version == "") {
+		return expansionWriter{}, errExpansionHeld
+	}
+	w := expansionWriter{origin: origin, proof: proof, runtime: new(expansionRuntime)}
+	w.observe = func(ctx context.Context, tx *sql.Tx) (expansionObservation, error) {
+		if tx == nil {
+			return expansionObservation{}, errExpansionHeld
+		}
+		g, err := read(ctx, tx)
+		if err != nil || g.owner.Holder == "" || g.owner.Generation < 1 || g.actor != controller || !g.votes || !g.lease ||
+			!g.sqlCommits || !time.Now().Before(g.until) || (g.owner.ID != "" && g.owner != p) ||
+			(g.owner.ID == "" && (g.owner.Attempt != 0 || g.current != nil || g.pending != nil)) {
+			return expansionObservation{}, errors.Join(errExpansionHeld, err)
+		}
+		return k.expansionTargets(ctx, g)
+	}
+	return w, nil
+}
+
+func alignedExpansionSenders(g expansionGate, row expansionSQL, senders []expansionSender, flush uint64) bool {
+	eligible, seen := map[string]bool{}, map[string]bool{}
+	ready := map[string]string{}
+	for i, r := range g.replicas {
+		address := g.addresses[i]
+		if address == "" || seen[address] || !clusterSSHStorageInstanceRE.MatchString(r.member) {
+			return false
+		}
+		seen[address] = true
+		if r.member == g.primary.member {
+			if address != row.address {
+				return false
+			}
+		} else {
+			eligible[r.member] = true
+			ready[r.member] = address
+		}
+	}
+	return len(ready) == 2 && synchronousExpansion(row.policy, g.primary.member, eligible, ready, ready, senders, flush)
 }

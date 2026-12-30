@@ -126,7 +126,7 @@ func (s *expansionTrial) write(grant expansionGrant) bool {
 }
 
 func (s *expansionTrial) grant() expansionGrant {
-	return expansionGrant{s.g.owner, s.origin.transition(trialOperation, false), s.g.until, s.g.lineup()}
+	return expansionGrant{owner: s.g.owner, fence: s.origin.transition(trialOperation, false), until: s.g.until, lineup: s.g.lineup()}
 }
 
 func (s *expansionTrial) takeover() {
@@ -280,7 +280,7 @@ func TestExpansionConditionalRequests(t *testing.T) {
 					t.Fatal("open records issued a grant")
 				}
 				s.g.current = &current
-				if prior.owner != s.g.owner && s.write(expansionGrant{prior.owner, prior.fence, s.g.until, current.lineup}) {
+				if prior.owner != s.g.owner && s.write(expansionGrant{owner: prior.owner, fence: prior.fence, until: s.g.until, lineup: current.lineup}) {
 					t.Fatal("stale grant survived")
 				}
 				if !s.write(current) {

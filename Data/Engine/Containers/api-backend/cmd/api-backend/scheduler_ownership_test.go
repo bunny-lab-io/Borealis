@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -186,6 +187,13 @@ func TestSchedulerPostgresDispatchRecovery(t *testing.T) {
 			if err := m.beginSchedulerDispatch(workCtx, "retained-execution"); err != nil {
 				t.Fatal(err)
 			}
+			scope := schedulerSend{kind: item.Kind, result: "retained-execution"}
+			if err := m.verifyScheduledSend(workCtx, schedulerSend{kind: item.Kind, result: "other-execution"}); !errors.Is(err, errSchedulerOwnershipLost) {
+				t.Fatal("other reservation accepted", err)
+			}
+			if err := m.verifyScheduledSend(workCtx, scope); err != nil {
+				t.Fatal("current reservation rejected", err)
+			}
 			if acknowledge {
 				if err := m.acknowledgeSchedulerDispatch(workCtx, "retained-execution"); err != nil {
 					t.Fatal(err)
@@ -194,6 +202,9 @@ func TestSchedulerPostgresDispatchRecovery(t *testing.T) {
 			// Owner death after send, with or without its acknowledgement commit.
 			if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_work_items SET lease_expires_at=$1 WHERE id=$2`, time.Now().Unix()-1, id); err != nil {
 				t.Fatal(err)
+			}
+			if err := m.verifyScheduledSend(workCtx, scope); !errors.Is(err, errSchedulerOwnershipLost) {
+				t.Fatal("expired owner admitted after reservation", err)
 			}
 			if err := m.expireStaleLeases(owner); err != nil {
 				t.Fatal(err)
@@ -626,5 +637,126 @@ func TestSchedulerPostgresReadOnlyHealthcheck(t *testing.T) {
 	cfg := gatewayConfig{DatabaseURL: dbURL.String(), DBSSLMode: "disable", DBConnectTimeout: 2 * time.Second}
 	if err := runGoJobSchedulerHealthcheck(context.Background(), cfg); err != nil {
 		t.Fatalf("scheduler probe on read-only database: %v", err)
+	}
+}
+
+func TestProtectedSchedulerScopes(t *testing.T) {
+	item := schedulerWorkItem{ID: 31, Kind: schedulerKindScheduledRun, SiteID: sql.NullInt64{Valid: true, Int64: 7}, RunID: sql.NullInt64{Valid: true, Int64: 11}}
+	route := &agentWorkerRoute{SiteID: 7, podUID: newClusterUUID()}
+	const event = "/remote-ops/host-service/event"
+	const call = "/remote-ops/host-service/call"
+	const workflow = "/api/internal/job-scheduler/workflow/start"
+	packet := func(name string, fields map[string]any) map[string]any {
+		return map[string]any{"event_name": name, "payload": fields}
+	}
+	for _, tc := range []struct {
+		path, kind string
+		body       map[string]any
+		want       string
+		activity   int64
+	}{
+		{event, item.Kind, packet("quick_job_run", map[string]any{"job_id": int64(29)}), "29", 29},
+		{"/automation/ansible/run", item.Kind, map[string]any{"queue_run": map[string]any{"activity_id": int64(17)}}, "17", 17},
+		{call, schedulerKindPatchInstallRun, packet("patch_install_request", map[string]any{"request_id": "patch-install"}), "patch-install", 0},
+		{call, schedulerKindPatchPolicyEnforcement, packet("patch_policy_enforcement_request", map[string]any{"request_id": "patch-policy", "job_id": int64(12)}), "patch-policy", 12},
+		{call, schedulerKindAgentMaintenanceRun, packet("agent_maintenance_request", map[string]any{"operation_id": "maintenance"}), "maintenance", 0},
+		{workflow, schedulerKindScheduledWorkflowRun, map[string]any{"source_metadata": map[string]any{"scheduled_job_run_id": int64(11), "scheduler_execution_id": "work:31:work"}}, "scheduled-run:11", 0},
+	} {
+		work := item
+		work.Kind = tc.kind
+		ctx := context.WithValue(context.Background(), schedulerWorkContextKey{}, work)
+		target := route
+		if tc.path == workflow {
+			target = nil
+		}
+		scope, err := schedulerRequestScope(ctx, tc.path, tc.body, target)
+		if err != nil || scope.result != tc.want || scope.activity != tc.activity || scope.preparation || scope.route != target {
+			t.Fatal(tc.kind, scope, err)
+		}
+		if _, err := schedulerRequestScope(ctx, tc.path, map[string]any{}, target); !errors.Is(err, errSchedulerOwnershipLost) {
+			t.Fatal("missing identity", tc.kind, err)
+		}
+	}
+	ctx := context.WithValue(context.Background(), schedulerWorkContextKey{}, item)
+	for _, bad := range []*agentWorkerRoute{nil, {SiteID: 7}, {SiteID: 8, podUID: route.podUID}} {
+		if _, err := schedulerRequestScope(ctx, event, packet("quick_job_run", map[string]any{"job_id": int64(29)}), bad); !errors.Is(err, errSchedulerOwnershipLost) {
+			t.Fatal("wrong route", bad, err)
+		}
+	}
+	if _, err := schedulerRequestScope(ctx, "/api/internal/job-scheduler/unknown", nil, nil); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatal("unknown prep", err)
+	}
+	if scope, err := schedulerRequestScope(ctx, "/api/internal/job-scheduler/vpn-prepare", nil, nil); err != nil || !scope.preparation {
+		t.Fatal(scope, err)
+	}
+}
+
+func TestProtectedSchedulerServiceVeto(t *testing.T) {
+	t.Setenv("BOREALIS_WEBUI_TRAFFIC_OWNER", "k3s")
+	t.Setenv("BOREALIS_WIREGUARD_TUNNEL_RUNTIME_OWNER", "k3s")
+	t.Setenv("BOREALIS_WIREGUARD_CONTROL_SOCKET", t.TempDir()+"/unavailable")
+	m := goSchedulerManager{cfg: gatewayConfig{protected: &expansionWriter{}}, operator: &borealisOperatorClient{}}
+	item := schedulerWorkItem{ID: 8, Kind: schedulerKindServiceAction}
+	ctx := context.WithValue(context.Background(), schedulerWorkContextKey{}, item)
+	for _, pair := range [][2]string{{"webui-frontend", "restart"}, {"site-worker", "recreate"}, {"wireguard-tunnel", "reconcile"}} {
+		err := m.runServiceAction(ctx, map[string]any{"service_key": pair[0], "action": map[string]any{"action": pair[1], "worker_guid": newClusterUUID()}})
+		if !errors.Is(err, errExpansionHeld) {
+			t.Fatal("service action escaped before dispatch", pair, err)
+		}
+	}
+}
+
+func TestProtectedSchedulerWGExit(t *testing.T) {
+	sock := t.TempDir() + "/w"
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	t.Setenv("BOREALIS_WIREGUARD_CONTROL_SOCKET", sock)
+	go func() {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var request map[string]any
+		if json.NewDecoder(c).Decode(&request) == nil && request["command"] == "reconcile" {
+			_ = json.NewEncoder(c).Encode(map[string]any{"returncode": 7, "stderr": "private detail"})
+		}
+	}()
+	m := goSchedulerManager{cfg: gatewayConfig{protected: &expansionWriter{}}}
+	if err := m.runWireGuardControlServiceAction(context.Background(), "reconcile"); err == nil || !strings.Contains(err.Error(), "status 7") || strings.Contains(err.Error(), "private detail") {
+		t.Fatal("nonzero exit was not reported safely", err)
+	}
+}
+
+// Called by the existing 1/1 protected PostgreSQL pool fixture.
+func testProtectedSchedulerStartup(t *testing.T, ctx context.Context, cfg gatewayConfig, db *sql.DB) {
+	t.Helper()
+	m := goSchedulerManager{cfg: cfg, store: &postgresOperatorStore{db: db}}
+	if err := m.ensureTables(ctx); err != nil {
+		t.Fatalf("protected scheduler schema check: %v", err)
+	}
+	t.Setenv("BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "true")
+	t.Setenv("BOREALIS_AEGIS_CLUSTER_FANOUT_ENABLED", "1")
+	peer := schedulerAegisPeer(db)
+	if peer == nil || verifyProtectedEffect(ctx, peer) != nil {
+		t.Fatal("scheduler peer missed protected store")
+	}
+}
+
+func TestProtectedSchedulerNoBootstrapFallback(t *testing.T) {
+	pool := sql.OpenDB(protectedConnector{})
+	defer pool.Close()
+	m := goSchedulerManager{cfg: gatewayConfig{protected: &expansionWriter{}}, store: &postgresOperatorStore{db: pool}}
+	if err := m.ensureTables(context.Background()); !errors.Is(err, errExpansionHeld) {
+		t.Fatal("unverified scheduler bootstrap", err)
+	}
+	t.Setenv("BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "true")
+	t.Setenv("BOREALIS_AEGIS_CLUSTER_FANOUT_ENABLED", "1")
+	peer := schedulerAegisPeer(pool)
+	if peer == nil || !errors.Is(verifyProtectedEffect(context.Background(), peer), errExpansionHeld) {
+		t.Fatal("unbound scheduler peer")
 	}
 }

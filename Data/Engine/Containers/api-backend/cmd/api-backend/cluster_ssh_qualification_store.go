@@ -83,6 +83,10 @@ func checkClusterSSHQualificationSource(ctx context.Context, tx *sql.Tx, work cl
 }
 
 func checkClusterSSHSourceBinding(ctx context.Context, tx *sql.Tx, work clusterSSHQualificationWork, version int) error {
+	return verifyClusterSSHSourceBinding(ctx, tx, work, version, nil)
+}
+
+func verifyClusterSSHSourceBinding(ctx context.Context, tx *sql.Tx, work clusterSSHQualificationWork, version int, origin *expansionFence) error {
 	members := slices.Clone(work.Proof.Source.Members)
 	slices.SortFunc(members, func(a, b clusterSSHSourceMember) int { return strings.Compare(a.NodeID, b.NodeID) })
 	for _, member := range members {
@@ -92,7 +96,15 @@ func checkClusterSSHSourceBinding(ctx context.Context, tx *sql.Tx, work clusterS
 			return errClusterConflict
 		}
 	}
-	current, err := readClusterSSHQueueSource(ctx, tx)
+	var current clusterSSHQueueSource
+	var err error
+	if origin == nil {
+		current, err = readClusterSSHQueueSource(ctx, tx)
+	} else if version == 2 {
+		current, err = readClusterSSHExpansionSource(ctx, tx, *origin, work.Source.ActiveOperationID)
+	} else {
+		return errClusterConflict
+	}
 	if err != nil {
 		return err
 	}

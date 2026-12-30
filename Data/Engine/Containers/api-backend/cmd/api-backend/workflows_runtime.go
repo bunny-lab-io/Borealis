@@ -1579,7 +1579,7 @@ func workflowInternalJSON(ctx context.Context, auth *authService, method string,
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := sendApplicationRequest(client, req, auth, nil)
 	if err != nil {
 		return nil, err
 	}

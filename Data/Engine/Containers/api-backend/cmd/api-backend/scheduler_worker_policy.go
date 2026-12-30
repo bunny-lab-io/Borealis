@@ -62,6 +62,11 @@ func (m *goSchedulerManager) retireWorkersWithSigningKeys(ctx context.Context, c
 	if len(affected) == 0 {
 		return nil
 	}
+	if m.cfg.protected != nil {
+		// Exact withdrawal above prevents further route admission. Native
+		// deletion needs a separately reconciled maintenance effect.
+		return errors.Join(errSchedulerWorkerTerminating, errExpansionHeld)
+	}
 	// Even after every acknowledgement, wait for a fresh inventory before
 	// clearing SQL reservations, cleaning orphan Services or starting a worker.
 	result := errSchedulerWorkerTerminating
@@ -167,7 +172,8 @@ func (m *goSchedulerManager) reconcileSiteWorkerLifecycle(ctx context.Context, r
 		}
 		observed = true
 	}
-	if !observed {
+	if !observed || m.cfg.protected != nil {
+		// No cached observation may stand in for lifecycle authority.
 		return false, nil
 	}
 	if err := m.markLostWorkers(ctx); err != nil {

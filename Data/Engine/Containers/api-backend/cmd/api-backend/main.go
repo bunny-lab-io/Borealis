@@ -20,6 +20,10 @@ import (
 var version = "dev"
 
 type gatewayConfig struct {
+	// Private native composition only. Never populated from process arguments,
+	// environment, API input or an inferred topology.
+	protected        *expansionWriter
+	initialWireGuard initialWireGuardBinding
 	ListenHost       string
 	ListenPort       string
 	DatabaseURL      string
@@ -41,6 +45,11 @@ func main() {
 		log.Fatalf("configuration error: %v", err)
 	}
 
+	// A private binary without the trusted host composition has no
+	// fallback to the public startup or credential creation paths.
+	if protectedBuild && cfg.protected == nil {
+		log.Fatal(errBootstrapPassive)
+	}
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
@@ -130,6 +139,10 @@ func main() {
 		return
 	}
 
+	serveApplication(rootCtx, cfg)
+}
+
+func serveApplication(rootCtx context.Context, cfg gatewayConfig) {
 	auth, closeAuth, err := newAuthService(cfg)
 	if err != nil {
 		log.Fatalf("failed to initialise Go auth service: %v", err)
@@ -208,6 +221,10 @@ func main() {
 		if err := vpnRuntime.startClusterPeerReconciler(rootCtx, cfg); err != nil {
 			log.Fatal("cluster WireGuard peer database configuration is unavailable")
 		}
+	}
+	// Background administrative jobs need their own operation receipts.
+	// Never run them solely because the API won an ordinary transaction.
+	if apiBackgroundLoopsEnabled() && cfg.protected == nil {
 		startGoWatchdogRuntime(rootCtx, auth, operatorRealtime)
 		startServerLogRetentionRuntime(rootCtx)
 		stopSSHInspections = startClusterSSHInspectionRuntime(rootCtx, auth)
@@ -215,12 +232,12 @@ func main() {
 		stopExistingIdentityInspection = startClusterExistingIdentityInspectionRuntime(rootCtx, auth)
 		stopExistingIdentityRecovery = startClusterExistingIdentityRecoveryRuntime(rootCtx, auth)
 	} else {
-		log.Printf("Go api-backend background loops disabled")
+		log.Printf("Go api-backend administrative background loops disabled")
 	}
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort(cfg.ListenHost, cfg.ListenPort),
-		Handler:           withRequestHeaders(withPublicInputValidation(mux)),
+		Handler:           withRequestHeaders(withPublicInputValidation(runtimeAdmission(cfg, auth, mux))),
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      2 * time.Minute,

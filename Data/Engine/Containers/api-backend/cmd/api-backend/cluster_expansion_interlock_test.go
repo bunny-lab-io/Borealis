@@ -24,7 +24,7 @@ func TestExpansionInterlockRestarts(t *testing.T) {
 	closed, open := old.transition(p.operation.ID, true), old.transition(p.operation.ID, false)
 	g := expansionGate{actor: controller, quorum: old, sql: old, owner: owner, until: now.Add(time.Minute), votes: true, lease: true, sqlCommits: true, settled: true}
 	permits := func(g expansionGate, f expansionFence) bool {
-		return g.permits(p, old, expansionGrant{g.owner, f, g.until, g.lineup()}, now)
+		return g.permits(p, old, expansionGrant{owner: g.owner, fence: f, until: g.until, lineup: g.lineup()}, now)
 	}
 	check := func(g expansionGate, want string) {
 		t.Helper()

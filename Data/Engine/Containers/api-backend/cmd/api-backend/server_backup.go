@@ -878,6 +878,15 @@ func (s *postgresOperatorStore) restoreEngineBackupPayload(ctx context.Context, 
 	if s == nil || s.db == nil {
 		return engineBackupRestoreResult{}, errors.New("backup database store unavailable")
 	}
+	if _, protected := s.db.Driver().(protectedDriver); protected {
+		// Never treat absence of a VIP as local key ownership. Until the
+		// restore owner can settle files_ready across SQL commit uncertainty,
+		// refuse before staging secrets or mutating the installation.
+		if err := verifyProjectedWireGuardKeys(payload.Files, engineBackupFileSpecMap()); err != nil {
+			return engineBackupRestoreResult{}, err
+		}
+		return engineBackupRestoreResult{}, errExpansionHeld
+	}
 	stagedFiles, err := stageEngineBackupFiles(payload.Files)
 	if err != nil {
 		return engineBackupRestoreResult{}, err

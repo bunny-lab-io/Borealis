@@ -94,7 +94,12 @@ func runGoJobSchedulerManager(ctx context.Context, cfg gatewayConfig) error {
 		return err
 	}
 	defer closeStore()
-	secret, err := loadOrCreateEngineSecret(cfg.EngineSecretPath)
+	var secret string
+	if cfg.protected != nil {
+		secret, err = protectedEngineSecret(cfg)
+	} else {
+		secret, err = loadOrCreateEngineSecret(cfg.EngineSecretPath)
+	}
 	if err != nil {
 		return err
 	}
@@ -118,7 +123,14 @@ func schedulerAegisPeer(db *sql.DB) *authService {
 	if !schedulerLeadershipEligible() || !aegisClusterFanoutEnabled() {
 		return nil
 	}
-	return &authService{aegis: newGoAegisService(db, nil)}
+	peer := &authService{aegis: newGoAegisService(db, nil)}
+	if db != nil {
+		if _, protected := db.Driver().(protectedDriver); protected {
+			// Reuse the same protected pool for current effect verification.
+			peer.store = &postgresOperatorStore{db: db}
+		}
+	}
+	return peer
 }
 
 func (m *goSchedulerManager) runWithAegisPeer(ctx context.Context) error {
@@ -161,7 +173,11 @@ func runGoJobSchedulerHealthcheck(ctx context.Context, cfg gatewayConfig) error 
 	defer db.Close()
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	_, err = db.ExecContext(probeCtx, `SELECT q.id,w.worker_guid,r.generation,s.service_key
+	return verifySchedulerTables(probeCtx, db)
+}
+
+func verifySchedulerTables(ctx context.Context, db *sql.DB) error {
+	_, err := db.ExecContext(ctx, `SELECT q.id,w.worker_guid,r.generation,s.service_key
 		FROM engine.job_scheduler_work_items q, engine.job_scheduler_workers w,
 		     engine.job_scheduler_worker_routes r, engine.job_scheduler_service_snapshots s
 		LIMIT 0`)
@@ -350,6 +366,15 @@ func (m *goSchedulerManager) operatorClient() (*borealisOperatorClient, error) {
 }
 
 func (m *goSchedulerManager) ensureTables(ctx context.Context) error {
+	if m.cfg.protected != nil {
+		// DDL belongs to the verified schema phase. A missing table is a
+		// startup failure, never permission to initialize an empty database.
+		d, ok := m.store.db.Driver().(protectedDriver)
+		if !ok || d.runtime == nil || d.runtime != m.cfg.protected.runtime {
+			return errExpansionHeld
+		}
+		return verifySchedulerTables(ctx, m.store.db)
+	}
 	conn, err := m.store.db.Conn(ctx)
 	if err != nil {
 		return errors.Join(errOperatorStoreDown, err)
@@ -1270,7 +1295,7 @@ func (m *goSchedulerManager) callSiteWorkerHostService(ctx context.Context, rout
 		clone.Timeout = timeout
 		client = &clone
 	}
-	resp, err := client.Do(req)
+	resp, err := m.sendSchedulerRequest(client, req, "/remote-ops/host-service/call", body, route)
 	if err != nil {
 		return nil, "site_worker_unavailable", err
 	}
@@ -1389,6 +1414,11 @@ func (m *goSchedulerManager) processServiceAction(ctx context.Context) error {
 		if acknowledged, err := m.resumeSchedulerExecution(workCtx); err != nil || acknowledged {
 			return err
 		}
+		// A recreate retires the current Pod before periodic maintenance
+		// can replace it. Refuse before recording a possible dispatch.
+		if m.cfg.protected != nil && strings.EqualFold(cleanText(claimed.Payload["service_key"]), "site-worker") {
+			return errExpansionHeld
+		}
 		if err := m.beginSchedulerDispatch(workCtx, fmt.Sprintf("service-action:%d", claimed.ID)); err != nil {
 			return err
 		}
@@ -1410,6 +1440,9 @@ func (m *goSchedulerManager) runServiceAction(ctx context.Context, payload map[s
 		return m.runSiteWorkerRecreate(ctx, action)
 	}
 	if schedulerServiceActionUsesWireGuardControl(serviceKey, actionName) {
+		if err := m.verifyServiceSend(ctx, serviceKey, action); err != nil {
+			return err
+		}
 		return m.runWireGuardControlServiceAction(ctx, actionName)
 	}
 	if schedulerServiceActionUsesOperator(serviceKey, actionName) {
@@ -1419,6 +1452,9 @@ func (m *goSchedulerManager) runServiceAction(ctx context.Context, payload map[s
 		}
 		switch actionName {
 		case "restart", "reload":
+			if err := m.verifyServiceSend(ctx, serviceKey, action); err != nil {
+				return err
+			}
 			if _, err := client.restartKnownWorkload(ctx, serviceKey); err != nil {
 				return err
 			}
@@ -1441,6 +1477,9 @@ func (m *goSchedulerManager) runWireGuardControlServiceAction(ctx context.Contex
 		return fmt.Errorf("wireguard control socket action failed: %w", err)
 	}
 	if code != 0 {
+		if m.cfg.protected != nil {
+			return fmt.Errorf("wireguard control returned nonzero status %d", code)
+		}
 		log.Printf("wireguard control socket action returned nonzero service=wireguard-tunnel action=%s code=%d stdout=%q stderr=%q", actionName, code, out, errOut)
 		return nil
 	}
@@ -1449,6 +1488,9 @@ func (m *goSchedulerManager) runWireGuardControlServiceAction(ctx context.Contex
 }
 
 func (m *goSchedulerManager) runSiteWorkerRecreate(ctx context.Context, action map[string]any) error {
+	if m.cfg.protected != nil {
+		return errExpansionHeld
+	}
 	workerGUID := cleanText(action["worker_guid"])
 	containerName := cleanText(action["container_name"])
 	if containerName == "" && workerGUID != "" {
@@ -1793,6 +1835,9 @@ func (m *goSchedulerManager) spawnSiteWorker(ctx context.Context, siteID int64) 
 }
 
 func (m *goSchedulerManager) spawnK3sSiteWorker(ctx context.Context, siteID int64, siteName string, workerGUID string, containerName string, remoteOpsPort int64, remoteDesktopPort int64) error {
+	if m.cfg.protected != nil {
+		return errExpansionHeld // never reserve Starting for a held launch
+	}
 	if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, schedulerWorkerObservation{status: schedulerWorkerStatusStarting, lanes: []string{}}, 0, map[string]any{
 		"lifecycle_owner": "borealis-operator",
 		"route_kind":      "site_worker",
@@ -1895,6 +1940,19 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) (resul
 	if inventoryErr != nil && !onlyRefresh {
 		return inventoryErr
 	}
+	// Ordinary Worker maintenance has no dispatch receipt. Keep native
+	// inventory and the existing SQL route refresh under scheduler leadership
+	// and the protected transaction gate. Neither can authorize a Pod change.
+	protected := m.cfg.protected != nil
+	if protected {
+		if !clusterWorkerRoutesEnabled() {
+			return errExpansionHeld
+		}
+		if _, err := m.cfg.protected.currentRuntimeGrant(); err != nil {
+			return err
+		}
+		onlyRefresh = true
+	}
 	if clusterWorkerRoutesEnabled() && !onlyRefresh {
 		if err := m.resumePressureRetirement(ctx, client, snapshots); err != nil {
 			return err
@@ -1943,13 +2001,20 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) (resul
 		expectedWorkerGUID := schedulerK3sSiteWorkerGUID(siteID)
 		serviceHost, clusterIPMigrationReason := schedulerK3sSiteWorkerServiceHost(snapshot)
 		ready := boolFromAny(snapshot["ready"]) && cleanText(snapshot["kubernetes_phase"]) == "Running" && cleanText(snapshot["deletion_timestamp"]) == ""
+		if protected && (!ready || workerGUID != expectedWorkerGUID || serviceHost == "" || clusterIPMigrationReason != "") {
+			inventoryErr = errors.Join(inventoryErr, errExpansionHeld)
+			if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
+				return err
+			}
+			continue
+		}
 		if !ready && clusterWorkerRoutesEnabled() {
 			if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
 				return err
 			}
 		}
 		launchImage := cleanText(snapshot["operator_launch_image"])
-		if clusterWorkerRoutesEnabled() && fenceableEvictedPod(snapshot) && desiredImage == os.Getenv("BOREALIS_STAGED_SITE_WORKER_IMAGE") &&
+		if !protected && clusterWorkerRoutesEnabled() && fenceableEvictedPod(snapshot) && desiredImage == os.Getenv("BOREALIS_STAGED_SITE_WORKER_IMAGE") &&
 			(launchImage == desiredImage || equivalentWorkerForRetirement(launchImage)) {
 			if err := m.retireEvictedWorker(ctx, client, snapshot); err != nil {
 				inventoryErr = errors.Join(inventoryErr, err)
@@ -2002,6 +2067,12 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) (resul
 			return err
 		}
 		if !imageOK {
+			if protected {
+				inventoryErr = errors.Join(inventoryErr, errExpansionHeld)
+				if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
+					return err
+				}
+			}
 			if onlyRefresh {
 				continue
 			}
@@ -2063,6 +2134,9 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) (resul
 		if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, observation, upstreamPort, metadata); err != nil {
 			return err
 		}
+	}
+	if protected {
+		return inventoryErr // no replacement, broad cleanup or pressure moves
 	}
 	if clusterWorkerRoutesEnabled() {
 		replaced, err := m.replaceAbsentFencedWorkers(ctx, client, snapshots)
@@ -2703,7 +2777,7 @@ func (m *goSchedulerManager) internalJSON(ctx context.Context, method string, pa
 	if err != nil {
 		return nil, err
 	}
-	resp, err := client.Do(req)
+	resp, err := m.sendSchedulerRequest(client, req, path, body, nil)
 	if err != nil {
 		return nil, err
 	}

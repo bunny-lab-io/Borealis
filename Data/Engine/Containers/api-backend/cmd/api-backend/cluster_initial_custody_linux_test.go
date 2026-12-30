@@ -19,13 +19,18 @@ import (
 // actual journal. An O_EXCL collision fails the test rather than hiding replay.
 func custodyFixture(t *testing.T, root string) *initialCustody {
 	t.Helper()
+	return custodyFixtureForRelease(t, root, "fixture")
+}
+
+func custodyFixtureForRelease(t *testing.T, root, release string) *initialCustody {
+	t.Helper()
 	path := filepath.Join(root, "host")
 	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		t.Fatal(err)
 	}
 	seed := testSeed()
 	pin := func(s string) string { return "sha256:" + strings.Repeat(s, 64) }
-	intent := initialIntent{seed, "fixture", pin("1"), pin("2"), pin("3")}
+	intent := initialIntent{seed, release, pin("1"), pin("2"), pin("3")}
 	file := func(a bootstrapAction) string { return filepath.Join(root, strings.ReplaceAll(string(a), "/", "_")) }
 	read := func(a bootstrapAction) observedResource {
 		raw, err := os.ReadFile(file(a))
@@ -276,8 +281,37 @@ func TestInitialCustodyCrash(t *testing.T) {
 	for i := len(setupRoles); i < len(permanentRoles); i++ {
 		advance(controller)
 	}
-	advance(controller)
+	// Final SQL activation can lose its process immediately after the host
+	// receipt advances. A fresh controller must reprove live readiness.
+	activate := custodyFixture(t, dir)
+	disrupted := errors.New("interrupted before activation")
+	calls := 0
+	activate.Complete = func(ctx context.Context, r initialRead, check func(context.Context) error) error {
+		if check(ctx) != nil || initialStep(r, time.Now()) != initialReady {
+			t.Fatal("unexpected activation")
+		}
+		calls++
+		return disrupted
+	}
+	if err := reconcileInitial(ctx, controller, activate, time.Now); !errors.Is(err, disrupted) {
+		t.Fatal("interruption", err)
+	}
 	ownership(true, true, true)
+	resumed := custodyFixture(t, dir)
+	resumed.Complete = activate.Complete
+	fresh := resumed.Read
+	resumed.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+		r, id, err := fresh(ctx, actor)
+		r.LeaseUntil = time.Now().Add(-time.Minute)
+		return r, id, err
+	}
+	if err := reconcileInitial(ctx, controller, resumed, time.Now); err != nil || calls != 1 {
+		t.Fatal("stale completion", err)
+	}
+	resumed.Read = fresh
+	if err := reconcileInitial(ctx, controller, resumed, time.Now); !errors.Is(err, disrupted) || calls != 2 {
+		t.Fatal("lost completion", err)
+	}
 	advance(controller)
 	count(len(initialOrder))
 	if err := reconcileInitial(ctx, installer, c, time.Now); !errors.Is(err, clusterbootstrap.ErrSessionAuthority) {

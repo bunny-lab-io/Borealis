@@ -282,6 +282,7 @@ func (g *clusterControllerLeaseGuard) Close() {
 }
 
 type kubernetesClusterStepRunner struct {
+	protected                     *expansionWriter
 	kube                          *kubernetesAPIClient
 	controllerHolder              string
 	db                            *sql.DB
@@ -307,6 +308,9 @@ func clusterControllerMode() bool {
 }
 
 func runClusterController(ctx context.Context, cfg gatewayConfig) error {
+	if cfg.protected != nil {
+		return errBootstrapPassive
+	}
 	return runClusterControllerWithStartup(ctx, cfg, nil)
 }
 
@@ -329,6 +333,7 @@ func runClusterControllerWithStartup(ctx context.Context, cfg gatewayConfig, sta
 	hostname, _ := os.Hostname()
 	holder := firstText(strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_CONTROLLER_ID")), strings.TrimSpace(hostname)+"-"+newClusterUUID())
 	runner := &kubernetesClusterStepRunner{
+		protected:        cfg.protected,
 		controllerHolder: holder,
 		kube:             kube,
 		db:               store.db,
@@ -337,6 +342,10 @@ func runClusterControllerWithStartup(ctx context.Context, cfg gatewayConfig, sta
 		soak:             envDurationSeconds("BOREALIS_CLUSTER_MIN_READY_SOAK_SECONDS", 30*time.Second),
 	}
 	controller := &clusterController{startup: startup, store: store, runner: runner, holder: holder, now: time.Now, maxIdleConnections: cfg.DBMaxIdleConns, leaseTransport: &postgresLeaseTransport{dsn: normalizePostgresDriverURL(cfg)}}
+	if startup != nil {
+		startup.holder = holder
+	}
+
 	defer controller.discardSourceStage()
 	runner.persistRemovalFence = controller.persistRemovalFence
 	runner.recordOperationSoak = controller.recordOperationSoak
@@ -458,7 +467,22 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 	if confirmed := c.leaseConfirmedAt.Load(); confirmed != nil {
 		confirmedAt = *confirmed
 	}
-	leaseGuard := startOwnershipLeaseGuard(ctx, c.leaseRenewInterval, clusterControllerLeaseRenewalGrace, confirmedAt, errClusterControllerLeaseLost, c.acquireLease)
+	renew := c.acquireLease
+	var renewed chan struct{}
+	if c.startup != nil && c.startup.refreshGrant != nil {
+		renewed = make(chan struct{}, 1)
+		renew = func(ctx context.Context) (bool, error) {
+			owned, err := c.acquireLease(ctx)
+			if owned && err == nil {
+				select {
+				case renewed <- struct{}{}:
+				default:
+				}
+			}
+			return owned, err
+		}
+	}
+	leaseGuard := startOwnershipLeaseGuard(ctx, c.leaseRenewInterval, clusterControllerLeaseRenewalGrace, confirmedAt, errClusterControllerLeaseLost, renew)
 	// Standbys may still hold idle operation-store sockets to the former
 	// primary. Discard those before beginning work under newly acquired lease.
 	c.store.db.SetMaxIdleConns(0)
@@ -470,7 +494,16 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 		if err != nil || !stage.sealed {
 			return err
 		}
-		if !stage.completed || !c.startup.serving(runCtx) {
+		if !stage.completed {
+			return errBootstrapPassive
+		}
+		if handled, err := c.advanceProtectedPair(runCtx); handled || err != nil {
+			return err
+		}
+		if err := c.startup.refresh(runCtx); err != nil {
+			return err
+		}
+		if !c.startup.serving(runCtx) {
 			return errBootstrapPassive
 		}
 		if !c.scratchReady {
@@ -479,6 +512,10 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 			}
 			c.scratchReady = true
 		}
+		// Long-running ordinary work must not depend on the next outer
+		// reconciliation tick for a fresh grant. Never run during expansion.
+		stop := c.startup.keepCurrent(runCtx, renewed)
+		defer stop()
 		c.maintainSSH(runCtx)
 	}
 	if clusterbootstrap.IsPairExecutor() {
@@ -1561,7 +1598,7 @@ func (c *clusterController) acquireLease(ctx context.Context) (bool, error) {
 	}
 	acquireCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if c.startup != nil && !c.startup.serving(acquireCtx) {
+	if c.startup != nil && !c.startup.mayAcquire(acquireCtx) {
 		return false, errBootstrapPassive
 	}
 	started := time.Now()
@@ -2688,6 +2725,10 @@ func validateCurrentReleaseAdmission(activeNodes, pendingAdmissions int) error {
 }
 
 func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, operation clusterControllerOperation, activeNodes []clusterControllerNode) error {
+	// Refuse legacy entry before labels, conformance Jobs or storage changes.
+	if r.protected != nil {
+		return errExpansionHeld
+	}
 	ids := anySlice(operation.Payload["admission_ids"])
 	names := anySlice(operation.Payload["node_names"])
 	baselineRelease := cleanText(operation.Payload["baseline_release"])
@@ -3254,6 +3295,9 @@ type admissionCNPGStatusReadKey struct{}
 // Scaling a sole primary and requiring a synchronous standby in the same patch
 // blocks commits, including controller lease renewals, while the replica copies.
 func (r *kubernetesClusterStepRunner) expandCNPGForAdmission(ctx context.Context, replacement bool, retired *replicaCustody) (resultErr error) {
+	if r.protected != nil {
+		return errExpansionHeld
+	}
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
 	check := "admission_cnpg_scale_instances"
 	reason := "scale_request_failed"
@@ -4151,6 +4195,9 @@ func projectClusterResource(state clusterControllerState, initial bool) (map[str
 }
 
 func (r *kubernetesClusterStepRunner) reconcileClusterResource(ctx context.Context, state clusterControllerState, observedAt int64) error {
+	if r.protected != nil {
+		return r.reconcileProtectedProjection(ctx, state, observedAt)
+	}
 	spec, status, err := clusterResourceState(state)
 	if err != nil {
 		return err

@@ -29,6 +29,9 @@ type aegisClusterKeyInstaller interface {
 }
 
 func startAegisClusterKeyServer(auth *authService) (*http.Server, <-chan error, error) {
+	return startScopedAegisServer(auth, nil)
+}
+func startScopedAegisServer(auth *authService, setup func(context.Context) bool) (*http.Server, <-chan error, error) {
 	if !aegisClusterFanoutEnabled() {
 		return nil, nil, nil
 	}
@@ -46,7 +49,7 @@ func startAegisClusterKeyServer(auth *authService) (*http.Server, <-chan error, 
 		return nil, nil, fmt.Errorf("listen for Aegis cluster key fanout: %w", err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+aegisClusterKeyPath, aegisClusterKeyHandler(service))
+	mux.HandleFunc("POST "+aegisClusterKeyPath, aegisClusterKeyHandler(scopedInstaller{service, auth, setup}))
 	server := &http.Server{
 		Addr:              listener.Addr().String(),
 		Handler:           mux,
@@ -169,6 +172,10 @@ func fanoutAegisClusterKey(ctx context.Context, auth *authService) (int, error) 
 			request, err := http.NewRequestWithContext(fanoutCtx, http.MethodPost, "https://"+net.JoinHostPort(peer, port)+aegisClusterKeyPath, bytes.NewReader(raw))
 			if err == nil {
 				request.Header.Set("Content-Type", "application/json")
+				if e := verifyKeyFanout(request.Context(), auth); e != nil {
+					results <- fanoutResult{peer: peer, err: e}
+					return
+				}
 				response, requestErr := client.Do(request)
 				err = requestErr
 				if response != nil {

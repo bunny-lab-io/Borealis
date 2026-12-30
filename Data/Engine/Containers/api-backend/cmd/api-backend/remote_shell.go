@@ -120,7 +120,7 @@ func remoteShellEstablishHandler(auth *authService, signer *agentJWTSigner, conn
 		response := copyMap(tunnelPayload)
 		response["status"] = "ok"
 		response["agent_socket"] = true
-		if clusterWireGuardEnabled() {
+		if clusterWireGuardAPI(auth) {
 			statusCtx, cancelStatus := context.WithTimeout(r.Context(), 3*time.Second)
 			response["agent_socket"] = workerHostServiceRegistered(statusCtx, auth, result.Route, result.Device.Hostname, serviceModeFromAgentID(result.Device.AgentID))
 			cancelStatus()
@@ -241,7 +241,7 @@ func (c *goRemoteShellTunnelConnector) connectTunnel(ctx context.Context, source
 	}
 	// The assigned Site Worker opens and verifies the Agent connection. An
 	// API replica can serve this request from a different network path.
-	if clusterWireGuardEnabled() {
+	if clusterWireGuardAPI(c.service.auth) {
 		return payload, http.StatusOK, nil
 	}
 	host := strings.Split(cleanText(payload["virtual_ip"]), "/")[0]

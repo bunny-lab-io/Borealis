@@ -133,6 +133,7 @@ type expansionGate struct {
 	primary                                               expansionPrimary
 	canary                                                expansionLineup
 	replicas                                              [3]expansionReplica
+	addresses                                             [3]string // trusted Pod addresses in the same order, for the active protected transition
 	pending                                               *expansionMutation
 	current                                               *expansionGrant // independent, locked execution-authority observation
 }
@@ -142,6 +143,9 @@ type expansionGrant struct {
 	fence  expansionFence
 	until  time.Time
 	lineup expansionLineup
+	// Process-local continuity only. A revocation followed by an identical
+	// fresh observation must not revive a transaction admitted earlier.
+	scope *byte
 }
 
 func (g expansionGate) controls(p expansionProof, from expansionFence, now time.Time) bool {
@@ -157,38 +161,50 @@ func (g expansionGate) controls(p expansionProof, from expansionFence, now time.
 // current publication to name exactly the observed primary and both distinct
 // standbys. A matching spec alone proves neither reload nor WAL continuity.
 func expansionPublication(db, publication map[string]any, f expansionFence, primary string, replicas [3]expansionReplica) bool {
-	id, ok := expansionTarget(db, f, true)
-	observed, valid := clusterSSHStorageMetadata(publication, "postgresql.cnpg.io/v1", "FailoverQuorum", "borealis")
-	if !ok || !valid || observed.Name != id.Name || nestedMap(publication, "metadata")["namespace"] != "borealis" || !clusterSSHStorageOwner(publication, id) ||
-		!managedFailoverQuorum(db) || !sourceJSONEqual(nestedMap(db, "spec")["instances"], 3) {
+	names, ok := publishedExpansionStandbys(db, publication, f, primary, 3)
+	if !ok {
 		return false
 	}
-	state := nestedMap(db, "status")
-	if primary == "" || state["currentPrimary"] != primary || state["targetPrimary"] != primary ||
-		!sourceJSONEqual(state["readyInstances"], 3) {
-		return false
-	}
-	status := nestedMap(publication, "status")
-	standbys, ok := status["standbyNames"].([]any)
-	if !ok || len(standbys) != 2 || status["primary"] != primary || !sourceJSONEqual(status["standbyNumber"], 1) ||
-		(status["method"] != "any" && status["method"] != "ANY") {
-		return false
-	}
-	names := map[string]bool{primary: true}
-	for _, raw := range standbys {
-		name, ok := raw.(string)
-		if !ok || name == "" || names[name] {
-			return false
-		}
-		names[name] = true
-	}
+	names[primary] = true
 	for _, replica := range replicas {
 		if !names[replica.member] {
 			return false
 		}
 		delete(names, replica.member)
 	}
-	return true
+	return len(names) == 0
+}
+
+// The pinned publication lists potentially synchronous senders. During
+// ordinary operation it may already have excluded one unavailable member.
+// Its names must still match the effective policy on the current primary.
+func publishedExpansionStandbys(db, publication map[string]any, f expansionFence, primary string, ready int) (map[string]bool, bool) {
+	id, ok := expansionTarget(db, f, true)
+	observed, valid := clusterSSHStorageMetadata(publication, "postgresql.cnpg.io/v1", "FailoverQuorum", "borealis")
+	if !ok || !valid || observed.Name != id.Name || nestedMap(publication, "metadata")["namespace"] != "borealis" || !clusterSSHStorageOwner(publication, id) ||
+		!managedFailoverQuorum(db) || !sourceJSONEqual(nestedMap(db, "spec")["instances"], 3) {
+		return nil, false
+	}
+	state := nestedMap(db, "status")
+	if primary == "" || state["currentPrimary"] != primary || state["targetPrimary"] != primary ||
+		(ready != 2 && ready != 3) || !sourceJSONEqual(state["readyInstances"], ready) {
+		return nil, false
+	}
+	status := nestedMap(publication, "status")
+	standbys, ok := status["standbyNames"].([]any)
+	if !ok || len(standbys) < ready-1 || len(standbys) > 2 || status["primary"] != primary || !sourceJSONEqual(status["standbyNumber"], 1) ||
+		(status["method"] != "any" && status["method"] != "ANY") {
+		return nil, false
+	}
+	names := make(map[string]bool, len(standbys))
+	for _, raw := range standbys {
+		name, ok := raw.(string)
+		if !ok || name == "" || name == primary || names[name] {
+			return nil, false
+		}
+		names[name] = true
+	}
+	return names, true
 }
 
 // A matching open receipt alone must never authorize a post-expansion write.

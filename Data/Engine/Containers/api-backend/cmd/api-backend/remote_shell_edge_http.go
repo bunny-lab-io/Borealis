@@ -18,9 +18,18 @@ const edgeShellProtocol = "borealis-shell-v1"
 
 func edgeShellHandler(auth *authService, signer *agentJWTSigner, vpn *vpnTunnelService) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !clusterWorkerRoutesEnabled() || !clusterWireGuardEnabled() || vpn == nil || !vpn.persistent {
+		if !clusterWorkerRoutesEnabled() || !clusterWireGuardAPI(auth) || vpn == nil || !vpn.persistent {
 			http.NotFound(w, r)
 			return
+		}
+		var listener *wireGuardRuntime
+		if protectedWireGuard(auth) {
+			var err error
+			listener, err = vpn.protectedPeerRuntime()
+			if err != nil || vpn.auth != auth {
+				http.Error(w, "unavailable", 503)
+				return
+			}
 		}
 		if r.URL.RawQuery != "" || r.Header.Get("Origin") != "" || !strings.EqualFold(r.Header.Get("Upgrade"), edgeShellProtocol) || !strings.EqualFold(r.Header.Get("Connection"), "upgrade") || r.Header.Get("Content-Type") != "application/json" {
 			writeJSON(w, 400, map[string]any{"error": "invalid_shell_request"})
@@ -56,7 +65,7 @@ func edgeShellHandler(auth *authService, signer *agentJWTSigner, vpn *vpnTunnelS
 			return
 		}
 		p, err := g.peer(start, db, vpn, port, "open")
-		if err != nil || !edgeShellPeerPresent(start, p) {
+		if err != nil || !edgeShellPeerPresent(start, p, listener) {
 			http.Error(w, "shell peer unavailable", 409)
 			return
 		}
@@ -74,7 +83,7 @@ func edgeShellHandler(auth *authService, signer *agentJWTSigner, vpn *vpnTunnelS
 				return false
 			}
 			now, err := g.peer(check, db, vpn, port, phase)
-			return err == nil && now == p && edgeShellPeerPresent(check, p) && check.Err() == nil
+			return err == nil && now == p && edgeShellPeerPresent(check, p, listener) && check.Err() == nil
 		}
 		if !allowed("open") {
 			http.Error(w, "shell assignment changed", 409)
@@ -97,7 +106,7 @@ func edgeShellHandler(auth *authService, signer *agentJWTSigner, vpn *vpnTunnelS
 }
 
 // An idle session also loses access after withdrawal. Check every input before
-// delivery, and close both sockets on loss of the placement, peer or VIP.
+// delivery, and close both sockets on loss of placement, peer or edge ownership.
 func streamEdgeShell(ctx context.Context, worker net.Conn, input io.Reader, agent net.Conn, req edgeShellRequest, allowed func(string) bool) {
 	done := make(chan struct{}, 2)
 	go func() {

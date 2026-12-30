@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 )
 
@@ -23,15 +24,54 @@ type clusterSSHQueueSource struct {
 }
 
 func readClusterSSHQueueSource(ctx context.Context, reader clusterSSHParentReader) (clusterSSHQueueSource, error) {
+	return readClusterSSHSource(ctx, reader, "")
+}
+
+// During protected expansion, the SQL drainage receipt changes after the
+// signed approval. Verify the live value separately. Restore only that one
+// field to its original value for the v2 approval comparison. Keep PostgreSQL
+// JSONB serialization so unknown fields and numeric precision remain bound.
+func readClusterSSHExpansionSource(ctx context.Context, reader clusterSSHParentReader, origin expansionFence, operationID string) (clusterSSHQueueSource, error) {
+	if origin.Closed || origin.Epoch != 1 || origin.System == 0 || !vipScopeUUID(origin.Installation) ||
+		!vipScopeUUID(origin.Projection) || !vipScopeUUID(origin.Database) || origin.Database == origin.Projection ||
+		!vipScopeUUID(origin.Operation) || !vipScopeUUID(operationID) || origin.Operation == operationID {
+		return clusterSSHQueueSource{}, errClusterConflict
+	}
+	start := expansionWire(origin)
+	source, err := readClusterSSHSource(ctx, reader, start)
+	if err != nil {
+		return clusterSSHQueueSource{}, err
+	}
+	if source.ClusterID != origin.Installation || source.ActiveOperationID != operationID || source.databaseSystemID != strconv.FormatUint(origin.System, 10) ||
+		source.ActiveSize != 1 || source.Members != 1 || len(source.ConfigJSON) > 64<<10 || source.stableConfigJSON == "" {
+		return clusterSSHQueueSource{}, errClusterConflict
+	}
+	var receipt string
+	if clusterBootstrapObject([]byte(source.ConfigJSON), map[string]any{"expansion_drain": &receipt}) != nil ||
+		(receipt != start && receipt != expansionWire(origin.transition(operationID, true)) &&
+			receipt != expansionWire(origin.transition(operationID, false))) {
+		return clusterSSHQueueSource{}, errClusterConflict
+	}
+	return source, nil
+}
+
+func readClusterSSHSource(ctx context.Context, reader clusterSSHParentReader, approvedDrain string) (clusterSSHQueueSource, error) {
 	var source clusterSSHQueueSource
-	err := reader.QueryRowContext(ctx, `SELECT cluster_id,enabled,status,active_size,desired_size,hmr_state,
+	const query = `SELECT cluster_id,enabled,status,active_size,desired_size,hmr_state,
  COALESCE(active_operation_id,''),COALESCE(baseline_release,''),COALESCE(baseline_sha,''),config_json,
  COALESCE(control_plane_vip,''),COALESCE(edge_vip,''),
  (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active'),
  (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active' AND application_state<>'active'),
  (SELECT count(*) FROM engine.cluster_admissions WHERE cluster_id=c.cluster_id AND state IN ('Pending Quorum','Approved','Recovery Required')), (SELECT system_identifier::text FROM pg_catalog.pg_control_system() WHERE NOT pg_catalog.pg_is_in_recovery()),
- CASE WHEN octet_length(config_json)<=65536 THEN (config_json::jsonb - 'database_runtime')::text ELSE '' END
- FROM engine.cluster_state c WHERE id=1`).Scan(&source.ClusterID, &source.Enabled, &source.Status, &source.ActiveSize, &source.DesiredSize,
+ CASE WHEN octet_length(config_json)<=65536 THEN `
+	const tail = `::text ELSE '' END FROM engine.cluster_state c WHERE id=1`
+	projection := `(config_json::jsonb - 'database_runtime')`
+	var args []any
+	if approvedDrain != "" {
+		projection = `jsonb_set(config_json::jsonb - 'database_runtime','{expansion_drain}',to_jsonb($1::text),false)`
+		args = []any{approvedDrain}
+	}
+	err := reader.QueryRowContext(ctx, query+projection+tail, args...).Scan(&source.ClusterID, &source.Enabled, &source.Status, &source.ActiveSize, &source.DesiredSize,
 		&source.HMRState, &source.ActiveOperationID, &source.Release, &source.SHA, &source.ConfigJSON, &source.ControlVIP, &source.EdgeVIP,
 		&source.Members, &source.Drained, &source.PendingAdmissions, &source.databaseSystemID, &source.stableConfigJSON)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -124,6 +164,16 @@ func (source clusterSSHQueueSource) validate() (int, error) {
 // The caller reads source, binds newly generated operation/target IDs and seals
 // credentials with Aegis before calling here. No plaintext credential is accepted.
 func (s *postgresOperatorStore) queueClusterSSHInspections(ctx context.Context, actor string, source clusterSSHQueueSource, targets []clusterSSHPlannedTarget) (map[string]any, error) {
+	if d, ok := s.db.Driver().(protectedDriver); ok {
+		if d.enqueue == nil {
+			return nil, errClusterUnavailable
+		}
+		return d.enqueue(ctx, actor, source, targets)
+	}
+	return queueSSHInspections(ctx, s.db, nil, actor, source, targets)
+}
+
+func queueSSHInspections(ctx context.Context, db *sql.DB, guard *expansionWriter, actor string, source clusterSSHQueueSource, targets []clusterSSHPlannedTarget) (map[string]any, error) {
 	expected, err := source.validate()
 	if err != nil || strings.TrimSpace(actor) == "" || len(actor) > 128 {
 		return nil, errClusterConflict
@@ -148,7 +198,13 @@ func (s *postgresOperatorStore) queueClusterSSHInspections(ctx context.Context, 
 		input["joining_host_prerequisites"] = true
 	}
 	payload := marshalClusterJSON(input)
-	tx, err := s.db.BeginTx(ctx, nil)
+	var tx *sql.Tx
+	var grant expansionGrant
+	if guard != nil {
+		tx, grant, err = guard.beginQueue(ctx, db, source, operationID)
+	} else {
+		tx, err = db.BeginTx(ctx, nil)
+	}
 	if err != nil {
 		return nil, errClusterUnavailable
 	}
@@ -160,7 +216,7 @@ func (s *postgresOperatorStore) queueClusterSSHInspections(ctx context.Context, 
 		return nil, errClusterConflict
 	}
 	current, err := readClusterSSHQueueSource(ctx, tx)
-	if err != nil || current != source {
+	if err != nil || !queueSourceMatches(source, current, guard != nil) {
 		return nil, errClusterConflict
 	}
 	for _, target := range targets {
@@ -187,8 +243,10 @@ func (s *postgresOperatorStore) queueClusterSSHInspections(ctx context.Context, 
 	if err := insertClusterSSHPlannedTargets(ctx, tx, operationID, source.ClusterID, targets); err != nil {
 		return nil, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=$1,updated_at=$2 WHERE id=1`, operationID, now); err != nil {
-		return nil, errClusterUnavailable
+	if guard == nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=$1,updated_at=$2 WHERE id=1`, operationID, now); err != nil {
+			return nil, errClusterUnavailable
+		}
 	}
 	details := map[string]any{"target_count": len(targets), "inspection_only": !prerequisites}
 	message := "SSH target inspection queued."
@@ -197,7 +255,15 @@ func (s *postgresOperatorStore) queueClusterSSHInspections(ctx context.Context, 
 		details["joining_host_prerequisites"] = true
 	}
 	if insertClusterEvent(ctx, tx, operationID, "", source.ClusterID, "ssh_inspection_queued", "queued", message, details, now) != nil ||
-		insertClusterAudit(ctx, tx, actor, "ssh_inspection_queued", operationID, "queued", details, now) != nil || tx.Commit() != nil {
+		insertClusterAudit(ctx, tx, actor, "ssh_inspection_queued", operationID, "queued", details, now) != nil {
+		return nil, errClusterUnavailable
+	}
+	if guard == nil {
+		err = tx.Commit()
+	} else {
+		err = guard.commitQueue(ctx, tx, grant, operationID, now)
+	}
+	if err != nil {
 		return nil, errClusterUnavailable
 	}
 	return map[string]any{"operation_id": operationID, "state": "queued", "current_step": "preflight", "attempt": int64(1), "target_count": len(targets)}, nil

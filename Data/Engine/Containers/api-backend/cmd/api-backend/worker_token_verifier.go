@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/subtle"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -86,4 +88,40 @@ func publishTokenFile(path string, data []byte, exclusive bool) error {
 	}
 	defer directory.Close()
 	return directory.Sync()
+}
+
+// Protected API startup may consume already provisioned Worker identity,
+// never recreate it on an absent, incomplete or conflicting projection.
+func verifyExistingWorkerCredentials(root string, signer *agentJWTSigner, secret []byte) error {
+	if signer == nil || len(signer.privateKey) != ed25519.PrivateKeySize || len(secret) == 0 {
+		return errBootstrapPassive
+	}
+	token := []byte(goInternalToken(secret))
+	defer clear(token)
+	for name, want := range map[string][]byte{
+		engineidentity.WorkerVerifierFile:      signer.privateKey.Public().(ed25519.PublicKey),
+		engineidentity.WorkerInternalTokenFile: token,
+	} {
+		path := filepath.Join(root, name)
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Sys().(*syscall.Stat_t).Nlink != 1 ||
+			info.Size() != int64(len(want)) || len(want) == 0 {
+			return errBootstrapPassive
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return errBootstrapPassive
+		}
+		actual, err := f.Stat()
+		if err != nil || !os.SameFile(info, actual) {
+			_ = f.Close()
+			return errBootstrapPassive
+		}
+		data, err := io.ReadAll(io.LimitReader(f, int64(len(want)+1)))
+		defer clear(data)
+		if closeErr := f.Close(); closeErr != nil || err != nil || subtle.ConstantTimeCompare(data, want) != 1 {
+			return errBootstrapPassive
+		}
+	}
+	return nil
 }

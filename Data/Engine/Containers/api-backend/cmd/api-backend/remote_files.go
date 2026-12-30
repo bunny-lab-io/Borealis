@@ -930,7 +930,7 @@ func remoteFilePostWorkerUpload(ctx context.Context, auth *authService, route *a
 	req.Header.Set("X-Borealis-Upload-Hostname-B64", base64.RawURLEncoding.EncodeToString([]byte(request.Hostname)))
 	req.Header.Set("X-Borealis-Upload-Device-Guid", request.DeviceGUID)
 	req.Header.Set("X-Borealis-Upload-Agent-Id-B64", base64.RawURLEncoding.EncodeToString([]byte(request.AgentID)))
-	resp, err := doWorkerOperationRequest(req)
+	resp, err := doWorkerOperationRequest(auth, route, req)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, map[string]any{"error": "site_worker_unavailable", "message": "The site-worker route did not answer."}
 	}
@@ -1054,7 +1054,7 @@ func remoteFileWorkerJSONRequest(ctx context.Context, auth *authService, route *
 		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
-	resp, err := doWorkerOperationRequest(req)
+	resp, err := doWorkerOperationRequest(auth, route, req)
 	if err != nil {
 		return nil, http.StatusServiceUnavailable, map[string]any{"error": "site_worker_unavailable", "message": "The site-worker route did not answer."}
 	}
@@ -1081,7 +1081,7 @@ func remoteFileWorkerContentResponse(ctx context.Context, auth *authService, rou
 	}
 	req.Header.Set("Accept", "*/*")
 	req.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
-	resp, err := doWorkerOperationRequest(req)
+	resp, err := doWorkerOperationRequest(auth, route, req)
 	if err != nil {
 		cancel()
 		return nil, http.StatusServiceUnavailable, map[string]any{"error": "site_worker_unavailable", "message": "The site-worker route did not answer."}

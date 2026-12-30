@@ -28,6 +28,7 @@ func sshQueueFixture(t *testing.T) (*postgresOperatorStore, *goAegisService, con
 }
 
 func TestClusterSSHQueuePostgresAtomicSourceAndCredentialFences(t *testing.T) {
+	t.Run("protected pair", exerciseProtectedQueue)
 	for _, mode := range []string{"success", "source replaced", "source config", "source release", "source membership", "source drain", "source disabled", "active operation", "source HMR", "Aegis changed", "partial pair", "duplicate address", "duplicate key", "VIP collision", "existing member", "changed binding", "cross operation", "reserved address", "reserved key"} {
 		t.Run(mode, func(t *testing.T) {
 			store, aegis, ctx, source, targets, envelopes := sshQueueFixture(t)

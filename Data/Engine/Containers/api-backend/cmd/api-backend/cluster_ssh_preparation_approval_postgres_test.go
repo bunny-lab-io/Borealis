@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func newSSHPreparationApprovalFixture(t *testing.T, replacement bool) (sshPreparationAuthorityFixture, clusterSSHPreparationApprovalSnapshot, clusterSSHPreparationConfirmation, clusterSSHPreparationApprovalProof) {
+func newSSHPreparationApprovalFixture(t *testing.T, replacement bool, origin ...*expansionFence) (sshPreparationAuthorityFixture, clusterSSHPreparationApprovalSnapshot, clusterSSHPreparationConfirmation, clusterSSHPreparationApprovalProof) {
 	t.Helper()
 	f, _ := newSSHPreparationClaimFixture(t, replacement)
 	delete(f.op.Payload, "ssh_preparation_authorization")
@@ -26,6 +26,9 @@ func newSSHPreparationApprovalFixture(t *testing.T, replacement bool) (sshPrepar
 		// Persist compact deployment JSON, including unknown, precision-sensitive
 		// operator values. PostgreSQL rewrites the exponent and spacing later.
 		f.exec(t, `UPDATE engine.cluster_state SET config_json='{"future":{"quantity":1e3,"identifier":9007199254740993},' || substr(config_json,2) WHERE id=1`)
+	}
+	if len(origin) == 1 && origin[0] != nil {
+		seedProtectedPairOrigin(t, f, origin[0])
 	}
 	snapshot, now, err := f.c.loadClusterSSHPreparationApproval(f.ctx, f.op)
 	if err != nil {

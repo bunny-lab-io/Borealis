@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"time"
 )
@@ -324,4 +325,173 @@ func acknowledgeSchedulerDispatchTx(ctx context.Context, tx *sql.Tx, item schedu
 		record.ResultID = resultID
 	}
 	return storeSchedulerExecution(ctx, tx, item, record)
+}
+
+// Match the actual outbound result to the existing durable reservation.
+// No new durable send token. Preparation RPCs do not represent dispatch.
+type schedulerSend struct {
+	result, kind, service string
+	activity              int64
+	route                 *agentWorkerRoute
+	action                map[string]any
+	preparation           bool
+}
+
+func schedulerRequestScope(ctx context.Context, path string, body map[string]any, route *agentWorkerRoute) (schedulerSend, error) {
+	item, ok := ctx.Value(schedulerWorkContextKey{}).(schedulerWorkItem)
+	if !ok {
+		return schedulerSend{}, errSchedulerOwnershipLost
+	}
+	s := schedulerSend{route: route}
+	switch path {
+	case "/api/internal/job-scheduler/workflow/start":
+		meta := schedulerAnyMap(body["source_metadata"])
+		run, _ := meta["scheduled_job_run_id"].(int64)
+		if run <= 0 || run != nullInt(item.RunID) || meta["scheduler_execution_id"] != fmt.Sprintf("work:%d:%s", item.ID, schedulerExecutionKey(ctx)) {
+			return schedulerSend{}, errSchedulerOwnershipLost
+		}
+		s.result, s.kind = fmt.Sprintf("scheduled-run:%d", run), schedulerKindScheduledWorkflowRun
+	case "/automation/ansible/run", "/remote-ops/host-service/event", "/remote-ops/host-service/call":
+		if route == nil || route.SiteID <= 0 || route.podUID == "" || (item.SiteID.Valid && item.SiteID.Int64 > 0 && item.SiteID.Int64 != route.SiteID) {
+			return schedulerSend{}, errSchedulerOwnershipLost
+		}
+		payload := schedulerAnyMap(body["payload"])
+		event, _ := body["event_name"].(string)
+		switch {
+		case path == "/automation/ansible/run":
+			s.activity, _ = schedulerAnyMap(body["queue_run"])["activity_id"].(int64)
+			s.kind = schedulerKindScheduledRun
+		case path == "/remote-ops/host-service/event" && event == "quick_job_run":
+			s.activity, _ = payload["job_id"].(int64)
+			s.kind = schedulerKindScheduledRun
+		case path == "/remote-ops/host-service/call" && event == "agent_maintenance_request":
+			s.kind = schedulerKindAgentMaintenanceRun
+			s.result, _ = payload["operation_id"].(string)
+		case path == "/remote-ops/host-service/call" && event == "patch_install_request":
+			s.kind = schedulerKindPatchInstallRun
+			s.result, _ = payload["request_id"].(string)
+		case path == "/remote-ops/host-service/call" && event == "patch_policy_enforcement_request":
+			s.kind = schedulerKindPatchPolicyEnforcement
+			s.result, _ = payload["request_id"].(string)
+			s.activity, _ = payload["job_id"].(int64)
+			if s.activity <= 0 {
+				return schedulerSend{}, errSchedulerOwnershipLost
+			}
+		}
+		if s.kind == schedulerKindScheduledRun && s.activity > 0 {
+			s.result = fmt.Sprint(s.activity)
+		}
+	default:
+		if path == "/api/internal/job-scheduler/vpn-prepare" || strings.HasPrefix(path, "/api/internal/job-scheduler/credential/") || strings.HasPrefix(path, "/api/internal/job-scheduler/service-account/") {
+			s.kind, s.preparation = schedulerKindScheduledRun, true
+		}
+	}
+	if s.kind == "" || s.kind != item.Kind || (!s.preparation && strings.TrimSpace(s.result) == "") {
+		return schedulerSend{}, errSchedulerOwnershipLost
+	}
+	return s, nil
+}
+
+// A reservation records a possible send. It is not send authority. Re-read
+// the item under both current leases and the application transaction gate
+// after request construction. Keep the receipt pending on any uncertainty.
+func (m *goSchedulerManager) verifyScheduledSend(ctx context.Context, scope schedulerSend) error {
+	var grant expansionGrant
+	if m.cfg.protected != nil {
+		var err error
+		grant, err = m.cfg.protected.currentRuntimeGrant()
+		if err != nil {
+			return err
+		}
+	}
+	tx, item, cleanup, err := m.beginOwnedWorkTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+	if item.Kind != scope.kind {
+		return errSchedulerOwnershipLost
+	}
+	if !scope.preparation {
+		r, err := loadSchedulerExecution(ctx, tx, item)
+		if err != nil {
+			return err
+		}
+		if r.State != "dispatching" || r.Holder != item.LeaseOwner || r.Generation != item.AttemptCount ||
+			r.ResultID == "" || r.ResultID != scope.result || (scope.activity > 0 && r.ActivityID != scope.activity) {
+			return errSchedulerOwnershipLost
+		}
+	}
+	if expected := scope.route; expected != nil {
+		route, err := servingWorkerRoute(ctx, tx, &expected.SiteID)
+		if err != nil || route == nil || *route != *expected {
+			return errors.Join(errSchedulerOwnershipLost, err)
+		}
+	}
+	if scope.service != "" {
+		raw, err := json.Marshal(scope.action)
+		if err != nil {
+			return errSchedulerOwnershipLost
+		}
+		var exact bool
+		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM engine.job_scheduler_work_items WHERE id=$1 AND kind=$2 AND lane=$3
+           AND LOWER(TRIM(payload_json::jsonb->>'service_key'))=$4 AND payload_json::jsonb->'action'=$5::jsonb)`, item.ID, scope.kind, schedulerLaneServiceAction, scope.service, string(raw)).Scan(&exact)
+		if err != nil || !exact {
+			return errors.Join(errSchedulerOwnershipLost, err)
+		}
+	}
+	// Both lease rows are already locked. Capture their deadlines so a
+	// delayed commit response cannot extend either lease at actual send.
+	var expires int64
+	if err = tx.QueryRowContext(ctx, `SELECT LEAST(w.lease_expires_at,l.expires_at)
+        FROM engine.job_scheduler_work_items w CROSS JOIN engine.cluster_application_leases l
+        WHERE w.id=$1 AND w.kind=$2 AND w.lease_owner=$3 AND w.attempt_count=$4 AND w.status=$5
+          AND l.name='scheduler-leader' AND l.holder=$3
+          AND w.site_id IS NOT DISTINCT FROM $6::bigint
+          AND w.run_id IS NOT DISTINCT FROM $7::bigint
+          AND LEAST(w.lease_expires_at,l.expires_at)>extract(epoch FROM clock_timestamp())`,
+		item.ID, item.Kind, item.LeaseOwner, item.AttemptCount, workStatusRunning, item.SiteID, item.RunID).Scan(&expires); err != nil {
+		return errors.Join(errSchedulerOwnershipLost, err)
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	if ctx.Err() != nil || time.Now().Unix() >= expires {
+		return errSchedulerOwnershipLost
+	}
+	if m.cfg.protected != nil {
+		if current, err := m.cfg.protected.currentRuntimeGrant(); err != nil || current != grant {
+			return errExpansionHeld
+		}
+	}
+	return nil
+}
+
+func (m *goSchedulerManager) verifyServiceSend(ctx context.Context, service string, action map[string]any) error {
+	if m.cfg.protected == nil {
+		return nil
+	}
+	item, ok := ctx.Value(schedulerWorkContextKey{}).(schedulerWorkItem)
+	if !ok || item.ID <= 0 || item.Kind != schedulerKindServiceAction || service == "" || len(action) == 0 {
+		return errSchedulerOwnershipLost
+	}
+	return m.verifyScheduledSend(ctx, schedulerSend{kind: item.Kind, result: fmt.Sprintf("service-action:%d", item.ID), service: service, action: action})
+}
+
+func (m *goSchedulerManager) sendSchedulerRequest(client *http.Client, req *http.Request, path string, body map[string]any, route *agentWorkerRoute) (*http.Response, error) {
+	if m.cfg.protected == nil {
+		return client.Do(req)
+	}
+	scope, err := schedulerRequestScope(req.Context(), path, body, route)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.verifyScheduledSend(req.Context(), scope); err != nil {
+		return nil, err
+	}
+	// Do not let a redirect replay an effect or carry the approval to a
+	// different recipient. The Worker separately validates its current grant.
+	fixed := *client
+	fixed.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return fixed.Do(req)
 }

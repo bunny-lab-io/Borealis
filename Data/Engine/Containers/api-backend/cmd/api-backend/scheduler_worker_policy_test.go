@@ -781,3 +781,74 @@ func testIdlePreviousWorker(t *testing.T) {
 		t.Fatal("withdrawal lost the original charge or changed generation twice", fenced, err)
 	}
 }
+
+func TestProtectedSchedulerWorkerMaintenance(t *testing.T) {
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "true")
+	const image = "borealis-engine/site-worker:local"
+	t.Setenv("BOREALIS_STAGED_SITE_WORKER_IMAGE", image)
+	t.Setenv("BOREALIS_SITE_WORKER_IMAGE", image)
+	ctx := context.Background()
+	origin := newExpansionTrial()
+	origin.now = time.Now().UTC()
+	origin.g.until = origin.now.Add(time.Minute)
+	for _, obj := range []map[string]any{origin.cr, origin.db} {
+		clusterSSHStorageMap(obj, "metadata")["generation"] = json.Number("1")
+	}
+	w := expansionWriter{proof: origin.p, origin: origin.origin, runtime: &expansionRuntime{}}
+	sample, ok := runtimeFixtureFor(origin, 1, 1).sample(w)
+	if !ok {
+		t.Fatal("invalid single-member fixture")
+	}
+	w.runtime.latest.Store(&sample)
+	var inventory atomic.Value
+	var lists atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, req *http.Request) {
+		var command borealisOperatorCommandRequest
+		if err := json.NewDecoder(req.Body).Decode(&command); err != nil || command.Verb != "ListSiteWorkers" {
+			t.Errorf("unexpected maintenance %q", command.Verb)
+			http.Error(rw, "forbidden", http.StatusForbidden)
+			return
+		}
+		lists.Add(1)
+		_ = json.NewEncoder(rw).Encode(map[string]any{"ok": true, "verb": command.Verb, "result": map[string]any{"workers": inventory.Load()}})
+	}))
+	defer server.Close()
+	// No SQL handle. Even a valid current sample cannot authorize cleanup
+	// of ambiguous placement or a Starting write for a held launch.
+	m := goSchedulerManager{cfg: gatewayConfig{protected: &w}, operator: &borealisOperatorClient{baseURL: server.URL, token: "fixture-token", httpClient: server.Client()}}
+	inventory.Store([]map[string]any{})
+	if observed, err := m.reconcileSiteWorkerLifecycle(ctx, true, false, 60); err != nil || observed {
+		t.Fatal(observed, err)
+	}
+	if observed, err := m.reconcileSiteWorkerLifecycle(ctx, false, true, 60); err != nil || observed || lists.Load() != 1 {
+		t.Fatal("cached inventory reused for maintenance", err)
+	}
+	guid := schedulerK3sSiteWorkerGUID(1)
+	if err := m.spawnK3sSiteWorker(ctx, 1, "site", guid, "worker", 1, 2); !errors.Is(err, errExpansionHeld) {
+		t.Fatal("launch was not held", err)
+	}
+	if err := m.runSiteWorkerRecreate(ctx, map[string]any{"worker_guid": guid}); !errors.Is(err, errExpansionHeld) {
+		t.Fatal("recreate was not held", err)
+	}
+	for _, mode := range []string{"failed", "signing", "wrong route", "revoked"} {
+		pod := schedulerWorkerPolicySnapshot(1, guid)
+		pod["worker_signing_keys_hidden"] = true
+		switch mode {
+		case "failed":
+			pod["kubernetes_phase"] = "Failed"
+		case "signing":
+			pod["worker_signing_keys_hidden"] = false
+		case "wrong route":
+			pod["network_mode"] = "host"
+		case "revoked":
+			w.runtime.revoke()
+		}
+		inventory.Store([]map[string]any{pod})
+		if err := m.reconcileK3sSiteWorkers(ctx); !errors.Is(err, errExpansionHeld) {
+			t.Fatal(mode, err)
+		}
+	}
+	if lists.Load() != 5 {
+		t.Fatalf("inventory observations %d", lists.Load())
+	}
+}

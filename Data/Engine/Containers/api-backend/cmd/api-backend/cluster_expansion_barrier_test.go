@@ -256,7 +256,7 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 	obs := func(context.Context, *sql.Tx) (expansionObservation, error) {
 		return expansionObservation{s.g, s.cr, s.db, s.published}, nil
 	}
-	w := expansionWriter{s.p, s.origin, obs}
+	w := expansionWriter{proof: s.p, origin: s.origin, observe: obs}
 	held := func(err error) {
 		t.Helper()
 		if !errors.Is(err, errExpansionHeld) {
@@ -281,6 +281,8 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 	held(w.receipt(ctx, db, false)) // no receipt is not proof of pristine state
 	_, err = db.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($2::text))::text WHERE cluster_id=$1`, id, expansionWire(s.origin))
 	must(err)
+	scheduler, schedCtx, enqueue := schedulerOwnershipFixture(t)
+	exerciseSingleRuntime(t, ctx, db, w, s)
 	before, err := w.begin(ctx, db, false)
 	must(err)
 	defer before.Rollback()
@@ -292,7 +294,16 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 	s.g.pending = &expansionMutation{}
 	held(w.receipt(ctx, db, false))
 	s.g.pending = nil
-	must(w.receipt(ctx, db, false))
+	lostDB := dropExpansionCommitResponse(t)
+	if err := w.receipt(ctx, lostDB, false); !errors.Is(err, errExpansionCommit) || !errors.Is(err, lostReply) {
+		t.Fatal("unknown COMMIT result", err)
+	}
+	// A new backend independently resolves the committed drain after reply loss.
+	var durable string
+	must(db.QueryRowContext(ctx, "SELECT config_json::jsonb->>'expansion_drain' FROM engine.cluster_state WHERE cluster_id=$1", id).Scan(&durable))
+	if durable != expansionWire(s.origin.transition(s.p.operation.ID, true)) {
+		t.Fatal("drain lost")
+	}
 	held(w.receipt(ctx, db, false)) // lost reply cannot repeat the transition
 	fq := s.published
 	s.published = nil
@@ -372,7 +383,6 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 	count(1)
 	// Use the existing scheduler store and leadership on this same shard.
 	// No work is sent. An unresolved reservation must preclude a second one.
-	scheduler, schedCtx, enqueue := schedulerOwnershipFixture(t)
 	owner := schedulerTestOwner(t, scheduler, schedCtx, "scheduler-guard/"+newClusterUUID())
 	job := enqueue(schedulerKindServiceAction, "{}")
 	item, err := scheduler.claimNextKindWorkItem(owner, []string{schedulerKindServiceAction})
@@ -395,6 +405,11 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 	if effect != "reserved" {
 		t.Fatal("overwritten effect", effect)
 	}
+	// A replacement owner cannot adopt a still-dispatching effect.
+	uncertain, err := db.BeginTx(ctx, nil)
+	must(err)
+	held(settledExpansionEffects(ctx, uncertain, id))
+	must(uncertain.Rollback())
 	_, err = db.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET expires_at=0 WHERE name=$1 AND holder=$2", clusterControllerLeaseName, s.g.owner.Holder)
 	must(err)
 	held(w.write(ctx, db, grant, record))

@@ -156,7 +156,7 @@ func (m *goSchedulerManager) syncClusterWorkerRoutes(ctx context.Context) error 
 			return err
 		}
 		if publish {
-			if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_nodes, engine.job_scheduler_worker_routes IN SHARE MODE NOWAIT"); err != nil {
+			if _, err := tx.ExecContext(ctx, schedulerRoutePublicationLock); err != nil {
 				rollbackQuietly(tx)
 				return err
 			}
@@ -289,3 +289,5 @@ func standbyWorkerRoute(guid string, site int64, path, scheme, host string, port
 	}
 	return schedulerBuildRoute(guid, "", site, port, meta), nil
 }
+
+const schedulerRoutePublicationLock = "LOCK TABLE engine.cluster_nodes, engine.job_scheduler_worker_routes IN SHARE MODE NOWAIT"

@@ -8,6 +8,8 @@ import (
 	"os"
 	"testing"
 	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 func verifiedFresh(s installationSeed) freshInstallProof {
@@ -56,6 +58,7 @@ func TestBootstrapPositiveEvidence(t *testing.T) {
 // First cluster test in a disposable shard. Exercise the real schema twice,
 // rollback, then drop the success reply and verify durable effects independently.
 func TestBootstrapInitialMemberPostgres(t *testing.T) {
+	const baseline = "2026.12.1-rc.12"
 	dsn := os.Getenv("BOREALIS_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("BOREALIS_TEST_DATABASE_URL not configured")
@@ -88,7 +91,7 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 		return tx
 	}
 	seed := func(tx *sql.Tx) error {
-		return seedInitialMember(ctx, tx, o, m, "fixture", "amd64", "Ubuntu 24.04", time.Now())
+		return seedInitialMember(ctx, tx, o, m, baseline, "amd64", "Ubuntu 24.04", time.Now())
 	}
 	tx := begin()
 	defer tx.Rollback()
@@ -124,6 +127,14 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 			}
 		}
 	}()
+	f := expansionFence{Installation: s.ClusterID, Database: newClusterUUID(), Projection: newClusterUUID(),
+		Operation: s.OperationID, System: systemID, Epoch: 1}
+	tx = begin()
+	defer tx.Rollback()
+	exerciseInitialExpansionReceipt(t, ctx, tx, s, f)
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 	// The pending singleton never grants authority. Exercise the same lease
 	// used by the ordinary controller, including expiry and successor turnover.
 	holder := newClusterUUID()
@@ -136,9 +147,9 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 			t.Fatalf("pending lease available=%v expected %v: %v", e == nil, want, e)
 		}
 	}
-	check(holder, "fixture", false)
+	check(holder, baseline, false)
 	// A misrouted controller must not create a lease on a foreign database.
-	if _, err := initialMemberLease(ctx, db, s, "fixture", m, holder, systemID+1, true); err == nil {
+	if _, err := initialMemberLease(ctx, db, s, baseline, m, holder, systemID+1, true); err == nil {
 		t.Fatal("wrong database authorized startup")
 	}
 	probeTx := begin()
@@ -146,11 +157,11 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 	if _, err := pendingMemberLease(ctx, probeTx, s, "other-release", m, holder, true); err == nil {
 		t.Fatal("wrong release authorized startup")
 	}
-	expires, err := pendingMemberLease(ctx, probeTx, s, "fixture", m, holder, true)
+	expires, err := pendingMemberLease(ctx, probeTx, s, baseline, m, holder, true)
 	if err != nil || expires.IsZero() {
 		t.Fatal("pending lease acquisition", err)
 	}
-	if expires, err := pendingMemberLease(ctx, probeTx, s, "fixture", m, newClusterUUID(), true); err != nil || !expires.IsZero() {
+	if expires, err := pendingMemberLease(ctx, probeTx, s, baseline, m, newClusterUUID(), true); err != nil || !expires.IsZero() {
 		t.Fatal("concurrent pending lease acquired", err)
 	}
 	if err := probeTx.Rollback(); err != nil {
@@ -165,7 +176,7 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 			t.Error(err)
 		}
 	}()
-	check(holder, "fixture", false)
+	check(holder, baseline, false)
 	old := holder
 	holder = newClusterUUID()
 	cc := clusterController{holder: holder, store: &postgresOperatorStore{db: db}, now: time.Now}
@@ -173,18 +184,18 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 		holder = old
 		t.Fatal("pending controller could not acquire lease", err)
 	}
-	check(old, "fixture", false)
+	check(old, baseline, false)
 	check(holder, "other-release", false)
-	check(holder, "fixture", true)
-	if _, err := initialMemberLease(ctx, db, s, "fixture", m, holder, systemID+1, false); err == nil {
+	check(holder, baseline, true)
+	if _, err := initialMemberLease(ctx, db, s, baseline, m, holder, systemID+1, false); err == nil {
 		t.Fatal("correct holder at the wrong RW authority")
 	}
-	if _, err := initialMemberLease(ctx, db, s, "fixture", m, holder, systemID, true); (err == nil) != installedRole {
+	if _, err := initialMemberLease(ctx, db, s, baseline, m, holder, systemID, true); (err == nil) != installedRole {
 		t.Fatal("unexpected current role admission", err)
 	}
 	tx = begin()
 	defer tx.Rollback()
-	if got, err := observeInitialMember(ctx, tx, s, m, "fixture"); err != nil || got != observationPresent {
+	if got, err := observeInitialMember(ctx, tx, s, m, baseline); err != nil || got != observationPresent {
 		t.Fatal("lost commit", got, err)
 	}
 	// The real SQL readiness probe must work while the first member is
@@ -195,10 +206,18 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 	if probe.Code != http.StatusOK {
 		t.Fatalf("pending setup unavailable %d", probe.Code)
 	}
-	exerciseInitialSetupSelfFanout(t, db)
+	exerciseInitialSetupSelfFanout(t, db, func(call context.Context) bool {
+		pending, err := db.BeginTx(call, nil)
+		if err != nil {
+			return false
+		}
+		defer pending.Rollback()
+		end, err := pendingMemberLease(call, pending, s, baseline, m, holder, false)
+		return err == nil && time.Now().Before(end)
+	})
 	bad := m
 	bad.Address = "10.0.0.77"
-	if got, err := observeInitialMember(ctx, tx, s, bad, "fixture"); err == nil || got != observationUnknown {
+	if got, err := observeInitialMember(ctx, tx, s, bad, baseline); err == nil || got != observationUnknown {
 		t.Fatal("conflicting member", got, err)
 	}
 	if err := seed(tx); err == nil {
@@ -210,6 +229,94 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
  AND s.control_plane_vip IS NULL AND s.edge_vip IS NULL AND s.desired_size=1 AND n.application_state='standby'`, s.ClusterID, m.NodeID, s.SourceSHA).Scan(&count); err != nil || count != 1 {
 		t.Fatal(count, err)
 	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the final pending -> active transaction, including the
+	// rollback of the Node change on a missing or mismatched drain.
+	probes := map[string]any{"startup": "passed", "readiness": "passed", "liveness": "passed", "direct_endpoint": "passed", "service": "passed", "database": "passed", "scheduler": "passed", "agent_path": "passed", "wireguard": "passed"}
+	tx = begin()
+	defer tx.Rollback()
+	until, err := pendingMemberLease(ctx, tx, s, baseline, m, holder, true)
+	if err != nil || until.IsZero() {
+		t.Fatal("pending lease", err)
+	}
+	if err := finishInitialMembership(ctx, tx, s, baseline, m, holder, until, f, probes); err == nil {
+		t.Fatal("missing drain accepted")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	tx = begin()
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($1::text),true)::text
+	 WHERE id=1 AND cluster_id=$2`, expansionWire(f), s.ClusterID); err != nil {
+		t.Fatal(err)
+	}
+	until, err = pendingMemberLease(ctx, tx, s, baseline, m, holder, true)
+	if err != nil || until.IsZero() {
+		t.Fatal("rollback failed", err)
+	}
+	if err := finishInitialMembership(ctx, tx, s, baseline, m, holder, until.Add(time.Second), f, probes); err == nil {
+		t.Fatal("changed lease accepted")
+	}
+	if err := finishInitialMembership(ctx, tx, s, baseline, m, holder, until, f, probes); err != nil {
+		t.Fatal("enable", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM engine.cluster_state s,engine.cluster_nodes n
+	WHERE s.id=1 AND s.cluster_id=$1 AND n.id=$2 AND s.enabled=1 AND s.status='Healthy' AND n.membership_state='Active'
+	AND s.config_json::jsonb->>'expansion_drain'=$3 AND n.application_state='active' AND s.edge_vip IS NULL`,
+		s.ClusterID, m.NodeID, expansionWire(f)).Scan(&count); err != nil || count != 1 {
+		t.Fatal("lost enable acknowledgement", err)
+	}
+	tx = begin()
+	defer tx.Rollback()
+	if err := finishInitialMembership(ctx, tx, s, baseline, m, holder, until, f, probes); err == nil {
+		t.Fatal("enabled member replay")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("approved SSH source survives only this expansion", func(t *testing.T) {
+		tx := begin()
+		defer tx.Rollback()
+		exerciseSSHExpansionApproval(t, ctx, tx, f)
+	})
+	t.Run("current generation singleton upgrade admission", func(t *testing.T) {
+		store := &postgresOperatorStore{db: db}
+		snap, err := store.clusterSnapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release, sha, pin, err := clusterReleaseState(snap)
+		if err != nil || release != baseline || sha != s.SourceSHA || pin != clusterbootstrap.K3sPins().Version {
+			t.Fatal("upgrade baseline", err)
+		}
+		tx := begin()
+		defer tx.Rollback()
+		payload := map[string]any{"scope": "all", "release_channel": "qualification", "source_sha": sha,
+			"source_release": release, "source_k3s_version": pin, "compatibility": map[string]any{"required_k3s_baseline": pin}}
+		change := clusterMutation{Kind: "engine_update", TargetRelease: "2026.12.1-rc.13", TargetSHA: "aaaabbbbccccddddeeeeffff1111222233334444", Payload: payload}
+		if _, err := queueClusterOperation(ctx, tx, "isolated", change); err == nil {
+			t.Fatal("unsigned release accepted")
+		}
+		payload["release_immutable"] = true
+		payload["source_sha"] = "aaaabbbbccccddddeeeeffff1111222233334444"
+		if _, err := queueClusterOperation(ctx, tx, "isolated", change); err == nil {
+			t.Fatal("changed source accepted")
+		}
+		payload["source_sha"] = sha
+		if _, err := queueClusterOperation(ctx, tx, "isolated", change); err != nil {
+			t.Fatal("singleton admission", err)
+		}
+		pinned, ok := payload["update_node_ids"].([]string)
+		if !ok || len(pinned) != 1 || pinned[0] != m.NodeID {
+			t.Fatal("wrong upgrade target")
+		}
+	})
 }
 
 func TestTopologyFounderHistoryIsNotAuthority(t *testing.T) {
