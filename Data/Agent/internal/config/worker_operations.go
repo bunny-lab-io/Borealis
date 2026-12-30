@@ -261,15 +261,23 @@ func (j *WorkerOperations) transition(key WorkerOperationKey, receipt []byte, co
 }
 
 func (j *WorkerOperations) Pending() ([]WorkerOperationRecord, error) {
-	records, _, _, err := j.DeliveryState()
-	return records, err
+	state, err := j.DeliveryState()
+	return state.Terminal, err
+}
+
+// WorkerDeliveryState is a read-only projection of the existing journal.
+// A grant alone cannot distinguish death before launch from death after
+// an effect. Only an independently bound outcome can settle that charge.
+type WorkerDeliveryState struct {
+	Terminal, Intents       []WorkerOperationRecord
+	Maintenance, Unresolved []WorkerOperationKey
 }
 
 // DeliveryState never grants execution. Return maintenance keys separately so
 // the reconnected Agent can check for a matching durable updater outcome.
 // Include intents with no live local preflight. SettleUnstarted compares
 // state again under the cross-process lock before changing anything.
-func (j *WorkerOperations) DeliveryState() (records []WorkerOperationRecord, maintenance []WorkerOperationKey, intents []WorkerOperationRecord, err error) {
+func (j *WorkerOperations) DeliveryState() (state WorkerDeliveryState, err error) {
 	err = j.locked(func() error {
 		file, err := j.load()
 		if err != nil {
@@ -277,11 +285,13 @@ func (j *WorkerOperations) DeliveryState() (records []WorkerOperationRecord, mai
 		}
 		for _, record := range file.Records {
 			if record.State == "terminal" {
-				records = append(records, record)
+				state.Terminal = append(state.Terminal, record)
 			} else if record.State == "granted" && record.Key.Event == "agent_maintenance_request" {
-				maintenance = append(maintenance, record.Key)
+				state.Maintenance = append(state.Maintenance, record.Key)
+			} else if record.State == "granted" {
+				state.Unresolved = append(state.Unresolved, record.Key)
 			} else if record.State == "intent" && j.freshClaims[record.Key.Token] == "" {
-				intents = append(intents, record)
+				state.Intents = append(state.Intents, record)
 			}
 		}
 		return nil

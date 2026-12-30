@@ -850,7 +850,8 @@ func TestTrackedMaintenanceAfterAckRebindsOnlyVerifiedOutcome(t *testing.T) {
 	if err != nil || cfg.Agent.Update.Status != "success" {
 		t.Fatal("missing health evidence", err)
 	}
-	_, maintenance, _, err := next.journal.DeliveryState()
+	state, err := next.journal.DeliveryState()
+	maintenance := state.Maintenance
 	if err != nil || len(maintenance) != 1 {
 		t.Fatal("missing grant", err)
 	}

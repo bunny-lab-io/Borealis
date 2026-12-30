@@ -9,7 +9,6 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"strconv"
@@ -20,6 +19,17 @@ import (
 	agentconfig "github.com/bunny-lab-io/borealis/go-agent/internal/config"
 	"github.com/bunny-lab-io/borealis/go-agent/internal/transport"
 )
+
+// emitTerminal has already read back the exact durable bytes. Stop at the
+// transport boundary, without running deferred cleanup or sending a receipt.
+type interruptBeforeReceipt struct{ workerOperationEmitter }
+
+func (c interruptBeforeReceipt) EmitWithAck(ctx context.Context, event string, payload any, timeout time.Duration) ([]any, error) {
+	if event == "quick_job_result" {
+		os.Exit(43)
+	}
+	return c.workerOperationEmitter.EmitWithAck(ctx, event, payload, timeout)
+}
 
 // The isolated Python fixture owns the private loopback server and synthetic
 // JWT. No Agent runtime, external endpoint, shell or real commands are started.
@@ -41,7 +51,17 @@ func TestProtectedWorkerLoopbackProcess(t *testing.T) {
 	}
 	client := transport.NewClient("https://127.0.0.1:"+strconv.Itoa(f.Port), map[string]string{"Authorization": "Bearer " + f.Token},
 		transport.WithTLSConfig(&tls.Config{RootCAs: ca, MinVersion: tls.VersionTLS12}))
-	conn := workerOperationTestConnection(t, "agent.json", client, &workerOperationOutbox{pending: map[string]workerOperationTerminal{}, logger: log.New(io.Discard, "", 0)})
+	stage := os.Getenv("BOREALIS_TEST_CRASH")
+	var emitter workerOperationEmitter = client
+	if stage == "terminal" {
+		emitter = interruptBeforeReceipt{client}
+	}
+	observations, err := os.OpenFile("observations.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observations.Close()
+	conn := workerOperationTestConnection(t, "agent.json", emitter, &workerOperationOutbox{pending: map[string]workerOperationTerminal{}, logger: log.New(observations, "", 0)})
 	defer conn.close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -69,14 +89,43 @@ func TestProtectedWorkerLoopbackProcess(t *testing.T) {
 		}
 		registered.Store(true)
 		conn.replay(ctx)
+		if stage == "restart" {
+			conn.replay(ctx)
+		}
 		fmt.Println("registered")
 		return nil
 	})
 	event := "process_management_request"
 	guarded := conn.synchronous(event, func(context.Context, any) (any, error) {
+		if stage != "" {
+			// A separate witness counts effects. It is never used for recovery.
+			marker, err := os.OpenFile("effect", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				return nil, err
+			}
+			if _, err := marker.WriteString("once\n"); err != nil {
+				return nil, err
+			}
+			if err := marker.Sync(); err != nil {
+				return nil, err
+			}
+			if err := marker.Close(); err != nil {
+				return nil, err
+			}
+			if stage == "effect" {
+				os.Exit(42)
+			}
+		}
 		fmt.Println("effect")
 		return map[string]any{"ok": true}, nil
-	}, nil)
+	}, func(any) bool {
+		// The synchronous adapter calls its support check immediately after the
+		// durable grant, before invoking the effect handler.
+		if stage == "granted" {
+			os.Exit(41)
+		}
+		return true
+	})
 	client.On(event, func(ctx context.Context, payload any) (any, error) {
 		r, err := guarded(ctx, payload)
 		fmt.Println("returned")

@@ -148,7 +148,7 @@ def test_site_worker_socketio_async_mode_falls_back_to_threading_without_eventle
     assert worker_socket._resolve_socketio_async_mode() == "threading"
 
 
-def _db_factory(db_path: Path):
+def _db_factory(db_path: Path | str):
     def _factory():
         return sqlite3.connect(str(db_path))
 
@@ -194,20 +194,25 @@ def _seed_device(conn, *, guid: str, hostname: str, site_id: int, fingerprint: s
     conn.commit()
 
 
-def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active", signer=None, expansion=None) -> tuple[SiteWorkerSocketRuntime, str]:
-    db_path = tmp_path / "worker-socket.sqlite3"
+def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active", signer=None, expansion=None,
+             prepared=None) -> tuple[SiteWorkerSocketRuntime, str]:
     fingerprint = "fingerprint-1"
-    conn = sqlite3.connect(str(db_path))
-    try:
-        _seed_device(conn, guid=AGENT_GUID, hostname=AGENT_HOSTNAME, site_id=site_id, fingerprint=fingerprint, status=device_status)
-    finally:
-        conn.close()
-    factory = _db_factory(db_path)
-    _initialize(factory)
     # Authenticated transport uses the deterministic K3s Worker GUID for Site 7.
     guid = ("418a8e09-a0b1-5457-97ec-c247a51a605e" if expansion is not None and expansion.authenticated
             else "22222222-2222-4222-8222-222222222222")
-    owner = seed_worker(factory, site=site_id, worker=guid)
+    if prepared is None:
+        db_path = tmp_path / "worker-socket.sqlite3"
+        conn = sqlite3.connect(str(db_path))
+        try:
+            _seed_device(conn, guid=AGENT_GUID, hostname=AGENT_HOSTNAME, site_id=site_id, fingerprint=fingerprint, status=device_status)
+        finally:
+            conn.close()
+        factory = _db_factory(db_path)
+        _initialize(factory)
+        owner = seed_worker(factory, site=site_id, worker=guid)
+    else:
+        # The private API helper already owns the canonical disposable rows.
+        factory, owner = prepared
     signer = signer or Ed25519PrivateKey.generate()
     (Path(os.environ["BOREALIS_ENGINE_SECRET_PATH"]).parent / "worker-jwt.pub").write_bytes(signer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     issued = int(time.time())
@@ -224,7 +229,7 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active",
         guacamole_port=61001,
         internal_bearer=internal_token("unit-internal-secret"),
         internal_api_base_url="http://127.0.0.1:5000",
-        db_conn_factory=_db_factory(db_path),
+        db_conn_factory=factory,
         logger=logging.getLogger("test.site_worker_socket"),
         service_log=_service_log,
         pod_uid=owner.pod_uid,
@@ -3351,8 +3356,8 @@ def test_private_worker_entry_is_build_selected(tmp_path):
 
 
 @pytest.fixture
-def authority_edge(tmp_path, monkeypatch):
-    """Real verified loopback TLS. Only the API's SQL/quorum observer is synthetic."""
+def authority_edge(tmp_path, monkeypatch, request):
+    """Verified loopback TLS. The optional private Go API uses real fixture SQL."""
     import hashlib
     import ssl
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -3371,6 +3376,66 @@ def authority_edge(tmp_path, monkeypatch):
     monkeypatch.setenv("BOREALIS_ENGINE_NETWORK_MODE", "local")
     edge = types.SimpleNamespace(cert=cert, key=key, seen=[], closed=False, mutate=lambda _:None, ttl=5000,
                                  epoch=13, owner="primary", terminals=[])
+    pool = worker_result.HTTPSConnectionPool
+    def local(address, port, **kwargs):
+        assert address == "192.0.2.7" and port == 443
+        return pool("127.0.0.1", edge.port, **kwargs)
+    monkeypatch.setattr(worker_result, "HTTPSConnectionPool", local)
+    binary = os.environ.get("BOREALIS_TEST_API_BINARY")
+    if binary and request.node.originalname == "test_private_worker_cross_process":
+        import re
+        scenario = request.node.callspec.params["scenario"]
+        url = os.environ.get("BOREALIS_TEST_DATABASE_URL", "")
+        local_db = re.fullmatch(r"postgresql://postgres@/fixture_([a-z_]+)\?host=(/[-a-zA-Z0-9._/]+)/socket&sslmode=disable", url)
+        if not local_db or local_db[1] != scenario or not (Path(local_db[2]) / "socket" / ".s.PGSQL.5432").is_socket():
+            pytest.fail("a separate disposable PostgreSQL fixture on a local Unix socket is required", pytrace=False)
+        edge.node, edge.pod = "test-node-3", "653b24fa-e875-4ba6-aac6-73336cbc186b"
+        proc = subprocess.Popen([str(Path(binary).resolve(strict=True)), "-test.run=^TestProtectedWorkerAPIProcess$",
+                                 "-test.timeout=90s"], cwd=tmp_path, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                text=True, env={"BOREALIS_TEST_WORKER_API":"1", "BOREALIS_TEST_DATABASE_URL":url,
+                                                "TMPDIR":str(tmp_path)})
+        def send(line):
+            proc.stdin.write(line+"\n")
+            proc.stdin.flush()
+        def control(command):
+            send(command)
+            if proc.stdout.readline().strip() != "ok":
+                pytest.fail("private API control acknowledgement missing")
+        try:
+            send(json.dumps({"cert":str(cert), "key":str(key), "node":edge.node, "pod":edge.pod,
+                             "delay":scenario=="delay"}))
+            try:
+                ready=json.loads(proc.stdout.readline())
+                edge.port,edge.installation=ready["port"],ready["installation"]
+                token.write_text(ready.pop("token"))
+            except (ValueError,KeyError,TypeError):
+                pytest.fail("private API did not supply a ready observation",pytrace=False)
+            edge.control=control
+            edge.database=url
+            report=worker_socket.report_agent_result
+            def observe(receipt,*args):
+                reply=report(receipt,*args)
+                edge.terminals.append(receipt["status"])
+                return reply
+            monkeypatch.setattr(worker_socket,"report_agent_result",observe)
+            yield edge
+        finally:
+            if proc.poll() is None:
+                send("quit")
+                try:
+                    proc.wait(timeout=8)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                    pytest.fail("private API did not settle")
+            if proc.returncode!=0:
+                pytest.fail("private API process exited unsuccessfully")
+        return
+    def control(command):
+        edge.closed=command=="close"
+        if command=="open":
+            edge.epoch+=1
+    edge.control=control
     class Authority(BaseHTTPRequestHandler):
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
@@ -3394,12 +3459,8 @@ def authority_edge(tmp_path, monkeypatch):
             self.wfile.write(json.dumps(response).encode())
         def log_message(self, *_):
             pass
-    pool = worker_result.HTTPSConnectionPool
-    def local(address, port, **kwargs):
-        assert address == "192.0.2.7" and port == 443
-        return pool("127.0.0.1", server.server_port, **kwargs)
-    monkeypatch.setattr(worker_result, "HTTPSConnectionPool", local)
     with ThreadingHTTPServer(("127.0.0.1", 0), Authority) as server:
+        edge.port=server.server_port
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.minimum_version = ssl.TLSVersion.TLSv1_2
         tls.load_cert_chain(cert, key)
@@ -3488,16 +3549,30 @@ def test_worker_authority_reconciles_only_unstarted_intents(tmp_path, monkeypatc
 
 
 @pytest.mark.skipif(not os.environ.get("BOREALIS_TEST_AGENT_BINARY"), reason="requires private Go Agent test executable")
-@pytest.mark.parametrize("scenario", ["delay","lost_grant","lost_receipt","live","session"])
+@pytest.mark.parametrize("scenario", ["delay","lost_grant","lost_receipt","live","session",
+                                      "crash_granted","crash_effect","crash_terminal"])
 def test_private_worker_cross_process(tmp_path, monkeypatch, authority_edge, scenario):
     """Run `go test -race -tags borealis_c2 -c ./internal/runtime` inside
     Data/Agent and provide the absolute executable as BOREALIS_TEST_AGENT_BINARY.
-    Every socket is loopback-only. The fixture never launches an endpoint role.
+    Supply BOREALIS_TEST_API_BINARY and a fresh fixture_<scenario> database
+    on a local Unix socket for the protected Go handler. Otherwise the API
+    is a synthetic observer. No endpoint roles or external listeners run.
     """
     from werkzeug.serving import make_server
 
     edge = authority_edge
-    runtime, jwt_token = _authenticated_runtime(tmp_path, monkeypatch)
+    if hasattr(edge,"database"):
+        from Data.Engine.services.job_scheduler import worker_result
+        monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+        monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+        monkeypatch.setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+        guard=worker_socket.WorkerExpansionGuard(edge.installation, worker_result.verify_worker_effect, authenticated=True)
+        owner=types.SimpleNamespace(pod_uid=edge.pod,node_name=edge.node)
+        runtime,jwt_token=_runtime(tmp_path,expansion=guard,
+                                   prepared=(_db_factory(edge.database),owner))
+    else:
+        runtime, jwt_token = _authenticated_runtime(tmp_path, monkeypatch)
+    crash=scenario.removeprefix("crash_") if scenario.startswith("crash_") else ""
     charge = lambda: _claim_count(runtime)
     op_event = "process_management_request"
     work = (AGENT_HOSTNAME, "system", op_event, {"action":"list"})
@@ -3540,9 +3615,9 @@ def test_private_worker_cross_process(tmp_path, monkeypatch, authority_edge, sce
     journal.mkdir(mode=0o700)
     proc = None
     effects = []
-    def launch():
+    def launch(stage=""):
         nonlocal proc
-        env = {"BOREALIS_TEST_WORKER_WSS":"1","TMPDIR":str(tmp_path)}
+        env = {"BOREALIS_TEST_WORKER_WSS":"1","TMPDIR":str(tmp_path),"BOREALIS_TEST_CRASH":stage}
         if scenario=="session":
             env["BOREALIS_TEST_WORKER_SESSION"]="1"
         proc = subprocess.Popen([str(binary),"-test.run=^TestProtectedWorkerLoopbackProcess$","-test.timeout=35s"],
@@ -3569,7 +3644,7 @@ def test_private_worker_cross_process(tmp_path, monkeypatch, authority_edge, sce
         assert proc.returncode==0 and out.splitlines()==(["finished","PASS"] if scenario=="session" else ["PASS"]), out[:300]
         proc = None
     try:
-        launch()
+        launch(crash)
         sid = runtime.registry.snapshot()[AGENT_ID]["sid"]
         if scenario=="session":
             ticket = runtime.admission.admit(kind="shell",hostname=AGENT_HOSTNAME,agent_guid=AGENT_GUID, route_generation=1)
@@ -3579,14 +3654,13 @@ def test_private_worker_cross_process(tmp_path, monkeypatch, authority_edge, sce
             expect("bound")
             send("input")
             expect("input true")
-            edge.closed=True
+            edge.control("close")
             send("input")
             expect("input false")
-            edge.closed=False
-            edge.epoch+=1
+            edge.control("open")
             send("input")
             expect("input false")
-            edge.closed=True
+            edge.control("close")
             assert charge()==1
             finish()
             assert edge.terminals==["Completed"] and charge()==0
@@ -3594,7 +3668,7 @@ def test_private_worker_cross_process(tmp_path, monkeypatch, authority_edge, sce
         prepared, target = runtime._prepare_host_operation(*work)
         assert runtime.registry.emit_to_host(*work[:3],prepared,**target)
         assert held.wait(6)
-        edge.closed=True
+        edge.control("close")
         assert charge()==(0 if scenario=="lost_receipt" else 1)
         assert runtime.registry.snapshot()[AGENT_ID]["sid"]==sid
         with pytest.raises(AdmissionError):
@@ -3603,6 +3677,40 @@ def test_private_worker_cross_process(tmp_path, monkeypatch, authority_edge, sce
             expiry=captured[0]["worker_authority"]["expires_at_ms"]
             time.sleep(max(0,(expiry-time.time_ns()//1_000_000)/1000)+0.03)
         release.set()
+        if crash:
+            # Abrupt exit omits normal disconnect and all deferred cleanup.
+            proc.communicate(timeout=10)
+            assert proc.returncode=={"granted":41,"effect":42,"terminal":43}[crash]
+            proc=None
+            path=journal/"worker-operations.json"
+            before=path.read_bytes()
+            record,=json.loads(before)["records"]
+            assert record["state"]==("terminal" if crash=="terminal" else "granted")
+            marker=journal/"effect"
+            def witness():
+                return marker.read_text().splitlines() if marker.exists() else []
+            assert witness()==([] if crash=="granted" else ["once"])
+            assert charge()==1 and not edge.terminals
+            launch("restart")
+            sid=runtime.registry.snapshot()[AGENT_ID]["sid"]
+            runtime.socketio.emit(op_event,prepared,to=sid)
+            expect("returned")
+            finish()
+            assert not effects and witness()==([] if crash=="granted" else ["once"])
+            with runtime.db_conn_factory() as conn:
+                row=conn.execute("SELECT status,metadata_json FROM activity_history WHERE id=?",(prepared["job_id"],)).fetchone()
+                op=json.loads(row[1])["worker_operation"]
+            observed=(journal/"observations.log").read_text()
+            if crash=="terminal":
+                assert charge()==0 and edge.terminals==["Completed"] and op["receipt_sha256"]
+                assert not json.loads(path.read_bytes())["records"]
+            else:
+                assert charge()==1 and not edge.terminals and "receipt_sha256" not in op
+                assert path.read_bytes()==before
+                assert observed.count(f"job_id={prepared['job_id']} state=granted outcome=unknown")==1
+                assert "Activity History" in observed
+                assert record["preflight_nonce"] not in observed and record["key"]["token"] not in observed
+            return
         expect("returned")
         assert runtime.registry.snapshot()[AGENT_ID]["sid"]==sid
         assert charge()==(1 if scenario=="lost_grant" else 0)

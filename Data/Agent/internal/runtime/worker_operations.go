@@ -39,10 +39,11 @@ type workerOperationTerminal struct {
 // for a later validated connection; the durable granted intent still fences
 // reexecution if the process dies before storage recovers.
 type workerOperationOutbox struct {
-	mu       sync.Mutex
-	delivery sync.Mutex
-	pending  map[string]workerOperationTerminal
-	logger   *log.Logger
+	mu            sync.Mutex
+	delivery      sync.Mutex
+	initialGrants sync.Once
+	pending       map[string]workerOperationTerminal
+	logger        *log.Logger
 }
 
 type activeWorkerOperation struct {
@@ -627,10 +628,25 @@ func (c *workerOperationConnection) replay(ctx context.Context) {
 			return
 		}
 	}
-	retained, maintenance, intents, err := c.journal.DeliveryState()
+	state, err := c.journal.DeliveryState()
 	if err != nil {
 		c.outbox.logger.Printf("tracked terminal replay unavailable: %v", err)
 		return
+	}
+	retained, maintenance, intents := state.Terminal, state.Maintenance, state.Intents
+	// One report per process, never one per five-second delivery attempt.
+	// Journal tokens, request bytes, destinations and nonces are private.
+	if c.currentRoute != nil {
+		c.outbox.initialGrants.Do(func() {
+			for _, key := range state.Unresolved {
+				c.mu.Lock()
+				_, live := c.active[key.Token]
+				c.mu.Unlock()
+				if !live {
+					c.outbox.logger.Printf("Worker job_id=%d state=granted outcome=unknown. A handler may have executed. Charge retained. Preserve worker-operations.json and compare Activity History with native endpoint evidence before any retry.", key.JobID)
+				}
+			}
+		})
 	}
 	// One bounded query per replay. Rotate across unresolved intents so one
 	// unreachable historical operation cannot strand later receipts.

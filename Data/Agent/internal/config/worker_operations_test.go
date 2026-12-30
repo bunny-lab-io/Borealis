@@ -350,7 +350,7 @@ func TestProtectedIntentSettlementOnlyAfterVerifiedOutcome(t *testing.T) {
 			if err != nil || !fresh {
 				t.Fatal(err)
 			}
-			if _, _, pending, err := j.DeliveryState(); err != nil || len(pending) != 0 {
+			if state, err := j.DeliveryState(); err != nil || len(state.Intents) != 0 {
 				t.Fatal("local preflight still active", err)
 			}
 			if err := j.SettleUnstarted(key, rec.PreflightNonce, true); err == nil {
@@ -360,7 +360,8 @@ func TestProtectedIntentSettlementOnlyAfterVerifiedOutcome(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, pending, err := other.DeliveryState()
+			state, err := other.DeliveryState()
+			pending := state.Intents
 			if err != nil || len(pending) != 1 || pending[0].PreflightNonce != rec.PreflightNonce || pending[0].Key != key {
 				t.Fatal("lost intent", err)
 			}
