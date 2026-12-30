@@ -12,7 +12,7 @@ func TestContainerdImportCheck(t *testing.T) {
 	target := ContainerdImageTarget{ref, digest}
 	header := "REF TYPE DIGEST STATUS SIZE UNPACKED\n"
 	row := ref + " " + ociManifestType + " " + digest + " complete (4/4) 10.5 MiB/10.5 MiB true\n"
-	for _, mode := range []string{"complete", "extra image", "missing", "digest", "packed", "invalid unpacked flag", "packed incomplete", "packed digest mismatch", "incomplete", "unavailable", "unequal count", "zero count", "alias count", "missing count", "duplicate", "missing newline", "wrong header", "foreign media", "control", "oversize", "duplicate expected", "invalid expected", "truncated row", "empty expected"} {
+	for _, mode := range []string{"complete", "extra image", "missing", "missing second", "digest", "packed", "invalid unpacked flag", "packed incomplete", "packed digest mismatch", "incomplete", "unavailable", "unequal count", "zero count", "alias count", "missing count", "duplicate", "missing newline", "wrong header", "foreign media", "control", "oversize", "duplicate expected", "invalid expected", "truncated row", "empty expected"} {
 		t.Run(mode, func(t *testing.T) {
 			raw := header + row
 			expected := []ContainerdImageTarget{target}
@@ -21,6 +21,8 @@ func TestContainerdImportCheck(t *testing.T) {
 				raw += "docker.io/library/busybox:latest " + ociManifestType + " " + digest + " incomplete (2/3) 1.0 MiB/2.0 MiB false\n"
 			case "missing":
 				raw = header
+			case "missing second":
+				expected = append(expected, ContainerdImageTarget{"docker.io/other:ready", digest})
 			case "digest":
 				raw = strings.Replace(raw, digest, "sha256:"+strings.Repeat("c", 64), 1)
 			case "invalid unpacked flag":
@@ -68,6 +70,11 @@ func TestContainerdImportCheck(t *testing.T) {
 			valid := mode == "complete" || mode == "extra image" || mode == "packed"
 			if (err == nil) != valid || valid && !reflect.DeepEqual(got, []ContainerdImageTarget{target}) || !valid && got != nil {
 				t.Fatal("wrong import evidence", got, err)
+			}
+			ready, err := InitialImagesReady([]byte(raw), expected)
+			wait := mode == "missing" || mode == "missing second"
+			if ready != valid || (err == nil) != (valid || wait) {
+				t.Fatal("wrong startup readiness", ready, err)
 			}
 		})
 	}

@@ -45,6 +45,22 @@ func containerdImportTargetDigest(targets []ContainerdImageTarget) (string, erro
 // complete row proves required content is available. K3s can unpack it on first use.
 // Human-readable size is informational, not capacity or identity evidence.
 func ParseContainerdImportCheck(raw []byte, expected []ContainerdImageTarget) ([]ContainerdImageTarget, error) {
+	result, err := parseContainerdImportRows(raw, expected)
+	if err != nil || len(result) != len(expected) {
+		return nil, ErrImageArchive
+	}
+	return result, nil
+}
+
+// InitialImagesReady distinguishes a missing row during first startup from a
+// malformed listing or incompatible image. Never return partial proof. Full
+// publication and admission checks continue to require the entire inventory.
+func InitialImagesReady(raw []byte, expected []ContainerdImageTarget) (bool, error) {
+	rows, err := parseContainerdImportRows(raw, expected)
+	return err == nil && len(rows) == len(expected), err
+}
+
+func parseContainerdImportRows(raw []byte, expected []ContainerdImageTarget) ([]ContainerdImageTarget, error) {
 	fail := func() ([]ContainerdImageTarget, error) { return nil, ErrImageArchive }
 	if len(raw) == 0 || len(raw) > 256<<10 || len(expected) < 1 || len(expected) > 64 || raw[len(raw)-1] != '\n' || bytes.IndexByte(raw, '\r') >= 0 {
 		return fail()
@@ -100,9 +116,6 @@ func ParseContainerdImportCheck(raw []byte, expected []ContainerdImageTarget) ([
 			return fail()
 		}
 		result = append(result, ContainerdImageTarget{fields[0], digest})
-	}
-	if len(result) != len(want) {
-		return fail()
 	}
 	slices.SortFunc(result, func(a, b ContainerdImageTarget) int { return strings.Compare(a.Reference, b.Reference) })
 	return result, nil
