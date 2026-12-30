@@ -21,7 +21,10 @@ type initialControllerBoundary interface {
 // Supplied only by the protected startup adapter. A durable completion
 // receipt records past work. It cannot replace current runtime authority.
 type initialControllerStartup struct {
+	apiStatus     *coldAPIStatus
 	kube          *kubernetesAPIClient
+	syncInitial   func(context.Context, *clusterController) error
+	remote        func(context.Context) (controllerStage, error)
 	completed     func() bool
 	launch        func(context.Context, *clusterController, string, protectedLaunchTarget) (protectedLaunchProof, error)
 	boundary      initialControllerBoundary
@@ -38,13 +41,17 @@ type initialControllerStartup struct {
 type controllerStage struct{ sealed, claimed, completed bool }
 
 func (s *initialControllerStartup) stage(ctx context.Context) (controllerStage, error) {
-	if s.boundary == nil || s.deploymentUID == "" || ctx.Err() != nil || clusterbootstrap.IsPairExecutor() {
+	if s == nil || s.deploymentUID == "" || ctx.Err() != nil || clusterbootstrap.IsPairExecutor() ||
+		(s.boundary == nil) == (s.remote == nil) || s.remote != nil && (s.pendingDB == nil || s.kube == nil || s.holder == "") {
 		return controllerStage{}, errBootstrapPassive
 	}
 	// Completed initialization cannot become pending again. Reuse only
 	// this irreversible historical fact, never a lease or a serving grant.
 	if s.completed != nil && s.completed() {
 		return controllerStage{true, true, true}, nil
+	}
+	if s.remote != nil {
+		return s.remote(ctx)
 	}
 	sealed, claim, done, err := s.boundary.controllerOwnership(ctx, s.deploymentUID)
 	if err != nil || (!sealed && claim) || (!claim && done) {
@@ -103,6 +110,13 @@ func (s *initialControllerStartup) openStore(cfg gatewayConfig) (operatorStore, 
 }
 
 func (s *initialControllerStartup) reconcile(ctx context.Context, c *clusterController, claimed bool) error {
+	// Exactly one scoped host call in the control tick.
+	if s.remote != nil {
+		if s.syncInitial == nil || c == nil || s.pendingDB == nil || s.holder == "" || s.holder != c.holder {
+			return errBootstrapPassive
+		}
+		return ctx.Err()
+	}
 	if s.pending == nil || ctx.Err() != nil {
 		return errBootstrapPassive
 	}

@@ -18,6 +18,7 @@ import (
 // The authenticated archive descriptor and expected recipe come from the
 // release authority, never from inspecting the candidate archive.
 type initialHostMedia struct {
+	images   map[string]string
 	intent   initialIntent
 	archive  clusterbootstrap.InitialPostgresArchive
 	open     func(context.Context) (*os.File, error)
@@ -25,6 +26,26 @@ type initialHostMedia struct {
 	start    func(context.Context, string, func(context.Context) error) error
 	prepare  func(context.Context, *clusterbootstrap.PostgresImage, clusterbootstrap.PostgresImageDemand, func(context.Context) error) error
 	consumed func(context.Context) (clusterbootstrap.ExternalImageProof, error)
+}
+
+func (m initialHostMedia) pinnedWorkloads(ctx context.Context) (map[string]string, error) {
+	pins := maps.Clone(m.images)
+	if len(pins) == 0 {
+		catalog, err := privateRevisionImages(ctx, m.intent.Release, m.intent.Seed.SourceSHA)
+		if err != nil {
+			return nil, err
+		}
+		pins = map[string]string{}
+		for _, role := range permanentRoles {
+			pins[role] = catalog[role]
+		}
+	}
+	for _, role := range permanentRoles {
+		if !(clusterbootstrap.InitialWorkload{Role: role}).ValidImage(pins[role]) {
+			return nil, errInitialNative
+		}
+	}
+	return pins, ctx.Err()
 }
 
 func (m initialHostMedia) prepareDependencies(ctx context.Context, check func(context.Context) error) (result error) {
@@ -99,6 +120,46 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 	boundary, err := protectedInitialInstaller(host, plan)
 	if err != nil {
 		return nil, err
+	}
+	m.images = maps.Clone(m.images)
+	boundary.publish = func(ctx context.Context, p initialReceipt, check func(context.Context) error) error {
+		var r initialRead
+		if err := p.attach(&r); err != nil {
+			return err
+		}
+		origin, err := initialExpansionOrigin(r)
+		if err != nil {
+			return err
+		}
+		var id initialIdentity
+		var name string
+		member, err := plan.identity(ctx, m.intent, &r, &id, &name)
+		if err != nil {
+			return err
+		}
+		serviceUID := func(role string) string {
+			var obj clusterNativeObservationObject
+			if plan.kube.clusterSSHPrivateJSON(ctx, http.MethodGet, "/api/v1/namespaces/borealis/services/"+role, nil, &obj) != nil {
+				return ""
+			}
+			v, ok := clusterSSHStorageMetadata(obj, "v1", "Service", "borealis")
+			if !ok || v.Name != role {
+				return ""
+			}
+			return v.UID
+		}
+		images, err := m.pinnedWorkloads(ctx)
+		if err != nil {
+			return err
+		}
+		a := initialAuthority{initialIntent: m.intent, Member: member, Origin: origin, Deployment: p.ControllerUID,
+			Storage: p.Storage, VoterName: name, APIServiceUID: serviceUID("api-backend"), WebServiceUID: serviceUID("webui-frontend"),
+			Namespace: p.Binding.KubeSystemUID, ClusterDigest: plan.clusterDigest, WireGuard: p.Identity.WireGuard,
+			Images: images, Bound: initialDigest(p)}
+		if r.Bootstrap.KubeSystemUID != a.Namespace || !a.matches(p) {
+			return errBootstrapPassive
+		}
+		return saveInitialAuthority(ctx, plan.rw, a, check)
 	}
 	authorize := boundary.Authorize
 	boundary.Authorize = func(ctx context.Context, actor initialActor, r initialRead) error {
@@ -289,6 +350,34 @@ func (h protectedFirstBootHost) startup(w *expansionWriter) (*initialControllerS
 	h.launchState = new(initialLaunchState)
 	start.launch = h.launch
 	start.completed = func() bool { return h.launchState.receipt.Load() != nil }
+	h.bindRuntime(start, w)
+	start.activated = func(ctx context.Context) (bool, error) {
+		if start.completed() {
+			return true, nil
+		}
+		if start.pendingDB == nil {
+			return false, errBootstrapPassive
+		}
+		// This read can only defer completed startup. It never grants a
+		// lease. The binding and runtime topology are checked separately.
+		var enabled bool
+		err := start.pendingDB.QueryRowContext(ctx, `SELECT enabled=1 FROM engine.cluster_state
+ WHERE id=1 AND cluster_id=$1 AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$2
+ AND NOT pg_is_in_recovery()`, w.origin.Installation, strconv.FormatUint(w.origin.System, 10)).Scan(&enabled)
+		if err == nil && enabled {
+			// The current owner may serve after the founding member
+			// disappears. Retain only previously sealed, immutable provenance.
+			err = h.rememberReady(ctx)
+			enabled = err == nil
+		}
+		return enabled, err
+	}
+	return start, nil
+}
+
+// Both the original process and a cold controller enter exactly the
+// same runtime lease acquisition, serving and transaction policy.
+func (h protectedFirstBootHost) bindRuntime(start *initialControllerStartup, w *expansionWriter) {
 	start.current = func(ctx context.Context) bool {
 		g, err := w.currentRuntimeGrant()
 		return err == nil && start.holder != "" && g.owner.Holder == start.holder && ctx.Err() == nil
@@ -325,28 +414,6 @@ func (h protectedFirstBootHost) startup(w *expansionWriter) (*initialControllerS
 		}
 		return nil
 	}
-	start.activated = func(ctx context.Context) (bool, error) {
-		if start.completed() {
-			return true, nil
-		}
-		if start.pendingDB == nil {
-			return false, errBootstrapPassive
-		}
-		// This read can only defer completed startup. It never grants a
-		// lease. The binding and runtime topology are checked separately.
-		var enabled bool
-		err := start.pendingDB.QueryRowContext(ctx, `SELECT enabled=1 FROM engine.cluster_state
- WHERE id=1 AND cluster_id=$1 AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$2
- AND NOT pg_is_in_recovery()`, w.origin.Installation, strconv.FormatUint(w.origin.System, 10)).Scan(&enabled)
-		if err == nil && enabled {
-			// The current owner may serve after the founding member
-			// disappears. Retain only previously sealed, immutable provenance.
-			err = h.rememberReady(ctx)
-			enabled = err == nil
-		}
-		return enabled, err
-	}
-	return start, nil
 }
 
 // Only trusted native composition can supply the journal and authenticated
@@ -404,10 +471,23 @@ func (p privateControllerPlan) compose(ctx context.Context, k *kubernetesAPIClie
 
 // The protected selector cannot fall through to ordinary startup on failure.
 func runProtectedInitialController(ctx context.Context, cfg gatewayConfig, k *kubernetesAPIClient) error {
-	if !protectedBuild || cfg.bootstrap == nil || cfg.protected != nil || processRoleValue() != initialControllerRole {
+	if !protectedBuild || cfg.protected != nil || processRoleValue() != initialControllerRole {
 		return errBootstrapPassive
 	}
-	start, w, err := cfg.bootstrap.compose(ctx, k)
+	var start *initialControllerStartup
+	var w *expansionWriter
+	var err error
+	if cfg.bootstrap == nil {
+		db, openErr := openPostgresPool(cfg, true)
+		if openErr != nil {
+			return openErr
+		}
+		db.SetMaxIdleConns(0)
+		defer db.Close()
+		start, w, err = composeColdController(ctx, cfg, db, k)
+	} else {
+		start, w, err = cfg.bootstrap.compose(ctx, k)
+	}
 	if err != nil {
 		return err
 	}

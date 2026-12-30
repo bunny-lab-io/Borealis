@@ -70,7 +70,7 @@ func (p initialNativePlan) named(ctx context.Context, path string) (map[string]a
 	return observed.clusterNativeObservationObject, nil
 }
 
-func (p initialNativePlan) identity(ctx context.Context, intent initialIntent, r *initialRead, id *initialIdentity) (topologyMember, error) {
+func (p initialNativePlan) identity(ctx context.Context, intent initialIntent, r *initialRead, id *initialIdentity, voterName *string) (topologyMember, error) {
 	var node json.RawMessage
 	var ns clusterNativeObservationObject
 	invalid := func() (topologyMember, error) { return topologyMember{}, errInitialNative }
@@ -87,6 +87,9 @@ func (p initialNativePlan) identity(ctx context.Context, intent initialIntent, r
 		(id.NodeUID != "" && id.NodeUID != n.NodeUID) || (id.VoterID != 0 && id.VoterID != v.ID) ||
 		(r.NodeName != "" && r.NodeName != n.Hostname) {
 		return invalid()
+	}
+	if voterName != nil {
+		*voterName = name
 	}
 	r.Bootstrap.KubeSystemUID, r.NodeName, id.NodeUID, id.VoterID = kube.UID, n.Hostname, n.NodeUID, v.ID
 	return topologyMember{NodeID: intent.Seed.OriginalNodeID, MachineID: n.MachineID, Name: n.Hostname, UID: n.NodeUID, VoterID: v.ID, Address: n.Address}, nil
@@ -151,7 +154,7 @@ func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initi
 		if err != nil || r.Server != observationPresent || !r.ServerVerified {
 			return r, id, err
 		}
-		member, err = p.identity(ctx, host.Intent, &r, &id)
+		member, err = p.identity(ctx, host.Intent, &r, &id, nil)
 		if err != nil || !r.DependenciesReady || r.Dependencies != observationPresent {
 			return r, id, err
 		}

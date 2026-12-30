@@ -194,7 +194,7 @@ func initialRWMatches(ctx context.Context, tx clusterAutomaticRecoveryReader, sy
 // This is strictly the last pending-controller effect. The protected ready
 // receipt precedes it and survives process loss. On uncertain commit the next
 // tick observes enabled on the bound RW database before considering a retry.
-func enableInitialMember(ctx context.Context, db *sql.DB, r initialRead, release string, member topologyMember, holder string, probes map[string]any) error {
+func enableInitialMember(ctx context.Context, db *sql.DB, r initialRead, release string, member topologyMember, holder string, probes map[string]any, a initialAuthority) error {
 	f, err := initialExpansionOrigin(r)
 	if err != nil || db == nil || holder == "" || r.Owner.Holder != holder || initialStep(r, time.Now()) != initialReady {
 		return errBootstrapPassive
@@ -208,6 +208,9 @@ func enableInitialMember(ctx context.Context, db *sql.DB, r initialRead, release
 	defer tx.Rollback()
 	if !initialRWMatches(ctx, tx, f.System) {
 		return errBootstrapPassive
+	}
+	if err := a.persistCompletion(ctx, tx, r.readyDigest); err != nil {
+		return err
 	}
 	if err := finishInitialMembership(ctx, tx, r.Bootstrap.Receipt.Seed, release, member, holder, r.LeaseUntil, f, probes); err != nil {
 		return err
@@ -249,7 +252,12 @@ func finishInitialMembership(ctx context.Context, tx *sql.Tx, seed installationS
 	if err != nil || updated != seed.ClusterID {
 		return errors.Join(errBootstrapPassive, err)
 	}
-	return ctx.Err()
+	// The initial controller already holds the pending lease. Bind the
+	// first serving generation in the same transaction as the handoff.
+	_, err = tx.ExecContext(ctx, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+ VALUES($1,'controller_tenure','succeeded','Activated the protected SQL controller lease.',
+ jsonb_build_object('holder',$2::text,'database',$3::text,'projection',$4::text)::text,floor(extract(epoch FROM clock_timestamp()))::bigint)`, seed.ClusterID, holder, f.Database, f.Projection)
+	return errors.Join(err, ctx.Err())
 }
 
 func lockInitialMembership(ctx context.Context, tx *sql.Tx) error {

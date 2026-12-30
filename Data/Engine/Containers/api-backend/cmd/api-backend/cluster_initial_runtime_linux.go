@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"maps"
 	"time"
@@ -49,81 +50,96 @@ func protectedInitialController(host initialCustody, plan initialControllerPlan,
 			runner.controllerHolder != c.holder || c.store == nil || c.store.db == nil || c.store.db != runner.db {
 			return nil, errBootstrapPassive
 		}
-		// Copy per tick. A previous claim observation never overwrites the
-		// journal, and reconcile checks it again inside the exclusive lock.
-		bound := host
-		bound.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
-			if actor != controller {
-				return initialRead{}, initialIdentity{}, errBootstrapPassive
-			}
-			r, id, err := host.Read(ctx, actor)
-			if err != nil || id.NodeUID != m.UID || id.VoterID != m.VoterID || r.NodeName != m.Name ||
-				r.Controller.UID != plan.deploymentUID || !r.Controller.InitialFieldsMatch ||
-				!r.Bootstrap.Database.InitialFieldsMatch || !r.Bootstrap.Projection.InitialFieldsMatch ||
-				r.Owner.Holder != "" && r.Owner.Holder != c.holder || r.Owner.ID != seed.OperationID || r.Owner.Generation != seed.Generation {
-				return initialRead{}, initialIdentity{}, errors.Join(errBootstrapPassive, err)
-			}
-			if err = plan.placement(ctx, runner.kube, &r, seed.SourceSHA, claimed); err != nil {
-				return initialRead{}, initialIdentity{}, err
-			}
-			if claimed && r.WorkerInventory && r.Unlocked && r.Keys && r.Scheduler && r.Hosting && r.Edge {
-				r.Sites, err = readClusterSSHWorkerCensus(ctx, start.pendingDB, plan.workerWindow)
-				if err == nil {
-					r.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, start.pendingDB)
-				}
-				if err != nil {
-					return initialRead{}, initialIdentity{}, err
-				}
-			} else {
-				r.WorkerInventory = false
-			}
-			// Requested holder only. The sealed journal and live authority
-			// must match before acquiring or renewing on the verified route.
-			r.Owner.Holder, r.LeaseUntil = c.holder, time.Time{}
-			return r, id, nil
-		}
-		bound.PendingLease = func(ctx context.Context, r initialRead) (time.Time, error) {
-			if !initialLeaseEligible(r, claimed, plan.deploymentUID) {
-				return time.Time{}, errBootstrapPassive
-			}
-			origin, err := initialExpansionOrigin(r)
-			if err != nil || origin != plan.origin {
-				return time.Time{}, errBootstrapPassive
-			}
-			owner := (initialNativePlan{clusterDigest: plan.clusterDigest}).owner(host.Intent, r.Bootstrap.KubeSystemUID)
-			if err := verifyInitialClosure(ctx, runner.kube, start.pendingDB, r, owner); err != nil {
-				return time.Time{}, err
-			}
-			return initialMemberLease(ctx, start.pendingDB, seed, host.Intent.Release, m, c.holder, r.Bootstrap.First.SystemID, true)
-		}
-		bound.Authorize = func(ctx context.Context, actor initialActor, r initialRead) error {
-			if actor != controller || !r.Exclusive || r.Owner.Holder != c.holder || ctx.Err() != nil {
-				return errBootstrapPassive
-			}
-			// Native authority rechecks the effect and current preconditions.
-			// Never retain a SQL connection across that call.
-			if err := host.Authorize(ctx, actor, r); err != nil {
-				return err
-			}
-			_, err := initialMemberLease(ctx, start.pendingDB, host.Intent.Seed, host.Intent.Release, m, c.holder, r.Bootstrap.First.SystemID, false)
-			return err
-		}
-		bound.Complete = func(ctx context.Context, r initialRead, check func(context.Context) error) error {
-			if !claimed || !initialLeaseEligible(r, true, plan.deploymentUID) || check(ctx) != nil {
-				return errBootstrapPassive
-			}
-			if plan.probes == nil {
-				return errBootstrapPassive
-			}
-			probes, err := plan.probes(ctx, m)
-			if err != nil || !clusterProbeSetHealthy(probes) || check(ctx) != nil {
-				return errors.Join(errBootstrapPassive, err)
-			}
-			return enableInitialMember(ctx, start.pendingDB, r, host.Intent.Release, m, c.holder, probes)
-		}
-		return &bound, nil
+		return plan.pending(host, runner.kube, start.pendingDB, c.holder, claimed), nil
 	}
 	return start, nil
+}
+
+// Direct and delegated bootstrap use exactly the same protected decision.
+// No runtime controller, store or application pool is constructed on the host.
+func (plan initialControllerPlan) pending(host initialCustody, kube *kubernetesAPIClient, db *sql.DB, holder string, claimed bool) *initialCustody {
+	m, seed := plan.member, host.Intent.Seed
+	// Copy per tick. A previous claim observation never overwrites the
+	// journal, and reconcile checks it again inside the exclusive lock.
+	bound := host
+	bound.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+		if actor != controller {
+			return initialRead{}, initialIdentity{}, errBootstrapPassive
+		}
+		r, id, err := host.Read(ctx, actor)
+		if err != nil || id.NodeUID != m.UID || id.VoterID != m.VoterID || r.NodeName != m.Name ||
+			r.Controller.UID != plan.deploymentUID || !r.Controller.InitialFieldsMatch ||
+			!r.Bootstrap.Database.InitialFieldsMatch || !r.Bootstrap.Projection.InitialFieldsMatch ||
+			r.Owner.Holder != "" && r.Owner.Holder != holder || r.Owner.ID != seed.OperationID || r.Owner.Generation != seed.Generation {
+			return initialRead{}, initialIdentity{}, errors.Join(errBootstrapPassive, err)
+		}
+		if err = plan.placement(ctx, kube, &r, seed.SourceSHA, claimed); err != nil {
+			return initialRead{}, initialIdentity{}, err
+		}
+		if claimed && r.WorkerInventory && r.Unlocked && r.Keys && r.Scheduler && r.Hosting && r.Edge {
+			r.Sites, err = readClusterSSHWorkerCensus(ctx, db, plan.workerWindow)
+			if err == nil {
+				r.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, db)
+			}
+			if err != nil {
+				return initialRead{}, initialIdentity{}, err
+			}
+		} else {
+			r.WorkerInventory = false
+		}
+		// Requested holder only. The sealed journal and live authority
+		// must match before acquiring or renewing on the verified route.
+		r.Owner.Holder, r.LeaseUntil = holder, time.Time{}
+		return r, id, nil
+	}
+	bound.PendingLease = func(ctx context.Context, r initialRead) (time.Time, error) {
+		if !initialLeaseEligible(r, claimed, plan.deploymentUID) {
+			return time.Time{}, errBootstrapPassive
+		}
+		origin, err := initialExpansionOrigin(r)
+		if err != nil || origin != plan.origin {
+			return time.Time{}, errBootstrapPassive
+		}
+		owner := (initialNativePlan{clusterDigest: plan.clusterDigest}).owner(host.Intent, r.Bootstrap.KubeSystemUID)
+		if err := verifyInitialClosure(ctx, kube, db, r, owner); err != nil {
+			return time.Time{}, err
+		}
+		return initialMemberLease(ctx, db, seed, host.Intent.Release, m, holder, r.Bootstrap.First.SystemID, true)
+	}
+	bound.Authorize = func(ctx context.Context, actor initialActor, r initialRead) error {
+		if actor != controller || !r.Exclusive || r.Owner.Holder != holder || ctx.Err() != nil {
+			return errBootstrapPassive
+		}
+		// Native authority rechecks the effect and current preconditions.
+		// Never retain a SQL connection across that call.
+		if err := host.Authorize(ctx, actor, r); err != nil {
+			return err
+		}
+		_, err := initialMemberLease(ctx, db, host.Intent.Seed, host.Intent.Release, m, holder, r.Bootstrap.First.SystemID, false)
+		return err
+	}
+	bound.Complete = func(ctx context.Context, r initialRead, check func(context.Context) error) error {
+		if !claimed || !initialLeaseEligible(r, true, plan.deploymentUID) || check(ctx) != nil {
+			return errBootstrapPassive
+		}
+		if plan.probes == nil {
+			return errBootstrapPassive
+		}
+		probes, err := plan.probes(ctx, m)
+		if err != nil || !clusterProbeSetHealthy(probes) || check(ctx) != nil {
+			return errors.Join(errBootstrapPassive, err)
+		}
+		a, enabled, err := readInitialAuthority(ctx, db, host.Intent.Seed.ClusterID)
+		if err != nil || enabled || a.Member != m || a.Deployment != plan.deploymentUID || a.Origin != plan.origin || a.initialIntent != host.Intent ||
+			a.ClusterDigest != plan.clusterDigest || !maps.Equal(a.Images, plan.images) {
+			return errBootstrapPassive
+		}
+		if err := a.corroborate(ctx, kube, r.readyDigest, check); err != nil {
+			return err
+		}
+		return enableInitialMember(ctx, db, r, host.Intent.Release, m, holder, probes, a)
+	}
+	return &bound
 }
 
 // No SQL lease mutation until the protected host observation agrees with

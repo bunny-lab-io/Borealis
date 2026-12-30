@@ -1,0 +1,235 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"sync/atomic"
+	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+// Per-process pending observations. An interrupted caller must observe the
+// native journal again. A completed successor never contacts the founder.
+type coldInitialController struct {
+	a      initialAuthority
+	host   protectedFirstBootHost
+	holder string
+	last   atomic.Pointer[coldInitialReport]
+}
+type coldInitialReport struct {
+	container string
+	reply     clusterbootstrap.InitialAnswer
+	until     time.Time
+}
+
+// The trusted in-cluster API and actual RW route constrain the Downward API
+// values. An enabled installation with incomplete corroboration cannot fall
+// back to installer or pending-controller authority.
+func composeColdController(ctx context.Context, cfg gatewayConfig, db *sql.DB, k *kubernetesAPIClient) (*initialControllerStartup, *expansionWriter, error) {
+	if !protectedBuild || cfg.bootstrap != nil || cfg.protected != nil || db == nil || k == nil || k.httpClient == nil || clusterbootstrap.IsPairExecutor() {
+		return nil, nil, errBootstrapPassive
+	}
+	call, done := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	defer done()
+	a, enabled, err := readInitialAuthority(call, db, os.Getenv("BOREALIS_INSTALLATION_ID"))
+	if err != nil {
+		return nil, nil, err
+	}
+	name, pod, uid := os.Getenv("BOREALIS_ENGINE_NODE_NAME"), os.Getenv("BOREALIS_ENGINE_POD_NAME"), os.Getenv("BOREALIS_ENGINE_POD_UID")
+	if !clusterSSHStorageName(name) || !clusterSSHStorageName(pod) || os.Getenv("BOREALIS_CLUSTER_CONTROLLER_ID") != pod || !vipScopeUUID(uid) {
+		return nil, nil, errBootstrapPassive
+	}
+	local := *k
+	p := initialControllerPlan{apiServiceUID: a.APIServiceUID, webServiceUID: a.WebServiceUID, member: a.Member, deploymentUID: a.Deployment, images: a.Images, podUID: uid, origin: a.Origin}
+	rev := os.Getenv("BOREALIS_ENGINE_SOURCE_SHA")
+	candidate := !clusterControllerEligible()
+	var update privateUpdate
+	if enabled {
+		if err := a.completed(call, &local, db); err != nil {
+			return nil, nil, err
+		}
+		var release, base, application, reason string
+		var m topologyMember
+		m.Name = name
+		n := clusterControllerNode{Name: name}
+		err = db.QueryRowContext(call, `SELECT n.id,n.management_ip,s.baseline_release,s.baseline_sha,n.release_tag,n.release_sha,n.application_state,COALESCE(n.drain_reason,'')
+FROM engine.cluster_state s JOIN engine.cluster_nodes n ON n.node_name=$2
+WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND n.membership_state='Active'`, a.Seed.ClusterID, name).Scan(&n.ID, &m.Address, &release, &base, &n.ReleaseTag, &n.ReleaseSHA, &application, &reason)
+		m.NodeID = n.ID
+		if err != nil || !vipScopeUUID(n.ID) || len(validateClusterIP("node", m.Address)) != 0 || !validClusterBaselineRelease(release, base) {
+			return nil, nil, errors.Join(errBootstrapPassive, err)
+		}
+		if candidate || application != "active" || reason != "" || n.ReleaseTag != release || n.ReleaseSHA != base || rev != base {
+			update = privateUpdate{writer: expansionWriter{origin: a.Origin}, startup: &initialControllerStartup{pendingDB: db}, name: name, address: m.Address}
+			op, err := update.read(call)
+			if err != nil || !update.target(op, []clusterControllerNode{n}) || !update.maintenanceStep() || update.source.SHA != base || update.source.Release != release ||
+				!(application == "drained" && reason == firstText(cleanText(op.Payload["reason"]), op.Kind) || application == "active" && reason == "") ||
+				!(rev == update.sha || !candidate && rev == base) {
+				return nil, nil, errors.Join(errBootstrapPassive, err)
+			}
+			if rev == update.sha {
+				release = update.release
+			}
+		}
+		if release != a.Release || rev != a.Seed.SourceSHA {
+			p.images, err = privateRevisionImages(call, release, rev)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		deployment := nodeWorkloadDeploymentName(initialControllerRole, name)
+		if candidate {
+			deployment = maintenanceCandidateName(initialControllerRole, name)
+		}
+		selected, err := initialKubeReader(call, &local)(maintenanceAPIOwnerPrefix + "deployments/" + deployment)
+		d, ok := clusterSSHStorageMetadata(selected, "apps/v1", "Deployment", "borealis")
+		if err != nil || !ok || !vipScopeUUID(d.UID) {
+			return nil, nil, errBootstrapPassive
+		}
+		p.member, p.deploymentUID = m, d.UID
+	} else if candidate || name != a.Member.Name || rev != a.Seed.SourceSHA {
+		return nil, nil, errBootstrapPassive
+	}
+	if p.images["api-backend"] != os.Getenv("BOREALIS_CLUSTER_ACTION_IMAGE") || !candidate && p.caller(call, &local, pod, rev, true) != nil {
+		return nil, nil, errBootstrapPassive
+	}
+	if candidate {
+		s, err := p.passiveCandidate(call, &local, protectedLaunchTarget{PodName: pod, PodUID: uid, Node: name}, update)
+		return s, &expansionWriter{origin: a.Origin, runtime: new(expansionRuntime)}, err
+	}
+	var status coldAPIStatus
+	runtime, evidence, err := newColdControllerRuntime(ctx, cfg, db, &local, a, &status)
+	if err != nil || runtime == nil {
+		return nil, nil, errors.Join(errBootstrapPassive, err)
+	}
+	w, err := evidence.writer(&local, a.Origin)
+	if err != nil {
+		return nil, nil, err
+	}
+	h := protectedFirstBootHost{launchState: new(initialLaunchState), controller: p, custody: initialCustody{Intent: a.initialIntent, Clock: time.Now}}
+	h.runtime = func(ctx context.Context) (topologyEvidence, []expansionMember, error) {
+		e, members, err := runtime(ctx)
+		if err != nil || e.ServingSHA != rev || p.caller(ctx, &local, pod, rev, false) != nil {
+			return topologyEvidence{}, nil, errors.Join(errBootstrapPassive, err)
+		}
+		for _, node := range e.Nodes {
+			if node.Name == p.member.Name && node.NodeID == p.member.NodeID && node.Address == p.member.Address {
+				return e, members, nil
+			}
+		}
+		return topologyEvidence{}, nil, errBootstrapPassive
+	}
+	cold := &coldInitialController{a: a, host: h, holder: pod}
+	s := &initialControllerStartup{kube: &local, deploymentUID: p.deploymentUID, remote: cold.stage, syncInitial: cold.advance, launch: cold.launch}
+	s.completed = func() bool { return h.launchState.completed.Load() != nil }
+	s.apiStatus = &status
+	h.bindRuntime(s, &w)
+	if enabled {
+		h.launchState.completed.Store(&a.WireGuard)
+	}
+	return s, &w, call.Err()
+}
+
+func (b *coldInitialController) stage(ctx context.Context) (controllerStage, error) {
+	r := b.last.Load()
+	if r == nil || !time.Now().Before(r.until) {
+		return controllerStage{}, ctx.Err()
+	}
+	return controllerStage{sealed: r.reply.Stage != clusterbootstrap.BoundInitial, claimed: r.reply.Stage == clusterbootstrap.ClaimedInitial || r.reply.Stage == clusterbootstrap.ReadyInitial}, ctx.Err()
+}
+
+// One Job per pending control tick. Read-only probes never enqueue work.
+// A pending action may have committed without a usable Job reply. First
+// reconcile the durable completion, then the current journal stage.
+func (b *coldInitialController) advance(ctx context.Context, c *clusterController) error {
+	s := c.startup
+	if s.completed() {
+		return nil
+	}
+	if c.holder != b.holder || s.holder != b.holder || s.pendingDB == nil || s.kube == nil {
+		return errBootstrapPassive
+	}
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
+	defer cancel()
+	hold := func(err error) error { b.last.Store(nil); return errors.Join(errBootstrapPassive, err) }
+	a, enabled, err := readInitialAuthority(ctx, s.pendingDB, b.a.Seed.ClusterID)
+	if err != nil || initialDigest(a) != initialDigest(b.a) {
+		return hold(err)
+	}
+	if enabled {
+		if err := a.completed(ctx, s.kube, s.pendingDB); err != nil {
+			return hold(err)
+		}
+		b.host.launchState.completed.Store(&a.WireGuard)
+		b.last.Store(nil)
+		return nil
+	}
+	p := b.host.controller
+	previous := b.last.Load()
+	action := clusterbootstrap.ObserveInitial
+	if previous != nil && time.Now().Before(previous.until) {
+		switch previous.reply.Stage {
+		case clusterbootstrap.SealedInitial:
+			action = clusterbootstrap.ClaimInitial
+		case clusterbootstrap.ClaimedInitial, clusterbootstrap.ReadyInitial:
+			action = clusterbootstrap.CompleteInitial
+		}
+	}
+	container, err := p.callerContainer(ctx, s.kube, c.holder, a.Seed.SourceSHA, action == clusterbootstrap.ObserveInitial)
+	if err != nil {
+		return hold(nil)
+	}
+	deadline, _ := ctx.Deadline()
+	q := clusterbootstrap.InitialRequest{Action: action, Nonce: newClusterUUID(), Binding: initialDigest(a), Node: a.Member.Name, Deployment: a.Deployment,
+		Container: container, ControllerPod: p.podUID, Holder: c.holder, Expires: deadline.UnixMilli()}
+	answer, err := a.dispatch(ctx, s.kube, q)
+	if err != nil {
+		return hold(err)
+	}
+	if answer.Stage == clusterbootstrap.BoundInitial && answer.Receipt != a.Bound ||
+		previous != nil && previous.reply.Stage == answer.Stage && previous.reply.Receipt != answer.Receipt {
+		return hold(errBootstrapPassive)
+	}
+	b.last.Store(&coldInitialReport{container, answer, deadline})
+	return ctx.Err()
+}
+
+func (b *coldInitialController) launch(ctx context.Context, c *clusterController, role string, target protectedLaunchTarget) (protectedLaunchProof, error) {
+	if c.startup.completed() {
+		return b.host.launch(ctx, c, role, target)
+	}
+	p := b.host.controller
+	var zero protectedLaunchProof
+	report := b.last.Load()
+	if report == nil || !time.Now().Before(report.until) || !vipScopeUUID(report.reply.Setup[role]) || c.holder != b.holder {
+		return zero, errBootstrapPassive
+	}
+	active, err := p.callerContainer(ctx, c.startup.kube, c.holder, b.a.Seed.SourceSHA, false)
+	if err != nil || active != report.container {
+		return zero, errBootstrapPassive
+	}
+	deployment, err := p.launchPlacement(initialKubeReader(ctx, c.startup.kube), role, b.a.Seed.SourceSHA, target)
+	if err != nil || deployment != report.reply.Setup[role] {
+		return zero, errBootstrapPassive
+	}
+	exp, err := initialMemberLease(ctx, c.startup.pendingDB, b.a.Seed, b.a.Release, b.a.Member, c.holder, b.a.Origin.System, false)
+	if err != nil || report != b.last.Load() || c.startup.completed() {
+		return zero, errBootstrapPassive
+	}
+	if exp.After(report.until) {
+		exp = report.until
+	}
+	if until := time.Now().Add(clusterControllerLeaseRenewInterval); exp.After(until) {
+		exp = until
+	}
+	proof := protectedLaunchProof{Role: role, Holder: c.holder, ControllerUID: p.deploymentUID, Revision: b.a.Seed.SourceSHA,
+		PodUID: target.PodUID, Origin: b.a.Origin, NodeID: b.a.Member.NodeID, DeploymentUID: deployment, Generation: b.a.Seed.Generation,
+		Until: exp, WireGuard: b.a.WireGuard, Setup: true}
+	if role == "api-backend" {
+		proof.Pending = &pendingInstallation{b.a.Seed, b.a.Member, b.a.Release}
+	}
+	return proof, ctx.Err()
+}

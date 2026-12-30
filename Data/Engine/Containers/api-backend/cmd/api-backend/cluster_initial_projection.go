@@ -43,7 +43,9 @@ func (r *kubernetesClusterStepRunner) reconcileProtectedProjection(ctx context.C
 	}
 	// Do not duplicate the SQL witness in status. K8s defaulted fields are
 	// not ours to delete. Changes to observedAt alone do not cause a write.
-	delete(clusterSSHStorageMap(status, "configuration"), "expansion_drain")
+	for _, key := range []string{"expansion_drain", "initial_origin", "initial_completion"} {
+		delete(clusterSSHStorageMap(status, "configuration"), key)
+	}
 	live := nestedMap(obj, "status")
 	changes := make(map[string]any)
 	for field, value := range status {

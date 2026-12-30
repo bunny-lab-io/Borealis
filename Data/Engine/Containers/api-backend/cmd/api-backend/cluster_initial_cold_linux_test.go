@@ -1,0 +1,467 @@
+//go:build borealis_c2
+
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+// Runs only inside the disposable, network-isolated installed-role fixture.
+// Every controller is a new executable. The only inputs are the ordinary
+// deployment identity, SQL route and the test Kubernetes TLS transport.
+func TestInitialColdControllerPostgres(t *testing.T) {
+	dsn := os.Getenv("BOREALIS_TEST_DATABASE_URL")
+	if os.Getenv("BOREALIS_TEST_INITIAL_COLD") != "isolated" || dsn != "postgresql://borealis@127.0.0.1:5432/borealis?sslmode=disable" {
+		t.Skip("offline installed-role PostgreSQL required")
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if mode := os.Getenv("BOREALIS_COLD_CONTROLLER_MODE"); mode != "" {
+		coldProcess(t, db, mode)
+		return
+	}
+	exercisePlacementObjects(t, []string{"all"}, func(t *testing.T, _ string, p initialControllerPlan, r initialRead, objects map[string]map[string]any, _ map[string]protectedLaunchTarget) {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		defer cancel()
+		must := func(err error) {
+			t.Helper()
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		must((&postgresOperatorStore{db: db}).ensureClusterSchema(ctx))
+		var system uint64
+		must(db.QueryRowContext(ctx, "SELECT system_identifier::text FROM pg_catalog.pg_control_system()").Scan(&system))
+		root := t.TempDir()
+		host := custodyFixtureForRelease(t, root, "2026.12.1-rc.13")
+		p.manifestDigest = host.Intent.ManifestDigest
+		p.clusterDigest = host.Intent.ProfileDigest
+		s := host.Intent.Seed
+		f := expansionFence{Installation: s.ClusterID, Operation: s.OperationID, Epoch: 1, System: system, Database: "50000000-0000-4000-8000-000000000000", Projection: "60000000-0000-4000-8000-000000000000"}
+		claim, pv, volume := newClusterUUID(), newClusterUUID(), newClusterUUID()
+		read := host.Read
+		host.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+			v, id, err := read(ctx, actor)
+			if id.NodeUID != "" {
+				id.NodeUID, id.VoterID = p.member.UID, p.member.VoterID
+			}
+			if v.Controller.Read == observationPresent {
+				v.Controller.UID = p.deploymentUID
+			}
+			if v.Bootstrap.Live.Identity.SystemID != 0 {
+				d := &v.Bootstrap.Live
+				d.Identity.SystemID, d.RWSystemID = system, system
+				d.Identity.ClaimUID, d.BoundClaimUID, d.Identity.PVUID, d.Identity.VolumeUID = claim, claim, pv, volume
+			}
+			if actor == controller {
+				v.NodeName, v.SetupInputs, v.Roles, v.Owner.Holder = r.NodeName, r.SetupInputs, maps.Clone(r.Roles), ""
+			}
+			return v, id, err
+		}
+		var a initialAuthority
+		host.publish = func(ctx context.Context, x initialReceipt, check func(context.Context) error) error {
+			a = initialAuthority{initialIntent: host.Intent, Member: p.member, Storage: x.Storage, VoterName: p.member.Name + "-abc12345", APIServiceUID: p.apiServiceUID, WebServiceUID: p.webServiceUID, Origin: f, Deployment: p.deploymentUID, WireGuard: x.Identity.WireGuard, Namespace: x.Binding.KubeSystemUID, ClusterDigest: p.clusterDigest, Images: p.images, Bound: initialDigest(x)}
+			if !a.matches(x) {
+				return errors.New("invalid origin")
+			}
+			if err := saveInitialAuthority(ctx, db, a, check); err != nil {
+				return err
+			}
+			return saveInitialAuthority(ctx, db, a, check) // lost SQL publication reply
+		}
+		for _, step := range initialOrder {
+			if step == bootstrapSeal {
+				break
+			}
+			if step == bootstrapSeedSQL {
+				custodySignal(t, root, "migration")
+				tx, err := db.BeginTx(ctx, nil)
+				must(err)
+				defer tx.Rollback()
+				must(seedInitialMember(ctx, tx, unseededFixture(s), p.member, host.Intent.Release, "amd64", "Ubuntu 24.04", time.Now()))
+				must(seedExpansionReceipt(ctx, tx, f, s, false))
+				must(tx.Commit())
+			}
+			if err := reconcileInitial(ctx, installer, host, host.Clock); err != nil {
+				t.Fatal(step, err)
+			}
+		}
+		if !a.valid() {
+			t.Fatal("unbound controller")
+		}
+		p.probes = func(context.Context, topologyMember) (map[string]any, error) {
+			return map[string]any{"startup": "passed", "readiness": "passed", "liveness": "passed", "direct_endpoint": "passed", "service": "passed", "database": "passed", "scheduler": "passed", "agent_path": "passed", "wireguard": "passed"}, nil
+		}
+		h := protectedFirstBootHost{custody: *host, controller: p, create: host.Workload, clusterDigest: p.clusterDigest}
+		h.custody.Workload = nil
+		facility := &coldControlFixture{t: t, objects: objects}
+		holder, uid := facility.controller()
+		ann := map[string]any{expansionClosureKey: expansionWire(f), initialOwnerAnnotation: (initialNativePlan{clusterDigest: a.ClusterDigest}).owner(host.Intent, a.Namespace)}
+		objects[expansionProjection] = map[string]any{"kind": "BorealisCluster", "apiVersion": "engine.borealis.io/v1alpha1", "metadata": map[string]any{"uid": f.Projection, "name": "borealis", "namespace": "borealis", "resourceVersion": "11", "annotations": ann}, "spec": map[string]any{"baselineSHA": s.SourceSHA, "activeSize": 1, "desiredSize": 1, "accessMode": "Direct"}}
+		server := httptest.NewTLSServer(facility)
+		defer server.Close()
+		k := &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}
+		media := initialHostMedia{intent: host.Intent, images: p.images}
+		native := initialNativePlan{kube: k, rw: db, clusterDigest: a.ClusterDigest, manifestDigest: a.ManifestDigest}
+		foreign := media
+		foreign.images = maps.Clone(media.images)
+		delete(foreign.images, "api-backend")
+		if _, err := h.initialManager(ctx, foreign, native); err == nil {
+			t.Fatal("incomplete media admitted")
+		}
+		m, err := h.initialManager(ctx, media, native)
+		must(err)
+		facility.connect(t, m)
+		currentName := p.member.Name
+		run := func(mode string) {
+			t.Helper()
+			exe, err := os.Executable()
+			must(err)
+			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestInitialColdControllerPostgres$")
+			cmd.Env = []string{"BOREALIS_TEST_INITIAL_COLD=isolated", "BOREALIS_TEST_DATABASE_URL=" + dsn, "GORACE=atexit_sleep_ms=0", "BOREALIS_COLD_CONTROLLER_MODE=" + mode, "BOREALIS_COLD_KUBE=" + server.URL, "BOREALIS_COLD_CA=" + base64.StdEncoding.EncodeToString(server.Certificate().Raw), "BOREALIS_ENGINE_NODE_NAME=" + currentName, "BOREALIS_ENGINE_POD_NAME=" + holder, "BOREALIS_ENGINE_POD_UID=" + uid, "BOREALIS_CLUSTER_CONTROLLER_ID=" + holder, "BOREALIS_ENGINE_SOURCE_SHA=" + s.SourceSHA, "BOREALIS_INSTALLATION_ID=" + s.ClusterID, "BOREALIS_CLUSTER_ACTION_IMAGE=" + p.images["api-backend"]}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s: %v; %s", mode, err, out)
+			}
+			t.Log("fresh controller", mode)
+		}
+		run("passive")
+		var leased bool
+		must(db.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM engine.cluster_application_leases)").Scan(&leased))
+		if leased {
+			t.Fatal("preseal lease")
+		}
+		custodySignal(t, root, "started")
+		must(reconcileInitial(ctx, installer, host, host.Clock))
+		run("lost-claim")
+		if err := reconcileInitial(ctx, installer, host, host.Clock); err == nil {
+			t.Fatal("stale installer")
+		}
+		for _, role := range permanentRoles {
+			custodySignal(t, root, role)
+		}
+		custodySignal(t, root, "setup-complete")
+		run("lost-readback")
+		var pending bool
+		must(db.QueryRowContext(ctx, "SELECT enabled=0 AND NOT(config_json::jsonb ? 'initial_completion') FROM engine.cluster_state WHERE id=1").Scan(&pending))
+		if !pending {
+			t.Fatal("completion without independent Kubernetes readback")
+		}
+		run("finish")
+		must(a.completed(ctx, k, db))
+		exerciseColdReadback(t, ctx, db, a)
+		// Retain immutable origin while changing the selected deployment and current
+		// member. Removing access to the fixture journal is independent of SQL.
+		must(os.Rename(host.Path, host.Path+".retained"))
+		currentName = "survivor"
+		_, err = db.ExecContext(ctx, "UPDATE engine.cluster_nodes SET id=$1,node_name=$2,management_ip='10.10.0.2' WHERE id=$3", newClusterUUID(), currentName, a.Member.NodeID)
+		must(err)
+		facility.mu.Lock()
+		before := facility.calls
+		name := nodeWorkloadDeploymentName(initialControllerRole, p.member.Name)
+		deployment := objects[maintenanceAPIOwnerPrefix+"deployments/"+name]
+		replicas := objects[maintenanceAPIOwnerPrefix+"replicasets/"+name+"-5866b67b66"]
+		pod := objects[coldPods+"/"+holder]
+		newName := nodeWorkloadDeploymentName(initialControllerRole, currentName)
+		newDeployment, newRS := newClusterUUID(), newClusterUUID()
+		holder, uid = newName+"-5866b67b66-c8p52", newClusterUUID()
+		for _, o := range []map[string]any{deployment, replicas, pod} {
+			clusterSSHStorageMap(clusterSSHStorageMap(o, "metadata"), "labels")["borealis.io/engine-node"] = currentName
+		}
+		clusterSSHStorageMap(pod, "spec")["nodeName"] = currentName
+		meta := clusterSSHStorageMap(deployment, "metadata")
+		meta["name"], meta["uid"] = newName, newDeployment
+		meta = clusterSSHStorageMap(replicas, "metadata")
+		meta["name"], meta["uid"] = newName+"-5866b67b66", newRS
+		owner := anySlice(meta["ownerReferences"])[0].(map[string]any)
+		owner["name"], owner["uid"] = newName, newDeployment
+		meta = clusterSSHStorageMap(pod, "metadata")
+		meta["name"], meta["uid"] = holder, uid
+		owner = anySlice(meta["ownerReferences"])[0].(map[string]any)
+		owner["name"], owner["uid"] = newName+"-5866b67b66", newRS
+		objects[maintenanceAPIOwnerPrefix+"deployments/"+newName] = deployment
+		objects[maintenanceAPIOwnerPrefix+"replicasets/"+newName+"-5866b67b66"] = replicas
+		objects[coldPods+"/"+holder] = pod
+		facility.mu.Unlock()
+		run("successor")
+		facility.mu.Lock()
+		ann[initialCompletionKey] = initialDigest("foreign")
+		facility.mu.Unlock()
+		run("mismatch")
+		facility.mu.Lock()
+		defer facility.mu.Unlock()
+		if facility.calls != before || !facility.lostClaim || !facility.lostPatch || !facility.lostRead || !facility.handledRead {
+			t.Fatal("reused founder or missed uncertainty controls")
+		}
+	})
+}
+
+func coldProcess(t *testing.T, db *sql.DB, mode string) {
+	ctx, done := context.WithTimeout(context.Background(), 10*time.Second)
+	defer done()
+	ca, err := base64.StdEncoding.DecodeString(os.Getenv("BOREALIS_COLD_CA"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	url := os.Getenv("BOREALIS_COLD_KUBE")
+	if !strings.HasPrefix(url, "https://127.0.0.1:") {
+		t.Fatal("non-local test authority")
+	}
+	k := &kubernetesAPIClient{baseURL: url, httpClient: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}}}}
+	s, w, err := composeColdController(ctx, gatewayConfig{}, db, k)
+	if mode == "mismatch" {
+		if err == nil {
+			t.Fatal("unverified completion accepted")
+		}
+		return
+	}
+	if err != nil {
+		t.Fatal("compose", err)
+	}
+	s.pendingDB = db
+	s.holder = os.Getenv("BOREALIS_CLUSTER_CONTROLLER_ID")
+	c := &clusterController{startup: s, holder: s.holder, now: time.Now, runner: &kubernetesClusterStepRunner{protected: w, kube: s.kube, namespace: "borealis"}}
+	if s.completed() != (mode == "successor") {
+		t.Fatal("unexpected historical stage")
+	}
+	for i := 0; i < 4; i++ {
+		if mode == "passive" || mode == "lost-claim" || mode == "lost-readback" {
+			err = c.runOnce(ctx)
+		} else {
+			// Stop at the handoff. No ordinary controller duties are authorized.
+			err = s.syncInitial(ctx, c)
+		}
+		if (mode == "lost-claim" || mode == "lost-readback") && i == 1 {
+			if !errors.Is(err, clusterbootstrap.ErrMutationUnknown) {
+				t.Fatal("claim reply", err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatal("sync", i, err)
+		}
+		stage, err := s.stage(ctx)
+		if err != nil {
+			t.Fatal("stage", err)
+		}
+		if mode == "passive" {
+			if stage.sealed || stage.claimed || stage.completed {
+				t.Fatal("unsealed startup became active")
+			}
+			return
+		}
+		if stage.completed {
+			if !s.completed() || !stage.claimed || !stage.sealed {
+				t.Fatal("stage")
+			}
+			if _, err := w.currentRuntimeGrant(); err == nil {
+				t.Fatal("historical completion conferred execution")
+			}
+			return
+		}
+	}
+	t.Fatal("unsettled completion")
+}
+
+const coldPods = "/api/v1/namespaces/borealis/pods"
+
+type coldControlFixture struct {
+	mu                                          sync.Mutex
+	t                                           *testing.T
+	objects                                     map[string]map[string]any
+	job, pod                                    map[string]any
+	client                                      *http.Client
+	token                                       string
+	calls                                       int
+	lostClaim, lostPatch, lostRead, handledRead bool
+}
+
+func (f *coldControlFixture) controller() (string, string) {
+	var name, id string
+	for _, key := range []string{coldPods, maintenanceAPIOwnerPrefix + "deployments"} {
+		obj := copyMap(anySlice(f.objects[key]["items"])[0].(map[string]any))
+		meta := clusterSSHStorageMap(obj, "metadata")
+		f.objects[key+"/"+cleanText(meta["name"])] = obj
+		if key == coldPods {
+			obj["apiVersion"], obj["kind"] = "v1", "Pod"
+			name, id = cleanText(meta["name"]), cleanText(meta["uid"])
+		} else {
+			obj["apiVersion"], obj["kind"] = "apps/v1", "Deployment"
+		}
+	}
+	return name, id
+}
+
+// Kubernetes and cgroup identity are simulated here. The manager request,
+// Unix socket, journal transitions, placement checks and database are real.
+func (f *coldControlFixture) connect(t *testing.T, m *clusterbootstrap.InitialManager) {
+	path := filepath.Join(t.TempDir(), "native.sock")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.token = newClusterUUID()
+	m.Peer = func(ctx context.Context, who clusterbootstrap.InitialCaller) (string, func(context.Context) error, func(), error) {
+		check := func(ctx context.Context) error {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if clusterSSHStorageMap(f.job, "metadata")["uid"] != who.Job || clusterSSHStorageMap(f.pod, "metadata")["uid"] != who.Pod {
+				return errBootstrapPassive
+			}
+			return ctx.Err()
+		}
+		return strings.Repeat("a", 64), check, func() {}, check(ctx)
+	}
+	srv := &http.Server{ReadHeaderTimeout: time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" || r.URL.Path != "/v1/action" || r.Header.Get("X-Borealis-Node-Manager-Token") != f.token {
+			w.WriteHeader(403)
+			return
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 2049))
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		answer, err := m.Accept(r.Context(), raw)
+		if err != nil {
+			f.mu.Lock()
+			if !f.lostRead || f.handledRead {
+				t.Error("native control", err)
+			}
+			f.mu.Unlock()
+			w.WriteHeader(409)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "verb": clusterbootstrap.InitialControlVerb, "result": answer})
+	})}
+	go func() { _ = srv.Serve(l) }()
+	t.Cleanup(func() { _ = srv.Close() })
+	f.client = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}}}
+}
+
+func (f *coldControlFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	type obj = map[string]any
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	path := r.URL.Path
+	if r.Method == "POST" && path == initialJobPath {
+		var job obj
+		if json.NewDecoder(r.Body).Decode(&job) != nil {
+			f.t.Error("invalid job")
+			w.WriteHeader(400)
+			return
+		}
+		f.calls++
+		who := clusterbootstrap.InitialCaller{Job: newClusterUUID(), Pod: newClusterUUID()}
+		meta := clusterSSHStorageMap(job, "metadata")
+		meta["uid"] = who.Job
+		job["status"] = obj{"active": 1}
+		spec := clusterSSHStorageMap(clusterSSHStorageMap(clusterSSHStorageMap(job, "spec"), "template"), "spec")
+		args := anySlice(anySlice(spec["containers"])[0].(obj)["args"])
+		q, err := clusterbootstrap.DecodeInitialRequest(args[1].(string), time.Now())
+		if err != nil {
+			f.t.Error("invalid request", err)
+			w.WriteHeader(400)
+			return
+		}
+		image := anySlice(spec["containers"])[0].(obj)["image"]
+		c := obj{"name": "action", "image": image, "imageID": image, "containerID": "containerd://" + strings.Repeat("a", 64), "state": obj{"running": obj{"startedAt": "2026-01-01T00:00:00Z"}}, "restartCount": 0}
+		pod := obj{"apiVersion": "v1", "kind": "Pod", "spec": spec, "status": obj{"phase": "Running", "containerStatuses": []any{c}}, "metadata": obj{"namespace": "borealis", "name": cleanText(meta["name"]) + "-pod", "uid": who.Pod, "ownerReferences": []any{obj{"apiVersion": "batch/v1", "kind": "Job", "controller": true, "name": meta["name"], "uid": who.Job}}, "labels": obj{"batch.kubernetes.io/controller-uid": who.Job}}}
+		f.job, f.pod = job, pod
+		f.mu.Unlock()
+		raw, err := clusterbootstrap.RequestInitial(r.Context(), f.client, f.token, q, who)
+		f.mu.Lock()
+		if err != nil {
+			if f.lostRead && !f.handledRead && q.Action == clusterbootstrap.CompleteInitial {
+				f.handledRead = true
+			} else {
+				f.t.Error(q.Action, err)
+			}
+			w.WriteHeader(409)
+			return
+		}
+		if q.Action == clusterbootstrap.ClaimInitial && !f.lostClaim {
+			f.lostClaim = true
+			w.WriteHeader(500)
+			return
+		}
+		c["state"] = obj{"terminated": obj{"exitCode": 0, "message": string(raw), "reason": "Completed"}}
+		clusterSSHStorageMap(pod, "status")["phase"] = "Succeeded"
+		job["status"] = obj{"succeeded": 1, "conditions": []any{obj{"type": "Complete", "status": "True"}}}
+		w.WriteHeader(http.StatusCreated)
+		reply(job)
+		return
+	}
+	if r.Method == "PATCH" && path == expansionProjection {
+		var patch obj
+		meta := clusterSSHStorageMap(f.objects[path], "metadata")
+		if json.NewDecoder(r.Body).Decode(&patch) != nil || len(patch) != 1 || clusterSSHStorageMap(patch, "metadata")["uid"] != meta["uid"] || clusterSSHStorageMap(patch, "metadata")["resourceVersion"] != meta["resourceVersion"] || f.lostPatch {
+			f.t.Error("unexpected completion patch")
+			w.WriteHeader(409)
+			return
+		}
+		clusterSSHStorageMap(meta, "annotations")[initialCompletionKey] = clusterSSHStorageMap(clusterSSHStorageMap(patch, "metadata"), "annotations")[initialCompletionKey]
+		meta["resourceVersion"] = "12"
+		f.lostPatch = true
+		w.WriteHeader(500)
+		return
+	}
+	if r.Method == "GET" && path == expansionProjection && f.lostPatch && !f.lostRead {
+		f.lostRead = true
+		w.WriteHeader(503)
+		return
+	}
+	if r.Method == "GET" {
+		if f.job != nil && path == initialJobPath+"/"+cleanText(clusterSSHStorageMap(f.job, "metadata")["name"]) {
+			reply(f.job)
+			return
+		}
+		selector := r.URL.Query().Get("labelSelector")
+		if path == coldPods && strings.HasPrefix(selector, "batch.kubernetes.io/controller-uid=") {
+			reply(obj{"apiVersion": "v1", "kind": "PodList", "metadata": obj{}, "items": []any{f.pod}})
+			return
+		}
+		if body := f.objects[path]; body != nil {
+			if strings.HasSuffix(selector, " in ("+initialControllerRole+")") {
+				body = copyMap(body)
+				body["items"] = anySlice(body["items"])[:1]
+			}
+			reply(body)
+			return
+		}
+	}
+	f.t.Errorf("unexpected fixture request %s %s", r.Method, path)
+	w.WriteHeader(400)
+}

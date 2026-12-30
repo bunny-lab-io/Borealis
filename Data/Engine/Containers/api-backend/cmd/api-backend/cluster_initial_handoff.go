@@ -34,6 +34,7 @@ const (
 )
 
 type initialRead struct {
+	readyDigest                             string
 	Bootstrap                               bootstrapObservation
 	Actor                                   initialActor
 	Signal                                  initialSignalProfile

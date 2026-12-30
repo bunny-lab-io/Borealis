@@ -115,6 +115,7 @@ func (p initialReceipt) observed(r initialRead, id initialIdentity) bool {
 // It may not detach work or leave a child capable of writing after return.
 type initialCustody struct {
 	verifyClaim func(initialReceipt) bool
+	publish     func(context.Context, initialReceipt, func(context.Context) error) error
 	Path        string
 	Intent      initialIntent
 	Clock       func() time.Time
@@ -261,7 +262,7 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 	}
 	return c.locked(ctx, actor == installer, func(j *clusterbootstrap.InitialJournal, p initialReceipt) error {
 		sealed := p.reached(bootstrapSeal)
-		if (actor == installer && sealed) || (actor == controller && !sealed) {
+		if (actor == installer && sealed) || (actor == controller && (!sealed || c.verifyClaim != nil && !c.verifyClaim(p))) {
 			return clusterbootstrap.ErrSessionAuthority
 		}
 		if p.reached(initialReady) && c.Complete == nil {
@@ -341,6 +342,7 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			if actor != controller || step != initialReady || c.Complete == nil {
 				return clusterbootstrap.ErrSessionAuthority
 			}
+			r.readyDigest = initialDigest(p)
 			return c.Complete(ctx, r, check)
 		}
 		if !replay {
@@ -355,14 +357,21 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			if err != nil {
 				return clusterbootstrap.ErrMutationJournal
 			}
+			if step == initialBindController && c.publish != nil {
+				if err := c.publish(ctx, next, check); err != nil {
+					return err
+				}
+			}
 			if err := j.Advance(ctx, raw, check); err != nil {
 				return err
 			}
+			p = next
 		}
 		if step == initialReady && c.Complete != nil {
 			if actor != controller {
 				return clusterbootstrap.ErrSessionAuthority
 			}
+			r.readyDigest = initialDigest(p)
 			return c.Complete(ctx, r, check)
 		}
 		if !initialExternal(step) {
