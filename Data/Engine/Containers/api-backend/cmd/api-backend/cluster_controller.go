@@ -518,6 +518,9 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 		if handled, err := c.advanceProtectedPair(runCtx); handled || err != nil {
 			return err
 		}
+		if handled, err := c.advanceProtectedUpdate(runCtx, leaseGuard); handled || err != nil {
+			return err
+		}
 		if err := c.startup.refresh(runCtx); err != nil {
 			return err
 		}
@@ -634,16 +637,30 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 		}
 		return c.runSSHPreparationParent(runCtx, operation, observe)
 	}
+	return c.runOperationStep(runCtx, leaseGuard, operation)
+}
+
+func (c *clusterController) runOperationStep(runCtx context.Context, leaseGuard *clusterControllerLeaseGuard, operation clusterControllerOperation) error {
+	u, protected := runCtx.Value(privateUpdateKey{}).(*privateUpdate)
+	fail := func(err error) error {
+		if protected {
+			return errors.Join(errExpansionHeld, err)
+		} // retain the checkpoint on an uncertain effect
+		return c.failOperation(runCtx, operation, err)
+	}
 	nodes, err := c.activeNodes(runCtx)
 	if err != nil {
 		if cause := context.Cause(runCtx); cause != nil {
 			return cause
 		}
-		return c.failOperation(runCtx, operation, err)
+		return fail(err)
+	}
+	if protected && !u.target(operation, nodes) {
+		return errExpansionHeld
 	}
 	steps, err := clusterOperationSteps(operation, nodes)
 	if err != nil {
-		return c.failOperation(runCtx, operation, err)
+		return fail(err)
 	}
 	stepIndex := -1
 	for i := range steps {
@@ -653,7 +670,7 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 		}
 	}
 	if stepIndex < 0 {
-		return c.failOperation(runCtx, operation, fmt.Errorf("recorded operation step %q is not valid for current operation state", operation.CurrentStep))
+		return fail(fmt.Errorf("recorded operation step %q is not valid for current operation state", operation.CurrentStep))
 	}
 	step := steps[stepIndex]
 	stepCtx, cancel := context.WithTimeout(runCtx, clusterControllerStepTimeout(step.Name))
@@ -666,11 +683,16 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 		return cause
 	}
 	if err != nil {
-		return c.failOperation(runCtx, operation, fmt.Errorf("%s: %w", step.Name, err))
+		return fail(fmt.Errorf("%s: %w", step.Name, err))
 	}
 	nextStep, err := nextClusterOperationStep(operation, steps, stepIndex)
 	if err != nil {
-		return c.failOperation(runCtx, operation, err)
+		return fail(err)
+	}
+	if protected {
+		if err := u.checkpoint(runCtx, operation, nextStep == ""); err != nil {
+			return err
+		}
 	}
 	if nextStep == "" {
 		return c.completeOperation(runCtx, operation, nodes)
@@ -1737,6 +1759,13 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
  AND o.payload_json::jsonb#>>'{ssh_pair_resume,plan_sha256}'=$6 AND o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}'=$7`
 		args = append(args, pin.Operation, pin.Plan, c.holder)
 	}
+	if u, ok := ctx.Value(privateUpdateKey{}).(*privateUpdate); ok {
+		if len(args) != 4 || u == nil {
+			return operation, false, errExpansionHeld
+		}
+		query += ` AND o.id=$5 AND o.kind='engine_update' AND o.attempt=$6 AND o.current_step=$7 AND o.state=$8 AND c.cluster_id=$9`
+		args = append(args, u.id, u.attempt, u.step, u.state, u.writer.origin.Installation)
+	}
 	err = tx.QueryRowContext(ctx, query+" FOR UPDATE OF o SKIP LOCKED", args...).Scan(&operation.ID, &operation.Kind, &operation.State, &operation.CurrentStep, &targetNodeID, &targetRelease, &targetSHA, &payloadJSON, &operation.Attempt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return clusterControllerOperation{}, false, nil
@@ -1748,6 +1777,9 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 	operation.TargetRelease = targetRelease
 	operation.TargetSHA = targetSHA
 	operation.Payload = parseClusterJSON(payloadJSON)
+	if u, ok := ctx.Value(privateUpdateKey{}).(*privateUpdate); ok && !u.matches(operation) {
+		return operation, false, errExpansionHeld
+	}
 	// Waiting SSH proposals retain their exact confirmed payload and phase.
 	// Reading them never starts preparation or replaces original ownership.
 	if operation.Kind == "ssh_onboarding" && (operation.State == "waiting" || operation.CurrentStep == clusterActivateMemberBoot || clusterSSHPreparedAuthorityPhase(operation.CurrentStep)) {
@@ -4899,6 +4931,14 @@ func (r *kubernetesClusterStepRunner) nodeActionJobOnce(ctx context.Context, ope
 		if !kubernetesAPIErrorHasStatus(err, http.StatusNotFound) {
 			return err
 		}
+		if u, ok := ctx.Value(privateUpdateKey{}).(*privateUpdate); ok {
+			if node.Name != u.name || node.ID != u.node || cleanText(operation.Payload["action_image"]) != actionImage {
+				return errExpansionHeld
+			}
+			if err := u.beforeJob(ctx, operation, jobName); err != nil {
+				return err
+			}
+		}
 		if err := r.kube.doJSON(ctx, http.MethodPost, fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", r.namespace), manifest, "application/json", &existing, 30*time.Second); err != nil {
 			if !kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
 				return err
@@ -4909,7 +4949,11 @@ func (r *kubernetesClusterStepRunner) nodeActionJobOnce(ctx context.Context, ope
 			}
 		}
 	}
-	if err := validateClusterActionJobIdentityForOperation(existing, manifest, operation.Kind == "engine_update"); err != nil {
+	u, private := ctx.Value(privateUpdateKey{}).(*privateUpdate)
+	if private && (node.Name != u.name || node.ID != u.node || !u.reserved(ctx, jobName, actionImage)) {
+		return errExpansionHeld
+	}
+	if err := validateClusterActionJobIdentityForOperation(existing, manifest, operation.Kind == "engine_update" && !private); err != nil {
 		return fmt.Errorf("node action Job %s does not match requested immutable action: %w", jobName, err)
 	}
 	if verb == "EnrollCluster" {

@@ -269,7 +269,12 @@ func clusterReleasesHandler(auth *authService) http.HandlerFunc {
 			return
 		}
 		if query.Get("channel") == "development" {
-			items, err := localSnapshotReleases(currentSHA, k3sVersion, developmentVersionFloor(snapshot))
+			source, err := privateUpdateSource(ctx, auth, snapshot)
+			if err != nil {
+				writeClusterError(w, err)
+				return
+			}
+			items, err := localSnapshotReleases(currentSHA, k3sVersion, source.Floor)
 			if err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "development_catalog_unavailable"})
 				return
@@ -576,8 +581,15 @@ func clusterUpdateHandler(auth *authService) http.HandlerFunc {
 			return
 		}
 		var release map[string]any
+		var source privatePredecessor
 		if clusterSnapshotReleaseRE.MatchString(releaseTag) {
-			release, err = localSnapshotRelease(releaseTag, currentSHA, k3sVersion, developmentVersionFloor(snapshot))
+			source, err = privateUpdateSource(ctx, auth, snapshot)
+			if err != nil {
+				writeClusterError(w, err)
+				return
+			}
+			ctx = context.WithValue(ctx, privatePredecessor{}, source)
+			release, err = localSnapshotRelease(releaseTag, currentSHA, k3sVersion, source.Floor)
 		} else {
 			ctx = clusterContextWithGitHubToken(ctx, auth.store, auth.aegis)
 			release, err = resolveClusterRelease(ctx, releaseTag, current, currentSHA, k3sVersion)
@@ -597,7 +609,7 @@ func clusterUpdateHandler(auth *authService) http.HandlerFunc {
 		payload := map[string]any{"scope": scope, "node_ids": nodeIDs, "release_title": release["title"], "source_release": current, "source_sha": currentSHA, "source_channel": clusterReleaseChannel(current), "release_channel": releaseChannel, "compatibility": release["compatibility"], "source_k3s_version": k3sVersion, "release_immutable": true, "maintenance_outage_acknowledgement": outageAcknowledgement}
 		if releaseChannel == "development" {
 			payload["release_origin"] = "engine_snapshot"
-			payload["development_version_floor"] = developmentVersionFloor(snapshot)
+			payload["development_version_floor"] = source.Floor
 			payload["validation_status"] = "pending"
 		}
 		targetNodeID := ""

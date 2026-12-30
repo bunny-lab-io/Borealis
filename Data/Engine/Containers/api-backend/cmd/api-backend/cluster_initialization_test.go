@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -336,6 +337,54 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 		tx := begin()
 		defer tx.Rollback()
 		exerciseSSHExpansionApproval(t, ctx, tx, f)
+	})
+	t.Run("private predecessor pins immutable floor without rewriting bootstrap", func(t *testing.T) {
+		tx := begin()
+		defer tx.Rollback()
+		b := testPrivateSource()
+		if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET baseline_release=$1,baseline_sha=$2 WHERE id=1`, b.Release, b.SHA); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.pin(ctx, tx, s.ClusterID); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.pin(ctx, tx, s.ClusterID); err != nil {
+			t.Fatal("idempotent readback", err)
+		}
+		wrong := b
+		wrong.AncestorSHA = "1111111111111111111111111111111111111111"
+		if wrong.pin(ctx, tx, s.ClusterID) == nil {
+			t.Fatal("overwrote floor")
+		}
+		u := privateUpdate{id: newClusterUUID(), node: m.NodeID, name: m.Name, address: m.Address, state: "running", step: "expand_schema", source: b, attempt: 1, release: "dev-" + strings.Repeat("c", 64), sha: strings.Repeat("c", 40), writer: expansionWriter{origin: f}}
+		op := clusterControllerOperation{ID: u.id, Payload: map[string]any{"scope": "all", "update_node_ids": []any{m.NodeID}}}
+		if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, u.id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,target_release,target_sha,requested_by,payload_json,created_at,updated_at) VALUES($1,'engine_update','running','expand_schema',$2,$3,'isolated',$4,1,1)`, u.id, u.release, u.sha, marshalClusterJSON(op.Payload)); err != nil {
+			t.Fatal(err)
+		}
+		if u.bound(ctx, tx, op) == nil {
+			t.Fatal("missing original queue approval")
+		}
+		if err := insertClusterEvent(ctx, tx, u.id, "", s.ClusterID, "operation_queued", "queued", "isolated", op.Payload, 1); err != nil {
+			t.Fatal(err)
+		}
+		if err := u.bound(ctx, tx, op); err != nil {
+			t.Fatal("independent queued target match", err)
+		}
+		u.address = "192.0.2.8"
+		if u.bound(ctx, tx, op) == nil {
+			t.Fatal("accepted changed destination")
+		}
+		u.address = m.Address
+		op.Payload["scope"] = "node"
+		if u.bound(ctx, tx, op) == nil {
+			t.Fatal("accepted changed scope")
+		}
+		if b.pin(ctx, tx, s.ClusterID) == nil {
+			t.Fatal("ignored another operation")
+		}
 	})
 	t.Run("current generation singleton upgrade admission", func(t *testing.T) {
 		store := &postgresOperatorStore{db: db}

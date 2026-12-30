@@ -57,6 +57,12 @@ func (k *kubernetesAPIClient) submitProtectedCAS(ctx context.Context, f expansio
 		return errExpansionHeld
 	}
 	switch {
+	case admitted != nil && admitted.ActiveSize == 1:
+		if route != expansionProjection || admitted.ClusterID != f.Installation || admitted.DesiredSize != 1 || !vipScopeUUID(admitted.ActiveOperation) ||
+			!clusterSnapshotReleaseRE.MatchString(admitted.BaselineRelease) || !clusterControllerSHARegex.MatchString(admitted.BaselineSHA) ||
+			meta["uid"] != f.Projection || len(meta) != 2 || len(patch) != 2 || !sourceJSONEqual(patch["spec"], privateReleaseFields(*admitted)) {
+			return errExpansionHeld
+		}
 	case admitted != nil:
 		vip := admitted.EdgeVIP
 		if route != expansionProjection || admitted.ClusterID != f.Installation || admitted.ActiveSize != 3 || admitted.DesiredSize != 3 ||

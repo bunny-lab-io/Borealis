@@ -25,10 +25,11 @@ func (c protectedConnector) Driver() driver.Driver {
 	if c.setup != nil {
 		return protectedDriver{}
 	}
-	return protectedDriver{enqueue: c.enqueuePair, runtime: c.writer.runtime}
+	return protectedDriver{enqueue: c.enqueuePair, update: c.enqueueUpdate, runtime: c.writer.runtime}
 }
 
 type protectedDriver struct {
+	update  func(context.Context, string, clusterMutation) (map[string]any, error)
 	enqueue protectedQueueFunc
 	runtime *expansionRuntime
 }

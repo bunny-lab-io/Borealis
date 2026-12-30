@@ -356,6 +356,12 @@ func (s *postgresOperatorStore) clusterEvents(ctx context.Context, afterID int64
 }
 
 func (s *postgresOperatorStore) createClusterOperation(ctx context.Context, actor string, mutation clusterMutation) (map[string]any, error) {
+	if d, ok := s.db.Driver().(protectedDriver); ok && mutation.Kind == "engine_update" {
+		if d.update == nil {
+			return nil, errExpansionHeld
+		}
+		return d.update(ctx, actor, mutation)
+	}
 	if mutation.Kind == "hmr_start" {
 		return nil, errClusterHMREntryDisabled
 	}
