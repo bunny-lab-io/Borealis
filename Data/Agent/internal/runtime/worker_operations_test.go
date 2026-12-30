@@ -24,7 +24,14 @@ import (
 	"github.com/bunny-lab-io/borealis/go-agent/internal/transport"
 )
 
+var workerTestRoute = workerEffectRoute{
+	workerAssignment: workerAssignment{7, "418a8e09-a0b1-5457-97ec-c247a51a605e", 1},
+	installation:     "dd96042a-89a5-47f8-a182-199f438d6c48", pod: "653b24fa-e875-4ba6-aac6-73336cbc186b",
+	agent: "11111111-2222-3333-4444-555555555555", node: "test",
+}
+
 type workerOperationTestServer struct {
+	protectedKind       string
 	mu                  sync.Mutex
 	grants              map[string]string
 	committed           map[string]string
@@ -59,9 +66,22 @@ func (s *workerOperationTestServer) EmitWithAck(ctx context.Context, event strin
 		nonce, _ := preflight["nonce"].(string)
 		ack["worker_operation_preflight"] = preflight
 		ack["status"] = "deny"
-		if _, terminal := s.committed[token]; !terminal && (s.grants[token] == "" || s.grants[token] == nonce) {
+		if _, terminal := s.committed[token]; !terminal && preflight["settlement"] != true && (s.grants[token] == "" || s.grants[token] == nonce) {
 			s.grants[token] = nonce
 			ack["status"] = "execute"
+		}
+		if preflight["settlement"] == true {
+			ack["status"] = "ungranted"
+			if s.grants[token] == nonce {
+				ack["status"] = "issued"
+			}
+		} else if id, _ := preflight["challenge"].(string); id != "" && ack["status"] == "execute" {
+			now := time.Now().UnixMilli()
+			job, _ := workerOperationInteger(body["job_id"])
+			ack["worker_authority"] = map[string]any{
+				"issued_at_ms": now, "expires_at_ms": now + 5000, "generation": 2, "epoch": 1, "owner": "active",
+				"challenge": id, "binding": workerTestRoute.binding(agentconfig.WorkerOperationKey{Token: token, JobID: job}, nonce, s.protectedKind, id),
+			}
 		}
 		if s.changeProof != nil {
 			s.changeProof(ack)
@@ -830,7 +850,7 @@ func TestTrackedMaintenanceAfterAckRebindsOnlyVerifiedOutcome(t *testing.T) {
 	if err != nil || cfg.Agent.Update.Status != "success" {
 		t.Fatal("missing health evidence", err)
 	}
-	_, maintenance, err := next.journal.DeliveryState()
+	_, maintenance, _, err := next.journal.DeliveryState()
 	if err != nil || len(maintenance) != 1 {
 		t.Fatal("missing grant", err)
 	}
@@ -870,85 +890,118 @@ func TestTrackedMaintenanceAfterAckRebindsOnlyVerifiedOutcome(t *testing.T) {
 }
 
 func TestProtectedWorkerDelayedReservationAndSettlement(t *testing.T) {
-	for _, test := range []string{"current", "withdrawn", "expired_route", "lost_reply", "close_before_grant", "disconnect", "lost_terminal"} {
+	for _, test := range []string{"current", "withdrawn", "expired_route", "expired_final", "lost_reply", "close_before_grant", "disconnect", "lost_terminal", "binding", "wrong_challenge", "wrong_role", "wrong_site", "wrong_destination", "stale_route", "wrong_pod", "wrong_installation", "omitted_permit", "bad_generation", "fractional_epoch", "fractional_job", "expired_epoch"} {
 		t.Run(test, func(t *testing.T) {
 			c, s, path := workerOperationTestFixture(t)
 			current := true
 			c.currentRoute = func() bool { return current }
+			c.identity = workerTestRoute
+			s.protectedKind = "process_management_request"
+			switch test {
+			case "wrong_role":
+				s.protectedKind = "other"
+			case "wrong_site":
+				c.identity.SiteID++
+			case "wrong_destination":
+				c.identity.agent = "99999999-8888-7777-6666-555555555555"
+			case "stale_route":
+				c.identity.Generation++
+			case "wrong_pod":
+				c.identity.pod = workerTestRoute.installation
+			case "wrong_installation":
+				c.identity.installation = workerTestRoute.pod
+			}
 			var original string
 			s.changeProof = func(ack map[string]any) {
-				nonce := ack["worker_operation_preflight"].(map[string]any)["nonce"].(string)
-				if s.preflights == 1 {
-					original = nonce
-					if test == "close_before_grant" {
-						c.close()
-					}
-					return
+				if s.preflights != 1 || workerOperationTestRecord(t, path)["state"] != "intent" {
+					t.Fatal("unexpected recursive authorization")
 				}
-				if nonce != original || workerOperationTestRecord(t, path)["state"] != "granted" {
-					t.Fatal("proof did not bind the original durable grant")
-				}
+				original = ack["worker_operation_preflight"].(map[string]any)["nonce"].(string)
+				permit := ack["worker_authority"].(map[string]any)
 				switch test {
 				case "withdrawn":
 					ack["status"] = "deny"
+					delete(ack, "worker_authority")
+					delete(s.grants, strings.Repeat("a", 32))
 				case "expired_route":
 					current = false
+				case "expired_final":
+					permit["issued_at_ms"] = time.Now().UnixMilli() - 1000
+					permit["expires_at_ms"] = time.Now().UnixMilli() - 1
 				case "lost_reply":
 					s.preflightError = errors.New("lost")
-				case "disconnect":
+				case "close_before_grant", "disconnect":
 					c.close()
 				case "lost_terminal":
 					s.dropTerminal = true
+				case "binding":
+					permit["binding"] = "wrong"
+				case "wrong_challenge":
+					permit["challenge"] = "wrong"
+				case "omitted_permit":
+					delete(ack, "worker_authority")
+				case "bad_generation":
+					permit["generation"] = 0
+				case "fractional_epoch":
+					permit["epoch"] = 1.9
+				case "fractional_job":
+					ack["job_id"] = 17.1
+				case "expired_epoch":
+					permit["epoch"] = 0
 				}
 			}
 			calls := 0
 			handler := c.synchronous("process_management_request", func(context.Context, any) (any, error) {
+				if workerOperationTestRecord(t, path)["state"] != "granted" {
+					t.Fatal("effect before durable acknowledgement")
+				}
 				calls++
 				return map[string]any{"ok": true}, nil
 			}, nil)
-			_, _ = handler(context.Background(), map[string]any{"job_id": 17})
+			ctx := context.Background()
+			_, _ = handler(ctx, map[string]any{"job_id": 17})
 			if calls != 0 || s.preflights != 0 {
 				t.Fatal("untracked fallback")
 			}
-			_, _ = handler(context.Background(), workerOperationTestPayload())
+			_, _ = handler(ctx, workerOperationTestPayload())
 			want := 0
 			if test == "current" || test == "lost_terminal" {
 				want = 1
 			}
-			proofs := 2
-			if test == "close_before_grant" {
-				proofs = 1
+			if calls != want || s.preflights != 1 {
+				t.Fatalf("calls=%d preflights=%d", calls, s.preflights)
 			}
-			if calls != want || s.preflights != proofs || len(s.receipts) != 1 {
-				t.Fatalf("calls=%d preflights=%d receipts=%d", calls, s.preflights, len(s.receipts))
+			if test == "lost_reply" && (len(s.receipts) != 0 || workerOperationTestRecord(t, path)["state"] != "intent") {
+				t.Fatal("lost authority treated as execution")
 			}
-			if strings.Contains(s.receipts[0], `"status":"Failed"`) != (want == 0) {
-				t.Fatal("incorrect terminal")
-			}
-			if test == "lost_terminal" {
-				s.dropTerminal = false
-				replacement := workerOperationTestConnection(t, path, s, c.outbox)
-				replacement.currentRoute = func() bool { return true }
-				replacement.replay(context.Background())
-				if len(s.receipts) != 2 || s.receipts[0] != s.receipts[1] {
-					t.Fatal("terminal not replayed exactly")
-				}
-			}
-			// The journal prunes acknowledged receipts. A still-connected
-			// Agent must get a definitive server denial for the new nonce.
-			prior := len(s.receipts)
+			s.changeProof = nil
 			s.preflightError = nil
+			s.dropTerminal = false
+			replacement := workerOperationTestConnection(t, path, s, c.outbox)
+			replacement.currentRoute = func() bool { return true }
+			replacement.identity = workerTestRoute
+			replacement.replay(ctx)
+			if test == "withdrawn" {
+				if len(s.receipts) != 0 {
+					t.Fatal("deny must not create terminal")
+				}
+				return
+			}
+			if len(s.receipts) == 0 || strings.Contains(s.receipts[0], `"status":"Failed"`) != (want == 0) {
+				t.Fatal("incorrect terminal", s.receipts)
+			}
+			if test == "lost_terminal" && (len(s.receipts) != 2 || s.receipts[0] != s.receipts[1]) {
+				t.Fatal("terminal not replayed exactly")
+			}
+			workerOperationTestPending(t, replacement, 0)
+			prior := len(s.receipts)
 			s.changeProof = func(reply map[string]any) {
 				if reply["status"] != "deny" || reply["worker_operation_preflight"].(map[string]any)["nonce"] == original {
 					t.Fatal("replayed grant")
 				}
 			}
-			_, _ = handler(context.Background(), workerOperationTestPayload())
-			expected := 3
-			if test == "disconnect" || test == "close_before_grant" || test == "expired_route" {
-				expected = proofs
-			}
-			if calls != want || s.preflights != expected || len(s.receipts) != prior {
+			_, _ = replacement.synchronous("process_management_request", func(context.Context, any) (any, error) { calls++; return nil, nil }, nil)(ctx, workerOperationTestPayload())
+			if calls != want || len(s.receipts) != prior {
 				t.Fatal("settled operation reached handler twice")
 			}
 		})
@@ -958,6 +1011,8 @@ func TestProtectedWorkerDelayedReservationAndSettlement(t *testing.T) {
 func TestProtectedShellReproofUsesBoundConnection(t *testing.T) {
 	c, s, path := workerOperationTestFixture(t)
 	c.currentRoute = func() bool { return true }
+	s.protectedKind = "shell"
+	c.identity = workerTestRoute
 	packet := workerOperationTestPayload()
 	delete(packet, "action")
 	packet["type"], packet["session_id"] = "worker_operation_bind", "session-1"
@@ -970,7 +1025,22 @@ func TestProtectedShellReproofUsesBoundConnection(t *testing.T) {
 	if successor.checkShellInput(context.Background(), packet) {
 		t.Fatal("replacement revived old grant")
 	}
-	s.changeProof = func(ack map[string]any) { ack["status"] = "deny" }
+	var old map[string]any
+	s.changeProof = func(ack map[string]any) { old = ack["worker_authority"].(map[string]any) }
+	if !c.checkShellInput(context.Background(), packet) {
+		t.Fatal("fresh input")
+	}
+	s.changeProof = func(ack map[string]any) { ack["worker_authority"] = old }
+	if c.checkShellInput(context.Background(), packet) {
+		t.Fatal("replayed prior input")
+	}
+	for k, value := range map[string]any{"owner": "replaced", "generation": 4, "epoch": 4} {
+		s.changeProof = func(ack map[string]any) { ack["worker_authority"].(map[string]any)[k] = value }
+		if c.checkShellInput(context.Background(), packet) {
+			t.Fatal("changed owner", k)
+		}
+	}
+	s.changeProof = func(ack map[string]any) { ack["status"] = "deny"; delete(ack, "worker_authority") }
 	if c.checkShellInput(context.Background(), packet) {
 		t.Fatal("vetoed input accepted")
 	}

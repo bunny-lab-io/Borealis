@@ -179,6 +179,42 @@ func (j *WorkerOperations) AbandonPreflight(key WorkerOperationKey) {
 	}
 }
 
+// Protected receipt recovery cannot authorize a launch. A matching server
+// grant retains its charge until the terminal is durably delivered. A racing
+// transition to granted wins atomically and may never be reported unstarted.
+func (j *WorkerOperations) SettleUnstarted(key WorkerOperationKey, nonce string, issued bool) error {
+	return j.locked(func() error {
+		if j.freshClaims[key.Token] != "" {
+			return ErrWorkerOperationJournal
+		}
+		file, err := j.load()
+		if err != nil {
+			return err
+		}
+		for i, record := range file.Records {
+			if record.Key != key || record.PreflightNonce != nonce || record.State != "intent" {
+				continue
+			}
+			if !issued {
+				file.Records = append(file.Records[:i], file.Records[i+1:]...)
+			} else {
+				receipt, err := json.Marshal(map[string]any{
+					"job_id": key.JobID, "status": "Failed", "stdout": "", "stderr": "Execution authority unavailable before launch.",
+					"context": map[string]any{"worker_operation": map[string]any{"version": 1, "token": key.Token}},
+				})
+				if err != nil || !validWorkerOperationReceipt(key, receipt) {
+					return ErrWorkerOperationJournal
+				}
+				digest := sha256.Sum256(receipt)
+				record.State, record.Receipt, record.ReceiptSHA256 = "terminal", receipt, hex.EncodeToString(digest[:])
+				file.Records[i] = record
+			}
+			return j.save(file)
+		}
+		return ErrWorkerOperationJournal
+	})
+}
+
 func (j *WorkerOperations) Complete(key WorkerOperationKey, receipt []byte) error {
 	if !validWorkerOperationReceipt(key, receipt) {
 		return ErrWorkerOperationJournal
@@ -225,13 +261,15 @@ func (j *WorkerOperations) transition(key WorkerOperationKey, receipt []byte, co
 }
 
 func (j *WorkerOperations) Pending() ([]WorkerOperationRecord, error) {
-	records, _, err := j.DeliveryState()
+	records, _, _, err := j.DeliveryState()
 	return records, err
 }
 
 // DeliveryState never grants execution. Return maintenance keys separately so
 // the reconnected Agent can check for a matching durable updater outcome.
-func (j *WorkerOperations) DeliveryState() (records []WorkerOperationRecord, maintenance []WorkerOperationKey, err error) {
+// Include intents with no live local preflight. SettleUnstarted compares
+// state again under the cross-process lock before changing anything.
+func (j *WorkerOperations) DeliveryState() (records []WorkerOperationRecord, maintenance []WorkerOperationKey, intents []WorkerOperationRecord, err error) {
 	err = j.locked(func() error {
 		file, err := j.load()
 		if err != nil {
@@ -242,6 +280,8 @@ func (j *WorkerOperations) DeliveryState() (records []WorkerOperationRecord, mai
 				records = append(records, record)
 			} else if record.State == "granted" && record.Key.Event == "agent_maintenance_request" {
 				maintenance = append(maintenance, record.Key)
+			} else if record.State == "intent" && j.freshClaims[record.Key.Token] == "" {
+				intents = append(intents, record)
 			}
 		}
 		return nil

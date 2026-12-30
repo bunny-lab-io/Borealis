@@ -47,7 +47,8 @@ type workerOperationOutbox struct {
 
 type activeWorkerOperation struct {
 	agentconfig.WorkerOperationKey
-	nonce string
+	nonce, kind string
+	owner       workerEffectOwner
 }
 
 type workerOperationConnection struct {
@@ -57,6 +58,8 @@ type workerOperationConnection struct {
 	outbox              *workerOperationOutbox
 	mu                  sync.Mutex
 	active              map[string]activeWorkerOperation
+	identity            workerEffectRoute
+	reconcileIndex      int
 	currentRoute        func() bool
 	closed              bool
 	stopReplay          func()
@@ -183,30 +186,20 @@ func workerOperationProof(ack []any, key agentconfig.WorkerOperationKey, nonce s
 	return status, nil
 }
 
-// Confirm the original reservation using the same nonce. This may neither
-// create a second intent nor adopt a replacement connection. Only an exact
-// response on the still verified route can reach the local effect.
-func (c *workerOperationConnection) preflight(ctx context.Context, key agentconfig.WorkerOperationKey, nonce string) (string, error) {
-	const budget = 10 * time.Second
+func (c *workerOperationConnection) preflight(ctx context.Context, key agentconfig.WorkerOperationKey, nonce, kind string) (workerDecision, error) {
 	if c.currentRoute != nil {
-		if !c.currentRoute() {
-			return "", errWorkerOperation
-		}
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, budget)
-		defer cancel()
+		return c.requestWorkerDecision(ctx, key, nonce, kind, false)
 	}
+	const budget = 10 * time.Second
 	ack, err := c.emitter.EmitWithAck(ctx, "quick_job_progress", map[string]any{
 		"job_id": key.JobID, "status": "Running", "context": map[string]any{"worker_operation": workerOperationCorrelation(key.Token)},
 		"worker_operation_preflight": map[string]any{"version": 1, "nonce": nonce},
 	}, budget)
 	if err != nil {
-		return "", err
+		return workerDecision{}, err
 	}
-	if c.currentRoute != nil && (ctx.Err() != nil || !c.currentRoute()) {
-		return "", errWorkerOperation
-	}
-	return workerOperationProof(ack, key, nonce)
+	status, err := workerOperationProof(ack, key, nonce)
+	return workerDecision{status: status}, err
 }
 
 func (c *workerOperationConnection) verifyActive(ctx context.Context, key agentconfig.WorkerOperationKey) bool {
@@ -216,13 +209,13 @@ func (c *workerOperationConnection) verifyActive(ctx context.Context, key agentc
 	if c.currentRoute == nil || !open || op.WorkerOperationKey != key || op.nonce == "" || ctx.Err() != nil {
 		return false
 	}
-	decision, err := c.preflight(ctx, key, op.nonce)
-	if err != nil || decision != "execute" {
+	decision, err := c.preflight(ctx, key, op.nonce, op.kind)
+	if err != nil || decision.owner != op.owner {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.closed && c.active[key.Token] == op && c.currentRoute() && ctx.Err() == nil
+	return !c.closed && c.active[key.Token] == op && c.currentRoute() && ctx.Err() == nil && decision.current()
 }
 
 func (c *workerOperationConnection) checkShellInput(ctx context.Context, binding map[string]any) bool {
@@ -272,11 +265,12 @@ func (c *workerOperationConnection) begin(ctx context.Context, event string, pay
 	// Only the process that durably created this intent may obtain a fresh grant.
 	// Every non-successful transport/proof path leaves uncertainty fenced.
 	defer c.journal.AbandonPreflight(key)
-	decision, err := c.preflight(ctx, key, record.PreflightNonce)
+	kind := workerEffectKind(event, owned)
+	decision, err := c.preflight(ctx, key, record.PreflightNonce, kind)
 	if err != nil {
 		return owned, key, true, false, err
 	}
-	if decision == "deny" {
+	if decision.status == "deny" {
 		if err := c.journal.DiscardDenied(key, record.PreflightNonce); err != nil {
 			return owned, key, true, false, err
 		}
@@ -292,12 +286,12 @@ func (c *workerOperationConnection) begin(ctx context.Context, event string, pay
 		c.mu.Unlock()
 		return owned, key, true, false, errWorkerOperation
 	}
-	c.active[token] = activeWorkerOperation{key, record.PreflightNonce}
+	c.active[token] = activeWorkerOperation{WorkerOperationKey: key, nonce: record.PreflightNonce, kind: kind, owner: decision.owner}
+	// Verify the final proof after the journal write. This issued token remains
+	// charged even across closure until the exact terminal receipt commits.
+	valid := c.currentRoute == nil || (!c.closed && c.currentRoute() && ctx.Err() == nil && decision.current())
 	c.mu.Unlock()
-	// The first reply may have been delayed across closure or the durable
-	// journal write. No handler has been invoked on rejection, so a failed
-	// terminal is conclusive even when the verification response was lost.
-	if c.currentRoute != nil && !c.verifyActive(ctx, key) {
+	if !valid {
 		c.complete(key, owned, "Failed", "", "Dispatch authority unavailable before execution.", nil)
 		return owned, key, true, false, errWorkerOperation
 	}
@@ -633,10 +627,29 @@ func (c *workerOperationConnection) replay(ctx context.Context) {
 			return
 		}
 	}
-	retained, maintenance, err := c.journal.DeliveryState()
+	retained, maintenance, intents, err := c.journal.DeliveryState()
 	if err != nil {
 		c.outbox.logger.Printf("tracked terminal replay unavailable: %v", err)
 		return
+	}
+	// One bounded query per replay. Rotate across unresolved intents so one
+	// unreachable historical operation cannot strand later receipts.
+	if c.currentRoute != nil && c.currentRoute() && ctx.Err() == nil && len(intents) > 0 {
+		intent := intents[c.reconcileIndex%len(intents)]
+		c.reconcileIndex = (c.reconcileIndex + 1) % len(intents)
+		d, err := c.requestWorkerDecision(ctx, intent.Key, intent.PreflightNonce, "", true)
+		if err == nil {
+			err = c.journal.SettleUnstarted(intent.Key, intent.PreflightNonce, d.status == "issued")
+			if err == nil && d.status == "issued" {
+				retained, err = c.journal.Pending()
+				if err != nil {
+					return
+				}
+			}
+		}
+		if err != nil {
+			c.outbox.logger.Printf("tracked preflight unresolved; retaining intent")
+		}
 	}
 	if len(maintenance) > 0 && ctx.Err() == nil {
 		cfg, loadErr := agentconfig.Load(c.configPath)

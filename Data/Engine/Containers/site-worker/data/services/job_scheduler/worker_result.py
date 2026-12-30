@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import ipaddress
 import json
 import os
+import secrets
 import socket
 import ssl
+import time
 from pathlib import Path
 
 from urllib3 import HTTPSConnectionPool
 
-from .worker_admission import AdmissionError, wire_operation
+from .worker_admission import AdmissionError, wire_operation, _integer, _json, _object
 
 
 _CA_FILE = "/var/run/borealis/worker-edge-ca/ca.crt"
 _TOKEN_FILE = Path("/var/run/borealis/worker-vip-identity/token")
 
 
-def report_agent_result(receipt, site, pod, generation, agent_guid):
+def report_agent_result(receipt, site, pod, generation, agent_guid, protected=False):
     """Only an authenticated, operation-specific reply permits legacy handling."""
     operation = wire_operation(receipt["context"]["worker_operation"])
     job = receipt.get("job_id")
@@ -35,7 +38,7 @@ def report_agent_result(receipt, site, pod, generation, agent_guid):
         "job_id": job, "token": operation["token"], "status": receipt["status"],
         "stdout": receipt["stdout"], "stderr": receipt["stderr"],
     }, ensure_ascii=False).encode("utf-8")
-    vip, hostname, trust, token = _edge_identity()
+    vip, hostname, trust, token = _edge_identity(protected)
     with HTTPSConnectionPool(vip, 443, ssl_context=trust, assert_hostname=hostname, server_hostname=hostname) as pool:
         response = pool.request(
             "POST", "/api/internal/job-scheduler/agent-result", body=body, timeout=12,
@@ -60,8 +63,17 @@ def report_agent_result(receipt, site, pod, generation, agent_guid):
     raise AdmissionError("worker_result_uncommitted")
 
 
-def _edge_identity():
-    vip = str(ipaddress.IPv4Address(os.environ["BOREALIS_CLUSTER_EDGE_VIP"]))
+def _edge_identity(protected=False):
+    address = os.environ.get("BOREALIS_CLUSTER_EDGE_VIP", "")
+    if protected:
+        direct = os.environ.get("BOREALIS_ENGINE_DIRECT_EDGE_IP", "")
+        if bool(address) == bool(direct):
+            raise AdmissionError("worker_result_tls_unavailable")
+        address = address or direct
+    ip = ipaddress.IPv4Address(address)
+    if protected and (ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_reserved or ip.is_link_local):
+        raise AdmissionError("worker_result_tls_unavailable")
+    vip = str(ip)
     hostname = os.environ["BOREALIS_PUBLIC_HOSTNAME"]
     mode = os.environ["BOREALIS_ENGINE_NETWORK_MODE"].lower()
     if mode not in {"local", "public"} or not hostname:
@@ -75,9 +87,47 @@ def _edge_identity():
     return vip, hostname, trust, token
 
 
-def connect_approved_shell(ticket, pod_uid, approval, timeout):
+def verify_worker_effect(_conn, installation, effect, proof):
+    """Private Worker transport. The existing SQL owner is the only issuer.
+    No row lookup or registration lock is acquired by this call. Never send
+    ticket or grant material, job data or arbitrary caller-supplied fields.
+    """
+    scope = {name: proof[name] for name in ("worker_guid", "site_id", "pod_uid", "node_name", "route_generation")}
+    scope.update(installation=installation, effect=effect, challenge=proof.get("challenge") or secrets.token_hex(16),
+                 kind=proof["kind"] or "", agent_guid=proof["agent_guid"] or "", job_id=proof["job_id"] or 0)
+    for name in ("token", "grant_nonce"):
+        value = proof[name]
+        scope[name + "_sha256"] = hashlib.sha256(value.encode("ascii")).hexdigest() if value else ""
+    body = _json(scope).encode("ascii")
+    address, hostname, trust, token = _edge_identity(True)
+    start = time.monotonic()
+    with HTTPSConnectionPool(address, 443, ssl_context=trust, assert_hostname=hostname, server_hostname=hostname) as pool:
+        response = pool.request(
+            "POST", "/api/internal/job-scheduler/worker-authority", body=body, timeout=2,
+            headers={"Host": hostname, "Content-Type": "application/json", "Authorization": "Bearer " + token},
+            redirect=False, retries=False, preload_content=False,
+        )
+        try:
+            raw = response.read(1025)
+            if response.status != 200 or len(raw) > 1024:
+                raise AdmissionError("worker_authority_unavailable")
+            permit = _object(raw.decode("utf-8"))
+        finally:
+            response.close()
+    if (time.monotonic() - start >= 2 or set(permit) != {
+            "binding", "challenge", "owner", "generation", "epoch", "issued_at_ms", "expires_at_ms"}
+            or permit["challenge"] != scope["challenge"] or permit["binding"] != hashlib.sha256(body).hexdigest()
+            or not isinstance(permit["owner"], str) or not 0 < len(permit["owner"]) <= 253
+            or not all(_integer(permit[k]) for k in ("generation", "epoch", "issued_at_ms", "expires_at_ms"))
+            or permit["expires_at_ms"] <= time.time_ns() // 1_000_000
+            or permit["expires_at_ms"] - permit["issued_at_ms"] <= (time.monotonic() - start) * 1000):
+        raise AdmissionError("worker_authority_unavailable")
+    return {"scope": scope, "permit": permit}
+
+
+def connect_approved_shell(ticket, pod_uid, approval, timeout, protected=False):
     """Upgrade only the admitted shell. Leave Agent frames on the TLS socket."""
-    vip, hostname, trust, token = _edge_identity()
+    vip, hostname, trust, token = _edge_identity(protected)
     body = json.dumps({"pod_uid": pod_uid, "job_id": ticket.job_id,
                        "token": ticket.token, "approval": approval}).encode("ascii")
     raw = socket.create_connection((vip, 443), timeout=timeout)

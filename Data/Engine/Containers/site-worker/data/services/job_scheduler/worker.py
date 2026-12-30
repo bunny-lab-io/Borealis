@@ -370,6 +370,13 @@ def _lanes_with_agent_sockets(lanes: list[str], connected_device_count: int, onl
     return current
 
 
+def run_authenticated_worker() -> None:
+    """Private C2 composition only. Never infer identity from an absent VIP."""
+    from .worker_result import verify_worker_effect
+    run_protected_worker(WorkerExpansionGuard(
+        os.environ.get("BOREALIS_INSTALLATION_ID", ""), verify_worker_effect, authenticated=True))
+
+
 def run_protected_worker(guard: WorkerExpansionGuard) -> None:
     """Private composition only. No CLI, environment switch or default verifier."""
     if guard is None:

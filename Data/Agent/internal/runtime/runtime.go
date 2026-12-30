@@ -487,6 +487,9 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 			payload["capabilities"].(map[string]any)["helper_contexts"] = []string{"currentuser"}
 		}
 		operations.addRegistrationCapabilities(payload)
+		if protectedWorkerMode {
+			payload["worker_authority_version"] = 1
+		}
 		if route.RequireWorkerRouteAck {
 			payload["route_generation"] = route.RouteGeneration
 		}
@@ -496,6 +499,13 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 		}
 		if err := validateSocketRegistrationAck(ack, route); err != nil {
 			return err
+		}
+		if protectedWorkerMode {
+			identity, err := workerIdentity(ack, route, a.authClient.GUID())
+			if err != nil {
+				return err
+			}
+			operations.identity = identity
 		}
 		if route.RequireWorkerRouteAck {
 			routeVerified.Store(true)
@@ -508,6 +518,13 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 			if err = validateSocketRegistrationAck(ack, route); err != nil {
 				routeVerified.Store(false)
 				return err
+			}
+			if protectedWorkerMode {
+				confirmation, err := workerIdentity(ack, route, a.authClient.GUID())
+				if err != nil || confirmation != operations.identity {
+					routeVerified.Store(false)
+					return errWorkerOperation
+				}
 			}
 		}
 		operations.startReplay(ctx)

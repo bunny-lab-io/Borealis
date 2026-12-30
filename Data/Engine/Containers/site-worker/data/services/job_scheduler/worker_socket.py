@@ -1786,6 +1786,11 @@ class SiteWorkerSocketRuntime:
                         type(data["route_generation"]) is not int or data["route_generation"] != generation):
                     return {"error": "worker_placement_changed", "status_code": 409}
                 ack["route_generation"] = generation
+                if self.admission.authenticated:
+                    if (not isinstance(data, dict) or type(data.get("worker_authority_version")) is not int
+                            or data["worker_authority_version"] != 1 or "route_generation" not in data):
+                        return {"error": "worker_authority_required", "status_code": 409}
+                    ack["worker_identity"] = self.admission.registration_identity()
                 # New Agents compare this reply with their authenticated Engine
                 # assignment before becoming eligible for queued operations.
                 if isinstance(data, dict) and "route_generation" in data and data.get("confirm_route") is not True:
@@ -2085,7 +2090,7 @@ class SiteWorkerSocketRuntime:
             attempts += 1
             try:
                 if self.admission.protected or os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1":
-                    tcp = connect_approved_shell(ticket, self.admission.pod_uid, approval, min(7.0, remaining))
+                    tcp = connect_approved_shell(ticket, self.admission.pod_uid, approval, min(7.0, remaining), self.admission.authenticated)
                 else:
                     tcp = socket.create_connection((peer.address, int(port)), timeout=min(_CONNECT_TIMEOUT_SECONDS, max(0.5, remaining)))
                 _configure_tcp_socket(tcp)
@@ -2168,7 +2173,8 @@ class SiteWorkerSocketRuntime:
                         generation = self._registered_generations.get(request.sid)
                     if generation is None:
                         raise AdmissionError("worker_placement_changed")
-                    ack = self.admission.preflight(data, agent_guid=guid, generation=generation)
+                    ack = self.admission.preflight(data, agent_guid=guid, generation=generation,
+                                                   registration=self._locked_agent_activity)
                     if ack["status"] == "execute":
                         with self._registration_lock:
                             if self._registered_generations.get(request.sid) != generation or self._receipt_agent_guid() != guid:
@@ -2256,7 +2262,7 @@ class SiteWorkerSocketRuntime:
                     if cluster_receipt:
                         with self._registration_lock:
                             generation = self._registered_generations.get(request.sid)
-                        ack = report_agent_result(data, self.site_id, self.admission.pod_uid, generation, agent_guid)
+                        ack = report_agent_result(data, self.site_id, self.admission.pod_uid, generation, agent_guid, self.admission.authenticated)
                         if ack is not None:
                             return ack
                     ack = self.admission.complete(

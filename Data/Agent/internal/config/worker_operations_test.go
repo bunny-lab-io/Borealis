@@ -341,3 +341,63 @@ func TestWorkerOperationsCrossProcessClaim(t *testing.T) {
 		t.Fatalf("cross-process fresh claims=%d", fresh)
 	}
 }
+
+func TestProtectedIntentSettlementOnlyAfterVerifiedOutcome(t *testing.T) {
+	for _, mode := range []string{"unissued", "issued", "late_phase", "competing_grant"} {
+		t.Run(mode, func(t *testing.T) {
+			j, key, receipt := workerJournalFixture(t)
+			rec, fresh, err := j.Begin(key)
+			if err != nil || !fresh {
+				t.Fatal(err)
+			}
+			if _, _, pending, err := j.DeliveryState(); err != nil || len(pending) != 0 {
+				t.Fatal("local preflight still active", err)
+			}
+			if err := j.SettleUnstarted(key, rec.PreflightNonce, true); err == nil {
+				t.Fatal("settled a live local preflight")
+			}
+			other, err := OpenWorkerOperations(filepath.Join(filepath.Dir(j.path), "agent.json"), "agent-identity", "https://engine.example")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, pending, err := other.DeliveryState()
+			if err != nil || len(pending) != 1 || pending[0].PreflightNonce != rec.PreflightNonce || pending[0].Key != key {
+				t.Fatal("lost intent", err)
+			}
+			if err = other.SettleUnstarted(key, "bogus", true); err == nil {
+				t.Fatal("unbound settlement")
+			}
+			if mode == "competing_grant" {
+				if err = j.Grant(key, rec.PreflightNonce); err != nil {
+					t.Fatal(err)
+				}
+				if err = other.SettleUnstarted(key, rec.PreflightNonce, true); err == nil {
+					t.Fatal("reported an already granted handler as unstarted")
+				}
+				if err = j.Complete(key, receipt); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if mode != "late_phase" {
+				j.AbandonPreflight(key)
+			}
+			if err = other.SettleUnstarted(key, rec.PreflightNonce, mode != "unissued"); err != nil {
+				t.Fatal(err)
+			}
+			if err = j.Grant(key, rec.PreflightNonce); err == nil {
+				t.Fatal("delayed grant regained execution")
+			}
+			terminals, err := j.Pending()
+			if mode == "unissued" {
+				if err != nil || len(terminals) != 0 {
+					t.Fatal("terminal for never-issued work", err)
+				}
+				return
+			}
+			if err != nil || len(terminals) != 1 || !bytes.Contains(terminals[0].Receipt, []byte("\"Failed\"")) {
+				t.Fatal("failed terminal missing", err)
+			}
+		})
+	}
+}

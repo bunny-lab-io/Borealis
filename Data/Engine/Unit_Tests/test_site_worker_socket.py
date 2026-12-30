@@ -204,7 +204,10 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active",
         conn.close()
     factory = _db_factory(db_path)
     _initialize(factory)
-    owner = seed_worker(factory, site=site_id, worker="22222222-2222-4222-8222-222222222222")
+    # Authenticated transport uses the deterministic K3s Worker GUID for Site 7.
+    guid = ("418a8e09-a0b1-5457-97ec-c247a51a605e" if expansion is not None and expansion.authenticated
+            else "22222222-2222-4222-8222-222222222222")
+    owner = seed_worker(factory, site=site_id, worker=guid)
     signer = signer or Ed25519PrivateKey.generate()
     (Path(os.environ["BOREALIS_ENGINE_SECRET_PATH"]).parent / "worker-jwt.pub").write_bytes(signer.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw))
     issued = int(time.time())
@@ -212,7 +215,7 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active",
                         "ssl_key_fingerprint": fingerprint, "token_version": 1,
                         "iat": issued, "nbf": issued, "exp": issued + 900}, signer, algorithm="EdDSA")
     runtime = SiteWorkerSocketRuntime(
-        worker_guid="22222222-2222-4222-8222-222222222222",
+        worker_guid=guid,
         site_id=site_id,
         host="127.0.0.1",
         port=59001,
@@ -3127,7 +3130,7 @@ def test_maintenance_rejects_mismatched_target_before_admission(tmp_path,monkeyp
     assert agent.get_received() == [] and _claim_count(runtime) == 0
 
 
-def _protected_runtime(tmp_path, monkeypatch, verify):
+def _protected_runtime(tmp_path, monkeypatch, verify, *, authenticated=False):
     monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
     monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
     monkeypatch.setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
@@ -3137,7 +3140,7 @@ def _protected_runtime(tmp_path, monkeypatch, verify):
         assert conn._raw_connection.in_transaction
     monkeypatch.setattr(worker_socket.WorkerExpansionGuard, "lock", local_lock)
     installation = "dd96042a-89a5-47f8-a182-199f438d6c48"
-    guard = worker_socket.WorkerExpansionGuard(installation, verify)
+    guard = worker_socket.WorkerExpansionGuard(installation, verify, authenticated=authenticated)
     runtime, token = _runtime(tmp_path, expansion=guard)
     node = runtime.admission.node_name
     with runtime.db_conn_factory() as conn:
@@ -3217,7 +3220,7 @@ def test_protected_grant_reply_progress_and_exact_terminal(tmp_path, monkeypatch
     agent.disconnect()
 
 
-@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize("protected", [False, True, "authenticated"])
 def test_worker_startup_holds_identity_through_configuration(tmp_path, monkeypatch, protected):
     import fcntl
     import os
@@ -3244,7 +3247,10 @@ def test_worker_startup_holds_identity_through_configuration(tmp_path, monkeypat
     monkeypatch.setattr(worker, "load_runtime_config", stop_before_database)
     try:
         with pytest.raises(RuntimeError, match="fixture reached configuration"):
-            if protected:
+            if protected == "authenticated":
+                monkeypatch.setenv("BOREALIS_INSTALLATION_ID", "dd96042a-89a5-47f8-a182-199f438d6c48")
+                worker.run_authenticated_worker()
+            elif protected:
                 guard = worker.WorkerExpansionGuard("dd96042a-89a5-47f8-a182-199f438d6c48", lambda *args: False)
                 worker.run_protected_worker(guard)
             else:
@@ -3261,6 +3267,9 @@ def test_protected_worker_heartbeat_rolls_back_on_expiry(tmp_path, monkeypatch):
     from Data.Engine.services.job_scheduler import worker
     with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
         worker.run_protected_worker(None)
+    monkeypatch.delenv("BOREALIS_INSTALLATION_ID", raising=False)
+    with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+        worker.run_authenticated_worker()
     allowed = [True, False, True, True]
     runtime, _ = _protected_runtime(tmp_path, monkeypatch, lambda *args: allowed.pop(0))
     def beat(conn):
@@ -3324,3 +3333,298 @@ def test_protected_transfer_releases_only_before_send(tmp_path, monkeypatch, dir
     assert _claim_count(runtime) == int(uncertain)
     assert len(runtime._file_transfer_store._sessions) == len(runtime._file_custody_ids) == len(runtime._file_custody) == int(uncertain)
     agent.disconnect()
+
+def test_private_worker_entry_is_build_selected(tmp_path):
+    root = Path(__file__).resolve().parents[1] / "Containers" / "site-worker"
+    recipe = (root / "Dockerfile").read_text()
+    script = recipe.split("ARG BOREALIS_BUILD_VARIANT=default\nRUN ", 1)[1].split("\n\nENTRYPOINT", 1)[0]
+    script = script.replace("/usr/local/bin/borealis-site-worker", "./entry")
+    for variant in ("default", "borealis_c2", "bad"):
+        path = tmp_path / "entry"
+        path.write_bytes((root / "entrypoint.sh").read_bytes())
+        rc = subprocess.run(["sh", "-ec", script], cwd=tmp_path,
+                            env={"PATH": os.environ["PATH"], "BOREALIS_BUILD_VARIANT": variant}).returncode
+        assert (rc == 0) == (variant != "bad")
+        if not rc:
+            entry = "worker_c2" if variant == "borealis_c2" else "worker"
+            assert path.read_text().splitlines()[-1] == "exec python -m Data.Engine.services.job_scheduler." + entry
+
+
+@pytest.fixture
+def authority_edge(tmp_path, monkeypatch):
+    """Real verified loopback TLS. Only the API's SQL/quorum observer is synthetic."""
+    import hashlib
+    import ssl
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from Data.Engine.services.job_scheduler import worker_result
+    cert, key, token = (tmp_path / name for name in ("edge.pem", "edge.key", "projected"))
+    subprocess.run(["openssl","req","-new","-x509","-newkey","ec","-pkeyopt","ec_paramgen_curve:P-256",
+                    "-nodes","-days","1","-subj","/CN=result.test","-addext",
+                    "subjectAltName=DNS:result.test,IP:127.0.0.1","-out",str(cert),"-keyout",str(key)],
+                   check=True, capture_output=True)
+    token.write_text("fixture")
+    monkeypatch.setattr(worker_result, "_CA_FILE", str(cert))
+    monkeypatch.setattr(worker_result, "_TOKEN_FILE", token)
+    monkeypatch.delenv("BOREALIS_CLUSTER_EDGE_VIP", raising=False)
+    monkeypatch.setenv("BOREALIS_ENGINE_DIRECT_EDGE_IP", "192.0.2.7")
+    monkeypatch.setenv("BOREALIS_PUBLIC_HOSTNAME", "result.test")
+    monkeypatch.setenv("BOREALIS_ENGINE_NETWORK_MODE", "local")
+    edge = types.SimpleNamespace(cert=cert, key=key, seen=[], closed=False, mutate=lambda _:None, ttl=5000,
+                                 epoch=13, owner="primary", terminals=[])
+    class Authority(BaseHTTPRequestHandler):
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            req = json.loads(raw)
+            if self.headers["Host"] != "result.test" or self.headers["Authorization"] != "Bearer fixture":
+                code, response = 401, {}
+            elif self.path == "/api/internal/job-scheduler/agent-result":
+                edge.terminals.append(req["status"])
+                code, response = 409, {"error":"operation_specific_receipt"}
+            elif self.path == "/api/internal/job-scheduler/worker-authority":
+                edge.seen.append(req)
+                now = time.time_ns() // 1_000_000
+                code, response = (503 if edge.closed else 200), {
+                    "binding":hashlib.sha256(raw).hexdigest(), "challenge":req["challenge"], "owner":edge.owner,
+                    "generation":5, "epoch":edge.epoch, "issued_at_ms":now, "expires_at_ms":now+edge.ttl}
+                edge.mutate(response)
+            else:
+                code, response = 404, {}
+            self.send_response(code)
+            self.end_headers()
+            self.wfile.write(json.dumps(response).encode())
+        def log_message(self, *_):
+            pass
+    pool = worker_result.HTTPSConnectionPool
+    def local(address, port, **kwargs):
+        assert address == "192.0.2.7" and port == 443
+        return pool("127.0.0.1", server.server_port, **kwargs)
+    monkeypatch.setattr(worker_result, "HTTPSConnectionPool", local)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Authority) as server:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval":0.05}, daemon=True)
+        thread.start()
+        try:
+            yield edge
+        finally:
+            server.shutdown()
+            thread.join(5)
+
+
+def _authenticated_runtime(tmp_path, monkeypatch):
+    from Data.Engine.services.job_scheduler import worker_result
+    return _protected_runtime(tmp_path, monkeypatch, worker_result.verify_worker_effect, authenticated=True)
+
+
+def test_worker_authority_requires_fresh_exact_scope(tmp_path, monkeypatch, authority_edge):
+    edge = authority_edge
+    runtime, token = _authenticated_runtime(tmp_path, monkeypatch)
+    c = runtime.socketio.test_client(runtime.app, headers={"Authorization":f"Bearer {token}"})
+    reg = {"agent_id":AGENT_ID,"hostname":AGENT_HOSTNAME,"service_mode":"system",
+           "worker_operation_version":1,"route_generation":1}
+    assert c.emit("connect_agent", reg, callback=True)["error"] == "worker_authority_required"
+    for confirm in (False, True):
+        ack = c.emit("connect_agent", dict(reg, worker_authority_version=1, confirm_route=confirm), callback=True)
+        assert ack["worker_identity"] == runtime.admission.registration_identity()
+    runtime.emit_host_service_event(AGENT_HOSTNAME, "system", "process_management_request", {})
+    packet = c.get_received()[0]["args"][0]
+    challenge = "c"*32
+    req = {"job_id":packet["job_id"], "status":"Running", "context":packet["context"],
+           "worker_operation_preflight":{"version":1,"challenge":challenge,"settlement":False,"nonce":"b"*32}}
+    ack = c.emit("quick_job_progress", req, callback=True)
+    assert ack["status"] == "execute" and ack["worker_authority"]["challenge"] == challenge
+    assert edge.seen[-1]["effect"] == "grant_reply" and edge.seen[-1]["agent_guid"] == AGENT_GUID
+    assert not any("token" in x or "grant_nonce" in x for x in edge.seen)
+    for key, value in (("binding","wrong"), ("challenge","wrong"), ("epoch",True), ("owner",""), ("expires_at_ms",1)):
+        edge.mutate = lambda response:response.update({key:value})
+        with pytest.raises(AdmissionError):
+            runtime.admission.queue_generation("process_management_request")
+    edge.mutate = lambda _:None
+    monkeypatch.setenv("BOREALIS_CLUSTER_EDGE_VIP","192.0.2.7")
+    with pytest.raises(AdmissionError):
+        runtime.admission.queue_generation("process_management_request")
+    monkeypatch.delenv("BOREALIS_ENGINE_DIRECT_EDGE_IP")
+    assert runtime.admission.queue_generation("process_management_request") == 1
+    monkeypatch.setenv("BOREALIS_PUBLIC_HOSTNAME", "wrong.test")
+    with pytest.raises(AdmissionError):
+        runtime.admission.queue_generation("process_management_request")
+    assert _claim_count(runtime) == 1
+    c.disconnect()
+
+
+def test_worker_authority_reconciles_only_unstarted_intents(tmp_path, monkeypatch, authority_edge):
+    runtime, token = _authenticated_runtime(tmp_path, monkeypatch)
+    c = runtime.socketio.test_client(runtime.app, headers={"Authorization":f"Bearer {token}"})
+    reg = {"agent_id":AGENT_ID,"hostname":AGENT_HOSTNAME,"service_mode":"system",
+           "worker_operation_version":1,"route_generation":1, "worker_authority_version":1}
+    for confirm in (False,True):
+        assert c.emit("connect_agent", dict(reg,confirm_route=confirm), callback=True)["status"]=="ok"
+    def work():
+        runtime.emit_host_service_event(AGENT_HOSTNAME, "system", "process_management_request", {})
+        packet = c.get_received()[0]["args"][0]
+        return {"job_id":packet["job_id"], "status":"Running", "context":packet["context"],
+                "worker_operation_preflight":{"version":1, "nonce":"d"*32,"challenge":"e"*32,"settlement":False}}
+    def settle(req,nonce):
+        msg=dict(req,worker_operation_preflight=dict(req["worker_operation_preflight"],settlement=True,nonce=nonce))
+        return c.emit("quick_job_progress",msg,callback=True)
+    granted,unissued=work(),work()
+    assert c.emit("quick_job_progress",granted,callback=True)["status"]=="execute"
+    authority_edge.closed=True
+    before=len(authority_edge.seen)
+    assert settle(granted,"c"*32)=={"error":"worker_preflight_unavailable"}
+    assert settle(granted,"d"*32)["status"]=="issued"
+    assert _claim_count(runtime)==2
+    for _ in range(2):
+        assert settle(unissued,"d"*32)["status"]=="ungranted"
+        assert _claim_count(runtime)==1
+    assert len(authority_edge.seen)==before
+    assert c.emit("quick_job_progress",unissued,callback=True)["status"]=="deny"
+    receipt = dict(job_id=granted["job_id"],status="Failed",context=granted["context"],stdout="",stderr="unstarted")
+    assert c.emit("quick_job_result",receipt,callback=True)["status"]=="committed"
+    assert _claim_count(runtime)==0
+    c.disconnect()
+
+
+@pytest.mark.skipif(not os.environ.get("BOREALIS_TEST_AGENT_BINARY"), reason="requires private Go Agent test executable")
+@pytest.mark.parametrize("scenario", ["delay","lost_grant","lost_receipt","live","session"])
+def test_private_worker_cross_process(tmp_path, monkeypatch, authority_edge, scenario):
+    """Run `go test -race -tags borealis_c2 -c ./internal/runtime` inside
+    Data/Agent and provide the absolute executable as BOREALIS_TEST_AGENT_BINARY.
+    Every socket is loopback-only. The fixture never launches an endpoint role.
+    """
+    from werkzeug.serving import make_server
+
+    edge = authority_edge
+    runtime, jwt_token = _authenticated_runtime(tmp_path, monkeypatch)
+    charge = lambda: _claim_count(runtime)
+    op_event = "process_management_request"
+    work = (AGENT_HOSTNAME, "system", op_event, {"action":"list"})
+    held, release = threading.Event(), threading.Event()
+    handlers = runtime.socketio.server.handlers["/"]
+    event = "quick_job_result" if scenario == "lost_receipt" else "quick_job_progress"
+    original = handlers[event]
+    captured = []
+
+    def hold(*args):
+        reply = original(*args)
+        if not captured and isinstance(reply,dict) and reply.get("status") in {"execute","committed"}:
+            captured.append(reply)
+            held.set()
+            assert release.wait(10)
+        return reply
+    monkeypatch.setitem(handlers,event,hold)
+    dropped = []
+    send_packet = runtime.socketio.server._send_packet
+    def transport(sid, packet):
+        # Lose the actual Socket.IO ACK after the Worker transaction, without
+        # disconnecting the authenticated socket or synthesizing a denial.
+        if (scenario in {"lost_grant","lost_receipt"} and not dropped and captured
+                and packet.packet_type == 3 and packet.data == captured):
+            dropped.append(packet.id)
+            return
+        return send_packet(sid, packet)
+    monkeypatch.setattr(runtime.socketio.server, "_send_packet", transport)
+    server = make_server("127.0.0.1",0,runtime.app,threaded=True,ssl_context=(str(edge.cert),str(edge.key)))
+    thread = threading.Thread(target=server.serve_forever,kwargs={"poll_interval":0.05},daemon=True)
+    thread.start()
+    if scenario=="session":
+        release.set()
+    if scenario=="delay":
+        edge.ttl=450
+    args = {"Port":server.server_port,"CA":edge.cert.read_text(),"Token":jwt_token,
+            "Hostname":AGENT_HOSTNAME,"AgentID":AGENT_ID}
+    binary = Path(os.environ["BOREALIS_TEST_AGENT_BINARY"]).resolve(strict=True)
+    journal = tmp_path / "journal"
+    journal.mkdir(mode=0o700)
+    proc = None
+    effects = []
+    def launch():
+        nonlocal proc
+        env = {"BOREALIS_TEST_WORKER_WSS":"1","TMPDIR":str(tmp_path)}
+        if scenario=="session":
+            env["BOREALIS_TEST_WORKER_SESSION"]="1"
+        proc = subprocess.Popen([str(binary),"-test.run=^TestProtectedWorkerLoopbackProcess$","-test.timeout=35s"],
+                                cwd=journal,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT,text=True)
+        send(json.dumps(args))
+        expect("registered")
+    def send(line):
+        proc.stdin.write(line+"\n")
+        proc.stdin.flush()
+    def expect(want):
+        for line in proc.stdout:
+            line = line.strip()
+            if line == "effect":
+                effects.append(line)
+                continue
+            assert line == want
+            return
+        pytest.fail("Agent disconnected")
+    def finish():
+        nonlocal proc
+        send("end")
+        out,_ = proc.communicate(timeout=10)
+        assert proc.returncode==0 and out.splitlines()==(["finished","PASS"] if scenario=="session" else ["PASS"]), out[:300]
+        proc = None
+    try:
+        launch()
+        sid = runtime.registry.snapshot()[AGENT_ID]["sid"]
+        if scenario=="session":
+            ticket = runtime.admission.admit(kind="shell",hostname=AGENT_HOSTNAME,agent_guid=AGENT_GUID, route_generation=1)
+            packet = {"type":"worker_operation_bind","session_id":"fixture", "job_id":ticket.job_id,
+                      "context":{"worker_operation":ticket.wire()}}
+            runtime.socketio.emit("worker_operation_bind",packet,to=sid)
+            expect("bound")
+            send("input")
+            expect("input true")
+            edge.closed=True
+            send("input")
+            expect("input false")
+            edge.closed=False
+            edge.epoch+=1
+            send("input")
+            expect("input false")
+            edge.closed=True
+            assert charge()==1
+            finish()
+            assert edge.terminals==["Completed"] and charge()==0
+            return
+        prepared, target = runtime._prepare_host_operation(*work)
+        assert runtime.registry.emit_to_host(*work[:3],prepared,**target)
+        assert held.wait(6)
+        edge.closed=True
+        assert charge()==(0 if scenario=="lost_receipt" else 1)
+        assert runtime.registry.snapshot()[AGENT_ID]["sid"]==sid
+        with pytest.raises(AdmissionError):
+            runtime.emit_host_service_event(*work)
+        if scenario=="delay":
+            expiry=captured[0]["worker_authority"]["expires_at_ms"]
+            time.sleep(max(0,(expiry-time.time_ns()//1_000_000)/1000)+0.03)
+        release.set()
+        expect("returned")
+        assert runtime.registry.snapshot()[AGENT_ID]["sid"]==sid
+        assert charge()==(1 if scenario=="lost_grant" else 0)
+        finish()
+        launch()
+        assert charge()==0
+        assert edge.terminals==(["Completed"]*2 if scenario=="lost_receipt" else
+                                ["Completed"] if scenario=="live" else ["Failed"])
+        with runtime.db_conn_factory() as conn:
+            row=conn.execute("SELECT metadata_json FROM activity_history WHERE id=?",(prepared["job_id"],)).fetchone()
+            assert json.loads(row[0])["worker_operation"]["receipt_sha256"]
+        sid = runtime.registry.snapshot()[AGENT_ID]["sid"]
+        runtime.socketio.emit(op_event,prepared,to=sid)
+        expect("returned")
+        finish()
+        assert len(dropped)==(1 if scenario in {"lost_grant","lost_receipt"} else 0)
+        assert len(effects)==(1 if scenario in {"lost_receipt","live"} else 0)
+        assert charge()==0
+    finally:
+        release.set()
+        if proc:
+            proc.terminate()
+            proc.wait(timeout=5)
+        server.shutdown()
+        server.server_close()
+        thread.join(5)

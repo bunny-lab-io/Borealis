@@ -35,6 +35,17 @@ COPY Data/Engine/Containers/site-worker/data /opt/Borealis/Data/Engine
 COPY Data/Agent /opt/Borealis/Data/Agent
 COPY Data/Engine/Containers/site-worker/entrypoint.sh /usr/local/bin/borealis-site-worker
 
-RUN chmod 0755 /usr/local/bin/borealis-site-worker
+ARG BOREALIS_BUILD_VARIANT=default
+RUN set -eu; \
+    entry=/usr/local/bin/borealis-site-worker; \
+    case "$BOREALIS_BUILD_VARIANT" in \
+      default) ;; \
+      borealis_c2) \
+        test "$(tail -n 1 "$entry")" = "exec python -m Data.Engine.services.job_scheduler.worker"; \
+        sed -i '$s/$/_c2/' "$entry"; \
+        test "$(tail -n 1 "$entry")" = "exec python -m Data.Engine.services.job_scheduler.worker_c2" ;; \
+      *) exit 2 ;; \
+    esac; \
+    chmod 0755 "$entry"
 
 ENTRYPOINT ["/usr/local/bin/borealis-site-worker"]
