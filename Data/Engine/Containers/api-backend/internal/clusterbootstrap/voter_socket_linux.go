@@ -27,7 +27,7 @@ const VoterSocket = VoterDirectory + "/observe.sock"
 type VoterRequest struct {
 	InitialRequest
 	Installation, Namespace, NodeUID, ReplicaSet, Completion, Address string
-	Operation, Owner                                                  string
+	Operation, Owner, Release                                         string
 	Attempt, Generation, LeaseUntil                                   int64
 	Acquisition                                                       bool
 	Peers                                                             []string
@@ -42,6 +42,7 @@ func (q VoterRequest) Valid(now time.Time) bool {
 	r := q.InitialRequest
 	r.Revision = ""
 	if !r.Valid(now) || r.Action != ObserveInitial || !shaPattern.MatchString(q.Revision) ||
+		!strings.HasPrefix(q.Release, "dev-") || !digestPattern.MatchString(q.Release[4:]) ||
 		!strings.HasPrefix(q.Completion, "sha256:") || !digestPattern.MatchString(q.Completion[7:]) ||
 		!voterPodName(q.Holder) || !voterPodName(q.Owner) ||
 		q.Generation < 1 || q.LeaseUntil <= 0 || q.Acquisition != (now.UnixMilli() >= q.LeaseUntil) ||

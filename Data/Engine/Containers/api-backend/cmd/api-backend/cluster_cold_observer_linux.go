@@ -362,11 +362,11 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 // and operation. The live Node UID, boot, kube-system and closure epoch
 // are rechecked by singleton. An expired lease can reach acquisition only.
 type coldVoter struct {
-	acquisition bool
-	completion  string
-	owner       operationOwner
-	boot        string
-	until       time.Time
+	acquisition         bool
+	completion, release string
+	owner               operationOwner
+	boot                string
+	until               time.Time
 }
 
 func (v coldVoter) applies(o operationOwner, exp, now time.Time) bool {
@@ -392,7 +392,7 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if now.Before(exp) && exp.Before(e.ValidUntil) {
 		e.ValidUntil = exp
 	}
-	if v := b.voter.Load(); v != nil && !v.acquisition && v.completion == completion && v.applies(owner, exp, now) && v.until.Sub(now) > clusterControllerLeaseRenewInterval {
+	if v := b.voter.Load(); v != nil && !v.acquisition && v.completion == completion && v.release == e.ServingRelease && v.applies(owner, exp, now) && v.until.Sub(now) > clusterControllerLeaseRenewInterval {
 		e.CurrentOwner, e.LeaseUntil = owner, exp
 		return ctx.Err()
 	}
@@ -406,7 +406,7 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	}
 	q := clusterbootstrap.VoterRequest{
 		InitialRequest: clusterbootstrap.InitialRequest{Revision: b.revision, Action: clusterbootstrap.ObserveInitial, Nonce: newClusterUUID(), Binding: initialDigest(a.initialIntent), Node: p.member.Name, Deployment: p.deploymentUID, Container: container, ControllerPod: p.podUID, Holder: b.holder, Expires: deadline.UnixMilli()},
-		Installation:   a.Seed.ClusterID, Namespace: a.Namespace, NodeUID: p.member.UID, ReplicaSet: rs, Completion: completion, Address: p.member.Address,
+		Installation:   a.Seed.ClusterID, Namespace: a.Namespace, NodeUID: p.member.UID, ReplicaSet: rs, Completion: completion, Release: e.ServingRelease, Address: p.member.Address,
 		Operation: owner.ID, Owner: owner.Holder, Attempt: owner.Attempt, Generation: owner.Generation, LeaseUntil: exp.UnixMilli(), Acquisition: !now.Before(exp),
 	}
 	if !q.Valid(time.Now()) {
@@ -428,7 +428,7 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if q.Acquisition {
 		until = deadline
 	}
-	b.voter.Store(&coldVoter{acquisition: q.Acquisition, completion: completion, owner: owner, boot: ans.Boot, until: until})
+	b.voter.Store(&coldVoter{acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, owner: owner, boot: ans.Boot, until: until})
 	e.CurrentOwner, e.LeaseUntil = current, lease
 	return nil
 }

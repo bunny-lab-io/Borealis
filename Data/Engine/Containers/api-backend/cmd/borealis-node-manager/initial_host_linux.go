@@ -154,7 +154,7 @@ func initialVoterIdentity(p clusterbootstrap.InitialReceipt, node string) (voter
 		return none, err
 	}
 	return voterHostIdentity{Installation: s.ClusterID, Namespace: b.KubeSystemUID, NodeUID: p.Identity.NodeUID, Node: node, MachineID: s.MachineID,
-		Deployment: p.ControllerUID, Revision: s.SourceSHA, Binding: fmt.Sprintf("sha256:%x", sha256.Sum256(intent)),
+		Deployment: p.ControllerUID, Revision: s.SourceSHA, Release: p.Identity.Intent.Release, Binding: fmt.Sprintf("sha256:%x", sha256.Sum256(intent)),
 		Completion: fmt.Sprintf("sha256:%x", sha256.Sum256(raw)), VoterID: p.Identity.VoterID}, nil
 }
 

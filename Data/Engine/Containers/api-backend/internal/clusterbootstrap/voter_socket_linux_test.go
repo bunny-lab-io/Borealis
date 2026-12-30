@@ -22,7 +22,7 @@ func voterFixture(now time.Time) (VoterRequest, VoterObservation) {
 	req := InitialRequest{Action: ObserveInitial, Nonce: id(1), ControllerPod: id(2), Deployment: id(3),
 		Node: "engine-1", Holder: holder, Binding: "sha256:" + strings.Repeat("b", 64), Revision: strings.Repeat("c", 40),
 		Container: strings.Repeat("a", 64), Expires: now.Add(15 * time.Second).UnixMilli()}
-	q := VoterRequest{InitialRequest: req, Installation: id(4), Namespace: id(5), NodeUID: id(6), ReplicaSet: id(7),
+	q := VoterRequest{Release: "dev-" + strings.Repeat("e", 64), InitialRequest: req, Installation: id(4), Namespace: id(5), NodeUID: id(6), ReplicaSet: id(7),
 		Completion: "sha256:" + strings.Repeat("d", 64), Address: "10.4.2.1", Owner: holder, Generation: 4, LeaseUntil: now.Add(12 * time.Second).UnixMilli()}
 	return q, VoterObservation{Boot: id(8), Roster: K3sMembership{Voting: true, LocalID: 14, Members: []K3sEtcdMember{{ID: 14, Address: q.Address, Name: "engine-1-1234abcd"}}}}
 }
@@ -69,6 +69,9 @@ func TestVoterAcquisitionNeverImpliesTenure(t *testing.T) {
 		func(r *VoterRequest) { r.Action = CompleteInitial },
 		func(r *VoterRequest) { r.Expires = now.UnixMilli() },
 		func(r *VoterRequest) { r.Generation = 0 },
+		func(r *VoterRequest) { r.Release = "" },
+		func(r *VoterRequest) { r.Release = "dev-" + r.Revision },
+		func(r *VoterRequest) { r.Release = r.Release[4:] },
 		func(r *VoterRequest) { r.Owner = "" },
 		func(r *VoterRequest) { r.Holder += "/actions" },
 		func(r *VoterRequest) { r.Completion = "" },

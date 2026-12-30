@@ -24,13 +24,13 @@ import (
 
 func voterIdentityFixture(e clusterbootstrap.PreparationExpected) (voterHostIdentity, clusterbootstrap.VoterRequest) {
 	id := func(i int) string { return fmt.Sprintf("10000000-0000-4000-8000-%012d", i) }
-	h := voterHostIdentity{Installation: id(1), Namespace: e.KubeSystemUID, NodeUID: "99999999-9999-4999-8999-999999999999", Node: e.Target.Hostname, MachineID: e.Target.MachineID, Deployment: id(2), Revision: strings.Repeat("b", 40), Image: "borealis-engine/api-backend@sha256:" + strings.Repeat("e", 64), Binding: "sha256:" + strings.Repeat("d", 64), Completion: "sha256:" + strings.Repeat("a", 64), VoterID: 42}
+	h := voterHostIdentity{Release: "dev-" + strings.Repeat("e", 64), Installation: id(1), Namespace: e.KubeSystemUID, NodeUID: "99999999-9999-4999-8999-999999999999", Node: e.Target.Hostname, MachineID: e.Target.MachineID, Deployment: id(2), Revision: strings.Repeat("b", 40), Image: "borealis-engine/api-backend@sha256:" + strings.Repeat("e", 64), Binding: "sha256:" + strings.Repeat("d", 64), Completion: "sha256:" + strings.Repeat("a", 64), VoterID: 42}
 	holder := "borealis-cluster-controller-" + h.Node + "-d4ab65b9c5-5d2fd"
 	if len(holder) > 63 {
 		holder = holder[:58] + "5d2fd"
 	}
 	req := clusterbootstrap.InitialRequest{Revision: h.Revision, Action: clusterbootstrap.ObserveInitial, Nonce: id(3), Binding: h.Binding, Node: h.Node, Deployment: h.Deployment, Holder: holder, ControllerPod: id(4), Container: strings.Repeat("6", 64), Expires: time.Now().Add(12 * time.Second).UnixMilli()}
-	return h, clusterbootstrap.VoterRequest{InitialRequest: req, Installation: h.Installation, Namespace: h.Namespace, NodeUID: h.NodeUID, ReplicaSet: id(5), Completion: h.Completion, Address: e.Target.Address, Owner: holder, Generation: 1, LeaseUntil: req.Expires}
+	return h, clusterbootstrap.VoterRequest{Release: h.Release, InitialRequest: req, Installation: h.Installation, Namespace: h.Namespace, NodeUID: h.NodeUID, ReplicaSet: id(5), Completion: h.Completion, Address: e.Target.Address, Owner: holder, Generation: 1, LeaseUntil: req.Expires}
 }
 
 func voterPodFixture(h voterHostIdentity, q clusterbootstrap.VoterRequest) map[string]any {
@@ -65,6 +65,7 @@ func TestVoterLocalAudience(t *testing.T) {
 		func(v *clusterbootstrap.VoterRequest) { v.Completion = v.Binding },
 		func(v *clusterbootstrap.VoterRequest) { v.Binding = v.Completion },
 		func(v *clusterbootstrap.VoterRequest) { v.Revision = strings.Repeat("a", 40) },
+		func(v *clusterbootstrap.VoterRequest) { v.Release = "dev-" + strings.Repeat("d", 64) },
 	} {
 		bad := q
 		change(&bad)

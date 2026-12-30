@@ -63,7 +63,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		seed := testSeed()
 		seed.MachineID = strings.Repeat("a", 32)
 		p.member.MachineID = seed.MachineID
-		host := custodyFixtureForSeed(t, root, "2026.12.1-rc.13", seed)
+		host := custodyFixtureForSeed(t, root, "dev-"+strings.Repeat("a", 64), seed)
 		p.manifestDigest = host.Intent.ManifestDigest
 		p.clusterDigest = host.Intent.ProfileDigest
 		s := host.Intent.Seed
@@ -735,12 +735,12 @@ func exerciseVoterRefresh(t *testing.T, ctx context.Context, b *coldRuntime, fac
 	requests := 0
 	observe := func(ctx context.Context, q clusterbootstrap.VoterRequest) (clusterbootstrap.VoterObservation, error) {
 		requests++
-		if !q.Valid(time.Now()) || q.ControllerPod != b.controller.podUID || q.Deployment != a.Deployment || q.Holder != b.holder || q.Completion != completion || q.Binding != initialDigest(a.initialIntent) {
+		if !q.Valid(time.Now()) || q.ControllerPod != b.controller.podUID || q.Deployment != a.Deployment || q.Holder != b.holder || q.Completion != completion || q.Release != a.Release || q.Binding != initialDigest(a.initialIntent) {
 			t.Fatal("invalid observation binding")
 		}
 		return clusterbootstrap.VoterObservation{Boot: boot, Roster: clusterbootstrap.K3sMembership{Voting: true, LocalID: a.Member.VoterID, Members: []clusterbootstrap.K3sEtcdMember{{ID: a.Member.VoterID, Name: a.VoterName, Address: a.Member.Address}}}}, ctx.Err()
 	}
-	var e topologyEvidence
+	e := topologyEvidence{ServingRelease: a.Release}
 	sample := func(name string, ticks, want int) {
 		t.Helper()
 		facility.takeCost()
@@ -768,6 +768,10 @@ func exerciseVoterRefresh(t *testing.T, ctx context.Context, b *coldRuntime, fac
 	prior.owner.Attempt++
 	b.voter.Store(&prior)
 	sample("changed operation attempt", 1, 1)
+	stale := *b.voter.Load()
+	stale.release = "dev-" + strings.Repeat("f", 64)
+	b.voter.Store(&stale)
+	sample("same revision, changed release", 1, 1)
 	b.voter.Store(nil)
 	if err := b.refreshVoter(ctx, &e, completion, count, func(context.Context, clusterbootstrap.VoterRequest) (clusterbootstrap.VoterObservation, error) {
 		return clusterbootstrap.VoterObservation{}, context.DeadlineExceeded
