@@ -127,6 +127,19 @@ func (p initialControllerPlan) placement(ctx context.Context, kube *kubernetesAP
 }
 
 func (p initialControllerPlan) roleOnTarget(get initialGet, role, revision string, dep, pod map[string]any, requireReady bool) (bool, error) {
+	return p.rolePlacement(get, role, revision, dep, pod, requireReady, false)
+}
+
+// Only the passive observer runs before the startup probe can complete.
+// Even here require the current controller's live container and rollout.
+func (p initialControllerPlan) rolePlacement(get initialGet, role, revision string, dep, pod map[string]any, requireReady, observing bool) (bool, error) {
+	return p.selectedRole(get, role, revision, dep, pod, requireReady, observing, false)
+}
+func (p initialControllerPlan) selectedRole(get initialGet, role, revision string, dep, pod map[string]any, requireReady, observing, candidate bool) (bool, error) {
+	checkLabels := recoveryApplicationLabels
+	if candidate {
+		checkLabels = maintenanceCandidateLabels
+	}
 	imageRole := role
 	if role == initialControllerRole {
 		imageRole = "api-backend"
@@ -136,11 +149,14 @@ func (p initialControllerPlan) roleOnTarget(get initialGet, role, revision strin
 		return false, errBootstrapPassive
 	}
 	name := nodeWorkloadDeploymentName(role, p.member.Name)
+	if candidate {
+		name = maintenanceCandidateName(role, p.member.Name)
+	}
 	meta := clusterSSHStorageMap(dep, "metadata")
 	template := clusterSSHStorageMap(clusterSSHStorageMap(dep, "spec"), "template")
 	if meta["name"] != name || !clusterSSHStorageEmptyList(meta["ownerReferences"]) ||
 		clusterSSHStorageMap(meta, "annotations")["borealis.io/revision"] != revision ||
-		!recoveryApplicationLabels(clusterSSHStorageMap(meta, "labels"), role, p.member.Name) ||
+		!checkLabels(clusterSSHStorageMap(meta, "labels"), role, p.member.Name) ||
 		!recoveryApplicationContainer(clusterSSHStorageMap(template, "spec"), role, image) ||
 		clusterSSHStorageMap(clusterSSHStorageMap(template, "metadata"), "annotations")["borealis.io/revision"] != revision {
 		return false, errBootstrapPassive
@@ -150,7 +166,7 @@ func (p initialControllerPlan) roleOnTarget(get initialGet, role, revision strin
 	}
 	rsID, ok := maintenanceArtifactReplicaSetOwner(pod, name)
 	podMeta := clusterSSHStorageMap(pod, "metadata")
-	if !ok || !recoveryApplicationLabels(clusterSSHStorageMap(podMeta, "labels"), role, p.member.Name) ||
+	if !ok || !checkLabels(clusterSSHStorageMap(podMeta, "labels"), role, p.member.Name) ||
 		clusterSSHStorageMap(podMeta, "annotations")["borealis.io/revision"] != revision ||
 		(role == initialControllerRole && podMeta["uid"] != p.podUID) {
 		return false, errBootstrapPassive
@@ -159,7 +175,9 @@ func (p initialControllerPlan) roleOnTarget(get initialGet, role, revision strin
 	if err != nil {
 		return false, err
 	}
-	id, valid := clusterSSHStorageMetadata(rs, "apps/v1", "ReplicaSet", "borealis")
+	// A generated ReplicaSet can exceed 63 characters. Only accept the
+	// exact Deployment name plus its already checked pod-template hash.
+	id, valid := checkedKubeMetadata(rs, "apps/v1", "ReplicaSet", "borealis", func(value string) bool { return value == rsID.Name })
 	parent, owned := clusterSSHLonghornUIOwner(rs, "Deployment")
 	if !valid || id.Name != rsID.Name || id.UID != rsID.UID || !owned || parent.Name != name || parent.UID != meta["uid"] {
 		return false, errBootstrapPassive
@@ -187,12 +205,15 @@ func (p initialControllerPlan) roleOnTarget(get initialGet, role, revision strin
 	if role == initialControllerRole {
 		live := clusterSSHStorageMap(state, "state")
 		_, err := time.Parse(time.RFC3339Nano, clusterSSHStorageText(clusterSSHStorageMap(live, "running"), "startedAt"))
-		if err != nil || len(live) != 1 || state["started"] != true || spec["serviceAccountName"] != initialControllerRole ||
+		if err != nil || len(live) != 1 || !observing && state["started"] != true || spec["serviceAccountName"] != initialControllerRole ||
 			clusterSSHStorageMap(template, "spec")["serviceAccountName"] != initialControllerRole {
 			return false, errBootstrapPassive
 		}
 	}
-	if !selectedApplicationRollout(dep, rs, pod, image, role, p.member.Name) {
+	if candidate && !maintenancePassiveRole(role, pod, template, nestedMap(nestedMap(rs, "spec"), "template")) {
+		return false, errBootstrapPassive
+	}
+	if !observedApplicationRollout(dep, rs, pod, image, role, p.member.Name, checkLabels) {
 		// A stale controller may not claim or renew a lease while the
 		// Deployment is rolling. Other roles can wait for reconciliation.
 		if role == initialControllerRole {

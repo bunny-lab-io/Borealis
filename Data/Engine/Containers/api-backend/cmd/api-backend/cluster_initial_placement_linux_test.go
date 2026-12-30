@@ -16,7 +16,94 @@ import (
 // predicates, including before /ready is allowed. The fixture's host receipts
 // are separate from the objects returned by Kubernetes.
 func TestInitialControllerPlacement(t *testing.T) {
-	for _, mode := range []string{"starting", "scaled down", "old generation", "surge", "terminating replicas", "before claim", "all", "normalized", "wrong registry", "candidate controller", "wrong account", "controller restarting", "controller predecessor", "missing api-backend", "missing webui-frontend", "missing traefik-edge", "service loss", "stale endpoint", "candidate", "wrong instance", "unowned", "missing deployment", "wrong image", "previous revision", "metadata churn", "history", "pending predecessor", "partial history", "deleted predecessor", "wrong node", "cordoned", "scheduler ineligible", "extra page", "wrong parent", "denied", "cancelled", "old controller", "controller missing"} {
+	exercisePlacementObjects(t, []string{"starting", "scaled down", "old generation", "surge", "terminating replicas", "before claim", "all", "normalized", "wrong registry", "candidate controller", "wrong account", "controller restarting", "controller predecessor", "missing api-backend", "missing webui-frontend", "missing traefik-edge", "service loss", "stale endpoint", "candidate", "wrong instance", "unowned", "missing deployment", "wrong image", "previous revision", "metadata churn", "history", "pending predecessor", "partial history", "deleted predecessor", "wrong node", "cordoned", "scheduler ineligible", "extra page", "wrong parent", "denied", "cancelled", "old controller", "controller missing"}, func(t *testing.T, mode string, p initialControllerPlan, r initialRead, objects map[string]map[string]any, launch map[string]protectedLaunchTarget) {
+		const pods = "/api/v1/namespaces/borealis/pods"
+		seed := testSeed()
+		var calls atomic.Int32
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			calls.Add(1)
+			if req.Method != "GET" || objects[req.URL.Path] == nil {
+				t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+				http.NotFound(w, req)
+				return
+			}
+			if mode == "denied" && req.URL.Path == pods {
+				w.WriteHeader(403)
+				return
+			}
+			if strings.HasSuffix(req.URL.Path, "s") && !strings.Contains(req.URL.Path, "replicasets/") && req.URL.Query().Get("labelSelector") == "" {
+				t.Error("unscoped list")
+			}
+			if err := json.NewEncoder(w).Encode(objects[req.URL.Path]); err != nil {
+				t.Error(err)
+			}
+		}))
+		defer server.Close()
+		k := &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+		defer cancel()
+		if mode == "cancelled" {
+			cancel()
+		}
+		err := p.placement(ctx, k, &r, seed.SourceSHA, mode != "before claim")
+		switch mode {
+		case "starting", "scaled down", "old generation", "surge", "terminating replicas":
+			if err != nil || r.Setup || r.Roles["api-backend"].Ready {
+				t.Fatal("premature readiness", err)
+			}
+			_, err := p.launchPlacement(initialKubeReader(ctx, k), "api-backend", seed.SourceSHA, launch["api-backend"])
+			if (err == nil) != (mode == "starting") {
+				t.Fatal("launch with disputed rollout", err)
+			}
+		case "before claim":
+			if err != nil || r.ControllerReady || calls.Load() != 4 {
+				t.Fatal("unexpected preclaim", err, calls.Load())
+			}
+		case "all", "history", "metadata churn", "normalized":
+			if err != nil || !r.ControllerReady || !r.Setup || calls.Load() != 12 {
+				t.Fatal("initial placement", err, calls.Load())
+			}
+			if len(launch) != 3 {
+				t.Fatal("incomplete private process set")
+			}
+			for role, target := range launch {
+				get := initialKubeReader(ctx, k)
+				if uid, err := p.launchPlacement(get, role, seed.SourceSHA, target); err != nil || uid != r.Roles[role].UID {
+					t.Fatal("missing deployment or wrong pod", role, err)
+				}
+				target.PodUID = newClusterUUID()
+				if _, err := p.launchPlacement(get, role, seed.SourceSHA, target); err == nil {
+					t.Fatal("foreign UID accepted")
+				}
+			}
+			for n, v := range r.Roles {
+				if !v.Ready {
+					t.Fatal(n, "inactive")
+				}
+			}
+		case "missing api-backend", "missing webui-frontend", "missing traefik-edge":
+			if err != nil || r.Setup || nextInitialRole(r, initialSetup) != strings.TrimPrefix(mode, "missing ") {
+				t.Fatal("no repair", err)
+			}
+		case "service loss", "stale endpoint":
+			if err != nil || r.Setup {
+				t.Fatal("setup still serving", err)
+			}
+		case "scheduler ineligible":
+			r.Keys, r.Unlocked = true, true
+			if err != nil || !r.Setup || nextInitialRole(r, initialRoles) != "" {
+				t.Fatal("scheduler despite absent eligibility", err)
+			}
+		default:
+			if err == nil {
+				t.Fatal("accepted disputed evidence")
+			}
+		}
+	})
+}
+
+func exercisePlacementObjects(t *testing.T, modes []string, run func(*testing.T, string, initialControllerPlan, initialRead, map[string]map[string]any, map[string]protectedLaunchTarget)) {
+	for _, mode := range modes {
 		t.Run(mode, func(t *testing.T) {
 			type obj = map[string]any
 			seed := testSeed()
@@ -198,86 +285,7 @@ func TestInitialControllerPlacement(t *testing.T) {
 						"endpoints": []any{obj{"nodeName": "first", "addresses": []any{ip}, "conditions": obj{"ready": mode != "service loss", "serving": true, "terminating": false}, "targetRef": obj{"kind": "Pod", "namespace": "borealis", "name": podName, "uid": pUID}}}})
 				}
 			}
-			var calls atomic.Int32
-			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				calls.Add(1)
-				if req.Method != "GET" || objects[req.URL.Path] == nil {
-					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
-					http.NotFound(w, req)
-					return
-				}
-				if mode == "denied" && req.URL.Path == pods {
-					w.WriteHeader(403)
-					return
-				}
-				if strings.HasSuffix(req.URL.Path, "s") && !strings.Contains(req.URL.Path, "replicasets/") && req.URL.Query().Get("labelSelector") == "" {
-					t.Error("unscoped list")
-				}
-				if err := json.NewEncoder(w).Encode(objects[req.URL.Path]); err != nil {
-					t.Error(err)
-				}
-			}))
-			defer server.Close()
-			k := &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
-			defer cancel()
-			if mode == "cancelled" {
-				cancel()
-			}
-			err := p.placement(ctx, k, &r, seed.SourceSHA, mode != "before claim")
-			switch mode {
-			case "starting", "scaled down", "old generation", "surge", "terminating replicas":
-				if err != nil || r.Setup || r.Roles["api-backend"].Ready {
-					t.Fatal("premature readiness", err)
-				}
-				_, err := p.launchPlacement(initialKubeReader(ctx, k), "api-backend", seed.SourceSHA, launch["api-backend"])
-				if (err == nil) != (mode == "starting") {
-					t.Fatal("launch with disputed rollout", err)
-				}
-			case "before claim":
-				if err != nil || r.ControllerReady || calls.Load() != 4 {
-					t.Fatal("unexpected preclaim", err, calls.Load())
-				}
-			case "all", "history", "metadata churn", "normalized":
-				if err != nil || !r.ControllerReady || !r.Setup || calls.Load() != 12 {
-					t.Fatal("initial placement", err, calls.Load())
-				}
-				if len(launch) != 3 {
-					t.Fatal("incomplete private process set")
-				}
-				for role, target := range launch {
-					get := initialKubeReader(ctx, k)
-					if uid, err := p.launchPlacement(get, role, seed.SourceSHA, target); err != nil || uid != r.Roles[role].UID {
-						t.Fatal("missing deployment or wrong pod", role, err)
-					}
-					target.PodUID = newClusterUUID()
-					if _, err := p.launchPlacement(get, role, seed.SourceSHA, target); err == nil {
-						t.Fatal("foreign UID accepted")
-					}
-				}
-				for n, v := range r.Roles {
-					if !v.Ready {
-						t.Fatal(n, "inactive")
-					}
-				}
-			case "missing api-backend", "missing webui-frontend", "missing traefik-edge":
-				if err != nil || r.Setup || nextInitialRole(r, initialSetup) != strings.TrimPrefix(mode, "missing ") {
-					t.Fatal("no repair", err)
-				}
-			case "service loss", "stale endpoint":
-				if err != nil || r.Setup {
-					t.Fatal("setup still serving", err)
-				}
-			case "scheduler ineligible":
-				r.Keys, r.Unlocked = true, true
-				if err != nil || !r.Setup || nextInitialRole(r, initialRoles) != "" {
-					t.Fatal("scheduler despite absent eligibility", err)
-				}
-			default:
-				if err == nil {
-					t.Fatal("accepted disputed evidence")
-				}
-			}
+			run(t, mode, p, r, objects, launch)
 		})
 	}
 }

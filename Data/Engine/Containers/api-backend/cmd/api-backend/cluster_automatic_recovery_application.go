@@ -211,8 +211,11 @@ func recoverySingleReplica(status map[string]any) bool {
 // claimed controller before its first Ready probe, never while an old or
 // unobserved ReplicaSet can still be executing.
 func selectedApplicationRollout(deployment, rs, pod map[string]any, image, name, node string) bool {
+	return observedApplicationRollout(deployment, rs, pod, image, name, node, recoveryApplicationLabels)
+}
+func observedApplicationRollout(deployment, rs, pod map[string]any, image, name, node string, checkLabels func(map[string]any, string, string) bool) bool {
 	for _, object := range []map[string]any{deployment, rs, pod} {
-		if !recoveryApplicationLabels(clusterSSHStorageMap(clusterSSHStorageMap(object, "metadata"), "labels"), name, node) {
+		if !checkLabels(clusterSSHStorageMap(clusterSSHStorageMap(object, "metadata"), "labels"), name, node) {
 			return false
 		}
 	}
@@ -232,7 +235,7 @@ func selectedApplicationRollout(deployment, rs, pod map[string]any, image, name,
 		}
 		template := clusterSSHStorageMap(spec, "template")
 		labels := clusterSSHStorageMap(clusterSSHStorageMap(template, "metadata"), "labels")
-		if !recoveryApplicationLabels(labels, name, node) || !recoveryApplicationSelector(clusterSSHStorageMap(clusterSSHStorageMap(spec, "selector"), "matchLabels"), labels) ||
+		if !checkLabels(labels, name, node) || !recoveryApplicationSelector(clusterSSHStorageMap(clusterSSHStorageMap(spec, "selector"), "matchLabels"), labels) ||
 			!recoveryApplicationSelector(clusterSSHStorageMap(clusterSSHStorageMap(spec, "selector"), "matchLabels"), clusterSSHStorageMap(clusterSSHStorageMap(pod, "metadata"), "labels")) ||
 			!recoveryApplicationContainer(clusterSSHStorageMap(template, "spec"), name, image) {
 			return false

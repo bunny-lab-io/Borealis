@@ -169,10 +169,14 @@ func clusterSSHPrivateJSONValue(d *json.Decoder, depth int) (any, error) {
 type clusterSSHStorageIdentity struct{ Name, UID, Revision string }
 
 func clusterSSHStorageMetadata(object map[string]any, version, kind, namespace string) (clusterSSHStorageIdentity, bool) {
+	return checkedKubeMetadata(object, version, kind, namespace, clusterSSHStorageName)
+}
+
+func checkedKubeMetadata(object map[string]any, version, kind, namespace string, validName func(string) bool) (clusterSSHStorageIdentity, bool) {
 	m := clusterSSHStorageMap(object, "metadata")
 	id := clusterSSHStorageIdentity{clusterSSHStorageText(m, "name"), clusterSSHStorageText(m, "uid"), clusterSSHStorageText(m, "resourceVersion")}
 	if clusterSSHStorageText(object, "apiVersion") != version || clusterSSHStorageText(object, "kind") != kind ||
-		clusterSSHStorageText(m, "namespace") != namespace || !clusterSSHStorageName(id.Name) || !clusterUUIDRE.MatchString(id.UID) ||
+		clusterSSHStorageText(m, "namespace") != namespace || !validName(id.Name) || !clusterUUIDRE.MatchString(id.UID) ||
 		id.UID == "00000000-0000-0000-0000-000000000000" || len(id.Revision) < 1 || len(id.Revision) > 128 || m["deletionTimestamp"] != nil {
 		return id, false
 	}
