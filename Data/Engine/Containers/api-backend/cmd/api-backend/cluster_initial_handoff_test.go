@@ -185,10 +185,22 @@ func TestInitialHandoffRestartAtEveryBoundary(t *testing.T) {
 	image.read.Hosting = true
 	image.read.Edge = true
 	image.read.WorkerInventory = true
-	run(controller, initialReady)
-	image.read.Sites = 1
+	image.read.NodeName = "first"
+	image.read.Sites = []int64{}
+	image.read.Routes = []clusterSSHCurrentWorkerRoute{}
+	image.read.Serving = map[string]int64{}
 	run(controller, bootstrapHold)
-	image.read.ReadyWorkers = 1
+	image.read.ControllerReady = true
+	run(controller, initialReady)
+	image.read.Sites = []int64{23}
+	run(controller, bootstrapHold)
+	image.read.Routes = []clusterSSHCurrentWorkerRoute{{SiteID: 24, Node: "first", Worker: "worker", PodUID: "pod", Generation: 5}}
+	image.read.Serving["pod"] = 5
+	run(controller, bootstrapHold)
+	image.read.Routes[0].SiteID = 23
+	image.read.Serving["pod"] = 4
+	run(controller, bootstrapHold)
+	image.read.Serving["pod"] = 5
 	run(controller, initialReady)
 	image.read.Roles["api-backend"] = initialRole{observationPresent, "api-backend", true, false}
 	run(controller, bootstrapHold)

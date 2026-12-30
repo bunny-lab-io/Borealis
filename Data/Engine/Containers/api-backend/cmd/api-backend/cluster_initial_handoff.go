@@ -40,12 +40,16 @@ type initialRead struct {
 	ServerVerified, DependenciesReady, SchemaCommitted, SchemaJobOwned bool
 	Controller                                                         bootstrapObject
 	ControllerUID                                                      string
-	ControllerStarted                                                  bool
+	ControllerStarted, ControllerReady                                 bool
 	Owner                                                              operationOwner
 	LeaseUntil                                                         time.Time
 	Exclusive, Current, NoConflicts                                    bool
 	Setup, Unlocked, Keys, WorkerInventory, Scheduler, Hosting, Edge   bool
-	Sites, ReadyWorkers                                                int
+	NodeName                                                           string
+	Sites                                                              []int64
+	Routes                                                             []clusterSSHCurrentWorkerRoute
+	// Independently Ready endpoints keyed by Pod UID with current claim generation.
+	Serving map[string]int64
 	// Keyed by the fixed release role, with UID, revision, owner and Node
 	// verified by the reader. Missing map entries are unknown, never absent.
 	Roles map[string]initialRole
@@ -203,10 +207,33 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 	if missing {
 		return initialRoles
 	}
-	if !ready || !r.WorkerInventory || r.Sites < 0 || r.ReadyWorkers != r.Sites || !r.Scheduler || !r.Hosting || !r.Edge {
+	if !ready || !r.ControllerReady || !r.servingSites() || !r.Scheduler || !r.Hosting || !r.Edge {
 		return bootstrapHold
 	}
 	return initialReady
+}
+
+// Reuse the validated SQL demand and route census. Counts alone can
+// conceal an orphan Site, a stale generation or the same Worker twice.
+func (r initialRead) servingSites() bool {
+	if !r.WorkerInventory || r.NodeName == "" || !clusterSSHWorkerCensusValid(r.Sites) || r.Routes == nil || r.Serving == nil ||
+		len(r.Sites) != len(r.Routes) || len(r.Serving) != len(r.Sites) {
+		return false
+	}
+	needed := map[int64]bool{}
+	for _, site := range r.Sites {
+		needed[site] = true
+	}
+	pods, workers := map[string]bool{}, map[string]bool{}
+	for _, route := range r.Routes {
+		if !needed[route.SiteID] || route.Node != r.NodeName || route.Worker == "" || workers[route.Worker] ||
+			route.PodUID == "" || pods[route.PodUID] || route.Generation <= 0 || r.Serving[route.PodUID] != route.Generation {
+			return false
+		}
+		delete(needed, route.SiteID)
+		pods[route.PodUID], workers[route.Worker] = true, true
+	}
+	return len(needed) == 0
 }
 
 // Execute one decision inside the adapter's exclusive boundary. There is no
