@@ -6,10 +6,16 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path"
 	"strings"
 	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+const (
+	voterCatalogPath = "/var/lib/borealis-artifacts/candidates"
+	voterCatalogEnv  = "BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES"
 )
 
 type voterHostIdentity struct {
@@ -48,8 +54,12 @@ func (h voterHostIdentity) controller(raw []byte, q clusterbootstrap.VoterReques
 				HostPath *struct{ Path, Type string }
 			}
 			Containers []struct {
-				Name, Image     string
-				Command, Args   []string
+				Name, Image   string
+				Command, Args []string
+				Env           []struct {
+					Name, Value string
+					ValueFrom   json.RawMessage
+				}
 				SecurityContext struct {
 					RunAsUser, RunAsGroup                            int
 					AllowPrivilegeEscalation                         *bool
@@ -107,24 +117,44 @@ func (h voterHostIdentity) controller(raw []byte, q clusterbootstrap.VoterReques
 	if strings.TrimPrefix(status.ImageID, "docker.io/") != image || reported != image && reported != repo+":release-"+q.Revision {
 		return false
 	}
-	mounts, volumes := 0, 0
-	for _, v := range s.Volumes {
-		if v.Name == "native-voter" || v.HostPath != nil {
-			if v.Name != "native-voter" || v.HostPath == nil || v.HostPath.Path != clusterbootstrap.VoterDirectory || v.HostPath.Type != "Directory" {
+	// Only the private managed update renderer may supply this second
+	// read-only host directory. It must be the manager's existing catalog.
+	expected := map[string]string{"native-voter": clusterbootstrap.VoterDirectory}
+	for _, e := range c.Env {
+		if e.Name == voterCatalogEnv {
+			if len(expected) != 1 || e.Value != voterCatalogPath || os.Getenv(voterCatalogEnv) != voterCatalogPath || len(e.ValueFrom) != 0 {
 				return false
 			}
-			volumes++
+			expected["engine-development-catalog"] = voterCatalogPath
 		}
+	}
+	volumes := map[string]bool{}
+	for _, v := range s.Volumes {
+		if v.Name == "native-voter" || v.Name == "engine-development-catalog" || v.HostPath != nil {
+			if volumes[v.Name] || expected[v.Name] == "" || v.HostPath == nil || v.HostPath.Path != expected[v.Name] || v.HostPath.Type != "Directory" {
+				return false
+			}
+			volumes[v.Name] = true
+		}
+	}
+	if len(volumes) != len(expected) {
+		return false
 	}
 	for _, m := range c.VolumeMounts {
-		if m.Name == "native-voter" || m.MountPath == clusterbootstrap.VoterDirectory {
-			if m.Name != "native-voter" || m.MountPath != clusterbootstrap.VoterDirectory || !m.ReadOnly || m.MountPropagation != "" && m.MountPropagation != "None" || m.SubPath != "" || m.SubPathExpr != "" {
+		if m.Name == "native-voter" || m.Name == "engine-development-catalog" {
+			if !volumes[m.Name] || m.MountPath != expected[m.Name] || !m.ReadOnly || m.MountPropagation != "" && m.MountPropagation != "None" || m.SubPath != "" || m.SubPathExpr != "" {
 				return false
 			}
-			mounts++
+			delete(volumes, m.Name)
+			continue
+		}
+		for _, root := range expected {
+			if path.Clean(m.MountPath) != m.MountPath || strings.HasPrefix(m.MountPath+"/", root+"/") || strings.HasPrefix(root+"/", m.MountPath+"/") || m.MountPath == "/" {
+				return false
+			}
 		}
 	}
-	return volumes == 1 && mounts == 1
+	return len(volumes) == 0
 }
 
 func readNativeVoter(ctx context.Context, h voterHostIdentity, q clusterbootstrap.VoterRequest, check func(context.Context) error) (clusterbootstrap.VoterObservation, error) {

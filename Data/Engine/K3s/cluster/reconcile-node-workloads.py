@@ -259,6 +259,8 @@ def mount_cluster_scratch(pod_spec: dict[str, Any], container: dict[str, Any]) -
 
 DEVELOPMENT_CATALOG = "/var/lib/borealis-artifacts/candidates"
 CATALOG_VARIABLE = "BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES"
+CATALOG_VOLUME = {"name": "engine-development-catalog", "hostPath": {"path": DEVELOPMENT_CATALOG, "type": "Directory"}}
+CATALOG_MOUNT = {"name": "engine-development-catalog", "mountPath": DEVELOPMENT_CATALOG, "readOnly": True}
 
 
 def development_catalog_enabled() -> bool:
@@ -279,12 +281,11 @@ def development_catalog_enabled() -> bool:
 
 
 def mount_development_catalog(pod: dict[str, Any], container: dict[str, Any], enabled: bool) -> None:
-    name = "engine-development-catalog"
+    name = CATALOG_VOLUME["name"]
     path = DEVELOPMENT_CATALOG
     volumes = pod.setdefault("volumes", [])
     mounts = container.setdefault("volumeMounts", [])
-    volume = {"name": name, "hostPath": {"path": path, "type": "Directory"}}
-    mount = {"name": name, "mountPath": path, "readOnly": True}
+    volume, mount = copy.deepcopy(CATALOG_VOLUME), copy.deepcopy(CATALOG_MOUNT)
     for item in volumes:
         if (item.get("name") == name or (item.get("hostPath") or {}).get("path") == path) and item != volume:
             raise RuntimeError("conflicting development catalog volume")
@@ -811,18 +812,24 @@ def voter_projection(pod, *, expected, enabled):
     if (pod.get("initContainers") or pod.get("ephemeralContainers")
             or pod.get("serviceAccountName") != "borealis-cluster-controller"):
         raise RuntimeError("unexpected voter audience")
-    directory = pathlib.PurePosixPath(VOTER_DIR)
-    for items, exact, key in ((pod["volumes"], VOTER_VOLUME, "hostPath"),
-                              (container["volumeMounts"], VOTER_MOUNT, "mountPath")):
+    # A private managed candidate may already consume the opted-in
+    # read-only catalog. No other controller hostPath is legitimate.
+    env = [e for e in container.get("env", []) if e["name"] == CATALOG_VARIABLE]
+    if env and env != [{"name": CATALOG_VARIABLE, "value": DEVELOPMENT_CATALOG}]:
+        raise RuntimeError("disputed controller catalog binding")
+    custody = (pathlib.PurePosixPath(VOTER_DIR), pathlib.PurePosixPath(DEVELOPMENT_CATALOG))
+    for items, exact, catalog in ((pod["volumes"], VOTER_VOLUME, CATALOG_VOLUME),
+                                  (container["volumeMounts"], VOTER_MOUNT, CATALOG_MOUNT)):
         found = []
         for item in items:
-            raw = item.get(key)
-            raw = raw.get("path") if isinstance(raw, dict) else raw
-            path = pathlib.PurePosixPath(raw) if raw else None
-            if item.get("name") == exact["name"] or path and (
-                    ".." in path.parts or path.is_relative_to(directory) or directory.is_relative_to(path)):
+            if item.get("name") in {exact["name"], catalog["name"]} or "hostPath" in item:
                 found.append(item)
-        if found != ([exact] if expected else []):
+            elif "mountPath" in item:
+                path = pathlib.PurePosixPath(item["mountPath"])
+                if ".." in path.parts or any(path.is_relative_to(d) or d.is_relative_to(path) for d in custody):
+                    raise RuntimeError("disputed native voter mount")
+        required = ([exact] if expected else []) + ([catalog] if env else [])
+        if len(found) != len(required) or any(item not in found for item in required):
             raise RuntimeError("disputed native voter projection")
         if enabled != expected:
             if enabled:

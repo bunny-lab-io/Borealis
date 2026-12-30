@@ -185,6 +185,22 @@ class InitialLayoutTests(unittest.TestCase):
             change(pod)
             with self.assertRaises(RuntimeError):
                 layout.voter_projection(pod, expected=True, enabled=True)
+        for path in ("/etc/borealis/initial-bootstrap", "/run/borealis", "/etc/borealis", "/"):
+            pod = copy.deepcopy(active)
+            pod["volumes"].append({"name": "other", "hostPath": {"path": path, "type": "Directory"}})
+            with self.assertRaises(RuntimeError):
+                layout.voter_projection(pod, expected=True, enabled=True)
+        # The existing opt-in can add this exact read-only mount while
+        # staging the successor. A promoted controller still needs its voter.
+        projected = copy.deepcopy(active)
+        c = projected["containers"][0]
+        layout.mount_development_catalog(projected, c, True)
+        layout.voter_projection(projected, expected=True, enabled=False)
+        layout.voter_projection(projected, expected=False, enabled=True)
+        layout.voter_projection(projected, expected=True, enabled=True)
+        catalog = next(m for m in c["volumeMounts"] if m["name"] == "engine-development-catalog")
+        with patch.dict(catalog, {"readOnly": False}), self.assertRaises(RuntimeError):
+            layout.voter_projection(projected, expected=True, enabled=True)
         layout.voter_projection(active, expected=True, enabled=False)
         self.assertNotIn(layout.VOTER_VOLUME, active["volumes"])
         self.assertNotIn(layout.VOTER_MOUNT, active["containers"][0]["volumeMounts"])

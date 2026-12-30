@@ -265,3 +265,44 @@ func TestVoterSealedIdentity(t *testing.T) {
 		}
 	}
 }
+
+func TestVoterExistingCatalogProjection(t *testing.T) {
+	h, q := voterIdentityFixture(bootstrapHostFilesFixture())
+	type obj = map[string]any
+	pod := voterPodFixture(h, q)
+	spec := pod["spec"].(obj)
+	container := spec["containers"].([]obj)[0]
+	env := obj{"name": voterCatalogEnv, "value": voterCatalogPath}
+	volume := obj{"name": "engine-development-catalog", "hostPath": obj{"path": voterCatalogPath, "type": "Directory"}}
+	mount := obj{"name": "engine-development-catalog", "mountPath": voterCatalogPath, "readOnly": true}
+	spec["volumes"] = append(spec["volumes"].([]obj), volume)
+	container["volumeMounts"] = append(container["volumeMounts"].([]obj), mount)
+	container["env"] = []obj{env}
+	check := func(want bool) {
+		t.Helper()
+		raw, err := json.Marshal(pod)
+		if err != nil || h.controller(raw, q) != want {
+			t.Fatalf("projection mismatch, expected %v", want)
+		}
+	}
+	t.Setenv(voterCatalogEnv, "")
+	check(false)
+	t.Setenv(voterCatalogEnv, voterCatalogPath)
+	check(true)
+	for _, bad := range []struct {
+		field obj
+		name  string
+		value any
+	}{
+		{mount, "readOnly", false}, {mount, "subPath", "..."},
+		{volume, "hostPath", obj{"path": initialJournalPath, "type": "Directory"}},
+		{container, "env", nil}, {container, "env", []obj{env, env}},
+		{spec, "volumes", append(spec["volumes"].([]obj), obj{"name": "control", "hostPath": obj{"path": "/etc/borealis", "type": "Directory"}})},
+		{container, "volumeMounts", append(container["volumeMounts"].([]obj), obj{"name": "shadow", "mountPath": clusterbootstrap.VoterSocket})},
+	} {
+		initial := bad.field[bad.name]
+		bad.field[bad.name] = bad.value
+		check(false)
+		bad.field[bad.name] = initial
+	}
+}
