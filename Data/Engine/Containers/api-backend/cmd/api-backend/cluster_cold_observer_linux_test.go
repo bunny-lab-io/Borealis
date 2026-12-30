@@ -39,7 +39,7 @@ func exerciseColdReadback(t *testing.T, ctx context.Context, db *sql.DB, a initi
 			return nil, errBootstrapPassive
 		})}}
 		host := coldRuntime{a: a, db: db, k: k, revision: a.Seed.SourceSHA, holder: owner.Holder, controller: initialControllerPlan{member: a.Member, deploymentUID: a.Deployment, podUID: newClusterUUID()}}
-		if _, _, err := host.observe(call); err == nil || !requested || host.sampled.Load() != nil {
+		if _, _, err := host.observe(call, false); err == nil || !requested || host.sampled.Load() != nil {
 			t.Fatalf("current membership boundary reached=%t err=%v", requested, err)
 		}
 		seen := coldPrimary{expansionGate: expansionGate{owner: owner, until: exp}}
@@ -250,5 +250,46 @@ func TestProtectedStagedVoterTarget(t *testing.T) {
 		if stagedVoterTarget(bad, node) {
 			t.Fatal("accepted outside managed candidate window")
 		}
+	}
+}
+
+func TestProtectedLeaseObservationCannotServe(t *testing.T) {
+	now := time.Now()
+	e := topologyFixture(1, now)
+	f := trialOrigin(expansionProof{uid: trialDB, system: e.Database.SystemID})
+	f.Installation = e.Seed.ClusterID
+	e.Handoff.DatabaseUID, e.Database.ClusterUID = f.Database, f.Database
+	e.Handoff.ProjectionUID, e.ProjectionUID = f.Projection, f.Projection
+	e.Database.Timeline = 1
+	e.WorkloadsReady, e.EdgeReady, e.KeysVerified, e.Unlocked = false, false, false, false
+	primary := expansionMember{e.Database.PrimaryNodeID, "borealis-postgres-1", "10.42.0.11"}
+	var scopes []bool
+	host := protectedFirstBootHost{custody: initialCustody{Intent: initialIntent{Seed: e.Seed}, Clock: func() time.Time { return now }},
+		runtime: func(ctx context.Context, leaseOnly bool) (topologyEvidence, []expansionMember, error) {
+			scopes = append(scopes, leaseOnly)
+			if !leaseOnly {
+				return topologyEvidence{}, nil, errBootstrapPassive
+			}
+			return e, []expansionMember{primary}, nil
+		}}
+	w := expansionWriter{origin: f, runtime: new(expansionRuntime)}
+	s := &initialControllerStartup{holder: e.CurrentOwner.Holder}
+	host.bindRuntime(s, &w)
+	ctx := context.Background()
+	if _, ok := s.acquire(ctx); !ok {
+		t.Fatal("lease unnecessarily depends on setup workloads")
+	}
+	if v := projectTopology(e, now); v.ApplicationReady || v.Eligible || v.RuntimeCandidate || v.CanResume {
+		t.Fatal("partial proof usable for work")
+	}
+	if _, err := s.resume(ctx); err == nil || s.refreshGrant(ctx) == nil || s.current(ctx) {
+		t.Fatal("insufficient runtime proof accepted")
+	}
+	if len(scopes) != 3 || !scopes[0] || scopes[1] || scopes[2] {
+		t.Fatal("incorrect observation scopes", scopes)
+	}
+	e.Quorum = false
+	if _, ok := s.acquire(ctx); ok {
+		t.Fatal("lease without quorum")
 	}
 }

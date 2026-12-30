@@ -219,7 +219,7 @@ func TestInitialProtectedControllerStartup(t *testing.T) {
 		plan.images[role] = "borealis-engine/" + role + "@sha256:" + strings.Repeat("3", 64)
 	}
 	h := protectedFirstBootHost{custody: *c, controller: plan, clusterDigest: plan.manifestDigest,
-		runtime: func(context.Context) (topologyEvidence, []expansionMember, error) {
+		runtime: func(context.Context, bool) (topologyEvidence, []expansionMember, error) {
 			t.Fatal("premature topology")
 			return e, nil, nil
 		}}

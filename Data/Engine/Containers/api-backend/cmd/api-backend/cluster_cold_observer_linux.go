@@ -240,7 +240,7 @@ func (b *coldRuntime) workloads(ctx context.Context, get initialGet, e *topology
 
 // The holder is always read from SQL. Before renewal an expired route may
 // reach only the lease statement, never the dispatch or write boundaries.
-func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expansionMember, error) {
+func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyEvidence, []expansionMember, error) {
 	now := time.Now()
 	ctx, done := context.WithDeadline(parent, now.Add(clusterControllerLeaseAcquireTimeout))
 	defer done()
@@ -335,6 +335,16 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 			return fail(err)
 		}
 		e.ReleaseVerified = true
+	}
+	// With no operation to recover, the lease CAS depends on the verified
+	// controller, current membership, storage, primary, veto and tenure.
+	// Do not scan the application fleet twice per tick. This partial view
+	// has no serving proof and must never publish a transaction sample.
+	if leaseOnly && op.ID == "" {
+		if ctx.Err() != nil || !time.Now().Before(e.ValidUntil) {
+			return fail(ctx.Err())
+		}
+		return e, []expansionMember{m}, nil
 	}
 	if err = b.workloads(ctx, get, &e); err != nil {
 		// Renewal stays possible on a held application. Missing role evidence

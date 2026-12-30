@@ -313,7 +313,7 @@ type protectedFirstBootHost struct {
 	custody       initialCustody
 	controller    initialControllerPlan
 	clusterDigest string
-	runtime       func(context.Context) (topologyEvidence, []expansionMember, error)
+	runtime       func(context.Context, bool) (topologyEvidence, []expansionMember, error)
 }
 
 func (h *protectedFirstBootHost) bindExecutor(e clusterbootstrap.InitialWorkloadExecutor) error {
@@ -430,21 +430,21 @@ func (h protectedFirstBootHost) bindRuntime(start *initialControllerStartup, w *
 	// application authority. The fresh sample and protected pool enforce that
 	// at dispatch and again before committing the transaction.
 	start.acquire = func(ctx context.Context) (controllerLeaseRoute, bool) {
-		e, members, err := h.runtime(ctx)
+		e, members, err := h.runtime(ctx, true)
 		if err != nil || e.Seed != h.custody.Intent.Seed {
 			return controllerLeaseRoute{}, false
 		}
 		return controllerRoute(e, members, w.origin, h.custody.Clock())
 	}
 	start.resume = func(ctx context.Context) (topologyEvidence, error) {
-		e, _, err := h.runtime(ctx)
+		e, _, err := h.runtime(ctx, false)
 		if err != nil || e.Seed != h.custody.Intent.Seed || start.holder == "" || e.CurrentOwner.Holder != start.holder {
 			return topologyEvidence{}, errors.Join(errBootstrapPassive, err)
 		}
 		return e, ctx.Err()
 	}
 	start.refreshGrant = func(ctx context.Context) error {
-		e, members, err := h.runtime(ctx)
+		e, members, err := h.runtime(ctx, false)
 		if err != nil || e.Seed != h.custody.Intent.Seed || start.holder == "" || e.CurrentOwner.Holder != start.holder || start.pendingDB == nil {
 			w.runtime.revoke()
 			return errors.Join(errBootstrapPassive, err)

@@ -73,8 +73,8 @@ func composeColdController(ctx context.Context, cfg gatewayConfig, db *sql.DB, k
 		return nil, nil, err
 	}
 	h := protectedFirstBootHost{launchState: new(initialLaunchState), controller: p, custody: initialCustody{Intent: a.initialIntent, Clock: time.Now}}
-	h.runtime = func(ctx context.Context) (topologyEvidence, []expansionMember, error) {
-		e, members, err := runtime.observe(ctx)
+	h.runtime = func(ctx context.Context, leaseOnly bool) (topologyEvidence, []expansionMember, error) {
+		e, members, err := runtime.observe(ctx, leaseOnly)
 		if err != nil || e.ServingSHA != rev || p.caller(ctx, &local, pod, rev, false) != nil {
 			return topologyEvidence{}, nil, errors.Join(errBootstrapPassive, err)
 		}
