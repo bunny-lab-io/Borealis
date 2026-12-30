@@ -70,7 +70,7 @@ def artifact_names(family, source):
     return {external.INVENTORY, *(external.asset_name(i["reference"]) for c in pins["components"] for i in c["images"])}
 
 
-def build(source, revision, output, families, repository, go_bin, archives=None, reuse_release=None, base_sha=None):
+def build(source, revision, output, families, repository, go_bin, archives=None, reuse_release=None, base_sha=None, protected_inputs=None):
     if not bootstrap.REPOSITORY.fullmatch(repository) or not families or set(families) - PACKAGERS.keys():
         raise ValueError("invalid packaging selection")
     output = output.resolve(strict=True)
@@ -85,6 +85,11 @@ def build(source, revision, output, families, repository, go_bin, archives=None,
         for family in sorted(set(families)):
             directory = result / family
             kwargs = dict(archives=archives) if family == "host_package" else dict(go_bin=go_bin)
+            if protected_inputs is not None:
+                if family == "image":
+                    kwargs["protected_inputs"] = protected_inputs
+                elif family == "bootstrap":
+                    kwargs["protected"] = True
             inventory = base.dependency_family(family, snapshot, sha, label, directory) if base else None
             if inventory is not None and family == "host_package" and (snapshot / packages.RESOLUTE_LOCK).is_file():
                 packages.build_suite(snapshot, "resolute", label, sha, repository, directory, archives, work)
@@ -238,6 +243,7 @@ def main():
     package.add_argument("--go-bin", default="go")
     package.add_argument("--archives", type=Path)
     package.add_argument("--reuse-release", type=Path, help="Explicit digest-named retained immutable release")
+    package.add_argument("--protected-inputs", type=Path, help="Private C2 only. Verified producer documents and Node layout")
     package.add_argument("--base-sha", help="Exact current source SHA for an existing-member upgrade")
     check = cmds.add_parser("verify")
     check.add_argument("directory", type=Path)
@@ -252,7 +258,7 @@ def main():
         print(record["channel"], record["kind"], record["source_sha"], len(record["artifacts"]))
     else:
         print(build(args.source, args.revision, args.output, args.family or list(PACKAGERS),
-                    args.repository, args.go_bin, args.archives, args.reuse_release, args.base_sha))
+                    args.repository, args.go_bin, args.archives, args.reuse_release, args.base_sha, args.protected_inputs))
 
 
 if __name__ == "__main__":

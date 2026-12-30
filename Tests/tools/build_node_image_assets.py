@@ -94,14 +94,14 @@ def normalize_index(source: Path, destination: Path, reference: str) -> None:
         raise ValueError("normalized OCI image exceeds release asset bound")
 
 
-def build_runtime(source: Path, go_bin: str) -> Path:
+def build_runtime(source: Path, go_bin: str, *, protected=False) -> Path:
     dist = source / "Data/Engine/Containers/api-backend/dist"
     dist.mkdir(parents=True, exist_ok=True)
     manager = dist / "borealis-node-manager"
-    bootstrap.build_manager(source, manager, go_bin)
+    bootstrap.build_manager(source, manager, go_bin, protected=protected)
     env = os.environ.copy()
     env.update(GOWORK="off", GOTOOLCHAIN="local", GOOS="linux", GOARCH="amd64",
-               CGO_ENABLED="0", GOFLAGS="-mod=readonly")
+               CGO_ENABLED="0", GOFLAGS="-mod=readonly -tags=borealis_c2" if protected else "-mod=readonly")
     for name in ("api-backend", "wireguard-control", "wireguard-control-client", "wireguard-route-daemon"):
         run([go_bin, "-C", str(dist.parent), "build", "-trimpath", "-buildvcs=false",
              "-ldflags=-buildid=", "-o", str(dist / name), "./cmd/" + name], env=env, timeout=600)
@@ -178,7 +178,10 @@ def development_image_command(builder, context, dockerfile, item, reference, exp
 
 
 def build_assets(*, source: Path, release: str, source_sha: str, repository: str,
-                 output_dir: Path, go_bin: str, docker: str = "docker", reuse=None) -> dict:
+                 output_dir: Path, go_bin: str, docker: str = "docker", reuse=None,
+                 protected_inputs=None) -> dict:
+    if protected_inputs is not None and release != "dev-src-" + source_sha:
+        raise ValueError("protected runtime requires exact private source")
     if not bootstrap.packaging_identity(release, source_sha) or not bootstrap.REPOSITORY.fullmatch(repository):
         raise ValueError("invalid immutable image release identity")
     if reuse is not None and not release.startswith("dev-src-"):
@@ -205,6 +208,12 @@ def build_assets(*, source: Path, release: str, source_sha: str, repository: str
                     raise ValueError("retained role inventory mismatch")
                 for i in base_inventory["images"]:
                     role = i["role"]
+                    # A release may have identical source and different build
+                    # selection. Never inherit the public executable/recipe.
+                    if protected_inputs is not None and role in {
+                            "site-worker", "webui-frontend", "wireguard-tunnel",
+                            "api-backend", "job-scheduler", "borealis-operator"}:
+                        continue
                     paths = reuse.role_inputs(snapshot, manifest["services"][role])
                     changed = reuse.changed_inputs(paths) if paths else None
                     if changed == []:
@@ -227,7 +236,10 @@ def build_assets(*, source: Path, release: str, source_sha: str, repository: str
                         summary["changed_input_sample"] = [name[:180] for name in changed[:4]]
                     print(json.dumps(summary, ensure_ascii=True, sort_keys=True), file=sys.stderr, flush=True)
             dev_builder = development_builder() if release.startswith("dev-src-") and len(reused) < len(ROLES) else None
-            verifier = build_runtime(snapshot, go_bin) if len(reused) != len(ROLES) else None
+            verifier = None
+            if len(reused) != len(ROLES):
+                verifier = (build_runtime(snapshot, go_bin, protected=True) if protected_inputs is not None
+                            else build_runtime(snapshot, go_bin))
             builder = "borealis-release-" + uuid.uuid4().hex
             created = False
             images = []
@@ -255,8 +267,15 @@ def build_assets(*, source: Path, release: str, source_sha: str, repository: str
                         proof, copies = layers[role]
                         update.build_layer(run, dev_builder, reuse, role, proof, snapshot, copies,
                                            root, reference, exported, labels)
+                    elif protected_inputs is not None and role == "webui-frontend":
+                        from engine_boot_inputs import private_webui_command
+                        args = private_webui_command(snapshot, repository, source_sha, protected_inputs,
+                                                     WEBUI_BUILD_INPUTS, root / "verified-web")
+                        exported = root / "verified-web" / "webui-frontend.oci.tar"
                     elif dev_builder:
                         args = development_image_command(dev_builder, context, dockerfile, item, reference, exported, labels)
+                        if protected_inputs is not None and role == "site-worker":
+                            args.extend(["--opt", "build-arg:BOREALIS_BUILD_VARIANT=borealis_c2"])
                     else:
                         args = release_image_command(docker, builder, context, dockerfile, item,
                                                      reference, exported, labels)

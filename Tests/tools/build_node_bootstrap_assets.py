@@ -94,14 +94,14 @@ def source_snapshot(source: Path, target: Path, release: str, source_sha: str,
     git(target, "read-tree", source_sha)
 
 
-def build_manager(source: Path, destination: Path, go_bin: str) -> None:
+def build_manager(source: Path, destination: Path, go_bin: str, *, protected=False) -> None:
     version = subprocess.run([go_bin, "version"], capture_output=True, text=True,
                              timeout=15, check=True).stdout.split()
     if len(version) < 3 or version[2] != GO_VERSION:
         raise ValueError(f"node bootstrap requires {GO_VERSION}")
     env = os.environ.copy()
     env.update(GOWORK="off", GOTOOLCHAIN="local", GOOS="linux", GOARCH="amd64",
-               CGO_ENABLED="0", GOFLAGS="-mod=readonly")
+               CGO_ENABLED="0", GOFLAGS="-mod=readonly -tags=borealis_c2" if protected else "-mod=readonly")
     destination.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         [go_bin, "-C", str(source / "Data/Engine/Containers/api-backend"), "build",
@@ -133,7 +133,9 @@ def packaging_identity(release: str, source_sha: str) -> bool:
 
 
 def build_assets(*, source: Path, release: str, source_sha: str, repository: str,
-                 output_dir: Path, go_bin: str) -> dict:
+                 output_dir: Path, go_bin: str, protected=False) -> dict:
+    if protected and release != "dev-src-" + source_sha:
+        raise ValueError("protected bootstrap requires exact private source")
     if not packaging_identity(release, source_sha) or not REPOSITORY.fullmatch(repository):
         raise ValueError("invalid immutable node bootstrap identity")
     output_dir = output_dir.resolve()
@@ -145,7 +147,7 @@ def build_assets(*, source: Path, release: str, source_sha: str, repository: str
         snapshot = root / "source"
         source_snapshot(source, snapshot, release, source_sha, repository)
         binary = root / "bin/borealis-node-manager"
-        build_manager(snapshot, binary, go_bin)
+        build_manager(snapshot, binary, go_bin, protected=protected)
         identity = {"schema_version": 1, "repository": repository, "release": release,
                     "source_sha": source_sha, "source_tree": git(snapshot, "rev-parse", "HEAD^{tree}"),
                     "platform": PLATFORM, "go_version": GO_VERSION,

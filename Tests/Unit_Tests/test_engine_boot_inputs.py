@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -127,6 +128,24 @@ class BootInputs(unittest.TestCase):
             self.assertEqual(boot.verify_npm_seed(locked, npm), 1)
             release, buildx = boot.webui_command(src, root, read, layout, npm, work / "public", release_builder="fixture")
             private, buildctl = boot.webui_command(src, dev, read, layout, npm, work / "private")
+            # A real package starts from the frozen private source, before
+            # the generation digest exists. No source ref in the input repo.
+            from build_engine_development import freeze_revision
+            snapshot = work / "snapshot"
+            freeze_revision(src, root.revision, snapshot)
+            documents = work / "documents"
+            documents.mkdir()
+            for key, data in docs.items():
+                (documents / key[7:]).write_bytes(data)
+            variant = boot.private_webui_command(snapshot, dev.repository, root.revision, work, work, work / "variant")
+            self.assertEqual((work / "variant/Dockerfile").read_bytes(), private.dockerfile)
+            self.assertIn("context:borealis-node-base=oci-layout://node@" + private.web_manifest, variant)
+            with self.assertRaises((ValueError, OSError, subprocess.CalledProcessError)):
+                boot.private_webui_command(src, dev.repository, root.revision, work, work, work / "unfrozen")
+            (documents / platform["digest"][7:]).write_bytes(b"{}")
+            with self.assertRaises((ValueError, KeyError)):
+                boot.private_webui_command(snapshot, dev.repository, root.revision, work, work, work / "changed")
+
             self.assertEqual(replace(private, root=root), release)
             self.assertEqual(release.operand, pins["postgres"]["image"])
             self.assertEqual(release.acquisition, "ghcr.io/cloudnative-pg/postgresql@" + index["digest"])

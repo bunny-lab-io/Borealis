@@ -407,3 +407,40 @@ def protected_boot_plan(repo, plan, producer, proof, directory, suite, *, operan
     # Use the same object identity for transfer, whole-file reuse and staging.
     extended = replace(extended, objects=tuple(sorted((*extended.objects, (QUORUM_OVERLAY, digest(rbac))))))
     return extended, host, rbac
+
+
+@dataclass(frozen=True)
+class PrivateBuildSource:
+    """A frozen source before OCI creation. Never a completed delivery Root."""
+    repository: str
+    revision: str
+    channel = "development"
+
+    def check(self, repo):
+        if not bootstrap.SHA.fullmatch(self.revision) or not bootstrap.REPOSITORY.fullmatch(self.repository):
+            raise ValueError("invalid private build input")
+        require("frozen source", bootstrap.git(repo, "rev-parse", "HEAD"), self.revision)
+        require("source ref", bootstrap.git(repo, "rev-parse", "refs/tags/dev-src-" + self.revision + "^{commit}"),
+                self.revision)
+
+
+def private_webui_command(source, repository, revision, inputs, seeds, scratch):
+    """Select the pinned production recipe before the dev identity can exist."""
+    if inputs.resolve() != inputs or not inputs.is_dir():
+        raise ValueError("protected build requires isolated local inputs")
+
+    def read(ref):
+        digest_id = ref.split("@sha256:")[1]
+        if not re.fullmatch("[a-f0-9]{64}", digest_id):
+            raise ValueError("invalid OCI document")
+        path = inputs / "documents" / digest_id
+        size = path.lstat().st_size
+        if not 0 < size <= oci.MAX_DOCUMENT or path.resolve() != path:
+            raise ValueError("invalid local OCI document")
+        with regular_reader(path, size) as stream:
+            return stream.read(size)
+
+    root = PrivateBuildSource(repository, revision)
+    lock = digest(source_bytes(source, root, WEB + "/data/web-interface/package-lock.json"))
+    _, command = webui_command(source, root, read, inputs / "node", seeds / lock.sha256, scratch)
+    return command
