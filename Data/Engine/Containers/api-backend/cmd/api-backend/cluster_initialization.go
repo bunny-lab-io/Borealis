@@ -38,10 +38,13 @@ type databaseObservation struct {
 }
 
 func (d databaseObservation) matches(id firstDatabase, r bootstrapDecision) bool {
+	return d.SchemaVerified && d.storageMatches(id, r)
+}
+func (d databaseObservation) storageMatches(id firstDatabase, r bootstrapDecision) bool {
 	return d.Identity == id && id.ClusterUID != "" && id.ClusterUID == r.DatabaseUID && id.NodeID == r.Seed.OriginalNodeID &&
 		id.SystemID != 0 && id.SystemID == d.RWSystemID && id.ClaimUID != "" && id.ClaimUID == d.BoundClaimUID &&
 		id.PVUID != "" && id.VolumeHandle != "" && d.PVHandle == id.VolumeHandle && id.VolumeUID != "" && d.AttachedNodeID == id.NodeID &&
-		d.SolePrimary && d.Retain && d.StrictLocal && d.Exclusive && d.Ready && d.RoleVerified && d.SchemaVerified
+		d.SolePrimary && d.Retain && d.StrictLocal && d.Exclusive && d.Ready && d.RoleVerified
 }
 
 // Only seed existing control tables, in one transaction. The installed schema

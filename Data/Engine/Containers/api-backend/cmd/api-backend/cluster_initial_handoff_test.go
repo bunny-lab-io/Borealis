@@ -1,0 +1,200 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// Test-only restart medium. No new production journal, grant or schema.
+// Persist only fixture observations, never consume them as runtime authority.
+type restartImage struct {
+	read initialRead
+	step bootstrapAction
+}
+
+var lostReply = errors.New("fixture lost acknowledgement")
+
+func (i *restartImage) UnderOwnership(_ context.Context, actor initialActor, decide func(initialRead) bootstrapAction) error {
+	r := &i.read
+	r.Actor = actor
+	i.step = decide(*r)
+	o := &r.Bootstrap
+	s := o.Origin.Intent
+	switch i.step {
+	case initialJournal:
+		r.Intent = observationPresent
+		o.Receipt.Seed = s
+	case initialServer:
+		r.Server = observationPresent
+		r.ServerVerified = true
+		o.KubeSystemUID = "kube"
+	case initialBindServer:
+		o.Receipt.KubeSystemUID = o.KubeSystemUID
+	case initialDependencies:
+		r.Dependencies = observationPresent
+		r.DependenciesReady = true
+	case bootstrapCreateDB:
+		o.Database = bootstrapObject{observationPresent, s, "db", true}
+		// The operator may have created storage before the UID receipt.
+		o.Live = initialDatabaseFixture(s)
+		o.Live.SchemaVerified = false
+	case bootstrapRecordDB:
+		o.Receipt.DatabaseUID = o.Database.UID
+		o.Live = initialDatabaseFixture(s)
+		o.Live.SchemaVerified = false
+	case initialBindStorage:
+		o.First = o.Live.Identity
+	case initialSchema:
+		r.SchemaJob = observationPresent
+		r.SchemaJobOwned = true
+	case bootstrapSeedSQL:
+		o.SQL = observationPresent
+		o.SQLSeed = s
+		o.SQLDatabaseUID = o.First.ClusterUID
+		o.Live.PositiveVacancy = false
+	case bootstrapCreateCR:
+		o.Projection = bootstrapObject{observationPresent, s, "cr", true}
+	case bootstrapRecordCR:
+		o.Receipt.ProjectionUID = o.Projection.UID
+	case initialController:
+		r.Controller = bootstrapObject{observationPresent, s, "deployment", true}
+	case initialBindController:
+		r.ControllerUID = r.Controller.UID
+	case bootstrapSeal:
+		o.Sealed = true
+	case initialClaim:
+		o.Claim = observationPresent
+		o.Claimed = o.Receipt
+	case initialSetup:
+		r.Setup = true
+	case initialRoles:
+		for name, v := range r.Roles {
+			if v.Read == observationAbsent {
+				r.Roles[name] = initialRole{observationPresent, name, true, true}
+			}
+		}
+	case initialReady, initialUnlock, bootstrapHold:
+		return nil
+	default:
+		return errors.New("unhandled fixture transition")
+	}
+	return lostReply
+}
+
+func TestInitialHandoffRestartAtEveryBoundary(t *testing.T) {
+	now := time.Unix(100, 0)
+	s := testSeed()
+	absent := bootstrapObject{Read: observationAbsent}
+	image := restartImage{read: initialRead{
+		Bootstrap: bootstrapObservation{Origin: verifiedFresh(s), HostLocked: true, OriginalHostVerified: true, SQL: observationAbsent, Claim: observationAbsent, Database: absent, Projection: absent},
+		Intent:    observationAbsent, Server: observationAbsent, Dependencies: observationAbsent, SchemaJob: observationAbsent,
+		Controller: absent, Current: true, NoConflicts: true, Exclusive: true, LeaseUntil: now.Add(time.Minute),
+		Owner: operationOwner{ID: s.OperationID, Holder: "controller", Attempt: 1, Generation: s.Generation}, Roles: map[string]initialRole{},
+	}}
+	for _, role := range permanentRoles {
+		image.read.Roles[role] = initialRole{Read: observationAbsent}
+	}
+	path := filepath.Join(t.TempDir(), "observed.json")
+	restart := func() {
+		t.Helper()
+		data, err := json.Marshal(image.read)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		image = restartImage{}
+		data, err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = json.Unmarshal(data, &image.read); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(actor initialActor, want bootstrapAction) {
+		t.Helper()
+		err := reconcileInitial(context.Background(), actor, &image, func() time.Time { return now })
+		effect := want != initialReady && want != initialUnlock && want != bootstrapHold
+		if image.step != want || (effect && !errors.Is(err, lostReply)) || (!effect && err != nil) {
+			t.Fatalf("%v: got %q want %q err %v", actor, image.step, want, err)
+		}
+		restart()
+	}
+	for _, want := range []bootstrapAction{initialJournal, initialServer, initialBindServer, initialDependencies, bootstrapCreateDB, bootstrapRecordDB,
+		initialBindStorage, initialSchema, bootstrapSeedSQL, bootstrapCreateCR, bootstrapRecordCR, initialController, initialBindController} {
+		run(controller, bootstrapHold)
+		run(installer, want)
+		if want == initialSchema {
+			run(installer, bootstrapHold) // cannot submit a second Job with no SQL receipt
+			image.read.SchemaCommitted = true
+			image.read.Bootstrap.Live.SchemaVerified = true
+		}
+	}
+	run(installer, bootstrapHold) // Deployment created, startup interrupted
+	image.read.ControllerStarted = true
+	restart() // immediately before seal
+	run(installer, bootstrapSeal)
+	image.read.ControllerStarted = false
+	run(installer, bootstrapHold)
+	run(controller, bootstrapHold)
+	image.read.ControllerStarted = true
+	image.read.Bootstrap.HostLocked = false
+	for _, edit := range []func(*initialRead){
+		func(r *initialRead) { r.ControllerUID = "foreign" },
+		func(r *initialRead) { r.Bootstrap.Claim = observationUnknown },
+		func(r *initialRead) { r.Bootstrap.SQLDatabaseUID = "changed" },
+		func(r *initialRead) { r.Bootstrap.Projection.InitialFieldsMatch = false },
+		func(r *initialRead) { r.Bootstrap.Live.RWSystemID++ },
+		func(r *initialRead) { r.Exclusive = false },
+		func(r *initialRead) { r.LeaseUntil = now },
+		func(r *initialRead) { r.Owner.ID = "stale" },
+		func(r *initialRead) { r.Owner.Generation++ },
+	} {
+		bad := image.read
+		bad.Actor = controller
+		edit(&bad)
+		if initialStep(bad, now) != bootstrapHold {
+			t.Fatal("partial ownership allowed")
+		}
+	}
+	image.read.Owner.Holder = "restarted"
+	run(controller, initialClaim)
+	stale := image.read
+	stale.Actor = installer
+	stale.Bootstrap.Sealed = false
+	stale.Bootstrap.HostLocked = true
+	if initialStep(stale, now) != bootstrapHold {
+		t.Fatal("stale installer reacquired authority")
+	}
+	image.read.Controller.InitialFieldsMatch = false
+	run(installer, bootstrapHold)
+	run(controller, initialSetup)
+	run(controller, initialUnlock)
+	image.read.Unlocked = true
+	run(controller, bootstrapHold)
+	image.read.Keys = true
+	run(controller, initialRoles)
+	image.read.Scheduler = true
+	image.read.Hosting = true
+	image.read.Edge = true
+	image.read.WorkerInventory = true
+	run(controller, initialReady)
+	image.read.Sites = 1
+	run(controller, bootstrapHold)
+	image.read.ReadyWorkers = 1
+	run(controller, initialReady)
+	image.read.Roles["api-backend"] = initialRole{observationPresent, "api-backend", true, false}
+	run(controller, bootstrapHold)
+	image.read.Roles["api-backend"] = initialRole{observationAbsent, "", false, false}
+	image.read.Roles["webui-frontend"] = initialRole{observationPresent, "foreign", false, true}
+	run(controller, bootstrapHold)
+	image.read.Current = false
+	run(controller, bootstrapHold)
+}
