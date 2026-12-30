@@ -92,24 +92,11 @@ func withBootstrapJoinedK3sClientAt(parent context.Context, root *os.Root, expec
 			return fail()
 		}
 		bound.Close()
-		pair, err := tls.X509KeyPair(files[1].data, files[2].data)
-		if err != nil || len(pair.Certificate) == 0 {
+		config, err := bootstrapNodeTLS(files, expected.Target.Hostname)
+		if err != nil {
 			return fail()
 		}
-		leaf, err := x509.ParseCertificate(pair.Certificate[0])
-		if err != nil || leaf.Subject.CommonName != "system:node:"+expected.Target.Hostname || len(leaf.Subject.Organization) != 1 || leaf.Subject.Organization[0] != "system:nodes" {
-			return fail()
-		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(files[0].data) {
-			return fail()
-		}
-		config := &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
-		defer func() {
-			pair.PrivateKey = nil
-			config.Certificates = nil
-			config.RootCAs = nil
-		}()
+		defer clearBootstrapNodeTLS(config)
 		client := clientFor(config)
 		if client == nil {
 			return fail()
@@ -342,4 +329,35 @@ func observeBootstrapJoinedNodeRegistration(ctx context.Context, expected cluste
 		return fail()
 	}
 	return last, nil
+}
+
+// K3s always authenticates its own local Node identity. Keep the same
+// credential and pinned supervisor endpoint for every observation mode.
+func bootstrapNodeTLS(files []bootstrapHostFile, hostname string) (*tls.Config, error) {
+	if len(files) < 3 || !sourceNetworkHostname.MatchString(hostname) {
+		return nil, errBootstrapSource
+	}
+	pair, err := tls.X509KeyPair(files[1].data, files[2].data)
+	if err != nil || len(pair.Certificate) == 0 {
+		return nil, errBootstrapSource
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil || leaf.Subject.CommonName != "system:node:"+hostname || len(leaf.Subject.Organization) != 1 || leaf.Subject.Organization[0] != "system:nodes" {
+		return nil, errBootstrapSource
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(files[0].data) {
+		return nil, errBootstrapSource
+	}
+	config := &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+
+	return config, nil
+}
+
+func clearBootstrapNodeTLS(config *tls.Config) {
+	for i := range config.Certificates {
+		config.Certificates[i].PrivateKey = nil
+	}
+	config.Certificates = nil
+	config.RootCAs = nil
 }

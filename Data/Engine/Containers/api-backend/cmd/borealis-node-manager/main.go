@@ -64,6 +64,7 @@ type actionRequest struct {
 }
 
 type manager struct {
+	installed       *installedInitialHost
 	initial         *initialDeliveryAuthority
 	bootstrap       *clusterbootstrap.InitialManager
 	memberLifecycle sync.Mutex
@@ -553,7 +554,15 @@ func serve() {
 	}
 	go m.monitorRemoval(rootCtx)
 	go m.reportEtcdLeadership(rootCtx)
-	exited := make(chan error, 1)
+	exited := make(chan error, 2)
+	if clusterbootstrap.PrivateInitialization {
+		observations, closeObservations, err := voterListener()
+		if err != nil {
+			fatalf("voter observation directory or socket unavailable")
+		}
+		defer closeObservations()
+		go func() { exited <- m.serveVoters(rootCtx, observations) }()
+	}
 	go func() {
 		err := server.Serve(listener)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -632,7 +641,11 @@ func loadManager(requireSecret bool) *manager {
 	if requireSecret && (err != nil || len(strings.TrimSpace(string(secret))) < 32) {
 		fatalf("node-manager secret missing or too short: %s", secretPath)
 	}
-	return &manager{repoRoot: repoRoot, nodeName: nodeName, secret: []byte(strings.TrimSpace(string(secret)))}
+	m := &manager{repoRoot: repoRoot, nodeName: nodeName, secret: []byte(strings.TrimSpace(string(secret)))}
+	if clusterbootstrap.PrivateInitialization && requireSecret && !clusterbootstrap.IsPairExecutor() {
+		m.installed = &installedInitialHost{}
+	}
+	return m
 }
 
 func (m *manager) authorized(next http.HandlerFunc) http.HandlerFunc {

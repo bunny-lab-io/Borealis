@@ -4,7 +4,6 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -173,20 +172,11 @@ func observeBootstrapMembershipAt(parent context.Context, root *os.Root, request
 			return err
 		}
 		stage = "membership_client_certificate"
-		pair, err := tls.X509KeyPair(files[1].data, files[2].data)
-		if err != nil || len(pair.Certificate) == 0 {
+		config, err := bootstrapNodeTLS(files, request.Network.Hostname)
+		if err != nil {
 			return errBootstrapSource
 		}
-		leaf, err := x509.ParseCertificate(pair.Certificate[0])
-		if err != nil || leaf.Subject.CommonName != "system:node:"+request.Network.Hostname || len(leaf.Subject.Organization) != 1 || leaf.Subject.Organization[0] != "system:nodes" {
-			return errBootstrapSource
-		}
-		roots := x509.NewCertPool()
-		if !roots.AppendCertsFromPEM(files[0].data) {
-			return errBootstrapSource
-		}
-		config := &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
-		defer func() { pair.PrivateKey = nil; config.Certificates = nil; config.RootCAs = nil }()
+		defer clearBootstrapNodeTLS(config)
 		client := clientFor(config)
 		if client == nil {
 			return errBootstrapSource
