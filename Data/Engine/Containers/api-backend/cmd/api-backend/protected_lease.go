@@ -51,11 +51,14 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
 	if executor == nil || holder == "" || !t.valid(time.Now()) || ctx.Err() != nil {
 		return false, errBootstrapPassive
 	}
-	// PostgreSQL 19 returns the displaced tuple while it still owns the
-	// row lock. Charge one generation on takeover (including expiration
-	// with the same holder). Ordinary renewal does not allocate another.
-	result, err := executor.ExecContext(ctx, `WITH acquired AS (INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
- SELECT $1,$2,stamp+$3::bigint,stamp FROM engine.cluster_state s
+	// Lock and retain the displaced tuple in this statement on both PG17
+	// and PG19. An unseen concurrent first insert cannot be classified as
+	// renewal or takeover. Leave its row untouched and reobserve next time.
+	result, err := executor.ExecContext(ctx, `WITH prior AS MATERIALIZED (
+ SELECT name,holder,expires_at FROM engine.cluster_application_leases WHERE name=$1 FOR UPDATE NOWAIT
+ ), acquired AS (INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
+ SELECT COALESCE(p.name,$1),$2,stamp+$3::bigint,stamp FROM engine.cluster_state s
+ LEFT JOIN prior p ON true
  CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS stamp) n
  WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$4 AND s.hmr_state='inactive'
  AND (s.config_json::jsonb->>'expansion_drain')::jsonb->>'Installation'=$4
@@ -72,14 +75,15 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
  ON CONFLICT(name) DO UPDATE SET holder=EXCLUDED.holder,
  (updated_at,expires_at)=(SELECT stamp,stamp+$3::bigint FROM
  (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS stamp WHERE EXCLUDED.name=$1 OFFSET 0) t)
- WHERE engine.cluster_application_leases.updated_at<=EXCLUDED.updated_at
+ WHERE EXISTS (SELECT FROM prior) AND engine.cluster_application_leases.updated_at<=EXCLUDED.updated_at
  AND (engine.cluster_application_leases.holder=EXCLUDED.holder
  OR engine.cluster_application_leases.expires_at < EXCLUDED.updated_at) AND clock_timestamp()<$10
- RETURNING NEW.holder,NEW.updated_at, OLD.holder IS DISTINCT FROM NEW.holder OR OLD.expires_at<=NEW.updated_at AS changed
+ RETURNING holder,updated_at
  ), receipt AS (
  INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
  SELECT $4,'controller_tenure','succeeded','Acquired the protected SQL controller lease.',
- jsonb_build_object('holder',holder,'database',$6::text,'projection',$5::text)::text,updated_at FROM acquired WHERE changed
+ jsonb_build_object('holder',holder,'database',$6::text,'projection',$5::text)::text,updated_at FROM acquired a
+ WHERE NOT EXISTS (SELECT FROM prior p WHERE p.holder=a.holder AND p.expires_at>a.updated_at)
  )
  SELECT 1 FROM acquired`,
 		clusterControllerLeaseName, holder, int64(clusterControllerLeaseTTL/time.Second),
