@@ -60,3 +60,10 @@ func (e Expected) packagingRelease() string {
 	}
 	return e.Release
 }
+
+// A fixed initializer receives the compact public identity, never the
+// development directory. The release ID authenticates all its bytes.
+func (e Expected) BindsDevelopmentManifest(digest string) bool {
+	b, err := e.developmentBinding()
+	return err == nil && digest == "sha256:"+b.Manifest
+}

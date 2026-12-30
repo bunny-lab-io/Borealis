@@ -63,7 +63,8 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		seed := testSeed()
 		seed.MachineID = strings.Repeat("a", 32)
 		p.member.MachineID = seed.MachineID
-		host := custodyFixtureForSeed(t, root, "dev-"+strings.Repeat("a", 64), seed)
+		release, _, _ := prepareTestDevelopmentCatalog(t, true, seed.SourceSHA)
+		host := custodyFixtureForSeed(t, root, release, seed)
 		p.manifestDigest = host.Intent.ManifestDigest
 		p.clusterDigest = host.Intent.ProfileDigest
 		s := host.Intent.Seed
@@ -255,7 +256,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			exe, err := os.Executable()
 			must(err)
 			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestInitialColdControllerPostgres$")
-			cmd.Env = []string{"BOREALIS_TEST_INITIAL_COLD=isolated", "BOREALIS_TEST_DATABASE_URL=" + dsn, "GORACE=atexit_sleep_ms=0", "BOREALIS_COLD_CONTROLLER_MODE=" + mode, "BOREALIS_COLD_KUBE=" + server.URL, "BOREALIS_COLD_CA=" + base64.StdEncoding.EncodeToString(server.Certificate().Raw), "BOREALIS_ENGINE_NODE_NAME=" + currentName, "BOREALIS_ENGINE_POD_NAME=" + holder, "BOREALIS_ENGINE_POD_UID=" + uid, "BOREALIS_CLUSTER_CONTROLLER_ID=" + holder, "BOREALIS_ENGINE_SOURCE_SHA=" + s.SourceSHA, "BOREALIS_INSTALLATION_ID=" + s.ClusterID, "BOREALIS_CLUSTER_ACTION_IMAGE=" + p.images["api-backend"]}
+			cmd.Env = []string{"BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES=" + clusterCandidateDirectory(), "BOREALIS_TEST_INITIAL_COLD=isolated", "BOREALIS_TEST_DATABASE_URL=" + dsn, "GORACE=atexit_sleep_ms=0", "BOREALIS_COLD_CONTROLLER_MODE=" + mode, "BOREALIS_COLD_KUBE=" + server.URL, "BOREALIS_COLD_CA=" + base64.StdEncoding.EncodeToString(server.Certificate().Raw), "BOREALIS_ENGINE_NODE_NAME=" + currentName, "BOREALIS_ENGINE_POD_NAME=" + holder, "BOREALIS_ENGINE_POD_UID=" + uid, "BOREALIS_CLUSTER_CONTROLLER_ID=" + holder, "BOREALIS_ENGINE_SOURCE_SHA=" + s.SourceSHA, "BOREALIS_INSTALLATION_ID=" + s.ClusterID, "BOREALIS_CLUSTER_ACTION_IMAGE=" + p.images["api-backend"]}
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				t.Fatalf("%s: %v; %s", mode, err, out)

@@ -205,7 +205,7 @@ func enableInitialMember(ctx context.Context, db *sql.DB, r initialRead, release
 	if !initialRWMatches(ctx, tx, f.System) {
 		return errBootstrapPassive
 	}
-	if err := a.persistCompletion(ctx, tx, r.readyDigest); err != nil {
+	if err := a.persistCompletion(ctx, tx, r.readyDigest, initialDevelopmentIdentity(a.initialIntent)); err != nil {
 		return err
 	}
 	if err := finishInitialMembership(ctx, tx, r.Bootstrap.Receipt.Seed, release, member, holder, r.LeaseUntil, f, probes); err != nil {

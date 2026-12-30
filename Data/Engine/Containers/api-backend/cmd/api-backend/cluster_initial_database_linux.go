@@ -201,7 +201,7 @@ func (p initialNativePlan) firstPlacement(ctx context.Context, obj map[string]an
 }
 
 func newInitialSQL(action string, intent initialIntent, m topologyMember, d firstDatabase) initialSQLRequest {
-	return initialSQLRequest{Action: action, Intent: intent, Member: m, Storage: d, Nonce: newClusterUUID(), Attempt: 1, Expires: time.Now().Add(25 * time.Second).Unix()}
+	return initialSQLRequest{Action: action, Intent: intent, Development: initialDevelopmentIdentity(intent), Member: m, Storage: d, Nonce: newClusterUUID(), Attempt: 1, Expires: time.Now().Add(25 * time.Second).Unix()}
 }
 
 func (p initialNativePlan) initialize(ctx context.Context, q initialSQLRequest, check func(context.Context) error) (initialSQLReply, error) {

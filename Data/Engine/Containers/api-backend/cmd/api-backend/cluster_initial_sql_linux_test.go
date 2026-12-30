@@ -44,3 +44,29 @@ func TestProjectedSQLDestination(t *testing.T) {
 		}
 	}
 }
+
+func TestInitialSQLPrivateBinding(t *testing.T) {
+	v := testSQLInspection()
+	release, manifest, _ := prepareTestDevelopmentCatalog(t, true, v.Intent.Seed.SourceSHA)
+	v.Intent.Release, v.Intent.ManifestDigest = release, bootstrapDigest(string(manifest))
+	q := newInitialSQL(v.Action, v.Intent, v.Member, v.Storage)
+	q.Primary = v.Primary
+	t.Setenv("BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES", "")
+	if q.Development == "" || !q.valid(time.Now()) {
+		t.Fatal("missing self-contained identity")
+	}
+	for _, mutate := range []func(*initialSQLRequest){
+		func(b *initialSQLRequest) { b.Development = "" },
+		func(b *initialSQLRequest) { b.Development += " " },
+		func(b *initialSQLRequest) { b.Intent.ManifestDigest = b.Intent.SchemaDigest },
+		func(b *initialSQLRequest) { b.Intent.Seed.SourceSHA = strings.Repeat("f", 40) },
+		func(b *initialSQLRequest) { b.Intent.Release = "dev-" + strings.Repeat("e", 64) },
+		func(b *initialSQLRequest) { b.Intent.Release = "2026.12.1-rc.13" },
+	} {
+		bad := q
+		mutate(&bad)
+		if bad.valid(time.Now()) {
+			t.Fatal("unbound identity accepted")
+		}
+	}
+}

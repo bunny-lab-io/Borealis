@@ -35,8 +35,12 @@ func initialDigest(v any) string {
 }
 
 func (a initialAuthority) valid() bool {
+	return a.validWithIdentity(initialDevelopmentIdentity(a.initialIntent))
+}
+
+func (a initialAuthority) validWithIdentity(identity string) bool {
 	m, s, f := a.Member, a.Seed, a.Origin
-	if !a.initialIntent.Valid() || !validClusterBaselineRelease(a.Release, s.SourceSHA) ||
+	if !a.initialIntent.Valid() || !initialReleaseBound(a.initialIntent, identity) ||
 		m.NodeID != s.OriginalNodeID || m.MachineID != s.MachineID || m.VoterID == 0 || !clusterSSHStorageName(m.Name) ||
 		len(validateClusterIP("node", m.Address)) != 0 || !a.WireGuard.Bound() || f.Installation != s.ClusterID || f.Operation != s.OperationID ||
 		!clusterbootstrap.ValidK3sMemberName(a.VoterName, m.Name) || a.Storage.NodeID != m.NodeID || a.Storage.ClusterUID != f.Database || a.Storage.SystemID != f.System || a.Storage.VolumeHandle == "" ||
@@ -225,8 +229,8 @@ func (a initialAuthority) corroborate(ctx context.Context, k *kubernetesAPIClien
 	return nil
 }
 
-func (a initialAuthority) persistCompletion(ctx context.Context, tx *sql.Tx, ready string) error {
-	if !a.valid() || !clusterBootstrapDigestPattern.MatchString(ready) {
+func (a initialAuthority) persistCompletion(ctx context.Context, tx *sql.Tx, ready, identity string) error {
+	if !a.validWithIdentity(identity) || !clusterBootstrapDigestPattern.MatchString(ready) {
 		return errBootstrapPassive
 	}
 	var digest string

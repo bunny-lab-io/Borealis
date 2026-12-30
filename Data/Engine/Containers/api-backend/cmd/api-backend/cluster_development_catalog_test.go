@@ -66,11 +66,11 @@ func TestClusterDevelopmentCatalogRequiresCurrentAuthority(t *testing.T) {
 	}
 }
 
-func testClusterDevelopmentCatalog(t *testing.T, resolute bool) {
+func prepareTestDevelopmentCatalog(t *testing.T, resolute bool, sha string) (string, []byte, func(string, []byte)) {
+	t.Helper()
 	parent := t.TempDir()
 	t.Setenv("BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES", parent)
-	t.Setenv("BOREALIS_OPERATOR_SECRET", sshBrokerTestSecret)
-	repo, sha, tree := clusterGitHubRepo(), strings.Repeat("c", 40), strings.Repeat("a", 40)
+	repo, tree := clusterGitHubRepo(), strings.Repeat("a", 40)
 	families := map[string][]string{
 		"bootstrap":    {clusterbootstrap.BundleName, clusterbootstrap.ManifestName},
 		"host_package": {clusterbootstrap.HostPackageInventoryName, clusterbootstrap.HostPackageArchiveName},
@@ -128,12 +128,30 @@ func testClusterDevelopmentCatalog(t *testing.T, resolute bool) {
 	write("development-identity.json", binding)
 	bundle := "bootstrap/" + clusterbootstrap.BundleName
 	write(bundle, payload)
+	return id, manifest, write
+}
+
+func testClusterDevelopmentCatalog(t *testing.T, resolute bool) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", sshBrokerTestSecret)
+	sha, tree := strings.Repeat("c", 40), strings.Repeat("a", 40)
+	id, manifest, write := prepareTestDevelopmentCatalog(t, resolute, sha)
+	payload := []byte("development fixture")
+	bundle := "bootstrap/" + clusterbootstrap.BundleName
+	base := strings.Repeat("b", 40)
+	k3s := clusterbootstrap.K3sPins().Version
+	encode := func(v any) []byte {
+		b, e := json.Marshal(v)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return b
+	}
 	t.Run("local catalog to durable whole-cluster operation", func(t *testing.T) {
 		external := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { t.Error("unexpected GitHub request") }))
 		defer external.Close()
 		t.Setenv("BOREALIS_GITHUB_API_BASE_URL", external.URL)
 		t.Setenv("BOREALIS_GITHUB_RAW_BASE_URL", external.URL)
-		store := &clusterTestStore{profile: operatorProfile{Username: "operator", Role: "Admin"}, snapshot: map[string]any{"baseline_release": "2026.11.1-rc.29", "baseline_sha": base, "active_size": int64(1), "config": map[string]any{"k3s_version": compat.RequiredK3sBaseline}}}
+		store := &clusterTestStore{profile: operatorProfile{Username: "operator", Role: "Admin"}, snapshot: map[string]any{"baseline_release": "2026.11.1-rc.29", "baseline_sha": base, "active_size": int64(1), "config": map[string]any{"k3s_version": k3s}}}
 		if resolute {
 			store.snapshot["baseline_release"] = "dev-" + base[:12]
 			store.snapshot["config"].(map[string]any)["development_version_floor"] = "2026.11.1"

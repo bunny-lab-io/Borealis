@@ -35,6 +35,13 @@ func custodyFixtureForSeed(t *testing.T, root, release string, seed installation
 	}
 	pin := func(s string) string { return "sha256:" + strings.Repeat(s, 64) }
 	intent := initialIntent{Seed: seed, Release: release, ManifestDigest: pin("1"), ProfileDigest: pin("2"), SchemaDigest: pin("3")}
+	if clusterSnapshotReleaseRE.MatchString(release) {
+		_, raw, err := clusterbootstrap.ReadDevelopmentCatalog(clusterCandidateDirectory(), release, seed.SourceSHA, clusterGitHubRepo())
+		if err != nil {
+			t.Fatal(err)
+		}
+		intent.ManifestDigest = bootstrapDigest(string(raw))
+	}
 	file := func(a bootstrapAction) string { return filepath.Join(root, strings.ReplaceAll(string(a), "/", "_")) }
 	read := func(a bootstrapAction) observedResource {
 		raw, err := os.ReadFile(file(a))

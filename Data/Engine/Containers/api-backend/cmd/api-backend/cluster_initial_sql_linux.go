@@ -34,6 +34,7 @@ type initialSQLRequest struct {
 	Action, Nonce, Primary string
 	Attempt, Expires       int64
 	Intent                 initialIntent
+	Development            string `json:",omitempty"`
 	Member                 topologyMember
 	Storage                firstDatabase
 	Before                 *bootstrapObservation            `json:",omitempty"`
@@ -60,13 +61,30 @@ type initialSQLReply struct {
 	Lease      int64            `json:",omitempty"`
 }
 
+// Resolve the compact identity only on the trusted producer. The helper
+// verifies its release hash, repository, revision and manifest locally, with
+// no additional mounts, credential audience or deployment authority.
+func initialDevelopmentIdentity(intent initialIntent) string {
+	if !clusterSnapshotReleaseRE.MatchString(intent.Release) {
+		return ""
+	}
+	return clusterBaselineExpected(intent.Release, intent.Seed.SourceSHA).Development
+}
+func initialReleaseBound(i initialIntent, identity string) bool {
+	if clusterSnapshotReleaseRE.MatchString(i.Release) {
+		e := clusterbootstrap.Expected{Repository: clusterGitHubRepo(), Release: i.Release, SourceSHA: i.Seed.SourceSHA, Development: identity}
+		return e.BindsDevelopmentManifest(i.ManifestDigest)
+	}
+	return identity == "" && !strings.HasPrefix(i.Release, "dev-") && validClusterBaselineRelease(i.Release, i.Seed.SourceSHA)
+}
+
 func (q initialSQLRequest) valid(now time.Time) bool {
 	m, s, d := q.Member, q.Intent.Seed, q.Storage
 	addr, err := netip.ParseAddr(q.Primary)
 	machine, e := hex.DecodeString(s.MachineID)
 	if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsMulticast() || addr.String() != q.Primary ||
 		q.Attempt != 1 || q.Expires <= now.Unix() || q.Expires > now.Unix()+25 ||
-		!q.Intent.Valid() || !validClusterBaselineRelease(q.Intent.Release, s.SourceSHA) ||
+		!q.Intent.Valid() || !initialReleaseBound(q.Intent, q.Development) ||
 		e != nil || len(machine) != 16 || hex.EncodeToString(machine) != s.MachineID ||
 		m.NodeID != s.OriginalNodeID || m.MachineID != s.MachineID || !clusterSSHStorageName(m.Name) ||
 		m.VoterID == 0 || len(validateClusterIP("node", m.Address)) != 0 ||
@@ -110,7 +128,7 @@ func (q initialSQLRequest) valid(now time.Time) bool {
 	case initialSQLClosure:
 		return a == nil && vipScopeUUID(q.Projection) && !seen[q.Projection]
 	case initialSQLPublish, initialSQLReadback, initialSQLTenure, initialSQLComplete:
-		if a == nil || !a.valid() || a.initialIntent != q.Intent || a.Member != m || a.Storage != d || a.Origin != q.origin(a.Origin.Projection) {
+		if a == nil || !a.validWithIdentity(q.Development) || a.initialIntent != q.Intent || a.Member != m || a.Storage != d || a.Origin != q.origin(a.Origin.Projection) {
 			return false
 		}
 	default:
@@ -315,7 +333,7 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 			r.Lease = exp.Unix()
 			return r, tx.Rollback()
 		case initialSQLComplete:
-			if a.persistCompletion(ctx, tx, q.Ready) != nil || finishInitialMembership(ctx, tx, s, q.Intent.Release, q.Member, q.Controller.Holder, time.Unix(q.Lease, 0), a.Origin, q.probeSet()) != nil {
+			if a.persistCompletion(ctx, tx, q.Ready, q.Development) != nil || finishInitialMembership(ctx, tx, s, q.Intent.Release, q.Member, q.Controller.Holder, time.Unix(q.Lease, 0), a.Origin, q.probeSet()) != nil {
 				return bad()
 			}
 			r.Enabled, r.Completion = true, q.Ready
