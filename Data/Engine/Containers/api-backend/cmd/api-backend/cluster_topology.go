@@ -62,7 +62,18 @@ type operationOwner struct {
 	Attempt, Generation int64
 }
 
+// Derived only from settled membership evidence. This identifies the approved
+// survivor endpoint. It cannot grant an administrative or execution lease.
+type founderRetirement struct {
+	Seed                       installationSeed
+	Previous                   topologyMember
+	Survivor                   topologyMember
+	OperationID                string
+	Settled, PermanentlyFenced bool
+}
+
 type topologyEvidence struct {
+	Retirement                                               *founderRetirement
 	Seed                                                     installationSeed
 	State                                                    clusterControllerState
 	SQL, Projection                                          observedResource
@@ -71,6 +82,7 @@ type topologyEvidence struct {
 	// Absence alone proves nothing. CleanHost requires a complete preflight
 	// under the installation lock, including all local and external residues.
 	CleanHost                   bool
+	Fresh                       freshInstallProof
 	Handoff                     bootstrapDecision
 	Enrolled                    []topologyMember
 	Nodes                       []clusterSSHSourceMember
@@ -112,7 +124,7 @@ func (v topologyView) blocked(phase topologyPhase, reason string) topologyView {
 // fresh-install signal. Historical identity and current effects both veto it.
 func (e topologyEvidence) cleanPreflight() bool {
 	s, db := e.State, e.Database
-	return e.CleanHost && e.SQL == observationAbsent && e.Projection == observationAbsent &&
+	return e.Retirement == nil && e.Fresh.valid() && e.CleanHost && e.SQL == observationAbsent && e.Projection == observationAbsent &&
 		e.Seed == (installationSeed{}) && e.Handoff == (bootstrapDecision{}) && e.KubeSystemUID == "" &&
 		e.ProjectionUID == "" && e.ProjectedGeneration == 0 && e.ServingRelease == "" && e.ServingSHA == "" &&
 		s.ClusterID == "" && s.ActiveSize == 0 && s.DesiredSize == 0 && !s.Enabled && s.ActiveOperation == "" &&
@@ -178,11 +190,23 @@ func projectTopology(e topologyEvidence, now time.Time) topologyView {
 		members[m.NodeID], byAddress[m.Address] = m, m
 		ids[m.VoterID], uids[m.UID], machines[m.MachineID] = true, true, true
 	}
-	original := members[e.Seed.OriginalNodeID]
-	if original.MachineID != e.Seed.MachineID {
-		return v.blocked(topologyDisputed, "verify original member")
+	access, present := members[e.Seed.OriginalNodeID]
+	if present {
+		if access.MachineID != e.Seed.MachineID || e.Retirement != nil {
+			return v.blocked(topologyDisputed, "verify original member")
+		}
+	} else {
+		r := e.Retirement
+		if r == nil || r.Seed != e.Seed || !clusterUUIDRE.MatchString(r.OperationID) || r.OperationID == e.Seed.OperationID ||
+			!r.Settled || !r.PermanentlyFenced || r.Previous.NodeID != e.Seed.OriginalNodeID ||
+			r.Previous.MachineID != e.Seed.MachineID || r.Previous.UID == "" || r.Previous.VoterID == 0 ||
+			machines[e.Seed.MachineID] || uids[r.Previous.UID] || ids[r.Previous.VoterID] ||
+			r.Survivor.NodeID == "" || members[r.Survivor.NodeID] != r.Survivor {
+			return v.blocked(topologyDisputed, "verify founder retirement and retained member")
+		}
+		access = r.Survivor
 	}
-	v.Address = original.Address
+	v.Address = access.Address
 	if vip != "" {
 		v.Address = vip
 	}

@@ -2,6 +2,7 @@
   "shards": [
     [
       "TestAgentSoftwareInventoryPostgresAtomicReplacement",
+      "TestBootstrapInitialMemberPostgres",
       "TestClusterSSHPreparationRecoverySourceStagePostgresCustody"
     ],
     [

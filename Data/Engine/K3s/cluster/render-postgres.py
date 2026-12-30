@@ -41,7 +41,10 @@ def source_resources(source):
     containers = source["spec"]["template"]["spec"]["containers"]
     if len(containers) != 1 or containers[0]["name"] != "postgres-db":
         raise ValueError("expected one postgres-db container")
-    resources = containers[0]["resources"]
+    return checked_resources(containers[0]["resources"])
+
+
+def checked_resources(resources):
     if set(resources) != {"requests", "limits"} or any(set(resources[key]) != {"cpu", "memory"} for key in resources):
         raise ValueError("explicit CPU/memory requests and limits required")
     for field, parse in (("cpu", cpu_milli), ("memory", memory_bytes)):
@@ -53,7 +56,10 @@ def source_resources(source):
 def render(template, source, instances):
     if instances not in (1, 3):
         raise ValueError("instance count must be one or three")
-    resources = source_resources(source)
+    return render_profile(template, source_resources(source), instances)
+
+
+def render_profile(template, resources, instances):
     replacements = {
         "  instances: 3\n": f"  instances: {instances}\n",
         "  # BOREALIS_POSTGRES_RESOURCES": "  resources: " + json.dumps(resources, sort_keys=True, separators=(",", ":")),
@@ -86,3 +92,28 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
+
+# Library only. The existing CLI remains conversion-only.
+def initial_server_config():
+    """Initial server drop-in, alongside render_k3s_borealis_config, before first start."""
+    return "cluster-init: true\n"
+
+
+def initial_cluster(cpu_limit, memory_limit, operand):
+    """Render the release template without discovering a standalone workload.
+
+    Callers supply verified release inputs, including the resolved operand and
+    formatted profile limits. No lookup of an operator default or mutable tag.
+    """
+    if not re.fullmatch(r"ghcr\.io/cloudnative-pg/postgresql@sha256:[0-9a-f]{64}", operand):
+        raise ValueError("resolved PostgreSQL operand required")
+    resources = checked_resources({
+        "requests": {"cpu": "100m", "memory": "256Mi"},
+        "limits": {"cpu": cpu_limit, "memory": memory_limit},
+    })
+    template = pathlib.Path(__file__).with_name("postgres.yaml").read_text(encoding="utf-8")
+    manifest = render_profile(template, resources, 1)
+    if "imageName:" in manifest:
+        raise ValueError("conflicting operand source")
+    return manifest.replace("  instances: 1\n", f"  instances: 1\n  imageName: {operand}\n", 1)

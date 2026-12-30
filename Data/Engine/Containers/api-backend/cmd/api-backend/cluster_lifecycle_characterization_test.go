@@ -33,11 +33,19 @@ func TestClusterRestoreIdentityAcrossEdgeModes(t *testing.T) {
 		if err := verifyProjectedWireGuardKeys(files, engineBackupFileSpecMap()); err != nil {
 			t.Fatal(err)
 		}
+		if staged, err := stageInitialRestore(files); err != nil || len(staged) > 0 {
+			cleanupEngineBackupStagedFiles(staged)
+			t.Fatal("replacement staged a projected key", err)
+		}
 		for _, name := range []string{"wireguard_server_private_key", "wireguard_server_public_key"} {
 			previous := files[name]
 			files[name] = engineBackupFile{ContentB64: base64.StdEncoding.EncodeToString([]byte("different"))}
 			if verifyProjectedWireGuardKeys(files, engineBackupFileSpecMap()) == nil {
 				t.Fatal("identity mismatch accepted by projection guard")
+			}
+			if staged, err := stageInitialRestore(files); err == nil || len(staged) > 0 {
+				cleanupEngineBackupStagedFiles(staged)
+				t.Fatal("replacement accepted mismatched projected key")
 			}
 			staged, err := stageEngineBackupFiles(files)
 			cleanupEngineBackupStagedFiles(staged)

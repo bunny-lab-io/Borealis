@@ -10,7 +10,7 @@ func testSeed() installationSeed {
 func TestBootstrapHandoffBoundaries(t *testing.T) {
 	s := testSeed()
 	absent := bootstrapObject{Read: observationAbsent}
-	obs := bootstrapObservation{Receipt: bootstrapDecision{Seed: s, KubeSystemUID: "kube"}, HostLocked: true, OriginalHostVerified: true,
+	obs := bootstrapObservation{Origin: verifiedFresh(s), Receipt: bootstrapDecision{Seed: s, KubeSystemUID: "kube"}, HostLocked: true, OriginalHostVerified: true,
 		KubeSystemUID: "kube", Database: absent, Projection: absent, SQL: observationAbsent, Claim: observationAbsent}
 	want := func(o bootstrapObservation, a bootstrapAction) bootstrapDecision {
 		t.Helper()
@@ -45,10 +45,14 @@ func TestBootstrapHandoffBoundaries(t *testing.T) {
 	other.Database.InitialFieldsMatch = false
 	want(other, bootstrapHold)
 	obs.Receipt = want(obs, bootstrapRecordDB)
+	want(obs, bootstrapHold)
+	obs.Live = initialDatabaseFixture(s)
+	obs.First = obs.Live.Identity
 	want(obs, bootstrapSeedSQL)
 	other = obs
 	other.Database = absent
 	want(other, bootstrapHold)
+	obs.Live.PositiveVacancy = false
 	obs.SQL, obs.SQLSeed, obs.SQLDatabaseUID = observationPresent, s, "db"
 	want(obs, bootstrapCreateCR)
 	other = obs

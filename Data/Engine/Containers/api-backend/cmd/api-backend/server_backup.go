@@ -1174,8 +1174,11 @@ func verifyProjectedWireGuardKeys(files map[string]engineBackupFile, specs map[s
 }
 
 func stageEngineBackupFiles(files map[string]engineBackupFile) ([]engineBackupStagedFile, error) {
-	specs := engineBackupFileSpecMap()
-	projected := clusterWireGuardEnabled()
+	return stageBackupForKeySource(files, clusterWireGuardEnabled())
+}
+
+func stageBackupForKeySource(files map[string]engineBackupFile, projected bool) ([]engineBackupStagedFile, error) {
+ specs := engineBackupFileSpecMap()
 	if projected {
 		if err := verifyProjectedWireGuardKeys(files, specs); err != nil {
 			return nil, err

@@ -72,6 +72,34 @@ render_k3s_postgres_statefulset_manifest postgres:fixture fixture 999 999 \
         cls.source = cls.engine_source()
         cls.template = (CLUSTER / "postgres.yaml").read_text()
 
+    def test_initial_server_and_permanent_database(self):
+        baseline = subprocess.run(["bash", "-ec", 'source ./Engine.sh; render_k3s_borealis_config'],
+                                  cwd=ROOT, env=dict(os.environ, BOREALIS_ENGINE_LIBRARY_MODE="1"),
+                                  capture_output=True, text=True, check=True)
+        config = yaml.safe_load(baseline.stdout + RENDERER.initial_server_config())
+        for key in ("cluster-init", "secrets-encryption", "embedded-registry"):
+            self.assertIs(config[key], True)
+        self.assertFalse(set(config) & {"server", "tls-san", "datastore-endpoint", "token"})
+        image = "ghcr.io/cloudnative-pg/postgresql@sha256:" + "e" * 64
+        for profile in (self.source, self.engine_source(16, 44690, 2)):
+            expected = profile["spec"]["template"]["spec"]["containers"][0]["resources"]
+            limits = expected["limits"]
+            docs = list(yaml.safe_load_all(RENDERER.initial_cluster(limits["cpu"], limits["memory"], image)))
+            self.assertEqual([d["kind"] for d in docs], ["StorageClass", "VolumeSnapshotClass", "Cluster", "ScheduledBackup"])
+            storage, _, cluster, schedule = docs
+            self.assertEqual(storage["parameters"]["dataLocality"], "strict-local")
+            self.assertEqual(storage["reclaimPolicy"], "Retain")
+            db = cluster["spec"]
+            self.assertEqual((db["storage"]["storageClass"], db["imageName"], db["instances"], db["resources"]),
+                             (storage["metadata"]["name"], image, 1, expected))
+            self.assertEqual(db["bootstrap"], {"initdb": {"database": "borealis", "owner": "borealis",
+                                                         "secret": {"name": "borealis-postgres-app"}}})
+            self.assertNotIn("synchronous", db["postgresql"])
+            self.assertEqual(schedule["spec"]["backupOwnerReference"], "cluster")
+        for args in (("1", "3Gi", "postgres:latest"), ("1", "3Gi", image + "\n"), ("99m", "2Gi", image)):
+            with self.assertRaises(ValueError):
+                RENDERER.initial_cluster(*args)
+
     def test_engine_profile_and_override_parity(self):
         cases = [(2, 8192, 0, "", ""), (8, 16384, 1, "", ""), (16, 32768, 1, "", ""), (16, 44690, 2, "", ""),
                  (24, 65536, 2, "", ""), (2, 8192, 0, "1536m", "0.125"), (24, 65536, 2, "3Gi", "750m")]

@@ -33,6 +33,9 @@ type bootstrapObject struct {
 }
 
 type bootstrapObservation struct {
+	Origin                                   freshInstallProof // positively verified and persisted before first-server startup
+	First                                    firstDatabase
+	Live                                     databaseObservation
 	Receipt                                  bootstrapDecision // durable bindings only, never a cached action
 	HostLocked, OriginalHostVerified, Sealed bool
 	KubeSystemUID                            string
@@ -69,18 +72,18 @@ func nextBootstrapStep(o bootstrapObservation) bootstrapDecision {
 		return r
 	}
 	if o.Sealed {
-		if sqlMatches && r.ProjectionUID != "" && matches(o.Database, r.DatabaseUID) && matches(o.Projection, r.ProjectionUID) {
+		if o.Live.matches(o.First, r) && o.Database.InitialFieldsMatch && o.Projection.InitialFieldsMatch && sqlMatches && r.ProjectionUID != "" && matches(o.Database, r.DatabaseUID) && matches(o.Projection, r.ProjectionUID) {
 			r.Action = bootstrapAwaitClaim
 		}
 		return r
 	}
-	if !o.HostLocked || !o.OriginalHostVerified {
+	if !o.HostLocked || !o.OriginalHostVerified || !o.Origin.valid() || o.Origin.Intent != r.Seed {
 		return r
 	}
 	emptySQL := o.SQL == observationAbsent && o.SQLSeed == (installationSeed{}) && o.SQLDatabaseUID == ""
 	emptyCR := o.Projection == (bootstrapObject{Read: observationAbsent}) && r.ProjectionUID == ""
 	if r.DatabaseUID == "" {
-		if !emptySQL || !emptyCR {
+		if !emptySQL || !emptyCR || o.First != (firstDatabase{}) {
 			return r
 		}
 		if o.Database == (bootstrapObject{Read: observationAbsent}) {
@@ -90,11 +93,11 @@ func nextBootstrapStep(o bootstrapObservation) bootstrapDecision {
 		}
 		return r
 	}
-	if !matches(o.Database, r.DatabaseUID) || !o.Database.InitialFieldsMatch {
+	if !matches(o.Database, r.DatabaseUID) || !o.Database.InitialFieldsMatch || !o.Live.matches(o.First, r) {
 		return r
 	}
 	switch {
-	case emptySQL && emptyCR:
+	case emptySQL && emptyCR && o.Live.PositiveVacancy:
 		r.Action = bootstrapSeedSQL
 	case !sqlMatches:
 		return r

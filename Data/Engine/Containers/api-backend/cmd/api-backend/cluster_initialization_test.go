@@ -1,0 +1,180 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"testing"
+	"time"
+)
+
+func verifiedFresh(s installationSeed) freshInstallProof {
+	return freshInstallProof{Intent: s, MachineID: s.MachineID, VerifiedSHA: s.SourceSHA, Locked: true, SupportedHost: true,
+		VerifiedMedia: true, CapacityReserved: true, NewStorage: true, NoPredecessor: true, NoExternalCustody: true, NoExistingServer: true}
+}
+func initialDatabaseFixture(s installationSeed) databaseObservation {
+	id := firstDatabase{"db", s.OriginalNodeID, "claim", "pv", "handle", "volume", 1<<63 + 37}
+	return databaseObservation{Identity: id, RWSystemID: id.SystemID, BoundClaimUID: id.ClaimUID, PVHandle: id.VolumeHandle, AttachedNodeID: id.NodeID,
+		SolePrimary: true, Retain: true, StrictLocal: true, Exclusive: true, Ready: true, RoleVerified: true, SchemaVerified: true, PositiveVacancy: true}
+}
+func unseededFixture(s installationSeed) bootstrapObservation {
+	d := initialDatabaseFixture(s)
+	return bootstrapObservation{Origin: verifiedFresh(s), Receipt: bootstrapDecision{Seed: s, KubeSystemUID: "kube", DatabaseUID: "db"},
+		HostLocked: true, OriginalHostVerified: true, KubeSystemUID: "kube", Database: bootstrapObject{observationPresent, s, "db", true},
+		SQL: observationAbsent, Claim: observationAbsent, Projection: bootstrapObject{Read: observationAbsent}, First: d.Identity, Live: d}
+}
+func TestBootstrapPositiveEvidence(t *testing.T) {
+	for i, edit := range []func(*bootstrapObservation){
+		func(o *bootstrapObservation) { o.Origin.NoPredecessor = false },
+		func(o *bootstrapObservation) { o.Origin.NoExternalCustody = false },
+		func(o *bootstrapObservation) { o.Origin.VerifiedSHA = "old" },
+		func(o *bootstrapObservation) { o.Origin.Intent.Generation++ },
+		func(o *bootstrapObservation) { o.SQL = observationUnknown },
+		func(o *bootstrapObservation) { o.Live.PositiveVacancy = false },
+		func(o *bootstrapObservation) { o.Live.RoleVerified = false },
+		func(o *bootstrapObservation) { o.Live.SchemaVerified = false },
+		func(o *bootstrapObservation) { o.Live.Exclusive = false },
+		func(o *bootstrapObservation) { o.Live.Identity.SystemID++ },
+		func(o *bootstrapObservation) { o.Live.RWSystemID++ },
+		func(o *bootstrapObservation) { o.Live.BoundClaimUID = "different" },
+		func(o *bootstrapObservation) { o.Live.Identity.PVUID = "different" },
+		func(o *bootstrapObservation) { o.Live.PVHandle = "other" },
+		func(o *bootstrapObservation) { o.Live.AttachedNodeID = "other" },
+		func(o *bootstrapObservation) { o.Live.Identity.VolumeUID = "different" },
+		func(o *bootstrapObservation) { o.Live.Retain = false },
+	} {
+		o := unseededFixture(testSeed())
+		edit(&o)
+		if d := nextBootstrapStep(o); d.Action != bootstrapHold {
+			t.Fatalf("%d: %v", i, d)
+		}
+	}
+}
+
+// First cluster test in a disposable shard. Exercise the real schema twice,
+// rollback, then drop the success reply and verify durable effects independently.
+func TestBootstrapInitialMemberPostgres(t *testing.T) {
+	dsn := os.Getenv("BOREALIS_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("BOREALIS_TEST_DATABASE_URL not configured")
+	}
+	db, err := sql.Open("postgres", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	for range 2 {
+		store := &postgresOperatorStore{db: db}
+		if err := store.ensureClusterSchema(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := topologyFixture(1, time.Now())
+	s := e.Seed
+	s.ClusterID = newClusterUUID()
+	s.OriginalNodeID = newClusterUUID()
+	m := e.Enrolled[0]
+	m.NodeID = s.OriginalNodeID
+	o := unseededFixture(s)
+	begin := func() *sql.Tx {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tx
+	}
+	seed := func(tx *sql.Tx) error {
+		return seedInitialMember(ctx, tx, o, m, "fixture", "amd64", "Ubuntu 24.04", time.Now())
+	}
+	tx := begin()
+	defer tx.Rollback()
+	if err := seed(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	tx = begin()
+	defer tx.Rollback()
+	if err := seed(tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, q := range []struct{ statement, id string }{{"DELETE FROM engine.cluster_nodes WHERE id=$1", m.NodeID}, {"DELETE FROM engine.cluster_state WHERE cluster_id=$1", s.ClusterID}} {
+			if _, err := db.ExecContext(ctx, q.statement, q.id); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	tx = begin()
+	defer tx.Rollback()
+	if err := seed(tx); err == nil {
+		t.Fatal("stale installer overwrote committed seed")
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM engine.cluster_state s,engine.cluster_nodes n
+ WHERE s.cluster_id=$1 AND n.id=$2 AND s.enabled=0 AND s.baseline_sha=$3 AND n.release_sha=s.baseline_sha
+ AND s.control_plane_vip IS NULL AND s.edge_vip IS NULL AND s.desired_size=1 AND n.application_state='standby'`, s.ClusterID, m.NodeID, s.SourceSHA).Scan(&count); err != nil || count != 1 {
+		t.Fatal(count, err)
+	}
+}
+
+func TestTopologyFounderHistoryIsNotAuthority(t *testing.T) {
+	now := time.Unix(100, 0)
+	e := topologyFixture(3, now)
+	old := e.Enrolled[0]
+	e.Database.PrimaryNodeID = e.Enrolled[1].NodeID
+	e.Nodes = e.Nodes[1:]
+	e.Database.ReadyNodes = e.Database.ReadyNodes[1:]
+	if v := projectTopology(e, now); v.Phase != topologyDegraded || v.Desired != 3 || v.Eligible {
+		t.Fatal(v)
+	}
+	e.Enrolled = e.Enrolled[1:]
+	e.Voters = e.Voters[1:]
+	if v := projectTopology(e, now); v.Phase != topologyDisputed {
+		t.Fatal(v)
+	}
+	e.Retirement = &founderRetirement{e.Seed, old, e.Enrolled[0], "40000000-0000-4000-8000-000000000002", true, true}
+	replacement := topologyFixture(4, now)
+	e.Enrolled = append(e.Enrolled, replacement.Enrolled[3])
+	e.Nodes = append(e.Nodes, replacement.Nodes[3])
+	e.Voters = append(e.Voters, replacement.Voters[3])
+	e.Database.ReadyNodes = append(e.Database.ReadyNodes, replacement.Enrolled[3].NodeID)
+	if v := projectTopology(e, now); !v.Redundant || !v.Eligible || v.Phase != topologySettled {
+		t.Fatal(v)
+	}
+	e.State.ActiveSize, e.State.DesiredSize = 1, 1
+	e.Nodes = e.Nodes[:1]
+	e.Enrolled = e.Enrolled[:1]
+	e.Voters = e.Voters[:1]
+	e.Database.ReadyNodes = e.Database.ReadyNodes[:1]
+	if v := projectTopology(e, now); !v.Eligible || v.Redundant || v.Address != e.State.EdgeVIP {
+		t.Fatal(v)
+	}
+	e.State.EdgeVIP, e.State.ControlPlaneVIP = "", ""
+	if v := projectTopology(e, now); !v.Eligible || v.Address != e.Enrolled[0].Address {
+		t.Fatal(v)
+	}
+	e.LeaseUntil = now
+	if projectTopology(e, now).Eligible {
+		t.Fatal("retirement granted a lease")
+	}
+	for _, edit := range []func(*founderRetirement){
+		func(r *founderRetirement) { r.Settled = false }, func(r *founderRetirement) { r.PermanentlyFenced = false },
+		func(r *founderRetirement) { r.Previous.UID = r.Survivor.UID }, func(r *founderRetirement) { r.Seed.Generation++ },
+		func(r *founderRetirement) { r.Survivor.MachineID = "forged" },
+	} {
+		r := *e.Retirement
+		edit(&r)
+		bad := e
+		bad.Retirement = &r
+		if projectTopology(bad, now).Phase != topologyDisputed {
+			t.Fatal(r)
+		}
+	}
+}

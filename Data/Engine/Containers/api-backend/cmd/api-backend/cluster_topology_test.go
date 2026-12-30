@@ -118,6 +118,10 @@ func TestTopologyBootstrapAndResume(t *testing.T) {
 		t.Fatal("missing objects treated as fresh")
 	}
 	e.CleanHost = true
+	if projectTopology(e, now).Phase == topologyFresh {
+		t.Fatal("absence without positive inventory")
+	}
+	e.Fresh = verifiedFresh(testSeed())
 	other := e
 	other.Database.ReadyNodes = []string{"survivor"}
 	if projectTopology(other, now).Phase == topologyFresh {
