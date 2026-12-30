@@ -191,6 +191,16 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
       --source-sha "$LOCAL_COMMIT" --candidate "$CANDIDATE" --root "$BUILD_OUTPUT"
     ```
 
+    ### Compare retained first-boot inputs offline
+
+    `Tests/tools/engine_input_plan.py` provides a read-only comparison after existing authentication. Supply `inspect_inputs` with the local Git repository, expected `Root` (repository, channel, tag or development generation, source commit and tree), media directory and, for published media only, the independently authenticated attachment map of names to `Content` (SHA-256 and byte length). Never derive the expected root from the incoming directory. It neither authenticates a publisher nor grants deployment rights.
+
+    The comparison uses the development verifier and existing producer locks, roles and names. It binds bootstrap, application and external OCI archives, K3s installer, binary and image archive, both Ubuntu suites, build recipes and pinned manifests. An OCI manifest digest cannot replace an archive hash. Source scripts in Git do not establish that the private channel can deliver the automatic joining script. The PostgreSQL operand is distinct from both the CNPG operator and the legacy database image. Account for its actual platform manifest and layers before the first Pod, WebUI base digests, generated Agents, first-host package and tool acquisition and source history separately. Require proved first-boot consumption before changing the installer. Public asset consolidation has its own later review.
+
+    `Tests/tools/engine_transfer_probe.py` models interrupted transfers on inert caller-owned streams. Revalidate each receiver independently. Without authenticated part hashes request the whole missing object through the existing verified cache. Where part proofs exist, reject changed authority, bad ranges, full responses to partial requests, insufficient space and mismatched final bytes. Keep both-target readiness and activation separate. This experiment supplies no SSH protocol, signature, persistent staging or cache publication.
+
+    For a same-build lifecycle demonstration keep the generation fixed through first boot, ordinary restart and both admissions. Schedule the single-member upgrade separately or after a qualifying shrink when equivalent. Preserve independent publication and stable schema-finalization checks.
+
     ### Package a local development revision
 
     In an isolated Linux build worker, give the development packager a local Git repository and revision. A local commit is sufficient. The worker freezes that commit before opening any build inputs. Uncommitted or untracked files stay outside the snapshot. Keep operational credentials, the operational database and privileged cluster sockets outside the worker. For a changed application image, mount a dedicated, resource-limited BuildKit worker socket at `/run/borealis-buildkit/buildkitd.sock` inside the build worker and make `buildctl` available. Keep the daemon and its persistent layer cache separate from the operational Engine runtime.
@@ -216,7 +226,7 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
 
     For an offline WebUI rebuild, mount the verified Linux AMD64 Node OCI layout and the npm download cache read-only under `/build-inputs/webui`. Name the layout directory for the pinned Node manifest SHA-256 and the cache directory for the frozen frontend `package-lock.json` SHA-256. Seed the latter using the locked public packages on the same platform with lifecycle scripts disabled. The build worker runs the normal dependency installation and production compilation offline. A missing or damaged required package stops the build.
 
-    The command prints the published local directory. Use `verify DIRECTORY` with the same tool to check its source binding and content identity. A complete five-family package has a `dev-` identity derived from its manifest. Select `--family host_package` to exercise only frozen Ubuntu packaging. A partial build has a `components-` identity. Neither form publishes a GitHub tag. The native `borealis-node-manager development-candidate-proof` command verifies the complete local catalog and all artifact digests. This read-only check leaves installation, operation authority and cluster health untested. Current RC29 Engines still require an immutable GitHub release for rolling deployment and onboarding.
+    The command prints the published local directory. Use `verify DIRECTORY` with the same tool to check its source binding and content identity. A complete five-family package has a `dev-` identity derived from its manifest. Select `--family host_package` to exercise only frozen Ubuntu packaging. A partial build has a `components-` identity. Neither form publishes a GitHub tag. The native `borealis-node-manager development-candidate-proof` command verifies the complete local catalog and all artifact digests. This read-only check leaves installation, operation authority and cluster health untested. Check the installed reader and approved channel before deployment. Automatic joining prerequisite delivery still requires a published release and the original controller credential. A manually prepared private pair cannot prove this path.
 
     ### Deploy a retained development snapshot
 
@@ -265,7 +275,7 @@ If a draft upload stops, compare the uploaded files with the inventory and add o
 
     Select the exact snapshot, review its source commit and type `DEPLOY DEVELOPMENT`. A one-member cluster requires an explicit outage acknowledgement. Rolling deployment retains the previous runtime image manifest and advances the serving manifest after workload promotion. The WebUI identifies a serving development snapshot as unsupported, with full release validation pending.
 
-    To leave development, select a supported whole-cluster forward update whose published source includes the serving commit and meets the rolling, database and health gates. After successful promotion and completion of any distribution or recovery obligations, the administrator can remove the opt-in configuration on the next managed rollout. Live qualification of this path on the RC29 lab is outstanding.
+    To leave development, select a supported whole-cluster forward update whose published source includes the serving commit and meets the rolling, database and health gates. After successful promotion and completion of any distribution or recovery obligations, the administrator can remove the opt-in configuration on the next managed rollout. Verify exit from development on the specific supported predecessor before relying on it.
 
     ### Rehearse the installation lifecycle privately
 
