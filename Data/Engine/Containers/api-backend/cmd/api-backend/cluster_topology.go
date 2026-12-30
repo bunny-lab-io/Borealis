@@ -1,0 +1,260 @@
+package main
+
+import (
+	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+// Read-only lifecycle decisions. No runtime caller until the corresponding
+// readers, fences and bootstrap protocol can be switched together. The source
+// of desired membership is the control transaction, never a cached CR status.
+type topologyPhase string
+
+const (
+	topologyFresh        topologyPhase = "fresh"
+	topologyInitializing topologyPhase = "initializing"
+	topologySettled      topologyPhase = "settled"
+	topologyTransition   topologyPhase = "transition"
+	topologyFailed       topologyPhase = "failed"
+	topologyDegraded     topologyPhase = "degraded"
+	topologyDisputed     topologyPhase = "disputed"
+	topologyUnavailable  topologyPhase = "unavailable"
+)
+
+type observedResource uint8
+
+const (
+	observationUnknown observedResource = iota // includes forbidden, timeout and incomplete reads
+	observationAbsent                          // authoritative absence
+	observationPresent
+)
+
+// A host receipt outlives retries. A Pod, a boot ID and a heartbeat are
+// intentionally absent from the installation identity.
+type installationSeed struct {
+	ClusterID, OriginalNodeID, MachineID, SourceSHA, OperationID string
+	Generation                                                   int64
+}
+
+func (s installationSeed) valid() bool {
+	return clusterUUIDRE.MatchString(s.ClusterID) && clusterUUIDRE.MatchString(s.OriginalNodeID) &&
+		s.MachineID != "" && clusterControllerSHARegex.MatchString(s.SourceSHA) &&
+		clusterUUIDRE.MatchString(s.OperationID) && s.Generation > 0
+}
+
+type topologyMember struct {
+	NodeID, MachineID, UID, Name, Address string
+	VoterID                               uint64
+}
+
+type databaseAuthority struct {
+	ClusterUID    string
+	SystemID      uint64
+	PrimaryNodeID string
+	// Current, distinct Ready placements with verified storage ownership.
+	ReadyNodes  []string
+	Synchronous bool
+}
+
+type operationOwner struct {
+	ID, Holder          string
+	Attempt, Generation int64
+}
+
+type topologyEvidence struct {
+	Seed                                                     installationSeed
+	State                                                    clusterControllerState
+	SQL, Projection                                          observedResource
+	KubeSystemUID, ProjectionUID, ServingRelease, ServingSHA string
+	ProjectedGeneration                                      int64
+	// Absence alone proves nothing. CleanHost requires a complete preflight
+	// under the installation lock, including all local and external residues.
+	CleanHost                   bool
+	Handoff                     bootstrapDecision
+	Enrolled                    []topologyMember
+	Nodes                       []clusterSSHSourceMember
+	Voters                      []clusterbootstrap.K3sEtcdMember
+	Quorum                      bool
+	Database                    databaseAuthority
+	DatabaseSystemID            uint64 // retained identity from the initialized control store
+	Operation                   clusterControllerOperation
+	ExpectedOwner, CurrentOwner operationOwner
+	// One bounded observation window for this projection. Authority expires
+	// independently and must be checked again at any future mutation boundary.
+
+	ObservedAt, ValidUntil, LeaseUntil         time.Time
+	WorkloadsReady, ReleaseVerified, EdgeReady bool
+	Fenced, Unlocked, KeysVerified             bool
+	Failed, RecoveryVerified, PublicTLS        bool
+}
+
+type topologyView struct {
+	Phase                topologyPhase
+	Reason               string
+	AsOf                 time.Time
+	Desired              int64
+	Nodes, Votes         int
+	OperationID          string
+	Address, Challenge   string
+	RequireProjectedKeys bool
+
+	DatabaseReady, ApplicationReady bool
+	Redundant, Eligible, CanResume  bool
+}
+
+func (v topologyView) blocked(phase topologyPhase, reason string) topologyView {
+	v.Phase, v.Reason = phase, reason
+	return v
+}
+
+// Do not let an unavailable control store or a partial inventory become a
+// fresh-install signal. Historical identity and current effects both veto it.
+func (e topologyEvidence) cleanPreflight() bool {
+	s, db := e.State, e.Database
+	return e.CleanHost && e.SQL == observationAbsent && e.Projection == observationAbsent &&
+		e.Seed == (installationSeed{}) && e.Handoff == (bootstrapDecision{}) && e.KubeSystemUID == "" &&
+		e.ProjectionUID == "" && e.ProjectedGeneration == 0 && e.ServingRelease == "" && e.ServingSHA == "" &&
+		s.ClusterID == "" && s.ActiveSize == 0 && s.DesiredSize == 0 && !s.Enabled && s.ActiveOperation == "" &&
+		s.EdgeVIP == "" && s.ControlPlaneVIP == "" && s.BaselineSHA == "" && s.BaselineRelease == "" &&
+		e.Operation.ID == "" && e.ExpectedOwner == (operationOwner{}) && e.CurrentOwner == (operationOwner{}) &&
+		len(e.Nodes)+len(e.Voters)+len(e.Enrolled) == 0 && db.ClusterUID == "" && db.PrimaryNodeID == "" &&
+		db.SystemID == 0 && e.DatabaseSystemID == 0 && len(db.ReadyNodes) == 0 && !e.Quorum && !e.Failed
+}
+
+func projectTopology(e topologyEvidence, now time.Time) topologyView {
+	s := e.State
+	v := topologyView{AsOf: e.ObservedAt, Desired: s.DesiredSize, Nodes: len(e.Nodes),
+		OperationID: s.ActiveOperation, RequireProjectedKeys: true}
+	for _, m := range e.Voters {
+		if !m.Learner {
+			v.Votes++
+		}
+	}
+	if e.ObservedAt.IsZero() || now.Before(e.ObservedAt) || !now.Before(e.ValidUntil) ||
+		e.SQL == observationUnknown || e.Projection == observationUnknown {
+		return v.blocked(topologyUnavailable, "refresh topology evidence")
+	}
+	if e.cleanPreflight() {
+		return v.blocked(topologyFresh, "claim installation under host lock")
+	}
+	if !e.Seed.valid() || e.Handoff.Seed != e.Seed || e.Handoff.Action == bootstrapHold {
+		return v.blocked(topologyDisputed, "reconcile installation receipts")
+	}
+	if e.Handoff.Action != bootstrapController {
+		if s.Enabled || (s.ClusterID != "" && s.ClusterID != e.Seed.ClusterID) {
+			return v.blocked(topologyDisputed, "conflicting control state")
+		}
+		return v.blocked(topologyInitializing, "reconcile bootstrap handoff")
+	}
+	if e.SQL != observationPresent || e.Projection != observationPresent || s.ClusterID != e.Seed.ClusterID ||
+		e.KubeSystemUID == "" || e.KubeSystemUID != e.Handoff.KubeSystemUID || e.ProjectionUID == "" || e.ProjectionUID != e.Handoff.ProjectionUID ||
+		e.ProjectedGeneration != e.Seed.Generation || e.Database.ClusterUID == "" || e.Database.ClusterUID != e.Handoff.DatabaseUID ||
+		e.DatabaseSystemID == 0 || e.Database.SystemID != e.DatabaseSystemID {
+		return v.blocked(topologyDisputed, "verify control and database identities")
+	}
+	if s.DesiredSize != 1 && s.DesiredSize != 3 {
+		return v.blocked(topologyDisputed, "invalid desired membership")
+	}
+	// Use the approved node endpoint until a matching edge has been
+	// configured. A shrink never implicitly withdraws an existing VIP.
+	vip := s.EdgeVIP
+	if s.ControlPlaneVIP != vip || (vip != "" && len(validateClusterIP("cluster_vip", vip)) != 0) {
+		return v.blocked(topologyDisputed, "conflicting edge configuration")
+	}
+	members := make(map[string]topologyMember)
+	byAddress := make(map[string]topologyMember)
+	ids := make(map[uint64]bool)
+	uids := make(map[string]bool)
+	machines := make(map[string]bool)
+	names := make(map[string]bool)
+	for _, m := range e.Enrolled {
+		if !clusterUUIDRE.MatchString(m.NodeID) || members[m.NodeID].NodeID != "" || m.MachineID == "" || machines[m.MachineID] ||
+			m.UID == "" || uids[m.UID] || m.VoterID == 0 || ids[m.VoterID] || m.Name == "" || names[m.Name] || m.Address == vip ||
+			len(validateClusterIP("node", m.Address)) != 0 || byAddress[m.Address].NodeID != "" {
+			return v.blocked(topologyDisputed, "verify unique member identities")
+		}
+		names[m.Name] = true
+		members[m.NodeID], byAddress[m.Address] = m, m
+		ids[m.VoterID], uids[m.UID], machines[m.MachineID] = true, true, true
+	}
+	original := members[e.Seed.OriginalNodeID]
+	if original.MachineID != e.Seed.MachineID {
+		return v.blocked(topologyDisputed, "verify original member")
+	}
+	v.Address = original.Address
+	if vip != "" {
+		v.Address = vip
+	}
+	if e.PublicTLS {
+		v.Challenge = "tls-alpn-01"
+		if vip != "" {
+			v.Challenge = "http-01"
+		}
+	}
+	for _, n := range e.Nodes {
+		m, ok := members[n.NodeID]
+		if !ok || !uids[n.NodeUID] || m.UID != n.NodeUID || m.MachineID != n.MachineID || m.Name != n.Name || m.Address != n.Address {
+			return v.blocked(topologyDisputed, "reconcile Node identity")
+		}
+		delete(uids, n.NodeUID)
+	}
+	for _, vote := range e.Voters {
+		m, ok := byAddress[vote.Address]
+		if !ok || !ids[vote.ID] || m.VoterID != vote.ID || !clusterbootstrap.ValidK3sMemberName(vote.Name, m.Name) {
+			return v.blocked(topologyDisputed, "reconcile voting identity")
+		}
+		delete(ids, vote.ID)
+	}
+	placements := make(map[string]bool)
+	for _, id := range e.Database.ReadyNodes {
+		if _, ok := members[id]; !ok || placements[id] {
+			return v.blocked(topologyDisputed, "reconcile database placement")
+		}
+		placements[id] = true
+	}
+	primary := members[e.Database.PrimaryNodeID]
+	v.DatabaseReady = placements[e.Database.PrimaryNodeID] && !uids[primary.UID]
+	releaseReady := e.ReleaseVerified && clusterControllerSHARegex.MatchString(s.BaselineSHA) && e.ServingSHA == s.BaselineSHA && e.ServingRelease != "" && e.ServingRelease == s.BaselineRelease
+	v.ApplicationReady = v.DatabaseReady && e.WorkloadsReady && e.EdgeReady && releaseReady && e.KeysVerified && e.Unlocked
+	if e.Failed {
+		return v.blocked(topologyFailed, "failed operation requires reconciliation")
+	}
+	if s.ActiveOperation != "" || e.Operation.ID != "" {
+		owner := e.ExpectedOwner
+		if !clusterUUIDRE.MatchString(s.ActiveOperation) || s.ActiveOperation != e.Operation.ID || owner.ID != s.ActiveOperation ||
+			owner.Attempt <= 0 || owner.Attempt != e.Operation.Attempt || owner.Generation <= 0 || owner.Holder == "" || owner != e.CurrentOwner {
+			return v.blocked(topologyDisputed, "reconcile operation ownership")
+		}
+		// A specific checkpoint may resume while application roles are down.
+		// This never authorizes ordinary dispatch, a retry or a new operation.
+		v.CanResume = e.Operation.State == "running" && e.RecoveryVerified && e.Fenced &&
+			now.Before(e.LeaseUntil) && e.Quorum && v.Votes > 0 && v.DatabaseReady && e.KeysVerified && e.Unlocked && releaseReady && s.HMRState == "inactive"
+		if !v.CanResume {
+			return v.blocked(topologyTransition, "verify checkpoint and authority")
+		}
+		return v.blocked(topologyTransition, "resume verified checkpoint")
+	}
+	if !s.Enabled {
+		return v.blocked(topologyInitializing, "verify first-run setup")
+	}
+	if s.DesiredSize != s.ActiveSize || int64(len(members)) != s.DesiredSize || v.Nodes != len(members) ||
+		v.Votes != len(members) || !e.Quorum || !v.DatabaseReady || len(placements) != len(members) ||
+		(s.DesiredSize == 3 && (!e.Database.Synchronous || vip == "")) {
+		return v.blocked(topologyDegraded, "degraded membership or database protection")
+	}
+	v.Phase = topologySettled
+	if !e.Unlocked {
+		return v.blocked(v.Phase, "unlock required")
+	}
+	if !v.ApplicationReady {
+		return v.blocked(v.Phase, "verify release, workloads, edge and trust")
+	}
+	v.Redundant = s.DesiredSize == 3 && e.Fenced && s.HMRState == "inactive"
+	v.Eligible = e.Fenced && s.HMRState == "inactive" && now.Before(e.LeaseUntil) &&
+		e.ExpectedOwner == e.CurrentOwner && e.CurrentOwner.Holder != "" && e.CurrentOwner.Generation > 0 && e.CurrentOwner.ID == "" && e.CurrentOwner.Attempt == 0
+	if !v.Eligible {
+		v.Reason = "verify execution authority"
+	}
+	return v
+}
