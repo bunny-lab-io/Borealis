@@ -2,8 +2,14 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 // A projection, receipt or SQL lease is never a transaction witness. The
@@ -53,12 +59,98 @@ func (w expansionWriter) recoveredPair(ctx context.Context, db *sql.DB, e topolo
 		return expansionWriter{}, errExpansionHeld
 	}
 	var attempt int64
-	err := db.QueryRowContext(ctx, `SELECT o.attempt FROM engine.cluster_state s JOIN engine.cluster_operations o ON o.id=$1
+	var payload, details string
+	err := db.QueryRowContext(ctx, `SELECT o.attempt, o.payload_json,
+ (SELECT CASE WHEN octet_length(r.details_json)<=16384 THEN r.details_json END
+  FROM engine.cluster_operation_events r WHERE r.operation_id=o.id AND r.cluster_id=s.cluster_id AND r.event_type='membership_admitted')
+ FROM engine.cluster_state s JOIN engine.cluster_operations o ON o.id=$1
  WHERE s.id=1 AND s.cluster_id=$2 AND s.active_size=3 AND s.desired_size=3 AND s.active_operation_id IS NULL
  AND s.config_json::jsonb->>'current_admission_operation_id'=o.id AND o.kind='ssh_onboarding' AND o.state='succeeded'
- AND o.current_step='complete' AND o.finished_at IS NOT NULL AND COALESCE(o.error_text,'')=''`, id, w.origin.Installation).Scan(&attempt)
-	if err != nil {
+ AND o.current_step='complete' AND o.finished_at IS NOT NULL AND COALESCE(o.error_text,'')=''
+ AND octet_length(o.payload_json)<=262144 AND o.payload_json::jsonb->'require_member_boot'='true'::jsonb`,
+		id, w.origin.Installation).Scan(&attempt, &payload, &details)
+	if err != nil || !admittedPairMatches(e, w.origin, id, attempt, payload, details) {
 		return expansionWriter{}, errors.Join(errExpansionHeld, err)
 	}
 	return w.selectProof(ctx, id, attempt)
+}
+
+// Restart must corroborate the observed members against the original
+// inspection and admitted resources. Neither the signed approval nor these
+// historical bindings prove current voting, a present grant or WAL lineage.
+func admittedPairMatches(e topologyEvidence, f expansionFence, id string, attempt int64, payload, details string) bool {
+	var baseline clusterbootstrap.Expected
+	var members json.RawMessage
+	var system string
+	if clusterBootstrapObject([]byte(details), map[string]any{"admitted_members": &members, "postgres_system_identifier": &system}) != nil ||
+		system != strconv.FormatUint(f.System, 10) || e.Database.SystemID != f.System || e.Database.ClusterUID != f.Database ||
+		clusterBootstrapObject([]byte(payload), map[string]any{"baseline_release": &baseline.Release, "baseline_sha": &baseline.SourceSHA}) != nil {
+		return false
+	}
+	receipt, err := parseClusterSSHAdmittedMembers(members)
+	if err != nil || receipt.ClusterID != f.Installation || receipt.OperationID != id || receipt.Attempt != attempt || receipt.KubeSystemUID != e.KubeSystemUID ||
+		receipt.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(payload))) || receipt.Controller != preparedExecutor(payload) {
+		return false
+	}
+	anchor := clusterSSHTargetLease{OperationID: id, OperationAttempt: attempt, ControllerHolder: receipt.Controller}
+	proof, _, err := parseClusterSSHPreparationInspection([]byte(payload), anchor, baseline)
+	if err != nil || proof.Source.ClusterID != f.Installation || proof.Source.KubeSystemUID != e.KubeSystemUID || len(proof.Source.Members) != 1 {
+		return false
+	}
+	prepared, err := parseClusterSSHPreparationReceiptVersion(payload, proof, 2)
+	if err != nil || len(prepared.Targets) != 2 {
+		return false
+	}
+	roster := pairRoster(e)
+	if len(roster) != 3 {
+		return false
+	}
+	source := proof.Source.Members[0]
+	for _, r := range receipt.Members {
+		m := roster[r.NodeID]
+		if m.UID != r.NodeUID || m.Name != r.NodeName {
+			return false
+		}
+		if r.TargetID == "" {
+			if source.NodeID != m.NodeID || source.NodeUID != m.UID || source.Name != m.Name || source.Address != m.Address || source.MachineID != m.MachineID {
+				return false
+			}
+			continue
+		}
+		matched := false
+		for _, join := range prepared.Targets {
+			if join.TargetID != r.TargetID || join.Prejoin == nil {
+				continue
+			}
+			x := join.Prejoin.Receipt
+			matched = x.MemberID == m.VoterID && x.MemberName == r.MemberName && x.MemberName == m.VoterName &&
+				x.Node.NodeUID == m.UID && x.Node.Hostname == m.Name && x.Node.Address == m.Address && x.Node.MachineID == m.MachineID
+		}
+		if !matched {
+			return false
+		}
+	}
+	return true
+}
+
+// Only stable identity fields participate in receipt reuse. A changed
+// controller, Pod, heartbeat or order does not change admitted membership.
+type admittedVoter struct {
+	topologyMember
+	VoterName, NamespaceUID string
+}
+
+func pairRoster(e topologyEvidence) map[string]admittedVoter {
+	if len(e.Enrolled) != 3 || len(e.Voters) != 3 || !vipScopeUUID(e.KubeSystemUID) {
+		return nil
+	}
+	roster := make(map[string]admittedVoter, 3)
+	for _, m := range e.Enrolled {
+		for _, v := range e.Voters {
+			if m.VoterID != 0 && m.VoterID == v.ID && !v.Learner && v.Address == m.Address && clusterbootstrap.ValidK3sMemberName(v.Name, m.Name) {
+				roster[m.NodeID] = admittedVoter{m, v.Name, e.KubeSystemUID}
+			}
+		}
+	}
+	return roster
 }

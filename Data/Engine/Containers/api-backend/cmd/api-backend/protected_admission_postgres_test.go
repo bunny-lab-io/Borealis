@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -238,7 +239,7 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 // Keep the actual SQL receipt and run both member boot actions. Only the
 // external observations are synthetic. Exercise acknowledgement loss at
 // both the first Job creation and the final projection CAS.
-func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot clusterMemberBootPlan) {
+func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot clusterMemberBootPlan, admitted clusterSSHPreparedAuthority) {
 	t.Helper()
 	r := f.c.runner.(*kubernetesClusterStepRunner)
 	k := *r.kube
@@ -409,9 +410,41 @@ func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot 
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Use actual admitted identities from the original preparation. Neither
+	// later SQL success nor a claim under a fresh holder can substitute them.
+	for i, x := range boot.Members {
+		member := &e.Enrolled[i]
+		if x.TargetID == "" {
+			source := admitted.proof.Source.Members[0]
+			member.Address, member.MachineID = source.Address, source.MachineID
+		} else {
+			for _, target := range admitted.receipt.Targets {
+				if target.TargetID == x.TargetID {
+					native := target.Prejoin.Receipt
+					member.Address, member.MachineID, member.VoterID = native.Node.Address, native.Node.MachineID, native.MemberID
+					e.Voters[i].Name = native.MemberName
+				}
+			}
+		}
+		e.Voters[i].Address, e.Voters[i].ID = member.Address, member.VoterID
+	}
 	recovered, err := w.recoveredPair(f.ctx, f.c.store.db, e)
 	if err != nil || recovered.proof.operation != owner || recovered.runtime != w.runtime {
 		t.Fatal("settled receipt selection", err)
+	}
+	for _, alter := range []func(*topologyEvidence){
+		func(x *topologyEvidence) { x.Enrolled[0].UID = newClusterUUID() },
+		func(x *topologyEvidence) { x.Enrolled[1].MachineID += "0" },
+		func(x *topologyEvidence) { x.Enrolled[2].VoterID++; x.Voters[2].ID++ },
+		func(x *topologyEvidence) { x.KubeSystemUID = newClusterUUID() },
+	} {
+		other := e
+		other.Enrolled = slices.Clone(e.Enrolled)
+		other.Voters = slices.Clone(e.Voters)
+		alter(&other)
+		if _, err = w.recoveredPair(f.ctx, f.c.store.db, other); err == nil {
+			t.Fatal("unadmitted replacement retained membership proof")
+		}
 	}
 	e.State.Config["current_admission_operation_id"] = newClusterUUID()
 	if _, err = w.recoveredPair(f.ctx, f.c.store.db, e); err == nil {

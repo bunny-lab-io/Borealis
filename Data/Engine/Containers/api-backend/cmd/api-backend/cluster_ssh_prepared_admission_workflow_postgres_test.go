@@ -538,7 +538,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				if err = tx.Rollback(); err != nil {
 					t.Fatal(err)
 				}
-				exerciseProtectedBoot(t, f, boot)
+				exerciseProtectedBoot(t, f, boot, original)
 				return
 			}
 			if completes {

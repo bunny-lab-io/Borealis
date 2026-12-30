@@ -76,6 +76,7 @@ func runtimeFixtureFor(s *expansionTrial, size, ready int) runtimeFixture {
 	g := s.g
 	g.owner, g.current, g.until = e.CurrentOwner, nil, e.LeaseUntil
 	g.primary = expansionPrimary{"borealis-postgres-1", "pv-1", "test history", s.p.system, s.p.timeline}
+	e.Database.Timeline = g.primary.timeline
 	g.replicas = [3]expansionReplica{}
 	s.db["status"] = map[string]any{"currentPrimary": g.primary.member, "targetPrimary": g.primary.member, "readyInstances": ready}
 	s.cr["spec"] = map[string]any{"activeSize": size, "desiredSize": size, "baselineSHA": e.ServingSHA, "baselineRelease": e.ServingRelease}
@@ -91,7 +92,8 @@ func runtimeFixtureFor(s *expansionTrial, size, ready int) runtimeFixture {
 		if i < ready {
 			r.acknowledged, r.system, r.timeline, r.replay, r.history, r.fencedOldPrimary = s.p.marker, s.p.system, s.p.timeline, s.p.flush, g.primary.history, true
 			if i > 0 {
-				senders = append(senders, expansionSender{pod, member.address, "streaming", "quorum", sql.NullString{String: fmt.Sprintf("%X/%X", s.p.flush>>32, uint32(s.p.flush)), Valid: true}})
+				point := sql.NullString{String: fmt.Sprintf("%X/%X", s.p.flush>>32, uint32(s.p.flush)), Valid: true}
+				senders = append(senders, expansionSender{pod, member.address, "streaming", "quorum", point, point, point, point})
 			}
 		}
 		g.replicas[i] = r
@@ -321,6 +323,7 @@ func TestExpansionRuntimeObservationContinuity(t *testing.T) {
 	}
 	for label, change := range map[string]func(*expansionSample){
 		"generation":        func(n *expansionSample) { n.grant.owner.Generation++ },
+		"voter changed":     func(n *expansionSample) { n.roster = map[string]admittedVoter{"other": {}} },
 		"holder":            func(n *expansionSample) { n.grant.owner.Holder = "other" },
 		"lineage":           func(n *expansionSample) { n.grant.lineup.primary.history = "fork" },
 		"fence":             func(n *expansionSample) { n.grant.fence.Epoch++ },
@@ -395,7 +398,9 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 	// FQ excludes the primary even when the SQL sender list retains its
 	// name. A returning known peer in catchup does not establish durability.
 	unproved := runtimeFixtureFor(s, 3, 2)
-	unproved.senders = append(unproved.senders, expansionSender{unproved.m[2].member, unproved.m[2].address, "streaming", "quorum", unproved.senders[0].flush})
+	returning := unproved.senders[0]
+	returning.name, returning.address = unproved.m[2].member, unproved.m[2].address
+	unproved.senders = append(unproved.senders, returning)
 	if _, ok := unproved.sample(w); ok {
 		t.Fatal("unverified returning sender could supply the sole synchronous ACK")
 	}
@@ -412,6 +417,7 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 	}
 	// A transient refusal must not replay expansion or strand ordinary work.
 	for label, alter := range map[string]func(*runtimeFixture){
+		"timeline mismatch":  func(f *runtimeFixture) { f.e.Database.Timeline++ },
 		"one voter":          func(f *runtimeFixture) { f.e.Quorum = false },
 		"expired":            func(f *runtimeFixture) { f.sql.now = f.e.LeaseUntil },
 		"unverified primary": func(f *runtimeFixture) { f.e.Database.PrimaryNodeID = f.e.Enrolled[2].NodeID },
@@ -422,6 +428,10 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 		},
 		"no protection":     func(f *runtimeFixture) { f.sql.policy = "" },
 		"no durable sender": func(f *runtimeFixture) { f.senders[0].sync = "async" },
+		"missing receiver":  func(f *runtimeFixture) { f.senders[0].written.Valid = false },
+		"unproved replay":   func(f *runtimeFixture) { f.senders[0].replay.Valid = false },
+		"missing send":      func(f *runtimeFixture) { f.senders[0].sent.Valid = false },
+		"replay gap":        func(f *runtimeFixture) { f.senders[0].replay.String = "0/1" },
 		"flush gap":         func(f *runtimeFixture) { f.senders[0].flush.String = "0/1" },
 		"unknown session":   func(f *runtimeFixture) { f.senders[0].address = f.m[2].address },
 		"lost SQL receipt":  func(f *runtimeFixture) { f.sql.receipt = "" },
@@ -556,4 +566,27 @@ func TestExpansionPendingProjectionIdentity(t *testing.T) {
 	}
 	clusterSSHStorageMap(s.cr, "metadata")["uid"] = newClusterUUID()
 	check(false, false)
+}
+
+func TestExpansionReceiverWAL(t *testing.T) {
+	const marker = 1<<32 + 0x1234
+	position := func(n uint64) sql.NullString {
+		return sql.NullString{String: fmt.Sprintf("%X/%X", n>>32, uint32(n)), Valid: true}
+	}
+	s := expansionSender{sent: position(marker + 23), written: position(marker + 19), flush: position(marker), replay: position(marker - 552)}
+	if durable, applied := s.coverage(marker); !durable || applied {
+		t.Fatal("replay lag misclassified as loss or readiness")
+	}
+	s.replay = s.flush
+	if durable, applied := s.coverage(marker); !durable || !applied {
+		t.Fatal("caught-up standby rejected")
+	}
+	s.flush = position(marker - 1)
+	if durable, applied := s.coverage(marker); durable || applied {
+		t.Fatal("replay proved an unflushed commit")
+	}
+	s.flush, s.written = position(marker), position(marker+24)
+	if durable, applied := s.coverage(marker); durable || applied {
+		t.Fatal("receipt beyond the sent position")
+	}
 }

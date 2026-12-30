@@ -299,9 +299,14 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 		t.Fatal(err)
 	}
 	memberID := topologyMember{NodeID: host.Intent.Seed.OriginalNodeID, Name: m.Name}
-	storage, err := plan.firstStorage(ctx, live, memberID)
-	if err != nil || storage.SystemID != ^uint64(0) || storage.ClusterUID != databaseUID || storage.ClaimUID != clusterSSHStorageMap(f.claim(1), "metadata")["uid"] {
+	clusterSSHStorageMap(f.pod(0), "status")["podIP"] = "10.62.0.4"
+	storage, ip, err := plan.firstPlacement(ctx, live, memberID)
+	if err != nil || ip != "10.62.0.4" || storage.SystemID != ^uint64(0) || storage.ClusterUID != databaseUID || storage.ClaimUID != clusterSSHStorageMap(f.claim(1), "metadata")["uid"] {
 		t.Fatal("verified storage rejected", err)
+	}
+	clusterSSHStorageMap(f.pod(0), "status")["podIP"] = "10.62.0.5"
+	if seen, ip, err := plan.firstPlacement(ctx, live, memberID); err != nil || seen != storage || ip != "10.62.0.5" {
+		t.Fatal("runtime address was not refreshed independently of durable storage")
 	}
 	if err := run(); err == nil || posts != 2 {
 		t.Fatal("missing SQL proof advanced")

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -18,6 +19,7 @@ type expansionRuntime struct {
 }
 type expansionSample struct {
 	historical            expansionProof // Immutable acknowledged data only. Never an execution grant.
+	roster                map[string]admittedVoter
 	grant                 expansionGrant
 	observed, until       time.Time
 	address, policy       string
@@ -65,7 +67,7 @@ func (s expansionSample) matches(row expansionSQL) bool {
 // its original deadline and only while all material evidence is continuous.
 // No overlap, holder change or revocation can be bridged by a later sample.
 func (s expansionSample) continues(old *expansionSample, now time.Time) bool {
-	return old != nil && s.settlement == old.settlement && old.grant.scope != nil && now.Before(old.until) &&
+	return old != nil && maps.Equal(s.roster, old.roster) && s.settlement == old.settlement && old.grant.scope != nil && now.Before(old.until) &&
 		!s.observed.Before(old.observed) && s.grant.owner == old.grant.owner &&
 		s.grant.fence == old.grant.fence && s.grant.lineup == old.grant.lineup &&
 		s.size == old.size && s.address == old.address && s.policy == old.policy &&
@@ -225,12 +227,17 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	}
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
+	var roster map[string]admittedVoter
 	if w.selectProof != nil && e.State.DesiredSize == 3 {
+		roster = pairRoster(e)
+		if len(roster) != 3 {
+			return errExpansionHeld
+		}
 		// Reuse only the acknowledged history across consecutive
 		// observations of the same completed pair. Current authority,
 		// publication and runtime placement are observed on every pass.
 		id, _ := e.State.Config["current_admission_operation_id"].(string)
-		if previous != nil && previous.size == 3 && id != "" && previous.historical.operation.ID == id && time.Now().Before(previous.until) {
+		if previous != nil && previous.size == 3 && maps.Equal(roster, previous.roster) && id != "" && previous.historical.operation.ID == id && time.Now().Before(previous.until) {
 			w.proof = previous.historical
 		} else {
 			selected, err := w.recoveredPair(ctx, db, e)
@@ -271,6 +278,7 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	// Only the transfer boundary needs the historical dispatch census. New
 	// work can remain in flight under the same independently verified owner.
 	sample.historical = w.proof
+	sample.roster = roster
 	// A locally refreshed sample and its authenticated wire projection must
 	// agree about whether this controller can take on a new pair.
 	sample.pairReady = sample.size == 1 && w.selectProof != nil && w.witness != nil
@@ -328,7 +336,7 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 		e.ProjectionUID != f.Projection || e.Database.ClusterUID != f.Database || e.Database.SystemID != f.System ||
 		g.actor != controller || !g.votes || !g.lease || !g.sqlCommits || !g.settled || g.pending != nil || g.current != nil ||
 		g.owner != e.CurrentOwner || !row.now.Before(g.until) || row.updated <= 0 || row.updated > row.now.Unix() || row.expires != e.LeaseUntil.Unix() ||
-		g.primary.system != f.System || g.primary.history == "" || g.primary.timeline == 0 || g.primary.storage == "" ||
+		g.primary.system != f.System || g.primary.history == "" || g.primary.timeline == 0 || g.primary.timeline != e.Database.Timeline || g.primary.storage == "" ||
 		len(members) != int(size) {
 		return none, false
 	}
@@ -402,12 +410,27 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 }
 
 type expansionSender struct {
-	name, address, state, sync string
-	flush                      sql.NullString
+	name, address, state, sync   string
+	sent, written, flush, replay sql.NullString
+}
+
+// These are sender-side observations of one receiver. A successful flush
+// proves durable receipt, while replay can legitimately trail the flush.
+// Neither proves timeline ancestry or replaces the independent marker.
+func (s expansionSender) coverage(witness uint64) (durable, replayed bool) {
+	sent, sOK := recoveryDatabaseWAL(s.sent)
+	written, wOK := recoveryDatabaseWAL(s.written)
+	flush, fOK := recoveryDatabaseWAL(s.flush)
+	if witness == 0 || !sOK || !wOK || !fOK || sent < written || written < flush || flush < witness {
+		return false, false
+	}
+	replay, ok := recoveryDatabaseWAL(s.replay)
+	return true, ok && replay <= flush && replay >= witness
 }
 
 func readExpansionSenders(ctx context.Context, tx *sql.Tx) ([]expansionSender, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT application_name,host(client_addr),state,sync_state,flush_lsn::text
+	rows, err := tx.QueryContext(ctx, `SELECT application_name,host(client_addr),state,sync_state,
+ sent_lsn::text,write_lsn::text,flush_lsn::text,replay_lsn::text
  FROM pg_catalog.pg_stat_replication LIMIT 3`)
 	if err != nil {
 		return nil, err
@@ -416,7 +439,7 @@ func readExpansionSenders(ctx context.Context, tx *sql.Tx) ([]expansionSender, e
 	var out []expansionSender
 	for rows.Next() {
 		var r expansionSender
-		if err := rows.Scan(&r.name, &r.address, &r.state, &r.sync, &r.flush); err != nil {
+		if err := rows.Scan(&r.name, &r.address, &r.state, &r.sync, &r.sent, &r.written, &r.flush, &r.replay); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -462,9 +485,9 @@ func synchronousExpansion(policy, primary string, eligible map[string]bool, assi
 		if ready[s.name] == "" && textInSet(s.state, "catchup", "streaming") && s.sync == "async" {
 			continue
 		}
-		flush, ok := recoveryDatabaseWAL(s.flush)
+		durable, replayed := s.coverage(witness)
 		if !effective[s.name] || ready[s.name] != s.address ||
-			s.state != "streaming" || s.sync != "quorum" || !ok || flush < witness {
+			s.state != "streaming" || s.sync != "quorum" || !durable || !replayed {
 			return false
 		}
 		valid++

@@ -20,6 +20,62 @@ func exerciseColdReadback(t *testing.T, ctx context.Context, db *sql.DB, a initi
 	if err != nil || owner.Holder == "" || owner.Generation < 1 || owner.ID != "" || !time.Now().Before(exp) {
 		t.Fatal("enabled tenure", err)
 	}
+	t.Run("current primary and latest tenure", func(t *testing.T) {
+		call, end := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+		defer end()
+		tx, err := db.BeginTx(call, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		// Execute the installed SQL read. Missing independent voter
+		// evidence must still hold the controller before it can serve.
+		requested := false
+		k := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if req.Method != http.MethodGet || req.URL.Path != "/api/v1/namespaces/kube-system" {
+				t.Fatal("unexpected control request")
+			}
+			requested = true
+			return nil, errBootstrapPassive
+		})}}
+		host := coldRuntime{a: a, db: db, k: k, revision: a.Seed.SourceSHA, holder: owner.Holder}
+		if _, _, err := host.observe(call); err == nil || !requested || host.sampled.Load() != nil {
+			t.Fatalf("current membership boundary reached=%t err=%v", requested, err)
+		}
+		seen := coldPrimary{expansionGate: expansionGate{owner: owner, until: exp}}
+		if err := tx.QueryRowContext(call, `WITH wal AS MATERIALIZED (SELECT pg_catalog.pg_current_wal_flush_lsn() AS point)
+ SELECT host(inet_server_addr()),left(pg_catalog.pg_walfile_name(point),8),point::text FROM wal`).
+			Scan(&seen.addresses[0], &seen.primary.history, &seen.flush); err != nil {
+			t.Fatal(err)
+		}
+		check := func(p coldPrimary, allow bool) {
+			t.Helper()
+			host.sampled.Store(&p)
+			g, err := host.locked(call, tx)
+			if (err == nil) != allow || allow && (!g.settled || g.owner != owner || g.current != nil) {
+				t.Fatalf("control sample accepted=%t, expected %t, err=%v", err == nil, allow, err)
+			}
+		}
+		check(seen, true)
+		for _, mutate := range []func(*coldPrimary){
+			func(v *coldPrimary) { v.owner.Generation++ },
+			func(v *coldPrimary) { v.addresses[0] = "192.0.2.1" },
+			func(v *coldPrimary) { v.primary.history = "00000000" },
+			func(v *coldPrimary) { v.flush = "7FFFFFFF/FFFFFFFF" },
+		} {
+			other := seen
+			mutate(&other)
+			check(other, false)
+		}
+		check(seen, true)
+		if _, err := tx.ExecContext(call, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+ SELECT cluster_id,event_type,'failed','rejected newer tenure',details_json,created_at FROM engine.cluster_operation_events WHERE id=$1`, owner.Generation); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := readTenure(call, tx, a.Origin); err != sql.ErrNoRows {
+			t.Fatalf("used a disputed or earlier tenure: %v", err)
+		}
+	})
 	p := protectedLaunchProof{Resume: true, Holder: owner.Holder, Generation: owner.Generation, Revision: a.Seed.SourceSHA, NodeID: a.Member.NodeID, Origin: a.Origin, Role: "api-backend", Until: time.Now().Add(time.Second), WireGuard: a.WireGuard}
 	if p.Until.After(exp) {
 		p.Until = exp
@@ -146,5 +202,29 @@ func TestProtectedColdVoterObservationScope(t *testing.T) {
 		if v.applies(other, renewed, now) {
 			t.Fatal("native observation crossed an ownership boundary")
 		}
+	}
+}
+
+func TestProtectedColdVoterRejectsChangedBoot(t *testing.T) {
+	o := operationOwner{Holder: "active", Generation: 3}
+	exp := time.Now().Add(clusterControllerLeaseTTL)
+	ns := sshStorageObject("v1", "Namespace", "", "kube-system")
+	node := sshStorageObject("v1", "Node", "", "engine-1")
+	node["status"] = map[string]any{"nodeInfo": map[string]any{"bootID": newClusterUUID()}}
+	host := coldRuntime{a: initialAuthority{Namespace: nestedMap(ns, "metadata")["uid"].(string)}}
+	host.voter.Store(&coldVoter{o, newClusterUUID(), exp})
+	get := func(path string) (map[string]any, error) {
+		switch path {
+		case "/api/v1/namespaces/kube-system":
+			return ns, nil
+		case "/api/v1/nodes?limit=4":
+			return map[string]any{"kind": "NodeList", "apiVersion": "v1", "metadata": map[string]any{}, "items": []any{node}}, nil
+		default:
+			t.Fatal("read storage after boot drift")
+			return nil, errExpansionHeld
+		}
+	}
+	if _, err := host.singleton(context.Background(), get, &topologyEvidence{CurrentOwner: o, LeaseUntil: exp}); err == nil || host.voter.Load() != nil {
+		t.Fatal("cached voter survived a changed boot")
 	}
 }

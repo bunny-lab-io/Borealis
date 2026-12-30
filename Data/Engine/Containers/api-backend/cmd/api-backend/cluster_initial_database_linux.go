@@ -137,7 +137,16 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 }
 
 func (p initialNativePlan) firstStorage(ctx context.Context, obj map[string]any, m topologyMember) (firstDatabase, error) {
-	fail := func() (firstDatabase, error) { return firstDatabase{}, errInitialNative }
+	storage, _, err := p.firstPlacement(ctx, obj, m)
+	return storage, err
+}
+
+// Bind the current address to the very Pod whose owner, readiness, image,
+// placement and claim we verified. A second GET by reusable Pod name could
+// instead supply a replacement's address. The address is ephemeral and is
+// never part of the durable storage receipt.
+func (p initialNativePlan) firstPlacement(ctx context.Context, obj map[string]any, m topologyMember) (firstDatabase, string, error) {
+	fail := func() (firstDatabase, string, error) { return firstDatabase{}, "", errInitialNative }
 	status := clusterSSHStorageMap(obj, "status")
 	primary := clusterSSHStorageText(status, "currentPrimary")
 	system := clusterSSHStorageText(status, "systemID")
@@ -183,7 +192,8 @@ func (p initialNativePlan) firstStorage(ctx context.Context, obj map[string]any,
 		clusterSSHStorageMap(volume, "spec")["nodeID"] != m.Name || clusterSSHStorageMap(volume, "status")["currentNodeID"] != m.Name || ctx.Err() != nil {
 		return fail()
 	}
-	return firstDatabase{ClusterUID: runtime.Owner.UID, NodeID: m.NodeID, ClaimUID: v.ClaimUID, PVUID: v.PVUID, VolumeHandle: v.PV, VolumeUID: v.VolumeUID, SystemID: number}, nil
+	ip := clusterSSHStorageText(clusterSSHStorageMap(pods[0], "status"), "podIP")
+	return firstDatabase{ClusterUID: runtime.Owner.UID, NodeID: m.NodeID, ClaimUID: v.ClaimUID, PVUID: v.PVUID, VolumeHandle: v.PV, VolumeUID: v.VolumeUID, SystemID: number}, ip, nil
 }
 
 func (p initialNativePlan) seed(ctx context.Context, m topologyMember, intent initialIntent, r initialRead, now time.Time, check func(context.Context) error) error {

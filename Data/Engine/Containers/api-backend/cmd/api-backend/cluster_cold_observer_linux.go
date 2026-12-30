@@ -20,23 +20,54 @@ type coldRuntime struct {
 	holder, revision string
 	pins             initialLaunchState
 	api              *coldAPIStatus
-	sampled          atomic.Pointer[expansionGate]
+	sampled          atomic.Pointer[coldPrimary]
 	voter            atomic.Pointer[coldVoter]
+}
+
+// A primary's observed flush position is a lower bound on that same
+// primary. It cannot describe a standby, prove a fork or certify a client
+// acknowledgement. It expires with the observation and never issues a grant.
+type coldPrimary struct {
+	expansionGate
+	flush string
 }
 
 // A lease can be acquired with incomplete readiness. An absent, expired
 // or previous holder cannot issue a runtime grant. Read the latest tenure
 // before checking the holder, never search for an older matching event.
 func readTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expansionFence) (operationOwner, time.Time, error) {
+	return currentTenure(ctx, q, f, nil)
+}
+
+func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expansionFence, primary *coldPrimary) (operationOwner, time.Time, error) {
 	var o operationOwner
 	var expires int64
-	err := q.QueryRowContext(ctx, `SELECT l.holder,t.id,l.expires_at,coalesce(s.active_operation_id,''),coalesce(op.attempt,0)
+	query := `SELECT l.holder,t.id,l.expires_at,coalesce(s.active_operation_id,''),coalesce(op.attempt,0)
  FROM engine.cluster_state s JOIN engine.cluster_application_leases l ON l.name=$2
  LEFT JOIN engine.cluster_operations op ON op.id=s.active_operation_id
- CROSS JOIN LATERAL (SELECT id,details_json::jsonb AS proof FROM engine.cluster_operation_events
+ CROSS JOIN LATERAL (SELECT id,state,created_at,details_json::jsonb AS proof FROM engine.cluster_operation_events
  WHERE cluster_id=s.cluster_id AND event_type='controller_tenure' ORDER BY id DESC LIMIT 1) t
- WHERE s.id=1 AND s.cluster_id=$1 AND t.proof->>'holder'=l.holder
- AND t.proof->>'database'=$3 AND t.proof->>'projection'=$4`, f.Installation, clusterControllerLeaseName, f.Database, f.Projection).Scan(&o.Holder, &o.Generation, &expires, &o.ID, &o.Attempt)
+ WHERE s.id=1 AND s.cluster_id=$1 AND t.state='succeeded' AND t.id>0 AND t.created_at>0 AND t.created_at<l.expires_at
+ AND l.updated_at>0 AND l.updated_at<l.expires_at AND l.holder<>'' AND t.proof->>'holder'=l.holder
+ AND t.proof->>'database'=$3 AND t.proof->>'projection'=$4`
+	args := []any{f.Installation, clusterControllerLeaseName, f.Database, f.Projection}
+	if primary != nil {
+		// Only the locked singleton caller can consume a control sample.
+		// Recheck the route and WAL on this connection. Hold the actual
+		// lease while consuming its event generation, even across a retry
+		// by a controller with the same name.
+		query += `
+ AND s.active_size=1 AND s.desired_size=1 AND s.enabled=1
+ AND host(inet_server_addr())=$5 AND NOT pg_catalog.pg_is_in_recovery()
+ AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$6
+ AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$7
+ AND pg_catalog.pg_current_wal_flush_lsn()>=$8::pg_lsn
+ AND (s.active_operation_id IS NULL OR
+      (op.kind='engine_update' AND NOT EXISTS(SELECT FROM pg_catalog.pg_stat_replication)))
+ FOR SHARE OF s,l NOWAIT`
+		args = append(args, primary.addresses[0], strconv.FormatUint(f.System, 10), primary.primary.history, primary.flush)
+	}
+	err := q.QueryRowContext(ctx, query, args...).Scan(&o.Holder, &o.Generation, &expires, &o.ID, &o.Attempt)
 	return o, time.Unix(expires, 0), err
 }
 
@@ -47,14 +78,14 @@ func (b *coldRuntime) locked(ctx context.Context, tx *sql.Tx) (expansionGate, er
 	if tx == nil || g == nil || !time.Now().Before(g.until) || g.owner.Holder != b.holder {
 		return expansionGate{}, errExpansionHeld
 	}
-	o, exp, err := readTenure(ctx, tx, b.a.Origin)
+	o, exp, err := currentTenure(ctx, tx, b.a.Origin, g)
 	if err != nil || o != g.owner || exp.Before(g.until) || !time.Now().Before(g.until) || b.sampled.Load() != g {
 		return expansionGate{}, errors.Join(errExpansionHeld, err)
 	}
 	if err := settledNativePredecessors(ctx, tx, b.a.Origin.Installation, o.ID); err != nil {
 		return expansionGate{}, err
 	}
-	locked := *g
+	locked := g.expansionGate
 	locked.settled = true
 	// Only a lease observation. The active private update must independently
 	// lock the matching operation, target, generation and outstanding effects.
@@ -98,8 +129,13 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 	annotations := nestedMap(nestedMap(node, "metadata"), "annotations")
 	status := nestedMap(node, "status")
 	v := b.voter.Load()
-	if v == nil || !v.applies(e.CurrentOwner, e.LeaseUntil, time.Now()) || nestedMap(status, "nodeInfo")["bootID"] != v.boot ||
-		!ok || meta.Name != m.Name || meta.UID != m.UID || nestedMap(status, "nodeInfo")["machineID"] != m.MachineID ||
+	if v == nil || !v.applies(e.CurrentOwner, e.LeaseUntil, time.Now()) || nestedMap(status, "nodeInfo")["bootID"] != v.boot {
+		// A native answer from a different boot or tenure is spent. The
+		// next tick needs a new observation, not a wait for the old TTL.
+		b.voter.CompareAndSwap(v, nil)
+		return zero, errBootstrapPassive
+	}
+	if !ok || meta.Name != m.Name || meta.UID != m.UID || nestedMap(status, "nodeInfo")["machineID"] != m.MachineID ||
 		!validSourceConditions(status) || !sourceConditionTrue(status, "Ready") || !sourceConditionTrue(status, "EtcdIsVoter") || !clusterbootstrap.ValidK3sMemberName(a.VoterName, m.Name) ||
 		annotations["etcd.k3s.cattle.io/node-name"] != a.VoterName || annotations["etcd.k3s.cattle.io/remove"] != nil ||
 		annotations["etcd.k3s.cattle.io/removed-node-name"] != nil {
@@ -125,17 +161,11 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 	if err != nil {
 		return zero, err
 	}
-	storage, err := (initialNativePlan{kube: b.k}).firstStorage(ctx, db, m)
-	if err != nil || storage != a.Storage || storage.SystemID != a.Origin.System || storage.ClusterUID != a.Origin.Database {
+	storage, ip, err := (initialNativePlan{kube: b.k}).firstPlacement(ctx, db, m)
+	if err != nil || storage != a.Storage || storage.SystemID != a.Origin.System || storage.ClusterUID != a.Origin.Database || !recoveryApplicationIP(ip) {
 		return zero, errors.Join(errBootstrapPassive, err)
 	}
 	primary := cleanText(nestedMap(db, "status")["currentPrimary"])
-	pod, err := get("/api/v1/namespaces/borealis/pods/" + primary)
-	pid, ok := clusterSSHStorageMetadata(pod, "v1", "Pod", "borealis")
-	ip := cleanText(nestedMap(pod, "status")["podIP"])
-	if err != nil || !ok || pid.Name != primary || nestedMap(pod, "spec")["nodeName"] != m.Name || !recoveryApplicationIP(ip) || !clusterSSHStorageOwner(pod, clusterSSHStorageIdentity{Name: "borealis-postgres", UID: a.Origin.Database}) {
-		return zero, errBootstrapPassive
-	}
 	projection, err := get(expansionProjection)
 	if err != nil {
 		return zero, err
@@ -212,16 +242,17 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 	e := topologyEvidence{Seed: a.Seed, ObservedAt: now, ValidUntil: now.Add(clusterControllerLeaseRenewInterval),
 		Handoff: bootstrapDecision{Seed: a.Seed, DatabaseUID: f.Database, ProjectionUID: f.Projection, KubeSystemUID: a.Namespace, Action: bootstrapController}}
 	s := &e.State
-	var address, history, raw string
+	var address, history, raw, flush string
 	var timeline uint64
 	var op clusterControllerOperation
 	var storageNode string
-	err := b.db.QueryRowContext(ctx, `SELECT s.cluster_id,s.enabled=1,s.status,s.active_size,s.desired_size,coalesce(s.control_plane_vip,''),coalesce(s.edge_vip,''),
+	err := b.db.QueryRowContext(ctx, `WITH wal AS MATERIALIZED (SELECT pg_catalog.pg_current_wal_flush_lsn() AS point)
+ SELECT s.cluster_id,s.enabled=1,s.status,s.active_size,s.desired_size,coalesce(s.control_plane_vip,''),coalesce(s.edge_vip,''),
  s.baseline_release,s.baseline_sha,s.hmr_state,coalesce(s.active_operation_id,''),n.id,
  coalesce(o.kind,''),coalesce(o.state,''),coalesce(o.current_step,''),coalesce(o.attempt,0),coalesce(o.target_release,''),coalesce(o.target_sha,''),
  CASE WHEN o.id IS NULL THEN '{}' WHEN octet_length(o.payload_json)<=262144 THEN o.payload_json END,
- host(inet_server_addr()),left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)
- FROM engine.cluster_state s JOIN engine.cluster_nodes n ON n.membership_state='Active'
+ host(inet_server_addr()),left(pg_catalog.pg_walfile_name(wal.point),8),wal.point::text
+ FROM wal CROSS JOIN engine.cluster_state s JOIN engine.cluster_nodes n ON n.membership_state='Active'
  LEFT JOIN engine.cluster_operations o ON o.id=s.active_operation_id
  WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND s.hmr_state='inactive' AND s.active_size=1 AND s.desired_size=1
  AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active')=1
@@ -236,14 +267,15 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$8
  AND current_database()='borealis' AND current_user='borealis'`, f.Installation, a.Member.NodeID, a.Member.Name, a.Member.Address, expansionWire(a), expansionWire(f), clusterbootstrap.K3sPins().Version, strconv.FormatUint(f.System, 10)).Scan(
 		&s.ClusterID, &s.Enabled, &s.Status, &s.ActiveSize, &s.DesiredSize, &s.ControlPlaneVIP, &s.EdgeVIP, &s.BaselineRelease, &s.BaselineSHA, &s.HMRState, &s.ActiveOperation, &storageNode,
-		&op.Kind, &op.State, &op.CurrentStep, &op.Attempt, &op.TargetRelease, &op.TargetSHA, &raw, &address, &history)
+		&op.Kind, &op.State, &op.CurrentStep, &op.Attempt, &op.TargetRelease, &op.TargetSHA, &raw, &address, &history, &flush)
 	if err != nil {
 		return fail(err)
 	}
+	_, validFlush := recoveryDatabaseWAL(sql.NullString{String: flush, Valid: true})
 	timeline, err = strconv.ParseUint(history, 16, 32)
 	// A fresh initdb timeline has no parent. A recovered timeline needs the
 	// independently verified ancestry and acknowledged witness, never a guess.
-	if err != nil || timeline != 1 || storageNode != a.Member.NodeID || !clusterControllerSHARegex.MatchString(b.revision) {
+	if err != nil || !validFlush || timeline != 1 || storageNode != a.Member.NodeID || !clusterControllerSHARegex.MatchString(b.revision) {
 		return fail(errExpansionHeld)
 	}
 	e.SQL = observationPresent
@@ -318,7 +350,7 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 		g.primary = expansionPrimary{member: m.member, storage: a.Storage.VolumeUID, history: history, system: f.System, timeline: timeline}
 		g.replicas[0] = expansionReplica{member: m.member, storage: a.Storage.VolumeUID, history: history, system: f.System, timeline: timeline, fencedOldPrimary: e.Fenced}
 		g.addresses[0] = address
-		b.sampled.Store(&g)
+		b.sampled.Store(&coldPrimary{expansionGate: g, flush: flush})
 	}
 	return e, []expansionMember{m}, nil
 }
