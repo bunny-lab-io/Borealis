@@ -73,15 +73,7 @@ func (p initialSignalProfile) matches(o bootstrapObservation) bool {
 		p.KubeSystemUID != o.KubeSystemUID || p.ServerSHA256 == "" || p.ServerSHA256 != clusterbootstrap.K3sPins().ServerExecutable.SHA256 {
 		return false
 	}
-	switch p.Ubuntu {
-	case "24.04":
-		return p.Profile == "ubuntu-24.04"
-	case "26.04":
-		return p.Profile == "c630a70d68d83a36637fa6f307cd064d458086d9a9dc13f5eadf433f73dcafbf" ||
-			p.Profile == "13d7355b453c80356176c451d0654fa75b6f2dba2e653af339f1f9a42362acbf"
-	default:
-		return false
-	}
+	return clusterbootstrap.InitialSignalVerified(p.Ubuntu, p.Profile)
 }
 
 type initialRole struct {

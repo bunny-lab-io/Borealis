@@ -168,9 +168,7 @@ func readBootstrapMembershipTCP(ctx context.Context, process *os.Root, port uint
 }
 
 func captureBootstrapMembershipListener(ctx context.Context, want clusterbootstrap.SourceKubelet, proofVersion uint8) (*bootstrapMembershipListenerScope, error) {
-	return captureBootstrapMembershipListenersAt(ctx, "/proc", want, func(ctx context.Context) ([]byte, error) {
-		return sourceLinkCommand(ctx, "/usr/bin/systemctl", "show", "k3s.service", "--property=Id,MainPID,InvocationID,ActiveState,SubState", "--no-pager")
-	}, proofVersion)
+	return captureBootstrapMembershipListenersAt(ctx, "/proc", want, readLocalK3sService, proofVersion)
 }
 
 func captureBootstrapMembershipListenerAt(ctx context.Context, proc string, want clusterbootstrap.SourceKubelet, serviceRead func(context.Context) ([]byte, error)) (*bootstrapMembershipListenerScope, error) {

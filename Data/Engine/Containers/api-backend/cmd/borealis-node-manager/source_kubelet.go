@@ -19,10 +19,12 @@ func sourceKubelet(ctx context.Context) (clusterbootstrap.SourceKubelet, error) 
 	return readSourceKubelet(ctx, checkSourceKubeletExecutable)
 }
 
+func readLocalK3sService(ctx context.Context) ([]byte, error) {
+	return sourceLinkCommand(ctx, "/usr/bin/systemctl", "show", "k3s.service", "--property=Id,MainPID,InvocationID,ActiveState,SubState", "--no-pager")
+}
+
 func readSourceKubelet(ctx context.Context, executableCheck func(context.Context, *os.File) error) (clusterbootstrap.SourceKubelet, error) {
-	return observeSourceKubelet(ctx, "/proc", func(ctx context.Context) ([]byte, error) {
-		return sourceLinkCommand(ctx, "/usr/bin/systemctl", "show", "k3s.service", "--property=Id,MainPID,InvocationID,ActiveState,SubState", "--no-pager")
-	}, executableCheck, captureSourceCSIListener)
+	return observeSourceKubelet(ctx, "/proc", readLocalK3sService, executableCheck, captureSourceCSIListener)
 }
 
 type sourceKubeletService struct {

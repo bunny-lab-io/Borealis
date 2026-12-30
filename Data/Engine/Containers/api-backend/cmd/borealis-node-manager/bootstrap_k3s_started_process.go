@@ -70,12 +70,28 @@ func withBootstrapStartedK3sProcess(ctx context.Context, proc string, read func(
 // its fixed read-only ctr reexec entrypoint. Never invoke the extracting launcher.
 func withBootstrapStartedK3sExecutable(ctx context.Context, proc string, read func(context.Context) ([]byte, error),
 	executableCheck func(context.Context, *os.File) error, check func(context.Context) error, consume func(func(context.Context) error, *os.File, uint64) error) error {
+	if read == nil {
+		return errBootstrapSource
+	}
+	return withPinnedK3sProcess(ctx, proc, func(c context.Context) (sourceKubeletService, error) {
+		raw, err := read(c)
+		if err != nil {
+			return sourceKubeletService{}, err
+		}
+		return parseBootstrapStartedK3s(string(raw))
+	}, executableCheck, check, consume)
+}
+
+// Hold one invocation and executable for the entire read. Joining nodes
+// still require the stricter disabled-unit check above. An installed server
+// may be enabled and uses the existing running-service identity instead.
+func withPinnedK3sProcess(ctx context.Context, proc string, read func(context.Context) (sourceKubeletService, error),
+	executableCheck func(context.Context, *os.File) error, check func(context.Context) error, consume func(func(context.Context) error, *os.File, uint64) error) error {
 	if read == nil || executableCheck == nil || check == nil || consume == nil || ctx.Err() != nil || check(ctx) != nil {
 		return errBootstrapSource
 	}
-	raw, err := read(ctx)
-	service, parseErr := parseBootstrapStartedK3s(string(raw))
-	if err != nil || parseErr != nil {
+	service, err := read(ctx)
+	if err != nil {
 		return errBootstrapSource
 	}
 	pidPath := filepath.Join(proc, strconv.FormatUint(service.pid, 10))
@@ -125,9 +141,8 @@ func withBootstrapStartedK3sExecutable(ctx context.Context, proc string, read fu
 		if processErr != nil || !os.SameFile(processInfo, currentProcess) {
 			return errBootstrapSource
 		}
-		raw, err := read(ctx)
-		current, parseErr := parseBootstrapStartedK3s(string(raw))
-		if err != nil || parseErr != nil || current != service {
+		current, err := read(ctx)
+		if err != nil || current != service {
 			return errBootstrapSource
 		}
 		stat, err := sourceKubeletRead(process, "stat", 4096)

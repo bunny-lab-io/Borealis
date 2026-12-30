@@ -244,4 +244,9 @@ def main(root, k3s_binary):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), sys.argv[2])
+    if sys.argv[1:2] == ["--verify-initial-signal"]:
+        if len(sys.argv) != 2:
+            raise SystemExit(2)
+        print(verify_initial_signal_profile())
+    else:
+        main(Path(sys.argv[1]), sys.argv[2])
