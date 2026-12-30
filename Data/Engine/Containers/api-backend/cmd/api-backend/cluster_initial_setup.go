@@ -66,9 +66,7 @@ func nextInitialRole(r initialRead, step bootstrapAction) string {
 // application runtime, scheduler or background loops are started here.
 func initialSetupGateway(auth *authService, current func(context.Context) bool) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/startup", apiStartupHandler())
-	mux.HandleFunc("/live", apiLivenessHandler())
-	mux.HandleFunc("/ready", apiReadinessHandler(auth))
+	registerAPIProbes(mux, auth)
 	registerAuthRoutes(mux, auth, nil)
 	return initialSetupOnly(withRequestHeaders(withPublicInputValidation(mux)), current)
 }

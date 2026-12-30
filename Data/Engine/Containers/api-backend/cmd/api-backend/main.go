@@ -148,9 +148,7 @@ func main() {
 	rdpRuntime := newRDPRuntime(auth, vpnRuntime)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler(cfg))
-	mux.HandleFunc("/startup", apiStartupHandler())
-	mux.HandleFunc("/live", apiLivenessHandler())
-	mux.HandleFunc("/ready", apiReadinessHandler(auth))
+	registerAPIProbes(mux, auth)
 	mux.HandleFunc("/api/system/go-backend/status", statusHandler(cfg))
 	registerRealtimeRoutes(mux, auth, operatorRealtime)
 	registerAuthRoutes(mux, auth, fallback)
@@ -589,4 +587,10 @@ func proxyFallbackOrMethodNotAllowed(w http.ResponseWriter, r *http.Request, fal
 		return
 	}
 	writeMethodNotAllowed(w, allowed)
+}
+
+func registerAPIProbes(mux *http.ServeMux, auth *authService) {
+	mux.HandleFunc("/startup", apiStartupHandler())
+	mux.HandleFunc("/live", apiLivenessHandler())
+	mux.HandleFunc("/ready", apiReadinessHandler(auth))
 }
