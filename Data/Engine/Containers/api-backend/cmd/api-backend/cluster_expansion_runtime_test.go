@@ -324,6 +324,7 @@ func TestExpansionRuntimeObservationContinuity(t *testing.T) {
 	}
 	for label, change := range map[string]func(*expansionSample){
 		"generation":        func(n *expansionSample) { n.grant.owner.Generation++ },
+		"witness changed":   func(n *expansionSample) { n.historical.marker = "other" },
 		"voter changed":     func(n *expansionSample) { n.roster = map[string]admittedVoter{"other": {}} },
 		"holder":            func(n *expansionSample) { n.grant.owner.Holder = "other" },
 		"lineage":           func(n *expansionSample) { n.grant.lineup.primary.history = "fork" },

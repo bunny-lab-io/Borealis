@@ -123,3 +123,63 @@ func TestExpansionWALCustody(t *testing.T) {
 		t.Fatal("substituted acknowledgement accepted")
 	}
 }
+
+// A legitimate status update can consume the reserved version before
+// dispatch. The exact owner must not need to expire its own healthy lease
+// to disambiguate this case. Losing the fence reply is safe by readback.
+func TestExpansionWALOwnerReconcilesDrift(t *testing.T) {
+	for _, policy := range []bool{false, true} {
+		s := newExpansionTrial()
+		s.g.quorum = s.origin.transition(s.g.owner.ID, true)
+		s.g.sql, s.g.drained = s.g.quorum, true
+		clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations")[expansionClosureKey] = expansionWire(s.g.quorum)
+		target := s.cr
+		if policy {
+			target = s.db
+		}
+		meta := clusterSSHStorageMap(target, "metadata")
+		meta["generation"] = json.Number("1")
+		g, r := s.observe()
+		r.checkpoint = !policy
+		r.wal = expansionWAL{Primary: "borealis-postgres-1", Storage: newClusterUUID(), History: "00000001", Timeline: 1, Flush: 0xF0}
+		m, ok := g.plan(s.p, s.origin, r, s.cr, s.db, s.now)
+		if !ok || m.Before == "" || policy != (m.Action == "protect replicas") {
+			t.Fatal("plan", m.Action)
+		}
+		g.pending = &m
+		delayed := g.firstSubmission(s.p, s.origin, r, s.cr, s.db, s.now)
+		if delayed == nil || g.invalidate(s.p, s.origin, target, s.now) != nil {
+			t.Fatal("current reservation must remain exclusive")
+		}
+		meta["resourceVersion"] = "drift"
+		if g.firstSubmission(s.p, s.origin, r, s.cr, s.db, s.now) != nil || m.outcome(target) != "unresolved" {
+			t.Fatal("drift misclassified")
+		}
+		other, proof := g, s.p
+		other.owner.Holder = "other"
+		proof.operation = other.owner
+		if other.invalidate(proof, s.origin, target, s.now) != nil || g.invalidate(s.p, s.origin, target, g.until) != nil {
+			t.Fatal("wrong or expired issuer")
+		}
+		original := meta["generation"]
+		meta["generation"] = json.Number("2")
+		if g.invalidate(s.p, s.origin, target, s.now) != nil {
+			t.Fatal("owned state changed")
+		}
+		meta["generation"] = original
+		fence := g.invalidate(s.p, s.origin, target, s.now)
+		if fence == nil {
+			t.Fatal("current owner stranded after unrelated status change")
+		}
+		meta["resourceVersion"] = "more-drift"
+		if s.deliver(t, target, fence) || m.outcome(target) != "unresolved" {
+			t.Fatal("stale fence applied")
+		}
+		if !s.deliver(t, target, g.invalidate(s.p, s.origin, target, s.now)) || s.deliver(t, target, delayed) || m.outcome(target) != "invalidated" || g.invalidate(s.p, s.origin, target, s.now) != nil {
+			t.Fatal("incomplete fence or duplicate request")
+		}
+		if expansionAnnotation(s.cr, expansionClosureKey) != expansionWire(s.g.sql) || !sourceJSONEqual(nestedMap(s.db, "spec")["instances"], 1) {
+			t.Fatal("fence changed policy or closure")
+		}
+	}
+}

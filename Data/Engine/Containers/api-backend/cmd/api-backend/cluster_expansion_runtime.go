@@ -71,7 +71,7 @@ func (s expansionSample) matches(row expansionSQL) bool {
 // its original deadline and only while all material evidence is continuous.
 // No overlap, holder change or revocation can be bridged by a later sample.
 func (s expansionSample) continues(old *expansionSample, now time.Time) bool {
-	return old != nil && s.policyStamp == old.policyStamp && maps.Equal(s.roster, old.roster) && s.settlement == old.settlement && old.grant.scope != nil && now.Before(old.until) &&
+	return old != nil && s.historical == old.historical && s.policyStamp == old.policyStamp && maps.Equal(s.roster, old.roster) && s.settlement == old.settlement && old.grant.scope != nil && now.Before(old.until) &&
 		!s.observed.Before(old.observed) && s.grant.owner == old.grant.owner &&
 		s.grant.fence == old.grant.fence && s.grant.lineup == old.grant.lineup &&
 		s.size == old.size && s.address == old.address && s.policy == old.policy &&
@@ -279,9 +279,6 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	if e.State.DesiredSize == 3 {
 		w.readPolicyWAL(o)
 		stamp = expansionAnnotation(o.database, expansionReceiptKey)
-		if !w.verifyWAL(ctx, tx, o, previous == nil || previous.policyStamp != stamp || previous.historical != w.proof || !row.now.Before(previous.until)) {
-			return errExpansionHeld
-		}
 	}
 	sample, ok := w.runtimeSample(e, members, o, row, senders)
 	if !ok {
@@ -295,6 +292,11 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	// agree about whether this controller can take on a new pair.
 	sample.pairReady = sample.size == 1 && w.selectProof != nil && w.witness != nil
 	continuous := sample.continues(previous, row.now)
+	// Only uninterrupted grant continuity permits reuse of the historical
+	// SQL readback. Always recheck the current lineage and replica evidence.
+	if sample.size == 3 && !w.verifyWAL(ctx, tx, o, !continuous) {
+		return errExpansionHeld
+	}
 	if continuous {
 		sample.grant.scope = previous.grant.scope
 		sample.continuity = previous.continuity

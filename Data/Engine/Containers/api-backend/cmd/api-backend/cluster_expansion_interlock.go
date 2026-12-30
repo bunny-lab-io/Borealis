@@ -500,12 +500,19 @@ func (m expansionMutation) patch(invalidate bool) map[string]any {
 func (g expansionGate) invalidate(p expansionProof, origin expansionFence, obj map[string]any, now time.Time) map[string]any {
 	m := g.pending
 	if m == nil || !g.settled || !m.boundTo(origin) || !g.controls(p, origin, now) || g.owner.ID != m.Owner.ID || g.owner.Attempt != m.Owner.Attempt ||
-		m.Owner.Generation < 1 || g.owner.Generation <= m.Owner.Generation || m.Owner.Holder == "" ||
+		m.Owner.Generation < 1 || g.owner.Generation < m.Owner.Generation || m.Owner.Holder == "" ||
 		(m.Action != checkpointWAL && m.Action != "protect replicas" && m.Action != "open quorum" && m.Action != "close quorum" && m.Action != "reclose quorum") {
 		return nil
 	}
 	id, ok := expansionTarget(obj, m.From, m.Action == "protect replicas")
 	if !ok || id.Name != m.Target.Name || id.UID != m.Target.UID || m.Target.Revision == "" {
+		return nil
+	}
+	// If the original CAS is still viable, only a fenced successor may
+	// invalidate. After unrelated churn the identical live owner can cancel
+	// its now-impossible CAS too. It must still publish a conditional fence
+	// on that resource and observe the exact receipt before replanning.
+	if g.owner.Generation == m.Owner.Generation && (g.owner != m.Owner || id.Revision == m.Target.Revision || !m.validWALAction()) {
 		return nil
 	}
 	if id.Revision != m.Target.Revision && (m.Before == "" || expansionBefore(obj) != m.Before) {
