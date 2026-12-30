@@ -314,7 +314,7 @@ Legacy admission preparation recovery is covered by `PYTHONDONTWRITEBYTECODE=1 p
     - WebUI Vitest tests: `Data/Engine/Containers/webui-frontend/data/web-interface/Unit_Tests/`.
     - WebUI runtime contracts: `Tests/webui/runtime-scripts.test.js`.
     - PostgreSQL integration: `Tests/integration/database/`.
-    - `Tests/manifests/postgres-tests.json` assigns each source-discovered PostgreSQL family to exactly one shard. Assignment uses completed family times from hosted runs 44579064287 and 43457995139. Add each new family once. Keep the longest families on separate runners.
+    - `Tests/manifests/postgres-tests.json` assigns each ordinary PostgreSQL family to exactly one shard. The same source audit binds dedicated `borealis_c2` process fixtures to `protected_processes`. Verify them separately against the disposable installed role and the multi-process Worker harness. These entries cannot replace an ordinary shard receipt. Assignment uses completed family times from hosted runs 44579064287 and 43457995139. Add each new family once. Keep the longest families on separate runners.
     - `Tests/policy/check_required_jobs.py` verifies path-selected jobs and one audited family list per database shard against the current workflow run ID, PR head and checked-out merge SHA. Failed shard attempts retain separate diagnostic artifacts.
     - PostgreSQL inventory and result audit: `Tests/policy/check_postgres_inventory.py`; Go syntax discovery: `Tests/tools/postgresinventory/main.go`.
     - Migration helper tests: `Tests/integration/migration_helpers/`.

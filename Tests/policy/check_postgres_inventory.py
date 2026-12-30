@@ -40,6 +40,13 @@ def required_tests(path: Path = MANIFEST) -> list[str]:
     return sorted(test for shard in required_shards(path) for test in shard)
 
 
+def protected_processes() -> list[str]:
+    names = json.loads(MANIFEST.read_bytes())["protected_processes"]
+    if not names or any(not re.fullmatch(r"Test[A-Z0-9_]\w*", name) for name in names):
+        raise ValueError("invalid protected PostgreSQL process list")
+    return ["borealis_c2/" + name for name in names]
+
+
 def source_tests(source: Path = SOURCE) -> list[str]:
     candidate = ROOT / "Dependencies/Go/go1.25.12/bin/go"
     go = os.environ.get("BOREALIS_GO_BIN") or (str(candidate) if candidate.is_file() else "go")
@@ -53,6 +60,8 @@ def source_tests(source: Path = SOURCE) -> list[str]:
 def validate_inventory(required: list[str], discovered: list[str]) -> None:
     missing = sorted(set(discovered) - set(required))
     stale = sorted(set(required) - set(discovered))
+    if len(set(required)) != len(required) or len(set(discovered)) != len(discovered):
+        raise ValueError("duplicate PostgreSQL test in inventory or discovery")
     if missing or stale or not discovered:
         raise ValueError(f"source/inventory drift: unregistered={missing}, missing={stale}")
 
@@ -162,7 +171,7 @@ def main() -> int:
     try:
         shards = required_shards()
         tests = sorted(test for shard in shards for test in shard)
-        validate_inventory(tests, source_tests())
+        validate_inventory(tests + protected_processes(), source_tests())
         if args.shard:
             tests = shards[args.shard - 1]
         if args.results:

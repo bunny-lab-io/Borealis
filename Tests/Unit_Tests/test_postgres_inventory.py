@@ -8,7 +8,7 @@ import unittest
 from Tests.helpers.engine_go_shard import LANES, receipt
 from Tests.helpers.changed_paths import MANIFEST as CI_MANIFEST, matches
 from Tests.policy.check_postgres_inventory import (
-    ADMISSION_CASES, PACKAGE, SHARD_COUNT, audit_python_results, audit_results, required_shards, required_tests,
+    ADMISSION_CASES, PACKAGE, SHARD_COUNT, audit_python_results, audit_results, protected_processes, required_shards, required_tests,
     shard_receipt, source_tests, validate_inventory,
 )
 from Tests.policy.check_required_jobs import SCOPE, audit_jobs
@@ -17,7 +17,7 @@ from Tests.policy.check_required_jobs import SCOPE, audit_jobs
 class PostgresInventoryTests(unittest.TestCase):
     def test_inventory_covers_current_database_tests(self):
         tests = required_tests()
-        validate_inventory(tests, source_tests())
+        validate_inventory(tests + protected_processes(), source_tests())
         self.assertTrue({
             "TestClusterMaintenanceStorePostgresRecoveryGates",
             "TestClusterCompletionPostgresPreservesAndClearsRecoveryState",
@@ -59,6 +59,21 @@ func databaseURL() string { return "unit" }
 func TestExternal(t *testing.T) { _ = databaseURL() }
 ''')
             self.assertEqual(source_tests(root), ["TestCrossFile", "TestIndirect"])
+
+    def test_protected_process_cannot_replace_ordinary_family(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "child_test.go").write_text('''//go:build borealis_c2
+
+package example
+import ("testing"; "os")
+func TestChild(t *testing.T) { _ = os.Getenv("BOREALIS_TEST_DATABASE_URL") }
+''')
+            found = source_tests(root)
+            self.assertEqual(found, ["borealis_c2/TestChild"])
+            for required in (["TestChild"], ["TestChild", *found], found * 2):
+                with self.assertRaises(ValueError):
+                    validate_inventory(required, found)
 
     def test_missing_unregistered_and_empty_source_fail(self):
         for required, discovered in [(["TestGone"], []), ([], ["TestNew"]), ([], [])]:

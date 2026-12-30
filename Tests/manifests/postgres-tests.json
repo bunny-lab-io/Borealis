@@ -1,4 +1,8 @@
 {
+  "protected_processes": [
+    "TestInitialColdControllerPostgres",
+    "TestProtectedWorkerAPIProcess"
+  ],
   "shards": [
     [
       "TestAgentSoftwareInventoryPostgresAtomicReplacement",
