@@ -4255,7 +4255,7 @@ func clusterResourceState(state clusterControllerState) (map[string]any, map[str
 // address from a failed or partial ordinary observation never enables it.
 func initialClusterResource(state clusterControllerState, receipt bootstrapDecision) (map[string]any, map[string]any, error) {
 	seed := receipt.Seed
-	if !seed.valid() || receipt.DatabaseUID == "" || receipt.KubeSystemUID == "" ||
+	if !seed.Valid() || receipt.DatabaseUID == "" || receipt.KubeSystemUID == "" ||
 		state.ClusterID != seed.ClusterID || state.BaselineSHA != seed.SourceSHA ||
 		state.HMRState != "inactive" || state.HMRNodeID != "" || state.ActiveOperation != "" ||
 		!validClusterBaselineRelease(state.BaselineRelease, state.BaselineSHA) ||

@@ -29,7 +29,7 @@ func (s *coldAPIStatus) record(q protectedObservationRequest, address string) {
 	next := &apiPresence{q, address}
 	for {
 		old := s.last.Load()
-		if old != nil && (old.q.Expires > q.Expires || old.q.Expires == q.Expires && !old.q.Wire.bound()) {
+		if old != nil && (old.q.Expires > q.Expires || old.q.Expires == q.Expires && !old.q.Wire.Bound()) {
 			return
 		}
 		if s.last.CompareAndSwap(old, next) {
@@ -209,7 +209,7 @@ func (c *clusterSSHSourceBrokerClient) protectedObservation(ctx context.Context,
 		Revision: os.Getenv("BOREALIS_ENGINE_SOURCE_SHA"), Installation: os.Getenv("BOREALIS_INSTALLATION_ID"),
 		Target: protectedLaunchTarget{os.Getenv("BOREALIS_ENGINE_POD_NAME"), os.Getenv("BOREALIS_ENGINE_POD_UID"), os.Getenv("BOREALIS_ENGINE_NODE_NAME")}}
 	if role == "api-backend" {
-		if current := protectedAPIKey.Load(); current != nil && current.wire.bound() {
+		if current := protectedAPIKey.Load(); current != nil && current.wire.Bound() {
 			q.KeyReported = true
 			current.a.mu.RLock()
 			ready := len(current.a.key) == aegisKeyLength

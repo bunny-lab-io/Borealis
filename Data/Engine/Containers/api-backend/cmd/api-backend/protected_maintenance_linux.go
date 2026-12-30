@@ -66,7 +66,7 @@ func (h protectedFirstBootHost) maintenanceLaunch(ctx context.Context, c *cluste
 	if errors.Is(err, sql.ErrNoRows) {
 		return h.resumeLaunch(ctx, c, r, p, target)
 	}
-	if err != nil || !u.maintenanceStep() || !p.WireGuard.bound() {
+	if err != nil || !u.maintenanceStep() || !p.WireGuard.Bound() {
 		return none, errBootstrapPassive
 	}
 	plan := h.controller
@@ -147,7 +147,7 @@ func serveMaintenance(ctx context.Context, cfg gatewayConfig, last *atomic.Point
 // Keep only the restricted unlock surface reachable under a current lease.
 func (h protectedFirstBootHost) resumeLaunch(ctx context.Context, c *clusterController, r *kubernetesClusterStepRunner, p protectedLaunchProof, target protectedLaunchTarget) (protectedLaunchProof, error) {
 	var none protectedLaunchProof
-	if c.startup.resume == nil || !p.WireGuard.bound() {
+	if c.startup.resume == nil || !p.WireGuard.Bound() {
 		return none, errBootstrapPassive
 	}
 	e, err := c.startup.resume(ctx)

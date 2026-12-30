@@ -147,7 +147,7 @@ func newAuthService(cfg gatewayConfig) (*authService, func(), error) {
 	var err error
 	if cfg.protected != nil {
 		// The private API consumes only an existing secret and verified projection.
-		if !cfg.initialWireGuard.mounted() {
+		if !initialWireGuardMounted(cfg.initialWireGuard) {
 			return nil, nil, errBootstrapPassive
 		}
 		secret, err = protectedEngineSecret(cfg)

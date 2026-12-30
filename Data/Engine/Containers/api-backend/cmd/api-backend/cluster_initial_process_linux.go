@@ -57,7 +57,7 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 			return errBootstrapPassive
 		}
 	}
-	if role == "api-backend" && !launch.WireGuard.mounted() {
+	if role == "api-backend" && !initialWireGuardMounted(launch.WireGuard) {
 		return errBootstrapPassive
 	}
 	cfg.initialWireGuard = launch.WireGuard
@@ -206,7 +206,7 @@ func setupObserver(initial protectedLaunchProof, read func(context.Context, stri
 }
 
 func runClaimedAPI(ctx context.Context, cfg gatewayConfig, launch protectedLaunchProof) (*goAegisService, error) {
-	if cfg.protected == nil || cfg.protected.origin != launch.Origin || !launch.pendingValid() || !launch.WireGuard.mounted() || processIdentityConsumer == nil {
+	if cfg.protected == nil || cfg.protected.origin != launch.Origin || !launch.pendingValid() || !initialWireGuardMounted(launch.WireGuard) || processIdentityConsumer == nil {
 		return nil, errBootstrapPassive
 	}
 	secret, err := mountedEngineSecret(cfg)

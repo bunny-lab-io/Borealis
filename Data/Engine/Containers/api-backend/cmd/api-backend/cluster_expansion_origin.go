@@ -14,7 +14,7 @@ const expansionProjection = "/apis/engine.borealis.io/v1alpha1/namespaces/boreal
 // Neither a SQL nor a Kubernetes absence can establish this binding.
 func initialExpansionOrigin(r initialRead) (expansionFence, error) {
 	b := r.Bootstrap.Receipt
-	if !b.Seed.valid() || !vipScopeUUID(b.DatabaseUID) ||
+	if !b.Seed.Valid() || !vipScopeUUID(b.DatabaseUID) ||
 		!vipScopeUUID(b.ProjectionUID) || b.ProjectionUID == b.DatabaseUID || r.Bootstrap.First.SystemID == 0 {
 		return expansionFence{}, errExpansionHeld
 	}

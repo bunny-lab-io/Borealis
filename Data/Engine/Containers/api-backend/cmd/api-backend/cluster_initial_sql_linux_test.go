@@ -10,7 +10,7 @@ func testSQLInspection() initialSQLRequest {
 	s := testSeed()
 	s.MachineID = strings.Repeat("b", 32)
 	d := "sha256:" + strings.Repeat("1", 64)
-	return initialSQLRequest{Intent: initialIntent{s, "2026.12.1-rc.13", d, d, d},
+	return initialSQLRequest{Intent: initialIntent{Seed: s, Release: "2026.12.1-rc.13", ManifestDigest: d, ProfileDigest: d, SchemaDigest: d},
 		Member:  topologyMember{NodeID: s.OriginalNodeID, MachineID: s.MachineID, Name: "test-engine-01", UID: newClusterUUID(), Address: "10.0.0.12", VoterID: 42},
 		Storage: firstDatabase{ClusterUID: newClusterUUID(), NodeID: s.OriginalNodeID, ClaimUID: newClusterUUID(), PVUID: newClusterUUID(), VolumeUID: newClusterUUID(), VolumeHandle: "pvc-" + newClusterUUID(), SystemID: 42},
 		Primary: "10.42.0.10", Nonce: newClusterUUID(), Action: initialSQLInspect, Attempt: 1, Expires: time.Now().Unix() + 15}

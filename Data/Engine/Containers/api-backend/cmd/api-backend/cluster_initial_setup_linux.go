@@ -16,7 +16,7 @@ import (
 // API readiness cannot depend on its own Ready condition or an unlocked key.
 func (h protectedFirstBootHost) restrictedSetup(auth *authService) (http.Handler, error) {
 	if auth == nil || auth.aegis == nil || auth.bootstrapGate == nil || auth.devMode != nil || h.custody.Read == nil || h.custody.Authorize == nil || h.custody.Clock == nil ||
-		!h.custody.Intent.valid() || h.controller.manifestDigest != h.custody.Intent.ManifestDigest ||
+		!h.custody.Intent.Valid() || h.controller.manifestDigest != h.custody.Intent.ManifestDigest ||
 		!vipScopeUUID(h.controller.deploymentUID) {
 		return nil, errBootstrapPassive
 	}
@@ -38,7 +38,7 @@ func (h protectedFirstBootHost) setupCurrent(ctx context.Context, db *sql.DB) bo
 		r.Actor = controller
 		m := h.controller.member
 		role := r.Roles["api-backend"]
-		if err != nil || !p.observed(r, id) || p.attach(&r) != nil || !initialLeaseEligible(r, true, p.ControllerUID) || !p.Identity.WireGuard.mounted() ||
+		if err != nil || !p.observed(r, id) || p.attach(&r) != nil || !initialLeaseEligible(r, true, p.ControllerUID) || !initialWireGuardMounted(p.Identity.WireGuard) ||
 			r.NodeName != m.Name || id.NodeUID != m.UID || id.VoterID != m.VoterID || !r.SetupInputs.available(r.NodeName) ||
 			role.Read != observationPresent || !role.Owned || role.UID == "" || r.Owner.Holder == "" ||
 			h.custody.Authorize(ctx, controller, r) != nil {

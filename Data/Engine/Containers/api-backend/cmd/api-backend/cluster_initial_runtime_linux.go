@@ -29,7 +29,7 @@ type initialControllerPlan struct {
 // schema bootstrap, lease issuer, role mutation or recovery loop is added here.
 func protectedInitialController(host initialCustody, plan initialControllerPlan, current func(context.Context) bool) (*initialControllerStartup, error) {
 	m, seed := plan.member, host.Intent.Seed
-	if !host.Intent.valid() || plan.manifestDigest != host.Intent.ManifestDigest || plan.workerWindow < 60 || plan.workerWindow > 3600 ||
+	if !host.Intent.Valid() || plan.manifestDigest != host.Intent.ManifestDigest || plan.workerWindow < 60 || plan.workerWindow > 3600 ||
 		!vipScopeUUID(plan.apiServiceUID) || !vipScopeUUID(plan.webServiceUID) || plan.apiServiceUID == plan.webServiceUID ||
 		host.Path == "" || host.Read == nil || host.Authorize == nil || host.Workload == nil ||
 		host.Clock == nil || current == nil || !vipScopeUUID(plan.deploymentUID) || !vipScopeUUID(plan.podUID) ||
@@ -130,7 +130,7 @@ func initialLeaseEligible(r initialRead, claimed bool, deploymentUID string) boo
 	o := r.Bootstrap
 	if r.Actor != controller || !r.Current || !r.NoConflicts || !r.Exclusive || !r.ServerVerified || !r.DependenciesReady ||
 		r.Server != observationPresent || r.Dependencies != observationPresent || r.SchemaJob == observationUnknown ||
-		r.SchemaJob == observationPresent && !r.SchemaJobOwned || !r.SchemaCommitted || !r.WireGuard.bound() || !r.ControllerStarted || r.Controller.Read != observationPresent ||
+		r.SchemaJob == observationPresent && !r.SchemaJobOwned || !r.SchemaCommitted || !r.WireGuard.Bound() || !r.ControllerStarted || r.Controller.Read != observationPresent ||
 		r.ControllerUID != deploymentUID || r.Controller.UID != deploymentUID || r.Controller.Seed != o.Receipt.Seed ||
 		!r.Controller.InitialFieldsMatch || !o.Sealed || !o.Live.matches(o.First, o.Receipt) ||
 		r.Owner.Attempt < 1 || r.Owner.ID != o.Receipt.Seed.OperationID || r.Owner.Generation != o.Receipt.Seed.Generation {

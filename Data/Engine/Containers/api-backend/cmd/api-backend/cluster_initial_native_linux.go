@@ -131,7 +131,7 @@ func (p initialNativePlan) keys(ctx context.Context, owner string) (initialWireG
 // settlement, schema Job evidence, controller creation and each live fence.
 // The returned boundary cannot claim controller authority.
 func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initialCustody, error) {
-	if !host.Intent.valid() || host.Intent.ManifestDigest != p.manifestDigest || host.Read == nil || host.Apply == nil ||
+	if !host.Intent.Valid() || host.Intent.ManifestDigest != p.manifestDigest || host.Read == nil || host.Apply == nil ||
 		host.Resolve == nil || host.Authorize == nil || host.Signal == nil || host.Clock == nil || p.voter == nil ||
 		p.selectedKeys == nil || p.kube == nil || p.kube.httpClient == nil || p.osVersion == "" {
 		return nil, errInitialNative
@@ -175,7 +175,7 @@ func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initi
 		switch a {
 		case initialWireGuard:
 			pair, err := p.selectedKeys(ctx)
-			if err != nil || !r.WireGuard.pending() || initialWireGuardDigest(pair) != r.WireGuard.PublicDigest {
+			if err != nil || !r.WireGuard.Pending() || initialWireGuardDigest(pair) != r.WireGuard.PublicDigest {
 				return errInitialNative
 			}
 			path = strings.TrimSuffix(initialSecretPrefix, "/")

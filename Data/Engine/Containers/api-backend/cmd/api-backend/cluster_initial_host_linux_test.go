@@ -348,7 +348,7 @@ func TestInitialMountedIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := initialWireGuardBinding{Read: observationPresent, UID: newClusterUUID(), PublicDigest: initialWireGuardDigest(key)}
-	if b.mounted() {
+	if initialWireGuardMounted(b) {
 		t.Fatal("missing projection")
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
@@ -359,11 +359,11 @@ func TestInitialMountedIdentity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !b.mounted() {
+	if !initialWireGuardMounted(b) {
 		t.Fatal("projected keys")
 	}
 	b.PublicDigest = "sha256:" + strings.Repeat("1", 64)
-	if b.mounted() {
+	if initialWireGuardMounted(b) {
 		t.Fatal("wrong deployment")
 	}
 }

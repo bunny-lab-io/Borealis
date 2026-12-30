@@ -207,7 +207,7 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 	}
 	secret := f.objects[secretPath]
 	expected := initialWireGuardDigest(original)
-	if b, ok := observeInitialWireGuard(secret, plan.owner(host.Intent, clusterSSHStorageMap(ns, "metadata")["uid"].(string)), expected); !ok || !b.projected([]byte(pair.Private+"\n"), []byte(pair.Public+"\n")) {
+	if b, ok := observeInitialWireGuard(secret, plan.owner(host.Intent, clusterSSHStorageMap(ns, "metadata")["uid"].(string)), expected); !ok || !initialWireGuardProjected(b, []byte(pair.Private+"\n"), []byte(pair.Public+"\n")) {
 		t.Fatal("projected identity")
 	}
 	pair, err = generateWireGuardKeyPair()

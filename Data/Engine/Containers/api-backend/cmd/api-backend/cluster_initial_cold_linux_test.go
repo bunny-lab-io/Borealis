@@ -182,7 +182,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			}
 			if step == bootstrapSeedSQL {
 				custodySignal(t, root, "migration")
-				q := newInitialSQL(initialSQLSeed, host.Intent, p.member, firstDatabase{f.Database, s.OriginalNodeID, claim, pv, "handle", volume, system})
+				q := newInitialSQL(initialSQLSeed, host.Intent, p.member, firstDatabase{ClusterUID: f.Database, NodeID: s.OriginalNodeID, ClaimUID: claim, PVUID: pv, VolumeHandle: "handle", VolumeUID: volume, SystemID: system})
 				seedReq := testSQLSeed(q, "40000000-0000-4000-8000-000000000000")
 				seedReq.Primary = "127.0.0.1"
 				_, err := helper(ctx, seedReq, func(c context.Context) error { return c.Err() })

@@ -101,7 +101,7 @@ func (s *coldAPIStatus) matches(pod map[string]any, a initialAuthority, rev stri
 		return false
 	}
 	q := x.q
-	return q.Role == "api-backend" && q.Installation == a.Seed.ClusterID && q.Revision == rev && q.Wire.bound() && q.Wire == a.WireGuard && q.Target.Node == a.Member.Name &&
+	return q.Role == "api-backend" && q.Installation == a.Seed.ClusterID && q.Revision == rev && q.Wire.Bound() && q.Wire == a.WireGuard && q.Target.Node == a.Member.Name &&
 		q.Expires > now.UnixMilli() && q.Expires <= now.Add(clusterControllerLeaseRenewInterval).UnixMilli() &&
 		nestedMap(pod, "metadata")["uid"] == q.Target.PodUID && nestedMap(pod, "metadata")["name"] == q.Target.PodName &&
 		nestedMap(pod, "status")["podIP"] == x.address

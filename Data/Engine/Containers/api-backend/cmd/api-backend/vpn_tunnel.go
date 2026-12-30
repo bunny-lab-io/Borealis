@@ -1677,7 +1677,7 @@ func newWireGuardRuntime(port int, enginePrefix netip.Prefix, peerPrefix netip.P
 			private, err := os.ReadFile(runtime.privateKeyPath)
 			defer clear(private)
 			public, pubErr := os.ReadFile(runtime.publicKeyPath)
-			if err == nil && pubErr == nil && auth.initialWireGuard.projected(private, public) {
+			if err == nil && pubErr == nil && initialWireGuardProjected(auth.initialWireGuard, private, public) {
 				runtime.serverPublic = string(public[:44])
 			}
 		}

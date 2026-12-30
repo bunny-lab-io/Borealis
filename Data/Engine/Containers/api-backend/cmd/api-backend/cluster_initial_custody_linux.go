@@ -1,99 +1,26 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
 )
 
-// The first host has no SSH join session. Store only original provenance
-// and observed identities. Neither a saved lease nor a Pod can grant control.
-type initialIntent struct {
-	Seed                                                 installationSeed
-	Release, ManifestDigest, ProfileDigest, SchemaDigest string
-}
-type initialIdentity struct {
-	Intent                   initialIntent
-	NodeUID, ClusterCADigest string
-	VoterID                  uint64
-	MigrationDigest          string
-	WireGuard                initialWireGuardBinding
-}
+type initialIntent = clusterbootstrap.InitialIntent
+type initialIdentity = clusterbootstrap.InitialIdentity
+type initialReceipt clusterbootstrap.InitialReceipt
 
-type initialReceipt struct {
-	Version, Sequence int
-	Origin            freshInstallProof
-	Identity          initialIdentity
-	Binding           bootstrapDecision
-	Storage           firstDatabase
-	ControllerUID     string
-}
+var initialOrder = clusterbootstrap.InitialOrder()
 
-// Each external submission occupies its own immutable slot before dispatch.
-// Reopening the same slot requires affirmative proof of absence and settlement.
-// Uncertain work blocks later steps, including the irreversible seal.
-var initialOrder = []bootstrapAction{
-	initialJournal, initialServer, initialBindServer, initialDependencies, initialWireGuard,
-	bootstrapCreateDB, bootstrapRecordDB, initialBindStorage, initialSchema,
-	bootstrapSeedSQL, bootstrapCreateCR, bootstrapRecordCR, initialController,
-	initialBindController, bootstrapSeal, initialClaim, initialReady,
-}
-
-func (s initialIntent) valid() bool {
-	return s.Seed.valid() && s.Release != "" && clusterBootstrapDigestPattern.MatchString(s.ManifestDigest) &&
-		clusterBootstrapDigestPattern.MatchString(s.ProfileDigest) && clusterBootstrapDigestPattern.MatchString(s.SchemaDigest)
-}
 func (p initialReceipt) reached(a bootstrapAction) bool {
-	i := slices.Index(initialOrder, a)
-	return i >= 0 && p.Sequence > i
+	return clusterbootstrap.InitialReceipt(p).Reached(a)
 }
 
 func (p initialReceipt) valid(expected initialIntent) bool {
-	b, d, id := p.Binding, p.Storage, p.Identity
-	origin := p.Origin
-	origin.Locked = true // historical preflight took place under lock, never a current grant
-	if p.Version != 1 || p.Sequence < 1 || p.Sequence > len(initialOrder) || !expected.valid() || id.Intent != expected ||
-		!origin.valid() || p.Origin.Locked || origin.Intent != expected.Seed || b.Seed != expected.Seed || b.Action != bootstrapHold {
-		return false
-	}
-	if p.reached(initialBindServer) {
-		if b.KubeSystemUID == "" || id.NodeUID == "" || id.VoterID == 0 || !clusterBootstrapDigestPattern.MatchString(id.ClusterCADigest) {
-			return false
-		}
-	} else if b.KubeSystemUID != "" || id.NodeUID != "" || id.VoterID != 0 || id.ClusterCADigest != "" {
-		return false
-	}
-	switch {
-	case p.reached(bootstrapCreateDB):
-		if !id.WireGuard.bound() {
-			return false
-		}
-	case p.reached(initialWireGuard):
-		if !id.WireGuard.pending() {
-			return false
-		}
-	default:
-		if id.WireGuard != (initialWireGuardBinding{}) {
-			return false
-		}
-	}
-	if p.reached(initialBindStorage) {
-		if d.ClusterUID != b.DatabaseUID || d.NodeID != b.Seed.OriginalNodeID || d.SystemID == 0 || d.ClaimUID == "" || d.PVUID == "" || d.VolumeHandle == "" || d.VolumeUID == "" {
-			return false
-		}
-	} else if d != (firstDatabase{}) {
-		return false
-	}
-	return (b.DatabaseUID != "") == p.reached(bootstrapRecordDB) &&
-		(b.ProjectionUID != "") == p.reached(bootstrapRecordCR) &&
-		(p.ControllerUID != "") == p.reached(initialBindController) &&
-		((id.MigrationDigest == "" && !p.reached(bootstrapSeedSQL)) ||
-			(p.reached(bootstrapSeedSQL) && clusterBootstrapDigestPattern.MatchString(id.MigrationDigest)))
+	return clusterbootstrap.InitialReceipt(p).Valid(expected)
 }
 
 func (p initialReceipt) observed(r initialRead, id initialIdentity) bool {
@@ -137,41 +64,11 @@ type initialCustody struct {
 var errInitialSignalProfile = errors.New("unverified K3s containerd signal policy (#543)")
 
 func (c *initialCustody) locked(ctx context.Context, create bool, fn func(*clusterbootstrap.InitialJournal, initialReceipt) error) error {
-	if c == nil || !c.Intent.valid() {
+	if c == nil || !c.Intent.Valid() {
 		return clusterbootstrap.ErrSessionAuthority
 	}
-	return clusterbootstrap.WithInitialJournal(ctx, c.Path, create, func(j *clusterbootstrap.InitialJournal, sequence int) error {
-		var p initialReceipt
-		if sequence > 0 {
-			raw, err := j.Record(sequence)
-			if err != nil || json.Unmarshal(raw, &p) != nil || p.Sequence != sequence || !p.valid(c.Intent) {
-				return clusterbootstrap.ErrMutationJournal
-			}
-			canonical, err := json.Marshal(p)
-			if err != nil || !bytes.Equal(raw, canonical) {
-				return clusterbootstrap.ErrMutationJournal
-			}
-			// Check only the trust anchors, not every historical effect. The
-			// handoff freezes all bootstrap bindings before the claim.
-			for _, a := range []bootstrapAction{initialJournal, bootstrapSeal, initialClaim} {
-				slot := slices.Index(initialOrder, a) + 1
-				if slot >= sequence {
-					break
-				}
-				anchor := p
-				anchor.Sequence = slot
-				if a == initialJournal {
-					anchor = initialReceipt{Version: 1, Sequence: 1, Origin: p.Origin,
-						Identity: initialIdentity{Intent: c.Intent}, Binding: bootstrapDecision{Seed: c.Intent.Seed}}
-				}
-				want, err := json.Marshal(anchor)
-				have, readErr := j.Record(slot)
-				if err != nil || readErr != nil || !bytes.Equal(want, have) {
-					return clusterbootstrap.ErrMutationJournal
-				}
-			}
-		}
-		return fn(j, p)
+	return clusterbootstrap.WithInitialReceipt(ctx, c.Path, create, c.Intent, func(j *clusterbootstrap.InitialJournal, p clusterbootstrap.InitialReceipt) error {
+		return fn(j, initialReceipt(p))
 	})
 }
 
@@ -214,7 +111,7 @@ func (p initialReceipt) attach(r *initialRead) error {
 	if p.Sequence == 0 {
 		return nil
 	}
-	if o.Origin != (freshInstallProof{}) && (!o.Origin.valid() || o.Origin.Intent != p.Origin.Intent) {
+	if o.Origin != (freshInstallProof{}) && (!o.Origin.Valid() || o.Origin.Intent != p.Origin.Intent) {
 		return clusterbootstrap.ErrMutationJournal
 	}
 	r.Intent, r.ControllerUID = observationPresent, p.ControllerUID

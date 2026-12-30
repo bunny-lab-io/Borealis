@@ -241,7 +241,7 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 }
 
 func pendingProjection(intent initialIntent, b bootstrapDecision) (map[string]any, error) {
-	if !intent.valid() || b.Seed != intent.Seed {
+	if !intent.Valid() || b.Seed != intent.Seed {
 		return nil, errInitialNative
 	}
 	spec, _, err := initialClusterResource(clusterControllerState{
@@ -548,7 +548,7 @@ func (h protectedFirstBootHost) applicationConfig(ctx context.Context, cfg gatew
 	}
 	err := h.custody.locked(ctx, false, func(j *clusterbootstrap.InitialJournal, p initialReceipt) error {
 		if !p.reached(initialReady) || p.Binding.ProjectionUID != w.origin.Projection || p.Binding.DatabaseUID != w.origin.Database || p.Storage.SystemID != w.origin.System ||
-			!p.Identity.WireGuard.mounted() || j.Check(ctx) != nil {
+			!initialWireGuardMounted(p.Identity.WireGuard) || j.Check(ctx) != nil {
 			return errBootstrapPassive
 		}
 		if _, err := w.currentRuntimeGrant(); err != nil {

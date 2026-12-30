@@ -22,26 +22,15 @@ const (
 	topologyUnavailable  topologyPhase = "unavailable"
 )
 
-type observedResource uint8
+type observedResource = clusterbootstrap.InitialObservation
 
 const (
-	observationUnknown observedResource = iota // includes forbidden, timeout and incomplete reads
-	observationAbsent                          // authoritative absence
-	observationPresent
+	observationUnknown = clusterbootstrap.ObservationUnknown
+	observationAbsent  = clusterbootstrap.ObservationAbsent
+	observationPresent = clusterbootstrap.ObservationPresent
 )
 
-// A host receipt outlives retries. A Pod, a boot ID and a heartbeat are
-// intentionally absent from the installation identity.
-type installationSeed struct {
-	ClusterID, OriginalNodeID, MachineID, SourceSHA, OperationID string
-	Generation                                                   int64
-}
-
-func (s installationSeed) valid() bool {
-	return clusterUUIDRE.MatchString(s.ClusterID) && clusterUUIDRE.MatchString(s.OriginalNodeID) &&
-		s.MachineID != "" && clusterControllerSHARegex.MatchString(s.SourceSHA) &&
-		clusterUUIDRE.MatchString(s.OperationID) && s.Generation > 0
-}
+type installationSeed = clusterbootstrap.InstallationSeed
 
 type topologyMember struct {
 	NodeID, MachineID, UID, Name, Address string
@@ -126,7 +115,7 @@ func (v topologyView) blocked(phase topologyPhase, reason string) topologyView {
 // fresh-install signal. Historical identity and current effects both veto it.
 func (e topologyEvidence) cleanPreflight() bool {
 	s, db := e.State, e.Database
-	return e.Retirement == nil && e.Fresh.valid() && e.CleanHost && e.SQL == observationAbsent && e.Projection == observationAbsent &&
+	return e.Retirement == nil && e.Fresh.Valid() && e.CleanHost && e.SQL == observationAbsent && e.Projection == observationAbsent &&
 		e.Seed == (installationSeed{}) && e.Handoff == (bootstrapDecision{}) && e.KubeSystemUID == "" &&
 		e.ProjectionUID == "" && e.ProjectedGeneration == 0 && e.ServingRelease == "" && e.ServingSHA == "" &&
 		s.ClusterID == "" && s.ActiveSize == 0 && s.DesiredSize == 0 && !s.Enabled && s.ActiveOperation == "" &&
@@ -152,7 +141,7 @@ func projectTopology(e topologyEvidence, now time.Time) topologyView {
 	if e.cleanPreflight() {
 		return v.blocked(topologyFresh, "claim installation under host lock")
 	}
-	if !e.Seed.valid() || e.Handoff.Seed != e.Seed || e.Handoff.Action == bootstrapHold {
+	if !e.Seed.Valid() || e.Handoff.Seed != e.Seed || e.Handoff.Action == bootstrapHold {
 		return v.blocked(topologyDisputed, "reconcile installation receipts")
 	}
 	if e.Handoff.Action != bootstrapController {

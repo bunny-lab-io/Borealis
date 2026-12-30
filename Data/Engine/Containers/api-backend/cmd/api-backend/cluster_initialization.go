@@ -10,28 +10,10 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 )
 
-// Disconnected from startup. Inputs are obtained under the same host lock.
-// A missing row, empty namespace, or an unreachable predecessor database
-// cannot produce the positive host and storage inventories required here.
-type freshInstallProof struct {
-	Intent                                                         installationSeed
-	MachineID, VerifiedSHA                                         string
-	Locked, SupportedHost, VerifiedMedia, CapacityReserved         bool
-	NewStorage, NoPredecessor, NoExternalCustody, NoExistingServer bool
-}
+type freshInstallProof = clusterbootstrap.FreshInstallProof
 
-func (p freshInstallProof) valid() bool {
-	return p.Intent.valid() && p.MachineID == p.Intent.MachineID && p.VerifiedSHA == p.Intent.SourceSHA &&
-		p.Locked && p.SupportedHost && p.VerifiedMedia && p.CapacityReserved &&
-		p.NewStorage && p.NoPredecessor && p.NoExternalCustody && p.NoExistingServer
-}
+type firstDatabase = clusterbootstrap.FirstDatabase
 
-// Stable identity across initialization, import verification and restart.
-// SQL system identifiers are unsigned decimal values, never JSON floats.
-type firstDatabase struct {
-	ClusterUID, NodeID, ClaimUID, PVUID, VolumeHandle, VolumeUID string
-	SystemID                                                     uint64
-}
 type databaseObservation struct {
 	Identity                                           firstDatabase
 	RWSystemID                                         uint64
@@ -59,7 +41,7 @@ func lockInitialSeed(ctx context.Context, tx *sql.Tx) error {
 // An empty store is an observation, never permission to create. SQL cannot
 // attest the Kubernetes, host, operation or custody bindings by itself.
 func observeInitialMember(ctx context.Context, tx *sql.Tx, s installationSeed, m topologyMember, release string) (observedResource, error) {
-	if tx == nil || !s.valid() || m.NodeID != s.OriginalNodeID || m.MachineID != s.MachineID || release == "" {
+	if tx == nil || !s.Valid() || m.NodeID != s.OriginalNodeID || m.MachineID != s.MachineID || release == "" {
 		return observationUnknown, errors.New("unbound initial member")
 	}
 	var writable, vacant, matches bool

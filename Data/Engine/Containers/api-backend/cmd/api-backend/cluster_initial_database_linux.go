@@ -84,7 +84,7 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 	expected := bootstrapObject{observationPresent, intent.Seed, id.UID, true}
 	if !ok || id.Name != "borealis-postgres" || clusterSSHStorageMap(meta, "annotations")[initialOwnerAnnotation] != owner ||
 		!clusterSSHStorageEmptyList(meta["ownerReferences"]) || !bounded || actual != want || !p.initialSpec(spec) ||
-		(o.Database != (bootstrapObject{}) && o.Database != (bootstrapObject{Read: observationAbsent}) && o.Database != expected) || !r.WireGuard.bound() {
+		(o.Database != (bootstrapObject{}) && o.Database != (bootstrapObject{Read: observationAbsent}) && o.Database != expected) || !r.WireGuard.Bound() {
 		return errInitialNative
 	}
 	o.Database = expected

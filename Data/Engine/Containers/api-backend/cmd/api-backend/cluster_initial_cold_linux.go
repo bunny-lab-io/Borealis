@@ -229,7 +229,7 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 // reconciler. Neither the report deadline nor the SQL lease is renewed here.
 func (b *coldInitialController) setupWaiting(ctx context.Context, s *initialControllerStartup, previous *coldInitialReport) bool {
 	if s.apiStatus != nil {
-		if report := s.apiStatus.last.Load(); report != nil && report.q.Expires > time.Now().UnixMilli() && report.q.Wire.bound() {
+		if report := s.apiStatus.last.Load(); report != nil && report.q.Expires > time.Now().UnixMilli() && report.q.Wire.Bound() {
 			return false
 		}
 	}

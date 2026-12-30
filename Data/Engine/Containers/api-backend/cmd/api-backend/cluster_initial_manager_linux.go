@@ -51,7 +51,7 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 	k := native.kube
 	p := h.controller
 	if !protectedBuild || k == nil || k.httpClient == nil || native.voter == nil || h.create == nil || h.custody.Workload != nil ||
-		h.custody.Clock == nil || p.probes == nil || h.custody.Read == nil || h.custody.Authorize == nil || !h.custody.Intent.valid() ||
+		h.custody.Clock == nil || p.probes == nil || h.custody.Read == nil || h.custody.Authorize == nil || !h.custody.Intent.Valid() ||
 		h.custody.Intent.ManifestDigest != p.manifestDigest || !clusterBootstrapDigestPattern.MatchString(h.clusterDigest) ||
 		p.workerWindow < 60 || p.workerWindow > 3600 || !vipScopeUUID(p.apiServiceUID) || !vipScopeUUID(p.webServiceUID) || p.apiServiceUID == p.webServiceUID {
 		return nil, errBootstrapPassive

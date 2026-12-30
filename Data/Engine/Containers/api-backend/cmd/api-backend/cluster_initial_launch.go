@@ -32,7 +32,7 @@ type protectedLaunchProof struct {
 func (p protectedLaunchProof) matches(role string, target protectedLaunchTarget, now time.Time) bool {
 	if !textInSet(role, "api-backend", "job-scheduler", "borealis-operator") || p.Role != role || p.Holder == "" ||
 		p.Generation <= 0 || !clusterControllerSHARegex.MatchString(p.Revision) || !p.Until.After(now) ||
-		p.Until.After(now.Add(clusterControllerLeaseRenewInterval)) || !p.WireGuard.bound() ||
+		p.Until.After(now.Add(clusterControllerLeaseRenewInterval)) || !p.WireGuard.Bound() ||
 		p.Origin.Epoch != 1 || p.Origin.Closed || p.Origin.System == 0 || p.PodUID != target.PodUID ||
 		!clusterSSHStorageName(target.PodName) || len(validateClusterNodeName("node", target.Node)) != 0 {
 		return false
@@ -84,13 +84,13 @@ type pendingSetupProof func(context.Context) (protectedLaunchProof, error)
 
 func (p protectedLaunchProof) pendingValid() bool {
 	if p.Resume {
-		return !p.Setup && p.Pending == nil && p.Role == "api-backend" && p.Generation > 0 && p.Holder != "" && time.Now().Before(p.Until) && p.Origin.Epoch == 1 && !p.Origin.Closed && p.WireGuard.bound()
+		return !p.Setup && p.Pending == nil && p.Role == "api-backend" && p.Generation > 0 && p.Holder != "" && time.Now().Before(p.Until) && p.Origin.Epoch == 1 && !p.Origin.Closed && p.WireGuard.Bound()
 	}
 	if !p.Setup || p.Role != "api-backend" || p.Pending == nil || !time.Now().Before(p.Until) || p.Holder == "" || p.Origin.Closed || p.Origin.Epoch != 1 {
 		return false
 	}
 	s, m := p.Pending.Seed, p.Pending.Member
-	return s.valid() && s.ClusterID == p.Origin.Installation && s.OperationID == p.Origin.Operation && s.Generation == p.Generation &&
+	return s.Valid() && s.ClusterID == p.Origin.Installation && s.OperationID == p.Origin.Operation && s.Generation == p.Generation &&
 		s.SourceSHA == p.Revision && m.NodeID == s.OriginalNodeID && m.NodeID == p.NodeID && s.MachineID == m.MachineID &&
 		validClusterBaselineRelease(p.Pending.Release, p.Revision)
 }

@@ -18,7 +18,7 @@ func verifiedFresh(s installationSeed) freshInstallProof {
 		VerifiedMedia: true, CapacityReserved: true, NewStorage: true, NoPredecessor: true, NoExternalCustody: true, NoExistingServer: true}
 }
 func initialDatabaseFixture(s installationSeed) databaseObservation {
-	id := firstDatabase{"db", s.OriginalNodeID, "claim", "pv", "handle", "volume", 1<<63 + 37}
+	id := firstDatabase{ClusterUID: "db", NodeID: s.OriginalNodeID, ClaimUID: "claim", PVUID: "pv", VolumeHandle: "handle", VolumeUID: "volume", SystemID: 1<<63 + 37}
 	return databaseObservation{Identity: id, RWSystemID: id.SystemID, BoundClaimUID: id.ClaimUID, PVHandle: id.VolumeHandle, AttachedNodeID: id.NodeID,
 		SolePrimary: true, Retain: true, StrictLocal: true, Exclusive: true, Ready: true, RoleVerified: true, SchemaVerified: true, PositiveVacancy: true}
 }

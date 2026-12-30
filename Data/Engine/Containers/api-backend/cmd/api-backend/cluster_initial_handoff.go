@@ -10,20 +10,20 @@ import (
 // One boundary per reconciliation. Disconnected until the protected journal,
 // controller claim and conditional writer adapters have been reviewed together.
 const (
-	initialJournal        bootstrapAction = "persist verified intent"
-	initialServer         bootstrapAction = "start embedded server"
-	initialBindServer     bootstrapAction = "bind sole local voter"
-	initialDependencies   bootstrapAction = "prepare pinned dependencies"
-	initialWireGuard      bootstrapAction = "publish initial WireGuard identity"
-	initialSchema         bootstrapAction = "submit serialized schema job"
-	initialBindStorage    bootstrapAction = "bind database and storage"
-	initialController     bootstrapAction = "create final controller"
-	initialBindController bootstrapAction = "bind controller deployment"
-	initialClaim          bootstrapAction = "claim sealed installation"
-	initialSetup          bootstrapAction = "serve restricted setup"
-	initialUnlock         bootstrapAction = "await unlock"
-	initialRoles          bootstrapAction = "reconcile missing node roles"
-	initialReady          bootstrapAction = "verify serving checkpoint"
+	initialJournal        = clusterbootstrap.InitialPersist
+	initialServer         = clusterbootstrap.InitialServer
+	initialBindServer     = clusterbootstrap.InitialBindServer
+	initialDependencies   = clusterbootstrap.InitialDependencies
+	initialWireGuard      = clusterbootstrap.InitialWireGuard
+	initialSchema         = clusterbootstrap.InitialSchema
+	initialBindStorage    = clusterbootstrap.InitialBindStorage
+	initialController     = clusterbootstrap.InitialController
+	initialBindController = clusterbootstrap.InitialBindController
+	initialClaim          = clusterbootstrap.InitialClaim
+	initialSetup          = clusterbootstrap.InitialSetup
+	initialUnlock         = clusterbootstrap.InitialUnlock
+	initialRoles          = clusterbootstrap.InitialRoles
+	initialReady          = clusterbootstrap.InitialReady
 )
 
 type initialActor uint8
@@ -104,7 +104,7 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 	}
 	if r.Actor == installer {
 		if o.Sealed || o.Claim != observationAbsent || o.Claimed != (bootstrapDecision{}) ||
-			!o.HostLocked || !o.OriginalHostVerified || !o.Origin.valid() {
+			!o.HostLocked || !o.OriginalHostVerified || !o.Origin.Valid() {
 			return bootstrapHold
 		}
 		pristine := o.Database == (bootstrapObject{Read: observationAbsent}) && o.Projection == (bootstrapObject{Read: observationAbsent}) &&
@@ -145,8 +145,8 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 		if b.ProjectionUID == "" && (r.Controller != (bootstrapObject{Read: observationAbsent}) || r.ControllerUID != "") {
 			return bootstrapHold
 		}
-		if !r.WireGuard.bound() {
-			if pristine && r.WireGuard.pending() {
+		if !r.WireGuard.Bound() {
+			if pristine && r.WireGuard.Pending() {
 				return initialWireGuard
 			}
 			return bootstrapHold
@@ -177,7 +177,7 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 		}
 	} else if r.Actor != controller || !o.Sealed || r.Intent != observationPresent || !r.ServerVerified ||
 		r.Server != observationPresent || !r.DependenciesReady || r.Dependencies != observationPresent || !r.SchemaCommitted ||
-		!r.WireGuard.bound() || !o.Live.matches(o.First, b) {
+		!r.WireGuard.Bound() || !o.Live.matches(o.First, b) {
 		return bootstrapHold
 	}
 	if r.SchemaJob == observationPresent && !r.SchemaJobOwned {

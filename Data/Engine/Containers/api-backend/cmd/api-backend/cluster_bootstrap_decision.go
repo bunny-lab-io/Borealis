@@ -1,26 +1,24 @@
 package main
 
+import "borealis/api-backend/internal/clusterbootstrap"
+
 // This models the next observation or conditional step. No installer, API,
 // persistence or RBAC changes. There is deliberately no apply/update action.
-type bootstrapAction string
+type bootstrapAction = clusterbootstrap.BootstrapAction
 
 const (
-	bootstrapHold       bootstrapAction = ""
-	bootstrapCreateDB   bootstrapAction = "create borealis/borealis-postgres"
-	bootstrapRecordDB   bootstrapAction = "record CNPG UID"
-	bootstrapSeedSQL    bootstrapAction = "conditionally seed control transaction"
-	bootstrapCreateCR   bootstrapAction = "create borealis/borealis"
-	bootstrapRecordCR   bootstrapAction = "record projection UID"
-	bootstrapSeal       bootstrapAction = "seal installer journal"
-	bootstrapAwaitClaim bootstrapAction = "await controller claim"
-	bootstrapController bootstrapAction = "controller owns both resources"
+	bootstrapHold       = clusterbootstrap.BootstrapHold
+	bootstrapCreateDB   = clusterbootstrap.BootstrapCreateDB
+	bootstrapRecordDB   = clusterbootstrap.BootstrapRecordDB
+	bootstrapSeedSQL    = clusterbootstrap.BootstrapSeedSQL
+	bootstrapCreateCR   = clusterbootstrap.BootstrapCreateCR
+	bootstrapRecordCR   = clusterbootstrap.BootstrapRecordCR
+	bootstrapSeal       = clusterbootstrap.BootstrapSeal
+	bootstrapAwaitClaim = clusterbootstrap.BootstrapAwaitClaim
+	bootstrapController = clusterbootstrap.BootstrapController
 )
 
-type bootstrapDecision struct {
-	Seed                                      installationSeed
-	DatabaseUID, ProjectionUID, KubeSystemUID string
-	Action                                    bootstrapAction
-}
+type bootstrapDecision = clusterbootstrap.BootstrapDecision
 
 // Reads are scoped to the exact GVK, namespace and name. Match the seed
 // and initial owned fields on read-back, excluding operator-managed status,
@@ -51,7 +49,7 @@ type bootstrapObservation struct {
 func nextBootstrapStep(o bootstrapObservation) bootstrapDecision {
 	r := o.Receipt
 	r.Action = bootstrapHold
-	if !r.Seed.valid() || r.KubeSystemUID == "" || r.KubeSystemUID != o.KubeSystemUID {
+	if !r.Seed.Valid() || r.KubeSystemUID == "" || r.KubeSystemUID != o.KubeSystemUID {
 		return r
 	}
 	matches := func(obj bootstrapObject, uid string) bool {
@@ -77,7 +75,7 @@ func nextBootstrapStep(o bootstrapObservation) bootstrapDecision {
 		}
 		return r
 	}
-	if !o.HostLocked || !o.OriginalHostVerified || !o.Origin.valid() || o.Origin.Intent != r.Seed {
+	if !o.HostLocked || !o.OriginalHostVerified || !o.Origin.Valid() || o.Origin.Intent != r.Seed {
 		return r
 	}
 	emptySQL := o.SQL == observationAbsent && o.SQLSeed == (installationSeed{}) && o.SQLDatabaseUID == ""

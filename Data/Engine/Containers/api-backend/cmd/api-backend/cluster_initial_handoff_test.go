@@ -97,7 +97,7 @@ func (i *restartImage) UnderOwnership(_ context.Context, actor initialActor, dec
 }
 
 func initialWireGuardFixture() initialWireGuardBinding {
-	return initialWireGuardBinding{observationPresent, "sha256:6c9fbc6c687acc6e994f10b506d0deb13a18d3c61a761a1c76c24e02763eb88d", "80000000-0000-4000-8000-000000000000"}
+	return initialWireGuardBinding{Read: observationPresent, PublicDigest: "sha256:6c9fbc6c687acc6e994f10b506d0deb13a18d3c61a761a1c76c24e02763eb88d", UID: "80000000-0000-4000-8000-000000000000"}
 }
 
 func setupInputs(name string) initialSetupInputs {

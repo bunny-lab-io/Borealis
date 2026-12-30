@@ -66,7 +66,7 @@ func (q initialSQLRequest) valid(now time.Time) bool {
 	machine, e := hex.DecodeString(s.MachineID)
 	if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsMulticast() || addr.String() != q.Primary ||
 		q.Attempt != 1 || q.Expires <= now.Unix() || q.Expires > now.Unix()+25 ||
-		!q.Intent.valid() || !validClusterBaselineRelease(q.Intent.Release, s.SourceSHA) ||
+		!q.Intent.Valid() || !validClusterBaselineRelease(q.Intent.Release, s.SourceSHA) ||
 		e != nil || len(machine) != 16 || hex.EncodeToString(machine) != s.MachineID ||
 		m.NodeID != s.OriginalNodeID || m.MachineID != s.MachineID || !clusterSSHStorageName(m.Name) ||
 		m.VoterID == 0 || len(validateClusterIP("node", m.Address)) != 0 ||

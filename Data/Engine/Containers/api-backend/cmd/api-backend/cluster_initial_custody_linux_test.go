@@ -34,7 +34,7 @@ func custodyFixtureForSeed(t *testing.T, root, release string, seed installation
 		t.Fatal(err)
 	}
 	pin := func(s string) string { return "sha256:" + strings.Repeat(s, 64) }
-	intent := initialIntent{seed, release, pin("1"), pin("2"), pin("3")}
+	intent := initialIntent{Seed: seed, Release: release, ManifestDigest: pin("1"), ProfileDigest: pin("2"), SchemaDigest: pin("3")}
 	file := func(a bootstrapAction) string { return filepath.Join(root, strings.ReplaceAll(string(a), "/", "_")) }
 	read := func(a bootstrapAction) observedResource {
 		raw, err := os.ReadFile(file(a))

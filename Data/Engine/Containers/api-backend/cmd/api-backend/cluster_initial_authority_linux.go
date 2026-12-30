@@ -36,9 +36,9 @@ func initialDigest(v any) string {
 
 func (a initialAuthority) valid() bool {
 	m, s, f := a.Member, a.Seed, a.Origin
-	if !a.initialIntent.valid() || !validClusterBaselineRelease(a.Release, s.SourceSHA) ||
+	if !a.initialIntent.Valid() || !validClusterBaselineRelease(a.Release, s.SourceSHA) ||
 		m.NodeID != s.OriginalNodeID || m.MachineID != s.MachineID || m.VoterID == 0 || !clusterSSHStorageName(m.Name) ||
-		len(validateClusterIP("node", m.Address)) != 0 || !a.WireGuard.bound() || f.Installation != s.ClusterID || f.Operation != s.OperationID ||
+		len(validateClusterIP("node", m.Address)) != 0 || !a.WireGuard.Bound() || f.Installation != s.ClusterID || f.Operation != s.OperationID ||
 		!clusterbootstrap.ValidK3sMemberName(a.VoterName, m.Name) || a.Storage.NodeID != m.NodeID || a.Storage.ClusterUID != f.Database || a.Storage.SystemID != f.System || a.Storage.VolumeHandle == "" ||
 		f.System == 0 || f.Epoch != 1 || f.Closed || !clusterBootstrapDigestPattern.MatchString(a.Bound) ||
 		!clusterBootstrapDigestPattern.MatchString(a.ClusterDigest) || len(a.Images) != len(permanentRoles) {
