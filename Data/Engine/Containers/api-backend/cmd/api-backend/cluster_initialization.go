@@ -47,6 +47,40 @@ func (d databaseObservation) storageMatches(id firstDatabase, r bootstrapDecisio
 		d.SolePrimary && d.Retain && d.StrictLocal && d.Exclusive && d.Ready && d.RoleVerified
 }
 
+// Resolve a lost seed commit using one consistent statement on the RW route.
+// An empty store is an observation, never permission to create. SQL cannot
+// attest the Kubernetes, host, operation or custody bindings by itself.
+func observeInitialMember(ctx context.Context, tx *sql.Tx, s installationSeed, m topologyMember, release string) (observedResource, error) {
+	if tx == nil || !s.valid() || m.NodeID != s.OriginalNodeID || m.MachineID != s.MachineID || release == "" {
+		return observationUnknown, errors.New("unbound initial member")
+	}
+	var writable, vacant, matches bool
+	err := tx.QueryRowContext(ctx, `SELECT NOT pg_is_in_recovery() AND current_setting('transaction_read_only')='off',
+ NOT EXISTS(SELECT FROM engine.cluster_state) AND NOT EXISTS(SELECT FROM engine.cluster_nodes)
+ AND NOT EXISTS(SELECT FROM engine.cluster_operations),
+ (SELECT count(*) FROM engine.cluster_state)=1 AND (SELECT count(*) FROM engine.cluster_nodes)=1
+ AND NOT EXISTS(SELECT FROM engine.cluster_operations)
+ AND EXISTS(SELECT FROM engine.cluster_state
+ WHERE id=1 AND cluster_id=$1 AND status='Initializing' AND enabled=0
+ AND active_size=1 AND desired_size=1 AND active_operation_id IS NULL
+ AND baseline_release=$2 AND baseline_sha=$3 AND hmr_state='inactive'
+ AND control_plane_vip IS NULL AND edge_vip IS NULL)
+ AND EXISTS(SELECT FROM engine.cluster_nodes
+ WHERE id=$4 AND node_name=$5 AND management_ip=$6 AND release_tag=$2 AND release_sha=$3
+ AND membership_state='Pending Quorum' AND application_state='standby')`,
+		s.ClusterID, release, s.SourceSHA, m.NodeID, m.Name, m.Address).Scan(&writable, &vacant, &matches)
+	if err != nil {
+		return observationUnknown, err
+	}
+	if !writable || vacant == matches {
+		return observationUnknown, errors.New("conflicting or incomplete initialization evidence")
+	}
+	if matches {
+		return observationPresent, nil
+	}
+	return observationAbsent, nil
+}
+
 // Only seed existing control tables, in one transaction. The installed schema
 // and actual CNPG origin are prerequisites. Never upsert a healthy predecessor
 // or use an empty SELECT to authorize initialization. On ambiguous commit,
@@ -59,20 +93,21 @@ func seedInitialMember(ctx context.Context, tx *sql.Tx, o bootstrapObservation, 
 		return errors.New("unverified original member or database")
 	}
 	// Serialize the initial pair even if two old installer processes race.
-	if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes IN SHARE ROW EXCLUSIVE MODE NOWAIT"); err != nil {
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes, engine.cluster_operations IN SHARE ROW EXCLUSIVE MODE NOWAIT"); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `INSERT INTO engine.cluster_state
- (id,cluster_id,enabled,status,active_size,desired_size,baseline_release,baseline_sha,created_at,updated_at)
- SELECT 1,$1,0,'Initializing',1,1,$2,$3,$4,$4
- WHERE NOT EXISTS (SELECT 1 FROM engine.cluster_state)
- AND NOT EXISTS (SELECT 1 FROM engine.cluster_nodes)
- AND NOT EXISTS (SELECT 1 FROM engine.cluster_operations)`, s.ClusterID, release, s.SourceSHA, now.Unix())
+	observed, err := observeInitialMember(ctx, tx, s, m, release)
 	if err != nil {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return errors.New("existing cluster history prevents seeding")
+	if observed != observationAbsent {
+		return errors.New("initial member already exists")
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO engine.cluster_state
+ (id,cluster_id,enabled,status,active_size,desired_size,baseline_release,baseline_sha,created_at,updated_at)
+ VALUES (1,$1,0,'Initializing',1,1,$2,$3,$4,$4)`, s.ClusterID, release, s.SourceSHA, now.Unix())
+	if err != nil {
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO engine.cluster_nodes
  (id,node_name,hostname,management_ip,architecture,os_version,release_tag,release_sha,created_at,updated_at)

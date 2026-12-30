@@ -113,6 +113,14 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 	}()
 	tx = begin()
 	defer tx.Rollback()
+	if got, err := observeInitialMember(ctx, tx, s, m, "fixture"); err != nil || got != observationPresent {
+		t.Fatal("lost commit", got, err)
+	}
+	bad := m
+	bad.Address = "10.0.0.77"
+	if got, err := observeInitialMember(ctx, tx, s, bad, "fixture"); err == nil || got != observationUnknown {
+		t.Fatal("conflicting member", got, err)
+	}
 	if err := seed(tx); err == nil {
 		t.Fatal("stale installer overwrote committed seed")
 	}
