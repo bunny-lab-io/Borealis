@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-func initialFixtureRecipe(t *testing.T, role string, body []byte) initialRecipe {
+func initialFixtureRecipe(t *testing.T, role string, body []byte) clusterbootstrap.InitialRecipe {
 	t.Helper()
 	uid := func(i int) string { return fmt.Sprintf("%08d-0000-4000-8000-000000000000", i) }
 	req := clusterbootstrap.InitialWorkload{
@@ -27,7 +27,7 @@ func initialFixtureRecipe(t *testing.T, role string, body []byte) initialRecipe 
 		md := map[string]any{"name": req.Deployment(), "namespace": "borealis", "labels": meta["labels"], "annotations": meta["annotations"]}
 		body, _ = json.Marshal(map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": md, "spec": map[string]any{"replicas": 1, "template": pod}})
 	}
-	return initialRecipe{req, image, fmt.Sprintf("sha256:%x", sha256.Sum256(body)), body}
+	return clusterbootstrap.InitialRecipe{Expected: req, Image: image, Digest: fmt.Sprintf("sha256:%x", sha256.Sum256(body)), Content: body}
 }
 
 func TestInitialNativeWorkload(t *testing.T) {
@@ -45,25 +45,27 @@ func TestInitialNativeWorkload(t *testing.T) {
 			t.Fatal(role)
 		}
 		recipe := initialFixtureRecipe(t, role, rendered[role])
-		if !recipe.valid() {
+		if !recipe.Valid() {
 			t.Fatal("recipe mismatch", role)
 		}
-		req := recipe.expected
+		req := recipe.Expected
 		calls := 0
 		settled, created, observed := true, false, true
-		exe := initialWorkloadExecutor{
-			resolve: func(context.Context, clusterbootstrap.InitialWorkload) (initialRecipe, error) { return recipe, nil },
-			observe: func(context.Context, initialRecipe) (bool, bool, error) {
+		exe := initialWorkloadExecutor(
+			func(context.Context, clusterbootstrap.InitialWorkload) (clusterbootstrap.InitialRecipe, error) {
+				return recipe, nil
+			},
+			func(context.Context, clusterbootstrap.InitialRecipe) (bool, bool, error) {
 				return settled && !created, observed && created, nil
 			},
-			command: func(_ context.Context, dir string, stdin []byte, binary string, args ...string) ([]byte, error) {
-				if dir != "" || binary != "k3s" || strings.Join(args, " ") != "kubectl --namespace=borealis create -f -" || string(stdin) != string(recipe.content) {
-					t.Fatal("unbounded delegation")
-				}
-				calls++
-				created = true
-				return nil, context.DeadlineExceeded
-			},
+		)
+		exe.Command = func(_ context.Context, dir string, stdin []byte, binary string, args ...string) ([]byte, error) {
+			if dir != "" || binary != "k3s" || strings.Join(args, " ") != "kubectl --namespace=borealis create -f -" || string(stdin) != string(recipe.Content) {
+				t.Fatal("unbounded delegation")
+			}
+			calls++
+			created = true
+			return nil, context.DeadlineExceeded
 		}
 		ctx := context.Background()
 		permit := func(context.Context) error { return nil }
@@ -78,17 +80,17 @@ func TestInitialNativeWorkload(t *testing.T) {
 		} {
 			stale := req
 			replace(&stale)
-			if exe.create(ctx, stale, permit) == nil {
+			if exe.Create(ctx, stale, permit) == nil {
 				t.Fatal("stale request")
 			}
 		}
 		settled = false
-		if !errors.Is(exe.create(ctx, req, permit), clusterbootstrap.ErrMutationUnknown) {
+		if !errors.Is(exe.Create(ctx, req, permit), clusterbootstrap.ErrMutationUnknown) {
 			t.Fatal("uncertain absence")
 		}
 		settled = true
 		checks := 0
-		if exe.create(ctx, req, func(context.Context) error {
+		if exe.Create(ctx, req, func(context.Context) error {
 			checks++
 			if checks > 1 {
 				return context.Canceled
@@ -98,16 +100,16 @@ func TestInitialNativeWorkload(t *testing.T) {
 			t.Fatal("expired authority at dispatch")
 		}
 		observed = false
-		if !errors.Is(exe.create(ctx, req, permit), clusterbootstrap.ErrMutationUnknown) || calls != 1 {
+		if !errors.Is(exe.Create(ctx, req, permit), clusterbootstrap.ErrMutationUnknown) || calls != 1 {
 			t.Fatal("premature completion")
 		}
 		observed = true
-		if err := exe.create(ctx, req, permit); err != nil || calls != 1 {
+		if err := exe.Create(ctx, req, permit); err != nil || calls != 1 {
 			t.Fatal("replayed create", err)
 		}
 		// Simulate a missing role after a fresh independent observation.
 		created = false
-		if err := exe.create(ctx, req, permit); err != nil || calls != 2 {
+		if err := exe.Create(ctx, req, permit); err != nil || calls != 2 {
 			t.Fatal("lost response", err)
 		}
 	}
@@ -116,13 +118,13 @@ func TestInitialNativeWorkload(t *testing.T) {
 func TestInitialRejectUnboundRecipe(t *testing.T) {
 	r := initialFixtureRecipe(t, "api-backend", nil)
 	for _, pair := range [][2]string{{"Deployment", "Job"}, {`"namespace":"borealis"`, `"namespace":"other"`}, {"first", "another"}, {"api-backend", "debug"}, {`"value":"0"`, `"value":"1"`}} {
-		body := []byte(strings.ReplaceAll(string(r.content), pair[0], pair[1]))
-		if initialFixtureRecipe(t, "api-backend", body).valid() {
+		body := []byte(strings.ReplaceAll(string(r.Content), pair[0], pair[1]))
+		if initialFixtureRecipe(t, "api-backend", body).Valid() {
 			t.Fatal(pair)
 		}
 	}
-	r.content = append(r.content, ' ')
-	if r.valid() {
+	r.Content = append(r.Content, ' ')
+	if r.Valid() {
 		t.Fatal("unbound bytes")
 	}
 }

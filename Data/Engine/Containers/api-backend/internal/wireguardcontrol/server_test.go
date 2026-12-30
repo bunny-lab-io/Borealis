@@ -150,12 +150,29 @@ func TestEnsureServerKeysAcceptsProjectedSecretSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The Secret volume is read-only. Neither the mount nor the timestamped
+	// backing directory may need to be writable for an existing projection.
+	for _, dir := range []string{projection, secretRoot} {
+		if err := os.Chmod(dir, 0550); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 	gotPrivate, gotPublic, err := ensureServerKeys(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if gotPrivate != privateKey || gotPublic != publicKey {
-		t.Fatalf("projected keypair mismatch private=%q public=%q", gotPrivate, gotPublic)
+		t.Fatal("projected keypair mismatch")
+	}
+	for _, dir := range []string{projection, secretRoot} {
+		if st, err := os.Stat(dir); err != nil || st.Mode().Perm() != 0550 {
+			t.Fatal("projected directory changed")
+		}
 	}
 }
 

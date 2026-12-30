@@ -33,7 +33,7 @@ func TestInitialPostgresArchiveBinding(t *testing.T) {
 	expected, f := initialPostgresFixture(t)
 	ctx := context.Background()
 	proof, err := InspectPostgresImageArchive(ctx, f, expected.ArchiveBytes, expected.Reference)
-	if err != nil || !expected.matches(proof) {
+	if err != nil || !expected.Matches(proof) {
 		t.Fatalf("native index proof failed: %v", err)
 	}
 	for _, field := range []string{"reference", "manifest", "config", "whole", "size"} {
@@ -50,7 +50,7 @@ func TestInitialPostgresArchiveBinding(t *testing.T) {
 		case "size":
 			bad.ArchiveBytes++
 		}
-		if bad.matches(proof) {
+		if bad.Matches(proof) {
 			t.Fatal("mismatched binding accepted", field)
 		}
 	}
@@ -93,7 +93,7 @@ func TestInitialPostgresArchiveStagingRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer incoming.Close()
-	if !expected.matches(incoming.Proof()) || wire.Len() != 0 {
+	if !expected.Matches(incoming.Proof()) || wire.Len() != 0 {
 		t.Fatal("received archive identity changed")
 	}
 	if incoming.WriteImage(ctx, io.Discard, func(context.Context) error { return ErrSessionAuthority }) == nil {
