@@ -29,7 +29,7 @@ func (s InstallationSeed) Valid() bool {
 		sessionKubernetesUID.MatchString(s.OperationID) && s.Generation > 0
 }
 
-// Disconnected from startup. Inputs are obtained under the same host lock.
+// The private first-host path binds these inputs under the same host lock.
 // A missing row, empty namespace, or an unreachable predecessor database
 // cannot produce the positive host and storage inventories required here.
 type FreshInstallProof struct {
