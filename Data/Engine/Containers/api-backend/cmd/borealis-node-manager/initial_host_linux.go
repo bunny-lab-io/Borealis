@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -26,7 +27,7 @@ type installedInitialHost struct {
 	mu sync.Mutex
 	// Cache only content already verified against this immutable intent.
 	// Never cache the current journal, voting eligibility or a grant.
-	pinned clusterbootstrap.InitialIntent
+	pinned voterPin
 	image  string
 }
 
@@ -49,8 +50,8 @@ func installedFirstHost(root *os.Root) *installedInitialHost {
 
 // Only the originating singleton may use this path. Replacement membership
 // and a different installed revision require independent current evidence.
-func (m *manager) voterHost(ctx context.Context) (voterHostIdentity, error) {
-	p, image, err := m.installedReceipt(ctx)
+func (m *manager) voterHost(ctx context.Context, request clusterbootstrap.VoterRequest) (voterHostIdentity, error) {
+	p, image, err := m.installedReceipt(ctx, request)
 	if err != nil {
 		return voterHostIdentity{}, err
 	}
@@ -58,11 +59,11 @@ func (m *manager) voterHost(ctx context.Context) (voterHostIdentity, error) {
 	if err != nil {
 		return voterHostIdentity{}, err
 	}
-	q.Image = image
+	q.Image, q.Release, q.Revision = image, request.Release, request.Revision
 	return q, ctx.Err()
 }
 
-func (m *manager) installedReceipt(ctx context.Context) (clusterbootstrap.InitialReceipt, string, error) {
+func (m *manager) installedReceipt(ctx context.Context, q clusterbootstrap.VoterRequest) (clusterbootstrap.InitialReceipt, string, error) {
 	var none clusterbootstrap.InitialReceipt
 	h := m.installed
 	if !clusterbootstrap.PrivateInitialization || h == nil || os.Geteuid() != 0 || bootstrapSourceSafeDirectory(initialJournalPath) != nil {
@@ -78,16 +79,28 @@ func (m *manager) installedReceipt(ctx context.Context) (clusterbootstrap.Initia
 	marker, err := readBootstrapPublicFile(defaultRevisionPath, 128)
 	process, procErr := os.Stat("/proc/self/exe")
 	installed, fileErr := os.Lstat(preparedManagerBinary)
-	if err != nil || strings.TrimSpace(string(marker)) != intent.Seed.SourceSHA || procErr != nil || fileErr != nil || !installed.Mode().IsRegular() ||
+	revision := strings.TrimSpace(string(marker))
+	if err != nil || !shaPattern.MatchString(revision) || procErr != nil || fileErr != nil || !installed.Mode().IsRegular() ||
 		!os.SameFile(process, installed) || ctx.Err() != nil {
 		return none, "", clusterbootstrap.ErrSessionAuthority
 	}
-	if h.pinned != intent {
-		image, err := initialControllerImage(intent)
+	if q.Release == "" {
+		// Startup only. A different revision needs a verified serving
+		// controller and its selected generation before reporting a voter.
+		q.Release, q.Revision = intent.Release, intent.Seed.SourceSHA
+	} else if !q.Valid(time.Now()) || !p.Reached(clusterbootstrap.InitialReady) {
+		return none, "", clusterbootstrap.ErrSessionAuthority
+	}
+	pin, raw, err := m.voterGeneration(intent, q, revision, filepath.Dir(defaultRevisionPath))
+	if err != nil {
+		return none, "", err
+	}
+	if h.pinned != pin {
+		image, err := m.verifyVoterGeneration(ctx, pin, raw)
 		if err != nil {
 			return none, "", err
 		}
-		h.pinned, h.image = intent, image
+		h.pinned, h.image = pin, image
 	}
 	return p, h.image, ctx.Err()
 }
@@ -100,7 +113,7 @@ func (m *manager) observeInitialStartup(parent context.Context) {
 	start := time.Now()
 	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
-	p, _, err := m.installedReceipt(ctx)
+	p, _, err := m.installedReceipt(ctx, clusterbootstrap.VoterRequest{})
 	if err != nil {
 		state := "unverified"
 		if errors.Is(err, clusterbootstrap.ErrMutationBusy) {
@@ -158,23 +171,95 @@ func initialVoterIdentity(p clusterbootstrap.InitialReceipt, node string) (voter
 		Completion: fmt.Sprintf("sha256:%x", sha256.Sum256(raw)), VoterID: p.Identity.VoterID}, nil
 }
 
-func initialControllerImage(intent clusterbootstrap.InitialIntent) (string, error) {
+// The immutable origin survives updates. A staged manifest can corroborate
+// the specific ongoing update, never ordinary post-promotion authority.
+type voterPin struct {
+	intent            clusterbootstrap.InitialIntent
+	release, revision string
+	oldController     bool
+	manifest          [32]byte
+}
+
+func (m *manager) voterGeneration(intent clusterbootstrap.InitialIntent, q clusterbootstrap.VoterRequest, revision, config string) (voterPin, []byte, error) {
+	pin := voterPin{intent: intent, release: q.Release, revision: revision}
+	original := q.Revision == intent.Seed.SourceSHA && q.Release == intent.Release
+	reject := func() (voterPin, []byte, error) { return voterPin{}, nil, clusterbootstrap.ErrSessionAuthority }
+	if revision == intent.Seed.SourceSHA {
+		if !original {
+			return reject()
+		}
+		return pin, nil, nil
+	}
+	// During a managed update the manager can be replaced before the
+	// incumbent controller. Observe both verified images independently.
+	staging := q.TargetSHA == revision && q.Operation != "" && q.Attempt > 0
+	if q.TargetSHA != "" && !staging {
+		return reject()
+	}
+	if original && staging {
+		pin.oldController, pin.release = true, q.TargetRelease
+	} else if q.Revision != revision || q.Release == intent.Release {
+		return reject()
+	}
+	if !snapshotReleasePattern.MatchString(pin.release) {
+		return reject()
+	}
+	dir, name := filepath.Join(m.repoRoot, "Engine", "Deploy"), "image-manifest.json"
+	if staging {
+		dir, name = config, "image-manifest-"+pin.release+".json"
+	}
+	d, err := openPromotionDirectory(dir)
+	if err != nil {
+		return reject()
+	}
+	defer d.Close()
+	raw, err := readPromotionFile(d, name)
+	if err != nil {
+		return reject()
+	}
+	pin.manifest = sha256.Sum256(raw)
+	return pin, raw, nil
+}
+
+func (m *manager) verifyVoterGeneration(ctx context.Context, pin voterPin, active []byte) (string, error) {
 	parent := os.Getenv("BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES")
-	catalog, raw, err := clusterbootstrap.ReadDevelopmentCatalog(parent, intent.Release, intent.Seed.SourceSHA, envDefault("BOREALIS_ENGINE_GITHUB_REPOSITORY", "bunny-lab-io/Borealis"))
-	if err != nil || intent.ManifestDigest != fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) {
+	repository := envDefault("BOREALIS_ENGINE_GITHUB_REPOSITORY", "bunny-lab-io/Borealis")
+	catalog, raw, err := clusterbootstrap.ReadDevelopmentCatalog(parent, pin.release, pin.revision, repository)
+	if err != nil {
 		return "", clusterbootstrap.ErrPreparationConfig
 	}
 	manifest, err := readBootstrapManifest(parent, catalog)
-	if err != nil || verifyServingDevelopmentHelper("/proc/self/exe", preparedManagerBinary, defaultRevisionPath, manifest.ManagerSHA256(), intent.Seed.SourceSHA) != nil {
+	if err != nil || verifyServingDevelopmentHelper("/proc/self/exe", preparedManagerBinary, defaultRevisionPath, manifest.ManagerSHA256(), pin.revision) != nil {
 		return "", clusterbootstrap.ErrPreparationConfig
 	}
 	inventory, err := catalog.ReadImageInventory(parent)
 	if err != nil {
 		return "", err
 	}
+	intent := pin.intent
+	if pin.revision != intent.Seed.SourceSHA {
+		upgrade, ok := catalog.Upgrade()
+		if !ok || upgrade.BaseSHA != intent.Seed.SourceSHA || !inventory.MatchesRuntimeManifest(active) ||
+			m.verifyDevelopmentLineage(ctx, catalog, upgrade) != nil {
+			return "", clusterbootstrap.ErrPreparationConfig
+		}
+		if pin.oldController {
+			catalog, raw, err = clusterbootstrap.ReadDevelopmentCatalog(parent, intent.Release, intent.Seed.SourceSHA, repository)
+			if err != nil {
+				return "", err
+			}
+			inventory, err = catalog.ReadImageInventory(parent)
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	if (pin.revision == intent.Seed.SourceSHA || pin.oldController) && intent.ManifestDigest != fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) {
+		return "", clusterbootstrap.ErrPreparationConfig
+	}
 	image := inventory.PinnedImages()["api-backend"]
 	if !(clusterbootstrap.InitialWorkload{Role: "api-backend"}).ValidImage(image) {
 		return "", clusterbootstrap.ErrImageArchive
 	}
-	return image, nil
+	return image, ctx.Err()
 }

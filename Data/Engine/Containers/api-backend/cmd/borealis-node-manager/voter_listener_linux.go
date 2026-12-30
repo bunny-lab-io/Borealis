@@ -103,7 +103,7 @@ func (m *manager) answerVoter(ctx context.Context, c *net.UnixConn) {
 		if err != nil || check == nil || release == nil || q.Container != id || q.Node != m.nodeName || check(call) != nil {
 			return none, clusterbootstrap.ErrSessionAuthority
 		}
-		host, err := m.voterHost(call)
+		host, err := m.voterHost(call, q)
 		if err != nil || !host.matches(q) || check(call) != nil {
 			return none, clusterbootstrap.ErrSessionAuthority
 		}

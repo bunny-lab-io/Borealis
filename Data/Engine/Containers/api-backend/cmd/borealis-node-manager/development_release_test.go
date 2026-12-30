@@ -110,6 +110,23 @@ func TestDevelopmentMemberFetchUsesOnlyRetainedFastForward(t *testing.T) {
 			t.Fatalf("verified fast-forward: %v", e)
 		}
 	}
+	catalog, _, err := b.ReadDevelopmentCatalog(parent, id, sha, repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upgrade, ok := catalog.Upgrade()
+	if !ok || m.verifyDevelopmentLineage(ctx, catalog, upgrade) != nil {
+		t.Fatal("missing verified retained ancestry")
+	}
+	upgrade.BaseSHA = strings.Repeat("f", 40)
+	if m.verifyDevelopmentLineage(ctx, catalog, upgrade) == nil {
+		t.Fatal("unknown parent accepted")
+	}
+	upgrade, _ = catalog.Upgrade()
+	upgrade.Compatibility = []byte(`{}`)
+	if m.verifyDevelopmentLineage(ctx, catalog, upgrade) == nil {
+		t.Fatal("wrong compatibility accepted")
+	}
 }
 
 func TestDevelopmentPromotionRetainsRecoveryBeforeServing(t *testing.T) {

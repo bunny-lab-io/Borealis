@@ -76,14 +76,20 @@ func (m *manager) importDevelopmentRevision(ctx context.Context, catalog *cluste
 	if _, err = runGit(ctx, m.repoRoot, "-c", "fetch.fsckObjects=true", "-c", "protocol.allow=never", "-c", "protocol.file.allow=always", "fetch", "--no-write-fetch-head", "--no-tags", "--no-recurse-submodules", bundle, developmentBundleRef); err != nil {
 		return err
 	}
-	if _, err = runGit(ctx, m.repoRoot, "merge-base", "--is-ancestor", upgrade.BaseSHA, expected.SourceSHA); err != nil {
+	return m.verifyDevelopmentLineage(ctx, catalog, upgrade)
+}
+
+// Reusable readback. Never fetch, import or advance a ref on observation.
+func (m *manager) verifyDevelopmentLineage(ctx context.Context, catalog *clusterbootstrap.DevelopmentCatalog, upgrade clusterbootstrap.DevelopmentUpgrade) error {
+	expected := catalog.Expected()
+	if _, err := runGit(ctx, m.repoRoot, "--no-replace-objects", "merge-base", "--is-ancestor", upgrade.BaseSHA, expected.SourceSHA); err != nil {
 		return errors.New("development history is not a fast-forward")
 	}
-	tree, err := runGit(ctx, m.repoRoot, "rev-parse", expected.SourceSHA+"^{tree}")
+	tree, err := runGit(ctx, m.repoRoot, "--no-replace-objects", "rev-parse", expected.SourceSHA+"^{tree}")
 	if err != nil || strings.TrimSpace(tree) != catalog.SourceTree() {
 		return errors.New("development commit tree differs from bound source snapshot")
 	}
-	contents, err := runGit(ctx, m.repoRoot, "show", expected.SourceSHA+":Data/Engine/release-manifest.json")
+	contents, err := runGit(ctx, m.repoRoot, "--no-replace-objects", "show", expected.SourceSHA+":Data/Engine/release-manifest.json")
 	var artifact, sourceManifest map[string]any
 	if err != nil || json.Unmarshal(upgrade.Compatibility, &artifact) != nil || json.Unmarshal([]byte(contents), &sourceManifest) != nil || !reflect.DeepEqual(artifact, sourceManifest) {
 		return errors.New("development compatibility differs from the selected source")

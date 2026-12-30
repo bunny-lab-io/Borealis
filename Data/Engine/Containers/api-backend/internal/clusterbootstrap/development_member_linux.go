@@ -142,10 +142,6 @@ func (c *DevelopmentCatalog) MemberImageManifest(parent, config string) (string,
 	if err != nil {
 		return "", err
 	}
-	manifest, err := inv.runtimeManifest()
-	if err != nil {
-		return "", err
-	}
 	root, err := imageInstallRoot(config)
 	if err != nil {
 		return "", err
@@ -153,7 +149,7 @@ func (c *DevelopmentCatalog) MemberImageManifest(parent, config string) (string,
 	defer root.Close()
 	name := "image-manifest-" + c.expected.Release + ".json"
 	data, err := readCandidateFile(root, name, MaxImageInventoryBytes)
-	if err != nil || !bytes.Equal(data, manifest) {
+	if err != nil || !inv.MatchesRuntimeManifest(data) {
 		return "", ErrImageArchive
 	}
 	return filepath.Join(config, name), nil
@@ -182,4 +178,11 @@ func (c *DevelopmentCatalog) ReadImageInventory(parent string) (*ImageInventory,
 		}
 	}
 	return inv, nil
+}
+
+// MatchesRuntimeManifest compares the exact published derivative of this
+// verified inventory. A shared revision or tag cannot select a generation.
+func (v *ImageInventory) MatchesRuntimeManifest(raw []byte) bool {
+	expected, err := v.runtimeManifest()
+	return err == nil && bytes.Equal(raw, expected)
 }

@@ -95,6 +95,11 @@ func TestDevelopmentMemberPublishesVerifiedGenerationWithoutReplacingServingMani
 		if err != nil {
 			t.Fatal(err)
 		}
+		inv, e := catalog.ReadImageInventory(parent)
+		promoted, readErr := os.ReadFile(bound)
+		if e != nil || readErr != nil || !inv.MatchesRuntimeManifest(promoted) || inv.MatchesRuntimeManifest(append(promoted, ' ')) {
+			t.Fatal("successor generation did not require exact promotion artifact", e, readErr)
+		}
 		cache := filepath.Join(imports, K3sImportCacheName)
 		data, err := os.ReadFile(cache)
 		if err != nil {
