@@ -827,17 +827,27 @@ type clusterRuntimeRoleSnapshot struct {
 
 func (c *clusterController) reconcileRuntimeRoles(ctx context.Context, runner *kubernetesClusterStepRunner) error {
 	var s clusterRuntimeRoleSnapshot
-	if err := c.store.db.QueryRowContext(ctx, `SELECT xmin::text,enabled,status,config_json,COALESCE(active_operation_id,''),hmr_state FROM engine.cluster_state WHERE id=1`).Scan(&s.revision, &s.enabled, &s.status, &s.config, &s.activeOperation, &s.hmrState); err != nil {
+	var state clusterControllerState
+	query := `SELECT xmin::text,enabled,status,config_json,COALESCE(active_operation_id,''),hmr_state`
+	fields := []any{&s.revision, &s.enabled, &s.status, &s.config, &s.activeOperation, &s.hmrState}
+	if runner.protected != nil {
+		query += `,cluster_id,active_size,desired_size,coalesce(control_plane_vip,''),coalesce(edge_vip,''),baseline_release,baseline_sha`
+		fields = append(fields, &state.ClusterID, &state.ActiveSize, &state.DesiredSize, &state.ControlPlaneVIP, &state.EdgeVIP, &state.BaselineRelease, &state.BaselineSHA)
+	}
+	if err := c.store.db.QueryRowContext(ctx, query+` FROM engine.cluster_state WHERE id=1`).Scan(fields...); err != nil {
 		return err
 	}
 	if s.enabled != 1 {
 		return nil
 	}
-	owners, err := runner.runtimeRoleOwners(ctx, c.store.db, c.now().UTC().Unix())
+	nodes, err := c.activeNodes(ctx)
 	if err != nil {
 		return err
 	}
-	nodes, err := c.activeNodes(ctx)
+	if runner.protected != nil {
+		state.Enabled, state.Status, state.Config, state.ActiveOperation, state.HMRState = true, s.status, parseClusterJSON(s.config), s.activeOperation, s.hmrState
+	}
+	owners, err := runner.runtimeRoleOwners(ctx, c.store.db, c.now().UTC().Unix(), state, nodes)
 	if err != nil {
 		return err
 	}
@@ -2706,6 +2716,10 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			}
 			return r.verifyMaintenanceArtifact(ctx, operation, node, newRecoveryPodHTTPClient(clusterControllerLeaseAcquireTimeout))
 		case "restore_roles":
+			update, private := ctx.Value(privateUpdateKey{}).(*privateUpdate)
+			if private && (update == nil || update.observing || r.protected == nil || r.protected.origin != update.writer.origin || update.kube != r.kube || update.owner.Holder != r.controllerHolder || !update.target(operation, nodes) || step.Name != update.step || update.access == "" || !time.Now().Before(update.validUntil)) {
+				return errExpansionHeld
+			}
 			if operation.Kind == "node_maintenance" {
 				if err := r.maintenanceRoleLabels(ctx, operation, node, true); err != nil {
 					return err
@@ -2717,6 +2731,16 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 				return err
 			}
 			if len(nodes) == 1 {
+				// Direct 1/1 has a permanent tunnel deployment without kube-vip.
+				// setNodeRoleEligibility already selected it. The next checkpoint
+				// rechecks the access binding before allowing step advancement.
+				if private && update.access == "Direct" {
+					ready, err := r.recoveryDeploymentReady(ctx, node.Name, "wireguard-tunnel")
+					if err != nil || !ready {
+						return errors.Join(errExpansionHeld, err)
+					}
+					return nil
+				}
 				return r.waitVIPAndWireGuardOwner(ctx, node.Name)
 			}
 			return nil
@@ -4020,14 +4044,34 @@ func (r *kubernetesClusterStepRunner) waitForVIPRoleTransfer(ctx context.Context
 	}
 }
 
-func (r *kubernetesClusterStepRunner) runtimeRoleOwners(ctx context.Context, db *sql.DB, now int64) (map[string]string, error) {
+func (r *kubernetesClusterStepRunner) runtimeRoleOwners(ctx context.Context, db *sql.DB, now int64, state clusterControllerState, nodes []clusterControllerNode) (map[string]string, error) {
+	direct := ""
+	if r.protected != nil {
+		if state.ControlPlaneVIP != state.EdgeVIP {
+			return nil, errExpansionHeld
+		}
+		if state.EdgeVIP == "" {
+			if len(nodes) != 1 || nodes[0].Name == "" || state.ActiveOperation != "" {
+				return nil, errExpansionHeld
+			}
+			if _, err := r.readProtectedProjection(ctx, state); err != nil {
+				return nil, err
+			}
+			direct = nodes[0].Name
+		}
+	}
 	etcdOwner, err := r.etcdLeaderOwner(ctx)
 	if err != nil {
 		return nil, err
 	}
-	clusterOwner, err := r.kubernetesLeaseOwner(ctx, "borealis-cluster-vip")
-	if err != nil {
-		return nil, err
+	clusterOwner := ""
+	if direct == "" {
+		clusterOwner, err = r.kubernetesLeaseOwner(ctx, "borealis-cluster-vip")
+		if err != nil {
+			return nil, err
+		}
+	} else if etcdOwner != direct {
+		return nil, errExpansionHeld
 	}
 	clusterPath := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters/borealis-postgres", r.namespace)
 	var cluster map[string]any
@@ -4059,10 +4103,17 @@ func (r *kubernetesClusterStepRunner) runtimeRoleOwners(ctx context.Context, db 
 		}
 	}
 	wireGuardOwner := ""
-	if ready, readyErr := r.nodeWorkloadReady(ctx, clusterOwner, "wireguard-tunnel"); readyErr != nil {
+	target, probe := clusterOwner, r.nodeWorkloadReady
+	if direct != "" {
+		if postgresOwner != direct || schedulerOwner != "" && schedulerOwner != direct {
+			return nil, errExpansionHeld
+		}
+		target, probe = direct, r.recoveryDeploymentReady
+	}
+	if ready, readyErr := probe(ctx, target, "wireguard-tunnel"); readyErr != nil {
 		return nil, readyErr
 	} else if ready {
-		wireGuardOwner = clusterOwner
+		wireGuardOwner = target
 	}
 	return map[string]string{
 		"etcd_leader":       etcdOwner,
