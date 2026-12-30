@@ -228,7 +228,8 @@ func (w expansionWriter) checkPairObservation(ctx context.Context, tx *sql.Tx, o
 			if e != nil {
 				return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, e)
 			}
-			g.protected = alignedExpansionSenders(g, row, senders, w.proof.flush)
+			g.protected = alignedExpansionSenders(g, row, senders, w.proof.flush) &&
+				(g.canary == (expansionLineup{}) || g.canaryFence == base.transition(g.owner.ID, true)) && w.verifyWAL(ctx, tx, o, true)
 		}
 	}
 	return g, now, nil
@@ -358,8 +359,10 @@ func protectedExpansionWriter(k *kubernetesAPIClient, origin expansionFence, pro
 	}
 	p := proof.operation
 	if proof != (expansionProof{}) && (!vipScopeUUID(p.ID) || p.ID == origin.Operation || p.Holder == "" || p.Attempt <= 0 ||
-		p.Generation <= 0 || proof.system != origin.System || proof.timeline == 0 || proof.flush == 0 || proof.marker == "" ||
-		proof.uid != origin.Database || proof.version == "") {
+		p.Generation <= 0 || proof.system != origin.System || proof.uid != origin.Database ||
+		// Before drainage there is no final WAL position to assert.
+		(proof != (expansionProof{operation: p, uid: origin.Database, system: origin.System}) &&
+			(proof.timeline == 0 || proof.flush == 0 || proof.marker == "" || proof.version == ""))) {
 		return expansionWriter{}, errExpansionHeld
 	}
 	w := expansionWriter{origin: origin, proof: proof, runtime: new(expansionRuntime)}

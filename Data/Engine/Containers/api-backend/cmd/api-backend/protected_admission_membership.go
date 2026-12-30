@@ -47,6 +47,7 @@ func (b protectedPair) aligned(parent context.Context) error {
 	if err != nil {
 		return err
 	}
+	w.readPolicyWAL(o)
 	g, now, err := w.checkPairObservation(ctx, tx, o, b.executor)
 	if err != nil || g.current != nil || g.primary.timeline != timeline || g.next(w.proof, w.origin, now) != "complete" ||
 		!w.appliedExpansion(o) || !now.Before(until) {

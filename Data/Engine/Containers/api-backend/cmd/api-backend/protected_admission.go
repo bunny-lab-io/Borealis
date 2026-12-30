@@ -20,18 +20,16 @@ type protectedPair struct {
 	executor    string
 	actionImage string
 	resume      func(context.Context) (topologyEvidence, error)
-	witness     func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
 }
 
-func (c *clusterController) protectedPair(ctx context.Context, op clusterControllerOperation, w expansionWriter,
-	witness func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)) (protectedPair, error) {
+func (c *clusterController) protectedPair(ctx context.Context, op clusterControllerOperation, w expansionWriter) (protectedPair, error) {
 	var none protectedPair
 	if c == nil || c.startup == nil || c.startup.pendingDB == nil {
 		return none, errExpansionHeld
 	}
 	db := c.startup.pendingDB
 	r, ok := c.runner.(*kubernetesClusterStepRunner)
-	if !ok || r == nil || r.kube == nil || c.store == nil || c.store.db == nil || w.runtime == nil || w.observe == nil || witness == nil ||
+	if !ok || r == nil || r.kube == nil || c.store == nil || c.store.db == nil || w.runtime == nil || w.observe == nil || w.witness == nil ||
 		c.holder == "" || c.holder != w.proof.operation.Holder || op.ID != w.proof.operation.ID || op.Attempt != w.proof.operation.Attempt ||
 		op.Kind != "ssh_onboarding" || !(op.CurrentStep == "apply_membership" || op.CurrentStep == "verify_quorum") || op.State != "running" {
 		return none, errExpansionHeld
@@ -59,7 +57,7 @@ func (c *clusterController) protectedPair(ctx context.Context, op clusterControl
 	if op.CurrentStep == "apply_membership" {
 		b.requiredMarker = clusterSSHPreparedAdmissionRunning
 	}
-	return protectedPair{w: w, kube: r.kube, db: db, binding: b, executor: executor, actionImage: r.actionImage, resume: c.startup.resume, witness: witness}, nil
+	return protectedPair{w: w, kube: r.kube, db: db, binding: b, executor: executor, actionImage: r.actionImage, resume: c.startup.resume}, nil
 }
 
 // Only the existing locked operation can append the next receipt. A previous
@@ -73,7 +71,7 @@ func readProtectedIntent(ctx context.Context, tx *sql.Tx, f expansionFence, op o
 	}
 	var m expansionMutation
 	if err != nil || len(raw) > 4096 || json.Unmarshal([]byte(raw), &m) != nil || expansionWire(m) != raw || m.Owner.ID != op.ID || !m.boundTo(f) ||
-		m.Before == "" || m.Target.Revision == "" || m.Target.UID == "" || m.patch(false) == nil {
+		m.Before == "" || m.Target.Revision == "" || m.Target.UID == "" || !m.validWALAction() || m.patch(false) == nil {
 		return nil, errors.Join(errExpansionHeld, err)
 	}
 	switch state {
@@ -133,7 +131,7 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
 	w := b.w
-	if w.runtime == nil || b.kube == nil || b.witness == nil || b.binding.operation.ID != w.proof.operation.ID {
+	if w.runtime == nil || b.kube == nil || w.witness == nil || b.binding.operation.ID != w.proof.operation.ID {
 		return "hold", errExpansionHeld
 	}
 	w.runtime.revoke()
@@ -161,6 +159,7 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 		if err != nil {
 			return "observe", err
 		}
+		w.readPolicyWAL(o)
 		g, now, err := w.checkPairObservation(ctx, tx, o, b.executor)
 		if err != nil || g.current != nil || !g.settled || g.pending != nil && (m == nil || *g.pending != *m) {
 			return "hold", errors.Join(errExpansionHeld, err)
@@ -217,10 +216,10 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 		// Backup coverage is needed for the actual count/policy change,
 		// never to close, observe a lost response or fence a stale send.
 		var r expansionRead
-		if (m == nil || first != nil && m.Action == "protect replicas") &&
+		if (m == nil || first != nil && (m.Action == "protect replicas" || m.Action == checkpointWAL)) &&
 			g.quorum == w.origin.transition(g.owner.ID, true) && g.sql == g.quorum && g.drained &&
 			sourceJSONEqual(nestedMap(o.database, "spec")["instances"], 1) {
-			r, err = b.witness(ctx, tx, o)
+			r, err = w.checkpointRead(ctx, tx, g, o, first)
 			if err != nil {
 				return "hold", err
 			}
@@ -284,6 +283,7 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 		if err = tx.Rollback(); err != nil {
 			return "hold", err
 		}
+		b.w = w
 		return b.submit(ctx, g, o, r, first)
 	}
 }
@@ -312,7 +312,7 @@ func (b protectedPair) submit(ctx context.Context, g expansionGate, o expansionO
 	}
 	var patch map[string]any
 	if first != nil {
-		if *first != *m {
+		if *first != *m || !m.validWALAction() || (m.Action == "protect replicas" && !b.w.recordedWAL(o, *m)) {
 			return "hold", errExpansionHeld
 		}
 		patch = g.firstSubmission(b.w.proof, b.w.origin, r, o.cluster, o.database, time.Now())
@@ -374,7 +374,7 @@ func (c *clusterController) advanceProtectedPair(ctx context.Context) (bool, err
 		b := protectedPair{w: w, kube: r.kube, db: c.startup.pendingDB, resume: c.startup.resume, executor: preparedExecutor(payload), binding: clusterSSHPreparedStoreBinding{operation: op, holder: c.holder}}
 		return true, c.resumeProtectedMembership(parent, op, b)
 	}
-	b, err := c.protectedPair(ctx, op, w, w.witness)
+	b, err := c.protectedPair(ctx, op, w)
 	if err != nil {
 		return true, err
 	}

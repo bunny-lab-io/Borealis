@@ -83,7 +83,8 @@ func (k *kubernetesAPIClient) submitProtectedCAS(ctx context.Context, f expansio
 		raw, invalidate := strings.CutPrefix(stamp, "invalidated:")
 		var m expansionMutation
 		if len(raw) > 4096 || json.Unmarshal([]byte(raw), &m) != nil || !m.boundTo(f) || m.Target.UID != uid || m.Target.Revision == "" || m.Before == "" ||
-			(m.Action == "protect replicas") != (route == clusterSSHStoragePostgresPath) || !textInSet(m.Action, "open quorum", "close quorum", "reclose quorum", "protect replicas") {
+			(m.Action == "protect replicas") != (route == clusterSSHStoragePostgresPath) || !textInSet(m.Action, "open quorum", "close quorum", "reclose quorum", "protect replicas", checkpointWAL) ||
+			!m.validWALAction() {
 			return errExpansionHeld
 		}
 		wanted := m.patch(invalidate)

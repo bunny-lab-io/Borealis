@@ -18,6 +18,7 @@ type expansionRuntime struct {
 	latest atomic.Pointer[expansionSample]
 }
 type expansionSample struct {
+	policyStamp           string
 	historical            expansionProof // Immutable acknowledged data only. Never an execution grant.
 	roster                map[string]admittedVoter
 	grant                 expansionGrant
@@ -70,7 +71,7 @@ func (s expansionSample) matches(row expansionSQL) bool {
 // its original deadline and only while all material evidence is continuous.
 // No overlap, holder change or revocation can be bridged by a later sample.
 func (s expansionSample) continues(old *expansionSample, now time.Time) bool {
-	return old != nil && maps.Equal(s.roster, old.roster) && s.settlement == old.settlement && old.grant.scope != nil && now.Before(old.until) &&
+	return old != nil && s.policyStamp == old.policyStamp && maps.Equal(s.roster, old.roster) && s.settlement == old.settlement && old.grant.scope != nil && now.Before(old.until) &&
 		!s.observed.Before(old.observed) && s.grant.owner == old.grant.owner &&
 		s.grant.fence == old.grant.fence && s.grant.lineup == old.grant.lineup &&
 		s.size == old.size && s.address == old.address && s.policy == old.policy &&
@@ -274,13 +275,21 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	if err != nil {
 		return err
 	}
+	var stamp string
+	if e.State.DesiredSize == 3 {
+		w.readPolicyWAL(o)
+		stamp = expansionAnnotation(o.database, expansionReceiptKey)
+		if !w.verifyWAL(ctx, tx, o, previous == nil || previous.policyStamp != stamp || previous.historical != w.proof || !row.now.Before(previous.until)) {
+			return errExpansionHeld
+		}
+	}
 	sample, ok := w.runtimeSample(e, members, o, row, senders)
 	if !ok {
 		return errExpansionHeld
 	}
 	// Only the transfer boundary needs the historical dispatch census. New
 	// work can remain in flight under the same independently verified owner.
-	sample.historical = w.proof
+	sample.historical, sample.policyStamp = w.proof, stamp
 	sample.roster = roster
 	// A locally refreshed sample and its authenticated wire projection must
 	// agree about whether this controller can take on a new pair.

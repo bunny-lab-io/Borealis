@@ -43,8 +43,23 @@ func TestProtectedPairTransport(t *testing.T) {
 		if !ok || m.Before == "" {
 			t.Fatal("missing plan", policy, m.Action)
 		}
-		s.g.pending = &m
 		g, r := s.observe()
+		if policy {
+			// A combined policy request requires the original independently
+			// recorded checkpoint on the still-closed projection.
+			a := expansionWAL{Primary: s.g.primary.member, Storage: newClusterUUID(), Timeline: 1, History: "00000001", Flush: s.p.flush}
+			id, ok := expansionTarget(s.cr, s.origin, false)
+			checkpoint := expansionMutation{Target: id, Owner: s.p.operation, From: s.origin, Action: checkpointWAL, Before: "initial", WAL: a}
+			if !ok || !s.deliver(t, s.cr, checkpoint.patch(false)) {
+				t.Fatal("checkpoint")
+			}
+			w := expansionWriter{origin: s.origin, proof: s.p}
+			s.p = w.acknowledged(a, m.Target.Revision)
+			s.g.primary.timeline, g.primary.timeline = 1, 1
+			r.wal, r.marker, r.timeline, m.WAL = a, s.p.marker, a.Timeline, a
+		}
+		s.g.pending = &m
+		g.pending = &m
 		o := expansionObservation{gate: g, cluster: s.cr, database: s.db}
 		count := 0
 		kube := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -92,6 +107,13 @@ func TestProtectedPairTransport(t *testing.T) {
 			t.Fatal("expired owner submitted")
 		}
 		if policy {
+			old := expansionAnnotation(s.cr, expansionReceiptKey)
+			ann := clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations")
+			delete(ann, expansionReceiptKey)
+			if _, err := b.submit(ctx, g, o, r, &m); !errors.Is(err, errExpansionHeld) || count != 0 {
+				t.Fatal("missing independent WAL receipt")
+			}
+			ann[expansionReceiptKey] = old
 			unverified := r
 			unverified.backup = false
 			if _, err := b.submit(ctx, g, o, unverified, &m); !errors.Is(err, errExpansionHeld) || count != 0 {
@@ -193,7 +215,7 @@ func TestProtectedPairProjection(t *testing.T) {
 			if !ok {
 				t.Fatal("missing projection")
 			}
-			m := expansionMutation{id, owner, f, "open quorum", "fixture"}
+			m := expansionMutation{Target: id, Owner: owner, From: f, Action: "open quorum", Before: "fixture"}
 			if !s.deliver(t, s.cr, m.patch(false)) {
 				t.Fatal("opening")
 			}

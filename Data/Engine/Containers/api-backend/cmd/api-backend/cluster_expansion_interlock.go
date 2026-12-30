@@ -24,7 +24,9 @@ type expansionRead struct {
 	closed, drained, backup, quorum, authority, sqlAvailable bool
 	requiredSync, policyEffective, synchronizedCanary        bool
 	// Values are distinct verified member IDs with verified storage.
-	ready [3]string
+	ready      [3]string
+	wal        expansionWAL
+	checkpoint bool
 }
 
 func expansionStep(p expansionProof, r expansionRead) string {
@@ -312,7 +314,8 @@ type expansionMutation struct {
 	Owner  operationOwner
 	From   expansionFence
 	Action string
-	Before string // bounded digest of the observed pre-effect fields, never a grant
+	Before string       // bounded digest of the observed pre-effect fields, never a grant
+	WAL    expansionWAL `json:",omitzero"`
 }
 
 // Status writes and unrelated annotations routinely advance resourceVersion.
@@ -384,7 +387,7 @@ func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRe
 	}
 	if g.quorum == base.transition(g.owner.ID, false) && g.sql == g.quorum &&
 		(step != "complete" || !sourceJSONEqual(spec["instances"], 3) || !managedFailoverQuorum(db)) {
-		return expansionMutation{target, g.owner, base, "reclose quorum", expansionBefore(cr)}, true
+		return expansionMutation{Target: target, Owner: g.owner, From: base, Action: "reclose quorum", Before: expansionBefore(cr)}, true
 	}
 	switch step {
 	case "close quorum":
@@ -403,7 +406,11 @@ func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRe
 		if _, present := nestedMap(spec, "postgresql")["synchronous"]; present {
 			return none, false
 		}
-		step, target = "protect replicas", database
+		if r.checkpoint {
+			step = checkpointWAL
+		} else {
+			step, target = "protect replicas", database
+		}
 	default:
 		return none, false
 	}
@@ -411,7 +418,11 @@ func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRe
 	if step == "protect replicas" {
 		subject = db
 	}
-	return expansionMutation{target, g.owner, base, step, expansionBefore(subject)}, true
+	request := expansionMutation{Target: target, Owner: g.owner, From: base, Action: step, Before: expansionBefore(subject)}
+	if step == checkpointWAL || step == "protect replicas" {
+		request.WAL = r.wal
+	}
+	return request, true
 }
 
 // Only the first sender may use an intent just durably reserved under the
@@ -471,6 +482,10 @@ func (m expansionMutation) patch(invalidate bool) map[string]any {
 	switch m.Action {
 	case "close quorum", "open quorum", "reclose quorum":
 		ann[expansionClosureKey] = expansionWire(m.closure())
+	case checkpointWAL:
+		if !m.WAL.valid() {
+			return nil
+		}
 	case "protect replicas":
 		body["spec"] = map[string]any{"instances": 3, "postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}}
 	default:
@@ -486,7 +501,7 @@ func (g expansionGate) invalidate(p expansionProof, origin expansionFence, obj m
 	m := g.pending
 	if m == nil || !g.settled || !m.boundTo(origin) || !g.controls(p, origin, now) || g.owner.ID != m.Owner.ID || g.owner.Attempt != m.Owner.Attempt ||
 		m.Owner.Generation < 1 || g.owner.Generation <= m.Owner.Generation || m.Owner.Holder == "" ||
-		(m.Action != "protect replicas" && m.Action != "open quorum" && m.Action != "close quorum" && m.Action != "reclose quorum") {
+		(m.Action != checkpointWAL && m.Action != "protect replicas" && m.Action != "open quorum" && m.Action != "close quorum" && m.Action != "reclose quorum") {
 		return nil
 	}
 	id, ok := expansionTarget(obj, m.From, m.Action == "protect replicas")
@@ -520,6 +535,10 @@ func (m expansionMutation) outcome(obj map[string]any) string {
 		return "unresolved"
 	}
 	switch m.Action {
+	case checkpointWAL:
+		if m.WAL.valid() && expansionAnnotation(obj, expansionClosureKey) == expansionWire(m.From.transition(m.Owner.ID, true)) {
+			return "applied"
+		}
 	case "protect replicas":
 		if sourceJSONEqual(nestedMap(obj, "spec")["instances"], 3) && managedFailoverQuorum(obj) {
 			return "applied"

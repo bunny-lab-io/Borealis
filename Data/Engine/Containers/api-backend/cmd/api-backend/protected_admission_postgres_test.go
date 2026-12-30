@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -27,8 +28,9 @@ func seedProtectedPairOrigin(t *testing.T, f sshPreparationAuthorityFixture, ori
 }
 
 // Real PostgreSQL locks and approval, synthetic controller evidence and
-// conditional HTTP targets. Only the close may be sent. Recreate the
-// controller adapter after each tick, including the ambiguous response.
+// conditional HTTP targets. Recreate the controller for every tick. Only
+// the close is allowed until the independent WAL subtest authorizes the
+// checkpoint and combined policy request. Lose all three responses.
 func exerciseProtectedPairAdmission(t *testing.T) {
 	s := newExpansionTrial()
 	s.origin.Epoch = 1
@@ -51,7 +53,14 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 	s.p.system = s.origin.System
 	s.p.operation = operationOwner{ID: f.op.ID, Holder: f.c.holder, Attempt: f.op.Attempt, Generation: max(prepared.receipt.Targets[0].Generation, prepared.receipt.Targets[1].Generation)}
 	s.g.owner, s.g.until = s.p.operation, time.Unix(expiry, 0)
-	s.g.primary = expansionPrimary{"borealis-postgres-1", "pv-1", "synthetic-primary", s.origin.System, s.p.timeline}
+	s.g.primary = expansionPrimary{"borealis-postgres-1", newClusterUUID(), fmt.Sprintf("%08X", s.p.timeline), s.origin.System, s.p.timeline}
+	clusterSSHStorageMap(s.db, "metadata")["generation"] = json.Number("1")
+	s.db["status"] = map[string]any{"currentPrimary": s.g.primary.member, "targetPrimary": s.g.primary.member, "instances": 1, "readyInstances": 1, "systemID": fmt.Sprint(s.origin.System)}
+	s.g.replicas[0] = expansionReplica{member: s.g.primary.member, storage: s.g.primary.storage, fencedOldPrimary: true}
+	if err := db.QueryRowContext(ctx, "SELECT host(inet_server_addr())").Scan(&s.g.addresses[0]); err != nil {
+		t.Fatal(err)
+	}
+	allowWAL := false
 	meta := clusterSSHStorageMap(s.cr, "metadata")
 	meta["generation"] = json.Number("1")
 	clusterSSHStorageMap(meta, "annotations")[expansionClosureKey] = expansionWire(s.origin)
@@ -66,15 +75,19 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(expansionWire(obj)))}, nil
 		}
 		var patch map[string]any
-		if req.Method != http.MethodPatch || req.URL.Path != expansionProjection || sent != 0 || json.NewDecoder(req.Body).Decode(&patch) != nil {
+		want := expansionProjection
+		if sent == 2 {
+			want = clusterSSHStoragePostgresPath
+		}
+		if req.Method != http.MethodPatch || req.URL.Path != want || sent > 2 || !allowWAL && sent != 0 || json.NewDecoder(req.Body).Decode(&patch) != nil {
 			t.Fatal("unexpected mutation")
 		}
 		// The send must follow the committed reservation on a different
 		// connection and release all operation locks before network I/O.
 		var intent string
 		if err := observer.QueryRowContext(ctx, `SELECT details_json::jsonb->>'intent' FROM engine.cluster_operation_events
- WHERE operation_id=$1 AND event_type='expansion_mutation' AND state='pending'`, f.op.ID).Scan(&intent); err != nil ||
-			intent != expansionAnnotation(patch, expansionReceiptKey) || db.Stats().InUse != 0 || !s.deliver(t, obj, patch) || expansionAnnotation(obj, expansionClosureKey) != expansionWire(closed) {
+ WHERE operation_id=$1 AND event_type='expansion_mutation' AND state='pending' ORDER BY id DESC LIMIT 1`, f.op.ID).Scan(&intent); err != nil ||
+			intent != expansionAnnotation(patch, expansionReceiptKey) || db.Stats().InUse != 0 || !s.deliver(t, obj, patch) || expansionAnnotation(s.cr, expansionClosureKey) != expansionWire(closed) {
 			t.Fatal("uncommitted or mismatched close", err)
 		}
 		sent++
@@ -91,9 +104,18 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 				}
 				return s.p, nil
 			},
-			witness: func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error) {
-				t.Fatal("requested unapproved policy change")
-				return expansionRead{}, errExpansionHeld
+			witness: func(ctx context.Context, tx *sql.Tx, o expansionObservation) (expansionRead, error) {
+				if !allowWAL {
+					t.Fatal("requested unapproved policy change")
+				}
+				var end sql.NullString
+				if err := tx.QueryRowContext(ctx, "SELECT pg_current_wal_flush_lsn()::text").Scan(&end); err != nil {
+					t.Fatal(err)
+				}
+				_, r := s.observe()
+				r.replay, _ = recoveryDatabaseWAL(end)
+				r.primary, r.marker = s.g.primary.member, ""
+				return r, nil
 			},
 		}
 		w, err := evidence.writer(kube, s.origin)
@@ -234,6 +256,87 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 		}
 	})
 
+	t.Run("durable_drained_wal", func(t *testing.T) {
+		var end sql.NullString
+		if err := observer.QueryRowContext(ctx, "SELECT pg_current_wal_flush_lsn()::text").Scan(&end); err != nil {
+			t.Fatal(err)
+		}
+		lower, ok := recoveryDatabaseWAL(end)
+		if !ok {
+			t.Fatal("invalid independent position")
+		}
+		s.g.drained, allowWAL = true, true
+		early, err := observer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rollbackQuietly(early)
+		var visible int
+		if err := early.QueryRowContext(ctx, "SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1", f.op.ID).Scan(&visible); err != nil || visible < 1 {
+			t.Fatal("snapshot", err)
+		}
+		// Every tick recreates the controller with no retained WAL evidence.
+		// Policy is forbidden until checkpoint readback and SQL settlement.
+		for i, action := range []string{checkpointWAL, "protect replicas"} {
+			if _, err := adapter().advanceProtectedPair(ctx); !errors.Is(err, errExpansionCommit) || sent != i+2 {
+				t.Fatal(action, "lost reply", sent, err)
+			}
+			if _, err := adapter().advanceProtectedPair(ctx); err != nil || sent != i+2 {
+				t.Fatal(action, "readback", sent, err)
+			}
+			if action == checkpointWAL {
+				original := s.g.primary.storage
+				s.g.primary.storage = newClusterUUID()
+				s.g.replicas[0].storage = s.g.primary.storage
+				if _, err := adapter().advanceProtectedPair(ctx); !errors.Is(err, errExpansionHeld) || sent != 2 {
+					t.Fatal("policy despite primary replacement", err)
+				}
+				s.g.primary.storage, s.g.replicas[0].storage = original, original
+				ann := clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations")
+				receipt := expansionAnnotation(s.cr, expansionReceiptKey)
+				var m expansionMutation
+				if json.Unmarshal([]byte(receipt), &m) != nil {
+					t.Fatal("invalid checkpoint")
+				}
+				m.WAL.Flush--
+				ann[expansionReceiptKey] = expansionWire(m)
+				if _, err := adapter().advanceProtectedPair(ctx); !errors.Is(err, errExpansionHeld) || sent != 2 {
+					t.Fatal("policy despite SQL disagreement", err)
+				}
+				ann[expansionReceiptKey] = receipt
+			}
+		}
+		if s.effects[checkpointWAL] != 1 || s.effects["protect replicas"] != 1 {
+			t.Fatal(s.effects)
+		}
+		w := expansionWriter{origin: s.origin, proof: expansionProof{operation: s.g.owner, system: s.origin.System, uid: s.origin.Database}}
+		o := expansionObservation{cluster: s.cr, database: s.db, gate: s.g}
+		w.readPolicyWAL(o)
+		m, ok := w.walReceipt(o.cluster, checkpointWAL)
+		if !ok || m.WAL.Flush < lower || m.WAL.Flush != w.proof.flush || w.proof.marker == "" || w.proof.marker == s.p.marker {
+			t.Fatal("WAL recovery used stale selection or divergent stamp")
+		}
+		tx, err := observer.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rollbackQuietly(tx)
+		r := &o.gate.replicas[0]
+		r.system, r.timeline, r.replay, r.acknowledged, r.history = s.origin.System, m.WAL.Timeline, m.WAL.Flush, w.proof.marker, m.WAL.History
+		if !w.verifyWAL(ctx, tx, o, true) {
+			t.Fatal("applied WAL readback")
+		}
+		// Simulate the absence of the independent SQL outcome on a restored
+		// database via a snapshot from before the policy acknowledgement.
+		if w.verifyWAL(ctx, early, o, true) {
+			t.Fatal("accepted missing SQL settlement")
+		}
+		w.proof.flush--
+		if w.verifyWAL(ctx, tx, o, true) {
+			t.Fatal("accepted weakened horizon")
+		}
+		t.Logf("independent flush=%X, after drain witness=%X; exact checkpoint and policy both recovered under lost replies", lower, m.WAL.Flush)
+	})
 }
 
 // Keep the actual SQL receipt and run both member boot actions. Only the
@@ -278,7 +381,7 @@ func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot 
 	}
 	s.cr["spec"] = spec
 	before, ok := expansionTarget(s.cr, origin, false)
-	open := expansionMutation{before, owner, origin, "open quorum", "test"}
+	open := expansionMutation{Target: before, Owner: owner, From: origin, Action: "open quorum", Before: "test"}
 	if !ok || !s.deliver(t, s.cr, open.patch(false)) {
 		t.Fatal("missing open receipt")
 	}

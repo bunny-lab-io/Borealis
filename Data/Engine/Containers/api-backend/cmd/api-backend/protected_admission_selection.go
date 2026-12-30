@@ -12,9 +12,9 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 )
 
-// A projection, receipt or SQL lease is never a transaction witness. The
-// existing controller boundaries supply current ownership, replication,
-// lineage and independent acknowledged data for the selected operation.
+// Current ownership, backup and live replication come from the protected
+// controller. Read the post-drain horizon independently from the bound
+// effect receipt. Neither SQL nor a holder selected here can replace it.
 type protectedExpansionEvidence struct {
 	gate    func(context.Context, *sql.Tx) (expansionGate, error)
 	witness func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
@@ -34,11 +34,14 @@ func (p protectedExpansionEvidence) writer(k *kubernetesAPIClient, origin expans
 			return expansionWriter{}, errExpansionHeld
 		}
 		proof, err := p.proof(ctx, id, attempt)
-		if err != nil || proof.operation.ID != id || proof.operation.Attempt != attempt || ctx.Err() != nil {
+		if err != nil || proof.operation.ID != id || proof.operation.Attempt != attempt || proof.system != origin.System || proof.uid != origin.Database || ctx.Err() != nil {
 			return expansionWriter{}, errors.Join(errExpansionHeld, err)
 		}
 		// The observer captures the owner at construction. Never update a
 		// shared writer's proof in place while holders or operations change.
+		// An owner selection cannot supply an acknowledged WAL horizon. Read
+		// that from the independent target at the protected decision instead.
+		proof = expansionProof{operation: proof.operation, system: origin.System, uid: origin.Database}
 		selected, err := protectedExpansionWriter(k, origin, proof, p.gate)
 		if err != nil {
 			return expansionWriter{}, err
