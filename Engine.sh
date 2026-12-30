@@ -9472,9 +9472,12 @@ write_compose_env() {
   engine_network_mode="$(engine_network_mode_from_deployment_profile "${engine_profile}")"
   engine_network_mode_label="$(engine_network_mode_display_label "${engine_network_mode}")"
   engine_profile_label="$(engine_deployment_profile_label "${engine_profile}")"
-  local postgres_password
-  postgres_password="$(read_env_value POSTGRES_PASSWORD)"
-  [[ -n "${postgres_password}" && "${postgres_password}" != "change-me" ]] || postgres_password="$(generate_secret)"
+  local final_runtime="$RUNTIME_ENV" final_webui="$WEBUI_ENV"
+  local postgres_password="" database_settings
+  if [[ "${7-}" != first-host-projection ]]; then
+    postgres_password="$(read_env_value POSTGRES_PASSWORD)"
+    [[ -n "${postgres_password}" && "${postgres_password}" != "change-me" ]] || postgres_password="$(generate_secret)"
+  fi
   local operator_secret
   operator_secret="$(read_env_value BOREALIS_OPERATOR_SECRET)"
   [[ -n "${operator_secret}" ]] || operator_secret="$(generate_secret)"
@@ -9563,13 +9566,27 @@ write_compose_env() {
   api_backend_upstream_port="$(resolve_api_backend_upstream_port "${api_backend_traffic_owner}")"
   postgres_traffic_owner="$(resolve_postgres_traffic_owner)"
   postgres_storage_class="$(resolve_k3s_postgres_storage_class)"
-  local existing_cnpg_database_url=""
-  existing_cnpg_database_url="$(runtime_cnpg_database_url || true)"
-  if [[ -n "${existing_cnpg_database_url}" ]]; then
-    verify_cnpg_cutover_runtime "${existing_cnpg_database_url}"
-    postgres_database_url="${existing_cnpg_database_url}"
+  if [[ "${7-}" == first-host-projection ]]; then
+    # No host-side SQL credential. Database consumers have the existing
+    # explicit single-key projection and TLS remains required.
+    [[ "$BOREALIS_ENGINE_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
+    engine_source_build_id=$BOREALIS_ENGINE_SOURCE_SHA
+    engine_source_branch=private
+    final_runtime="$DEPLOY_DIR/runtime.env"
+    final_webui="$DEPLOY_DIR/webui-frontend.env"
+    database_settings="BOREALIS_DB_SSLMODE=require"
   else
-    postgres_database_url="$(postgres_database_url_for_owner "${postgres_traffic_owner}" "${db_user}" "${postgres_password}" "${db_name}")"
+    local existing_cnpg_database_url=""
+    existing_cnpg_database_url="$(runtime_cnpg_database_url || true)"
+    if [[ -n "${existing_cnpg_database_url}" ]]; then
+      verify_cnpg_cutover_runtime "${existing_cnpg_database_url}"
+      postgres_database_url="${existing_cnpg_database_url}"
+    else
+      postgres_database_url="$(postgres_database_url_for_owner "${postgres_traffic_owner}" "${db_user}" "${postgres_password}" "${db_name}")"
+    fi
+    database_settings="POSTGRES_PASSWORD=${postgres_password}
+BOREALIS_DATABASE_URL=${postgres_database_url}
+BOREALIS_DB_SSLMODE=disable"
   fi
   internal_api_base_url="http://${api_backend_upstream_host}:${api_backend_upstream_port}"
   if [[ "${BOREALIS_SUPPRESS_DEPLOYMENT_PROFILE_LOG:-0}" != "1" ]]; then
@@ -9582,8 +9599,8 @@ BOREALIS_PROJECT_ROOT=${ENGINE_HOST_ROOT}
 BOREALIS_ENGINE_SOURCE_BUILD_ID=${engine_source_build_id}
 BOREALIS_ENGINE_SOURCE_BRANCH=${engine_source_branch}
 BOREALIS_COMPOSE_PROJECT_NAME=${PROJECT_NAME}
-BOREALIS_RUNTIME_ENV_FILE=${RUNTIME_ENV}
-BOREALIS_WEBUI_ENV_FILE=${WEBUI_ENV}
+BOREALIS_RUNTIME_ENV_FILE=${final_runtime}
+BOREALIS_WEBUI_ENV_FILE=${final_webui}
 BOREALIS_ENGINE_RUNTIME_USER=${ENGINE_RUNTIME_USER}
 BOREALIS_ENGINE_RUNTIME_GROUP=${ENGINE_RUNTIME_GROUP}
 BOREALIS_ENGINE_RUNTIME_OWNER_UID=${runtime_owner_uid}
@@ -9693,9 +9710,7 @@ BOREALIS_WIREGUARD_TUNNEL_RUNTIME_OWNER=k3s
 
 POSTGRES_DB=${db_name}
 POSTGRES_USER=${db_user}
-POSTGRES_PASSWORD=${postgres_password}
-BOREALIS_DATABASE_URL=${postgres_database_url}
-BOREALIS_DB_SSLMODE=disable
+${database_settings}
 BOREALIS_DB_POOL_SIZE=${PROFILE_DB_POOL_SIZE}
 BOREALIS_DB_MAX_OVERFLOW=${PROFILE_DB_MAX_OVERFLOW}
 BOREALIS_DB_CONNECT_TIMEOUT=${BOREALIS_DB_CONNECT_TIMEOUT:-15}
@@ -12807,6 +12822,17 @@ EOF
 }
 
 main() {
+  # Private, root-only handoff before normal launch parsing, repository
+  # mutation, deployment, or service installation. Neither identity comes
+  # from the local copy being checked. Ordinary binaries refuse this mode.
+  if [[ "${1-}" == --protected-first-host ]]; then
+    local manager=/opt/Borealis/Data/Engine/Containers/api-backend/dist/borealis-node-manager
+    [[ "$EUID" == 0 && "$#" == 3 && "$SCRIPT_DIR" == /opt/Borealis &&
+       "$2" =~ ^[0-9a-f]{64}$ && "$3" =~ ^[0-9a-f]{64}$ && ! -L "$manager" ]] || return 64
+    printf '%s  %s\n' "$2" "$manager" | /usr/bin/sha256sum --check --status --strict - || return 65
+    exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C \
+      "$manager" initialize-first-host "$3"
+  fi
   parse_launch_options "$@"
   local pending_command="${LAUNCH_ARGS[0]:-deploy}"
   case "$FRESH_SOURCE_OPTION" in

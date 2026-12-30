@@ -94,6 +94,10 @@ func main() {
 		if k3sArchiveProof(os.Args[2:]) != nil {
 			fatalf("immutable K3s evidence invalid or changed")
 		}
+	case "initialize-first-host":
+		if err := initializeFirstHost(os.Args[2:]); err != nil {
+			fatalf("private first-host initialization held: %v", err)
+		}
 	case "verify-first-boot":
 		if verifyFirstBoot(context.Background(), os.Args[2:]) != nil {
 			fatalf("first-boot verification failed")

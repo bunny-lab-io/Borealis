@@ -16,7 +16,10 @@ const initialSignalScript = "/opt/Borealis/Data/Engine/K3s/apparmor/ensure_profi
 const initialSignalSHA = "251f544b0813bbb58f6e4da8f59820230eff418c7464c675b53e7e4e76f20d03"
 
 func verifyInitialSignalProfile(parent context.Context, p clusterbootstrap.InitialReceipt) error {
-	if !clusterbootstrap.PrivateInitialization || os.Geteuid() != 0 || !p.Valid(p.Identity.Intent) || !p.Reached(clusterbootstrap.InitialBindServer) || p.Reached(clusterbootstrap.BootstrapSeal) {
+	return initialSignalEvidence(parent, p, nil)
+}
+func initialSignalEvidence(parent context.Context, p clusterbootstrap.InitialReceipt, profile *string) error {
+	if !clusterbootstrap.PrivateInitialization || os.Geteuid() != 0 || !p.Valid(p.Identity.Intent) || !p.Reached(clusterbootstrap.InitialServer) || p.Reached(clusterbootstrap.BootstrapSeal) {
 		return errBootstrapSource
 	}
 	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
@@ -31,14 +34,7 @@ func verifyInitialSignalProfile(parent context.Context, p clusterbootstrap.Initi
 		}
 		return verifyBootstrapMachineAndBoot("/etc/machine-id", p.Binding.Seed.MachineID, strings.TrimSpace(boot))
 	}
-	read := func(ctx context.Context) (sourceKubeletService, error) {
-		raw, err := readLocalK3sService(ctx)
-		if err != nil {
-			return sourceKubeletService{}, err
-		}
-		return parseSourceKubeletService(raw)
-	}
-	return withPinnedK3sProcess(ctx, "/proc", read, checkSourceKubeletExecutable, check, func(refresh func(context.Context) error, _ *os.File, _ uint64) error {
+	return withPinnedK3sProcess(ctx, "/proc", readFirstK3s, checkSourceKubeletExecutable, check, func(refresh func(context.Context) error, _ *os.File, _ uint64) error {
 		// verify_initial_signal_profile uses the installed launcher for two
 		// local version probes. It is distinct from the running server above.
 		pin := clusterbootstrap.K3sPins().Binary
@@ -60,7 +56,7 @@ func verifyInitialSignalProfile(parent context.Context, p clusterbootstrap.Initi
 			return errBootstrapSource
 		}
 		defer script.Close()
-		if refresh(ctx) != nil || initialSignalCheck(ctx, script) != nil {
+		if refresh(ctx) != nil || checkSignalScript(ctx, script, profile) != nil {
 			return errBootstrapSource
 		}
 		live, err := os.Lstat("/usr/local/bin/k3s")
@@ -72,6 +68,9 @@ func verifyInitialSignalProfile(parent context.Context, p clusterbootstrap.Initi
 }
 
 func initialSignalCheck(ctx context.Context, script *os.File) error {
+	return checkSignalScript(ctx, script, nil)
+}
+func checkSignalScript(ctx context.Context, script *os.File, profile *string) error {
 	digest, err := hashBootstrapExecutable(ctx, script)
 	if err != nil || digest != initialSignalSHA {
 		return errBootstrapSource
@@ -91,5 +90,16 @@ func initialSignalCheck(ctx context.Context, script *os.File) error {
 	if !ok || (!clusterbootstrap.InitialSignalVerified("24.04", s) && !clusterbootstrap.InitialSignalVerified("26.04", s)) {
 		return errBootstrapSource
 	}
+	if profile != nil {
+		*profile = s
+	}
 	return ctx.Err()
+}
+
+func readFirstK3s(ctx context.Context) (sourceKubeletService, error) {
+	raw, err := readLocalK3sService(ctx)
+	if err != nil {
+		return sourceKubeletService{}, err
+	}
+	return parseSourceKubeletService(raw)
 }

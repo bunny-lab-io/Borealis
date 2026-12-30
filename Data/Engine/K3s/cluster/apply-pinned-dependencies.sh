@@ -157,6 +157,14 @@ while IFS='|' read -r name version url expected_sha; do
     printf 'Invalid checksum for %s %s.\n' "${name}" "${version}" >&2
     exit 64
   }
+  if [[ -n "${BOREALIS_FIRST_HOST_ALLOCATION-}" && "$name" == cloudnative-pg ]]; then
+    # Discovery runs when the operator starts. Applied CRDs can still be
+    # unestablished. Avoid a later operator restart to repair discovery.
+    $kubectl_bin wait --for=condition=Established --timeout=2m \
+      crd/volumesnapshotclasses.snapshot.storage.k8s.io \
+      crd/volumesnapshotcontents.snapshot.storage.k8s.io \
+      crd/volumesnapshots.snapshot.storage.k8s.io
+  fi
   apply_manifest "${name}" "${version}" "${url}" "${expected_sha}"
 done < "${lock_file}"
 

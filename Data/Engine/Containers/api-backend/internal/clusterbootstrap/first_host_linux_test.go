@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net"
 	"strings"
 	"testing"
 )
@@ -64,5 +66,30 @@ func TestFirstHostPositiveCustody(t *testing.T) {
 	raw, _ = json.Marshal(a)
 	if _, err := parseFirstAllocation(append(raw, '\n'), digest); err == nil {
 		t.Fatal("replaced allocation adopted")
+	}
+}
+
+func TestFirstExchangeRejectsDelayedReply(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+	done := make(chan error, 1)
+	go func() {
+		var q [17]byte
+		_, err := io.ReadFull(b, q[:])
+		if err == nil {
+			_, err = b.Write(q[:])
+		}
+		var next [17]byte
+		if err == nil {
+			_, err = io.ReadFull(b, next[:])
+		}
+		if err == nil {
+			_, err = b.Write(q[:])
+		}
+		done <- err
+	}()
+	if firstExchange(t.Context(), a, 'v') != nil || firstExchange(t.Context(), a, 'v') == nil || <-done != nil {
+		t.Fatal("each observation requires a fresh live reply")
 	}
 }

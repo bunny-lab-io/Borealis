@@ -3,17 +3,20 @@ package clusterbootstrap
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 )
 
 const (
@@ -116,8 +119,64 @@ type FirstHostSample struct {
 
 // The child additionally takes the ordinary journal lock and revalidates
 // live ownership at the effect. The inventory lock spans child lifetimes.
+func RefreshFirstHostSignal(ctx context.Context, s FirstHostSample) error {
+	return refreshFirst(ctx, s, 's')
+}
+func RefreshFirstHostSample(ctx context.Context, s FirstHostSample) error {
+	return refreshFirst(ctx, s, 'v')
+}
+
+// FD 4 is one private socketpair for one launch under the inventory lock.
+// No endpoint, credential, manifest or argument is accepted on this channel.
+// On timeout no later call can use a delayed affirmative response.
+func refreshFirst(ctx context.Context, s FirstHostSample, op byte) error {
+	if RecheckFirstHostSample(ctx, s) != nil {
+		return ErrSessionAuthority
+	}
+	fd, err := syscall.Dup(4)
+	if err != nil {
+		return ErrSessionAuthority
+	}
+	f := os.NewFile(uintptr(fd), "first-host-check")
+	conn, err := net.FileConn(f)
+	f.Close()
+	if err != nil {
+		return ErrSessionAuthority
+	}
+	defer conn.Close()
+	if firstExchange(ctx, conn, op) != nil {
+		return ErrSessionAuthority
+	}
+	return RecheckFirstHostSample(ctx, s)
+}
+
+func firstExchange(ctx context.Context, c net.Conn, op byte) error {
+	end := time.Now().Add(30 * time.Second)
+	if d, ok := ctx.Deadline(); ok && d.Before(end) {
+		end = d
+	}
+	if ctx.Err() != nil || c.SetDeadline(end) != nil {
+		return ErrSessionAuthority
+	}
+	var q, reply [17]byte
+	q[0] = op
+	rand.Read(q[1:])
+	if n, err := c.Write(q[:]); err != nil || n != len(q) {
+		return ErrSessionAuthority
+	}
+	if _, err := io.ReadFull(c, reply[:]); err != nil || q != reply {
+		return ErrSessionAuthority
+	}
+	return ctx.Err()
+}
+
 func CheckFirstHostSample(ctx context.Context, s FirstHostSample) error {
-	return checkFirstSample(ctx, s, true)
+	if err := checkFirstSample(ctx, s, true); err != nil {
+		return err
+	}
+	syscall.CloseOnExec(3)
+	syscall.CloseOnExec(4)
+	return nil
 }
 func RecheckFirstHostSample(ctx context.Context, s FirstHostSample) error {
 	return checkFirstSample(ctx, s, false)
