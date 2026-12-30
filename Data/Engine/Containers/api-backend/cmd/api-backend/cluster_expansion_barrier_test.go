@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"testing"
+	"time"
 )
 
 // Isolated experiment, never called by the admission runner. This proves the
@@ -12,8 +15,8 @@ import (
 // durable gate in a *subsequent* READ COMMITTED statement.
 func TestExpansionBarrierPostgresDrainAndRestart(t *testing.T) {
 	store, ctx, id, _ := clusterAdmissionFixture(t)
-	const shared = `SELECT pg_try_advisory_xact_lock_shared(hashtextextended($1,0))`
-	const exclusive = `SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))`
+	const shared = expansionShared
+	const exclusive = expansionExclusive
 	begin := func() *sql.Tx {
 		tx, err := store.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 		if err != nil {
@@ -169,6 +172,7 @@ func TestExpansionBarrierPostgresDrainAndRestart(t *testing.T) {
 	if trial.effects["write"] != 1 {
 		t.Fatal("write count", trial.effects)
 	}
+	exerciseExpansionTransactions(t, ctx, store.db, id)
 }
 
 // Simulate control decisions from verified observations, NOT a CNPG emulator.
@@ -230,4 +234,119 @@ func TestExpansionBarrierReconcilesColdReplicas(t *testing.T) {
 	check(r, "observe")
 	r.ready[2] = ""
 	check(r, "observe")
+}
+
+// Reuse the existing disposable PostgreSQL shard. Only the remote control
+// observations are synthetic. Exercise the real store and independent readers.
+func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB, id string) {
+	t.Helper()
+	s := protectedTrial()
+	if err := db.QueryRowContext(ctx, "SELECT system_identifier::text FROM pg_catalog.pg_control_system()").Scan(&s.p.system); err != nil {
+		t.Fatal(err)
+	}
+	s.origin.Installation, s.origin.System = id, s.p.system
+	s.now = time.Now()
+	s.g.until = s.now.Add(time.Minute)
+	s.testedReplicas()
+	s.g.canary = s.g.lineup()
+	grant := s.grant()
+	s.g.current = nil
+	ann := clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations")
+	ann[expansionClosureKey] = expansionWire(s.origin.transition(s.p.operation.ID, true))
+	obs := func(context.Context, *sql.Tx) (expansionObservation, error) {
+		return expansionObservation{s.g, s.cr, s.db, s.published}, nil
+	}
+	w := expansionWriter{s.p, s.origin, obs}
+	held := func(err error) {
+		t.Helper()
+		if !errors.Is(err, errExpansionHeld) {
+			t.Fatalf("wanted a safe hold, got %v", err)
+		}
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := db.ExecContext(ctx, `INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
+ VALUES ($1,$2,$3,$4)`, clusterControllerLeaseName, s.g.owner.Holder, s.g.until.Unix(), s.now.Unix())
+	must(err)
+	defer func() {
+		_, err := db.ExecContext(ctx, "DELETE FROM engine.cluster_application_leases WHERE name=$1 AND holder=$2", clusterControllerLeaseName, s.g.owner.Holder)
+		if err != nil {
+			t.Error(err)
+		}
+	}()
+	held(w.receipt(ctx, db, false)) // no receipt is not proof of pristine state
+	_, err = db.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($2::text))::text WHERE cluster_id=$1`, id, expansionWire(s.origin))
+	must(err)
+	before, err := w.begin(ctx, db, false)
+	must(err)
+	defer before.Rollback()
+	held(w.receipt(ctx, db, false))
+	must(before.Rollback())
+	s.g.pending = &expansionMutation{}
+	held(w.receipt(ctx, db, false))
+	s.g.pending = nil
+	must(w.receipt(ctx, db, false))
+	held(w.receipt(ctx, db, false)) // lost reply cannot repeat the transition
+	fq := s.published
+	s.published = nil
+	held(w.receipt(ctx, db, true))
+	s.published = fq
+	must(w.receipt(ctx, db, true))
+	s.g.current = &grant
+	calls := 0
+	record := func(ctx context.Context, tx *sql.Tx) error {
+		calls++
+		return insertClusterEvent(ctx, tx, "", "", id, "write-probe", "observed", "isolated", nil, time.Now().Unix())
+	}
+	held(w.write(ctx, db, grant, record)) // veto still closed
+	ann[expansionClosureKey] = expansionWire(grant.fence)
+	stale := grant
+	stale.owner.Generation--
+	held(w.write(ctx, db, stale, record))
+	lost := w
+	lost.observe = func(context.Context, *sql.Tx) (expansionObservation, error) {
+		return expansionObservation{}, context.DeadlineExceeded
+	}
+	held(lost.write(ctx, db, grant, record))
+	if calls != 0 {
+		t.Fatal("rejected entry reached the store")
+	}
+	for _, revoke := range []func(){
+		func() { s.g.current = nil },
+		func() { s.g.settled = false },
+		func() { s.published = nil },
+		func() { delete(ann, expansionClosureKey) },
+	} {
+		held(w.write(ctx, db, grant, func(ctx context.Context, tx *sql.Tx) error {
+			if err := record(ctx, tx); err != nil {
+				return err
+			}
+			revoke()
+			return nil
+		}))
+		ann[expansionClosureKey] = expansionWire(grant.fence)
+		s.g.current, s.g.settled, s.published = &grant, true, fq
+	}
+	count := func(want int) {
+		t.Helper()
+		var n int
+		must(db.QueryRowContext(ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='write-probe'`, id).Scan(&n))
+		if n != want {
+			t.Fatal("committed effects", n, want)
+		}
+	}
+	count(0)
+	must(w.write(ctx, db, grant, record))
+	count(1)
+	_, err = db.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET expires_at=0 WHERE name=$1 AND holder=$2", clusterControllerLeaseName, s.g.owner.Holder)
+	must(err)
+	held(w.write(ctx, db, grant, record))
+	if calls != 5 {
+		t.Fatal("unexpected store invocation", calls)
+	}
+	count(1)
 }

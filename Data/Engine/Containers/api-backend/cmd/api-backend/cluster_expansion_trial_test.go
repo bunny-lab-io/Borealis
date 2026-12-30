@@ -631,3 +631,44 @@ func TestExpansionSuccessorFencesAfterStatusChurn(t *testing.T) {
 		})
 	}
 }
+
+func TestExpansionWriterTargetReads(t *testing.T) {
+	const fq = "/apis/postgresql.cnpg.io/v1/namespaces/borealis/failoverquorums/borealis-postgres"
+	s := protectedTrial()
+	paths := []string{clusterSSHStoragePostgresPath, fq, trialProjectionPath}
+	objects := map[string]any{paths[0]: s.db, paths[1]: s.published, paths[2]: s.cr}
+	for _, denied := range append([]string{""}, paths...) {
+		for _, before := range []bool{true, false} {
+			var seen []string
+			k := &kubernetesAPIClient{baseURL: "https://kubernetes.fixture", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+				p := r.URL.Path
+				if r.Method != http.MethodGet || r.URL.RawQuery != "" || objects[p] == nil {
+					t.Fatal(r.Method, p)
+				}
+				seen = append(seen, p)
+				status := http.StatusOK
+				if p == denied {
+					status = http.StatusForbidden
+				}
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(expansionWire(objects[p])))}, nil
+			})}}
+			g := s.g
+			g.protected = !before
+			o, err := k.expansionTargets(context.Background(), g)
+			want := paths
+			if before {
+				want = []string{paths[0], paths[2]}
+			}
+			if i := slices.Index(want, denied); i >= 0 {
+				if err == nil || !slices.Equal(seen, want[:i+1]) || o.cluster != nil || o.publication != nil || o.database != nil {
+					t.Fatal("partial evidence escaped", seen)
+				}
+				continue
+			}
+			f, ok := readExpansionClosure(o.cluster, o.database, s.origin)
+			if err != nil || !slices.Equal(seen, want) || !ok || f != s.g.quorum || expansionPublication(o.database, o.publication, s.origin, g.primary.member, g.replicas) == before {
+				t.Fatal("wrong scope or target", err, seen)
+			}
+		}
+	}
+}
