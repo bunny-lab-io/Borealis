@@ -8,6 +8,7 @@ from pathlib import Path
 import threading
 import time
 import uuid
+from unittest.mock import patch
 
 import pytest
 from werkzeug.wsgi import ClosingIterator
@@ -15,7 +16,7 @@ from werkzeug.wsgi import ClosingIterator
 from Data.Engine.database import _ensure_cluster_control_tables
 from Data.Engine.db import dbapi
 from Data.Engine.services.job_scheduler.queue import WORKER_ROUTE_SELECT_COLUMNS, ensure_job_scheduler_tables, heartbeat_worker, prune_worker_history, register_worker, stop_worker, upsert_worker_route
-from Data.Engine.services.job_scheduler.worker_admission import AdmissionError, WorkerAdmission
+from Data.Engine.services.job_scheduler.worker_admission import AdmissionError, WorkerAdmission, WorkerExpansionGuard
 from Data.Engine.services.activity_history import insert_activity_history_row, update_activity_history_row
 from Data.Engine.services.job_scheduler import queue as queue_module
 
@@ -155,14 +156,112 @@ def test_failed_shell_connect_cancels_only_ungranted_work(tmp_path, granted):
         assert conn.execute("SELECT claimed_count FROM job_scheduler_workers").fetchone()[0] == int(granted)
 
 
+def _check_expansion_dispatch(factory, owner, installation):
+    # One existing worker, route and activity store. The verifier represents
+    # independent current authority and can change while a transaction is open.
+    observations = []
+    replies = []
+
+    def verify(conn, cluster, effect, binding):
+        state = conn.execute("SELECT cluster_id,enabled FROM cluster_state WHERE id=1").fetchone()
+        if (tuple(state) != (installation, 1) or cluster != installation
+                or binding["worker_guid"] != owner.worker_guid or binding["site_id"] != owner.site_id
+                or binding["pod_uid"] != owner.pod_uid or binding["node_name"] != owner.node_name
+                or binding["route_generation"] != generation):
+            pytest.fail("incorrect authority binding")
+        observations.append((effect, binding))
+        if not replies:
+            pytest.fail("unexpected authority request")
+        result = replies.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    protected = WorkerAdmission(factory, worker_guid=owner.worker_guid, site_id=owner.site_id,
+        pod_uid=owner.pod_uid, node_name=owner.node_name, expansion=WorkerExpansionGuard(installation, verify))
+    generation = protected.current_generation()
+    shell = dict(kind="shell", hostname="LAB-ONE", agent_guid=AGENT_GUID, route_generation=generation)
+    before = _admission_snapshot(factory)
+    with factory() as drain:
+        if drain._dialect == "postgresql":
+            assert drain.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))", (installation,)).fetchone()[0] is True
+            with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+                protected.admit(**shell)
+    for state in (None, 1, RuntimeError("sensitive"), False):
+        replies.extend([True, state])
+        with pytest.raises(AdmissionError, match="^worker_authority_unavailable$"):
+            protected.admit(**shell)
+        assert not replies and _admission_snapshot(factory) == before
+    replies.extend([True, True])
+    ticket = protected.admit(**shell)
+    assert observations[-1][1]["job_id"] == ticket.job_id and observations[-2][1]["token"] == ticket.token
+    request = _preflight(ticket)
+    pending = _admission_snapshot(factory)
+    replies.extend([True, False])
+    assert protected.preflight(request, agent_guid=AGENT_GUID)["status"] == "deny"
+    assert _admission_snapshot(factory) == pending
+    replies.extend([True, True])
+    assert protected.preflight(request, agent_guid=AGENT_GUID)["status"] == "execute"
+    assert observations[-1][1]["grant_nonce"] == request["worker_operation_preflight"]["nonce"]
+    granted = _admission_snapshot(factory)
+    replies.append(False)
+    assert protected.preflight(request, agent_guid=AGENT_GUID)["status"] == "deny"
+    assert protected.preflight(_preflight(ticket), agent_guid=AGENT_GUID)["status"] == "deny"
+    assert not replies and _admission_snapshot(factory) == granted
+    replies.extend([True, True])
+    desktop = protected.admit(kind="desktop", hostname="LAB-ONE", route_generation=generation)
+    for effect, context, token in (
+            ("shell_input", lambda: protected.shell_input(ticket), ticket.token),
+            ("desktop_input", lambda: protected.desktop_input(desktop), desktop.token),
+            ("tunnel_control", lambda: protected.tunnel_control(generation), None)):
+        replies.extend([True, False])
+        with context():
+            assert observations[-1][0] == effect and observations[-1][1]["token"] == token
+            with factory() as drain:
+                if drain._dialect == "postgresql":
+                    assert drain.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(?,0))", (installation,)).fetchone()[0] is False
+        with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+            with context():
+                pytest.fail("closed dispatch")
+        assert not replies
+    replies.append(False)
+    with factory() as conn:
+        assert not protected.owns_heartbeat(conn, "site-" + owner.worker_guid)
+    assert not replies and observations[-1][0] == "heartbeat"
+    # Receipt custody and ungranted cancellation are still available. A stale
+    # ticket cannot re-enter the verifier after it has been settled.
+    replies.extend([True, True])
+    ungranted = protected.admit(**shell)
+    protected.cancel_ungranted_shell(ungranted)
+    assert protected.preflight(_preflight(ungranted), agent_guid=AGENT_GUID)["status"] == "deny"
+    assert protected.complete_local(desktop)["status"] == "committed"
+    ack = protected.complete(_receipt(ticket), agent_guid=AGENT_GUID)
+    assert ack["status"] == "committed" and protected.complete(_receipt(ticket), agent_guid=AGENT_GUID) == ack
+    assert protected.preflight(request, agent_guid=AGENT_GUID)["status"] == "deny"
+    with pytest.raises(AdmissionError):
+        with protected.shell_input(ticket):
+            pytest.fail("settled shell emitted")
+
+
 def _check_engine_dispatch_fence(factory, owner):
     # The original grant can still settle after an Engine drain. No new grant
     # or operation on that worker may pass while its Engine is in maintenance.
+    installation = str(uuid.uuid4())
     with factory() as conn:
-        conn.execute("INSERT INTO cluster_state(id,cluster_id,enabled,status,active_size,desired_size,created_at,updated_at) VALUES(1,?,1,'Healthy',3,3,1,1)", (str(uuid.uuid4()),)).close()
+        sqlite = conn._dialect == "sqlite"
+        conn.execute("INSERT INTO cluster_state(id,cluster_id,enabled,status,active_size,desired_size,created_at,updated_at) VALUES(1,?,1,'Healthy',3,3,1,1)", (installation,)).close()
         conn.execute("""INSERT INTO cluster_nodes(id,node_name,hostname,management_ip,architecture,os_version,membership_state,application_state,created_at,updated_at)
             VALUES(?,?,?,'192.0.2.1','amd64','Ubuntu','Active','active',1,1)""", (str(uuid.uuid4()), owner.node_name, owner.node_name)).close()
     try:
+        if sqlite:
+            # The portable lane holds BEGIN IMMEDIATE. Only the mandatory
+            # PostgreSQL lane exercises the real advisory lock and contention.
+            def local_lock(_guard, conn):
+                assert conn._raw_connection.in_transaction
+            with patch.object(WorkerExpansionGuard, "lock", local_lock):
+                _check_expansion_dispatch(factory, owner, installation)
+        else:
+            _check_expansion_dispatch(factory, owner, installation)
         original = _admit(owner)
         pending = owner.admit(kind="quick_job_run", hostname="LAB-ONE", agent_guid=AGENT_GUID)
         with factory() as conn:
@@ -228,6 +327,33 @@ def test_worker_replacement_fences_delayed_grants_and_replays(tmp_path, change):
         assert conn.execute("SELECT claimed_count FROM job_scheduler_workers WHERE worker_guid=?", (old.worker_guid,)).fetchone()[0] == 1
     assert new.complete(_receipt(granted), agent_guid=AGENT_GUID)["status"] == "committed"
     _admit(new)
+
+
+def test_expansion_requires_bound_enabled_installation(tmp_path):
+    factory = _factory(tmp_path / "admission.sqlite")
+    _initialize(factory)
+    owner = seed_worker(factory)
+    installation = str(uuid.uuid4())
+    with pytest.raises(AdmissionError):
+        WorkerExpansionGuard(installation, None)
+    guard = WorkerExpansionGuard(installation, lambda *args: pytest.fail("unverified member"))
+    protected = WorkerAdmission(factory, worker_guid=owner.worker_guid, site_id=owner.site_id,
+        pod_uid=owner.pod_uid, node_name=owner.node_name, expansion=guard)
+    with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+        protected.admit(kind="shell", hostname="LAB-ONE", route_generation=1)
+    with pytest.raises(AdmissionError, match="worker_engine_unavailable"):
+        protected.current_generation()
+    with factory() as conn:
+        conn.execute("INSERT INTO cluster_state(id,cluster_id,enabled,created_at,updated_at) VALUES(1,?,0,1,1)", (installation,)).close()
+    assert owner.current_generation() == 1
+    with pytest.raises(AdmissionError, match="worker_engine_unavailable"):
+        protected.current_generation()
+    with factory() as conn:
+        conn.execute("UPDATE cluster_state SET enabled=1,cluster_id=?", (str(uuid.uuid4()),)).close()
+        conn.execute("""INSERT INTO cluster_nodes(id,node_name,hostname,management_ip,architecture,os_version,membership_state,application_state,created_at,updated_at)
+            VALUES(?,?,?,'192.0.2.1','amd64','Ubuntu','Active','active',1,1)""", (str(uuid.uuid4()), owner.node_name, owner.node_name)).close()
+    with pytest.raises(AdmissionError, match="worker_engine_unavailable"):
+        protected.current_generation()
 
 
 def test_durable_engine_drain_fences_new_work_and_allows_settlement(tmp_path):

@@ -134,8 +134,40 @@ class AdmissionTicket:
         return {"version": 1, "token": self.token}
 
 
+@dataclass(frozen=True)
+class WorkerExpansionGuard:
+    """Isolated C2 boundary. The trusted verifier must observe the current
+    veto, SQL execution owner, grant, effect and replication on every call.
+    The shared lock only orders dispatch against an exclusive SQL drain.
+    No active Worker constructs this guard.
+    """
+    installation: str
+    verify: Callable[[Any, str, str, Mapping[str, Any]], bool]
+
+    def __post_init__(self):
+        if not isinstance(self.installation, str) or not _UUID.fullmatch(self.installation) or not callable(self.verify):
+            raise AdmissionError("worker_authority_unavailable")
+
+    def lock(self, conn) -> None:
+        if (getattr(conn, "_dialect", "") != "postgresql" or
+                getattr(getattr(conn, "_raw_connection", None), "autocommit", None) is not False):
+            raise AdmissionError("worker_authority_unavailable")
+        cur = conn.execute("""SELECT pg_try_advisory_xact_lock_shared(hashtextextended(?,0)),
+            current_setting('transaction_isolation')='read committed'""", (self.installation,))
+        try:
+            row = cur.fetchone()
+        finally:
+            cur.close()
+        if row is None or row[0] is not True or row[1] is not True:
+            raise AdmissionError("worker_authority_unavailable")
+
+
 class WorkerAdmission:
-    def __init__(self, db_factory: Callable, *, worker_guid: str, site_id: int, pod_uid: str, node_name: str) -> None:
+    def __init__(self, db_factory: Callable, *, worker_guid: str, site_id: int, pod_uid: str, node_name: str,
+                 expansion: WorkerExpansionGuard | None = None) -> None:
+        if expansion is not None and not isinstance(expansion, WorkerExpansionGuard):
+            raise AdmissionError("worker_authority_unavailable")
+        self._expansion = expansion
         self.db_factory = db_factory
         self.worker_guid = worker_guid
         self.site_id = site_id
@@ -153,17 +185,35 @@ class WorkerAdmission:
         else:
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(?,0))", ("borealis.worker-admission.v1/node/" + node,)).close()
 
-    @staticmethod
-    def _serving_member(conn, node: str) -> bool:
+    def _require_effect(self, conn, effect: str, binding: Mapping[str, Any]) -> None:
+        guard = self._expansion
+        if guard is None:
+            return
+        # Only primitive server-owned operation fields cross the callback.
+        # Never give it a mutable ledger, credentials, input or job payload.
+        proof = {key: binding.get(key) for key in ("route_generation", "kind", "agent_guid", "job_id", "token", "grant_nonce")}
+        proof.update(worker_guid=self.worker_guid, site_id=self.site_id, pod_uid=self.pod_uid, node_name=self.node_name)
+        try:
+            permitted = guard.verify(conn, guard.installation, effect, proof)
+        except Exception:
+            raise AdmissionError("worker_authority_unavailable") from None
+        if permitted is not True:
+            raise AdmissionError("worker_authority_unavailable")
+
+    def _serving_member(self, conn, node: str) -> bool:
         # Share locks allow concurrent admissions. A drain that commits first
         # excludes this grant. A grant that commits first retains its ledger.
         lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR SHARE"
-        cur = conn.execute("SELECT enabled FROM cluster_state WHERE id=1" + lock)
+        columns = "enabled,cluster_id,hmr_state" if self._expansion is not None else "enabled"
+        cur = conn.execute("SELECT " + columns + " FROM cluster_state WHERE id=1" + lock)
         try:
             cluster = cur.fetchone()
         finally:
             cur.close()
-        if cluster is None or cluster[0] == 0:
+        if self._expansion is not None:
+            if cluster is None or tuple(cluster) != (1, self._expansion.installation, "inactive"):
+                raise AdmissionError("worker_engine_unavailable")
+        elif cluster is None or cluster[0] == 0:
             return True
         cur = conn.execute("SELECT membership_state,application_state FROM cluster_nodes WHERE node_name=?" + lock, (node,))
         try:
@@ -217,10 +267,17 @@ class WorkerAdmission:
         """Hold current placement through the caller's telemetry update."""
         self._begin(conn, self.node_name)
         try:
+            if self._expansion is not None:
+                self._expansion.lock(conn)
+                if not self._serving_member(conn, self.node_name):
+                    return False
             placement = self._placement(self._route(conn, self.worker_guid, lock=True))
+            if placement["pod_name"] != container_name:
+                return False
+            self._require_effect(conn, "heartbeat", placement)
         except AdmissionError:
             return False
-        return placement["pod_name"] == container_name
+        return True
 
     def _census_placement(self, worker: str, row) -> dict | None:
         site, generation, status, metadata = row
@@ -265,6 +322,8 @@ class WorkerAdmission:
         conn = self.db_factory()
         try:
             self._begin(conn, before["node_name"])
+            if self._expansion is not None:
+                self._expansion.lock(conn)
             if not self._serving_member(conn, before["node_name"]):
                 raise AdmissionError("worker_engine_unavailable")
             row = self._route(conn, self.worker_guid, lock=True)
@@ -299,6 +358,9 @@ class WorkerAdmission:
             if identity not in active and len(active) >= _CAPS[before["profile_rank"]]:
                 raise AdmissionError("worker_capacity_exhausted")
             now = int(time.time())
+            if self._expansion is not None:
+                self._require_effect(conn, "admit", {"token": token, "kind": kind, "job_id": job_id,
+                    "agent_guid": agent_guid, "route_generation": before["route_generation"]})
             if job_id is None:
                 job_id = insert_activity_history_row(conn, hostname=hostname, script_path="", script_name=kind, script_type="", ran_at=now, status="Running", activity_kind="worker_operation", metadata={})
             if not _integer(job_id):
@@ -320,6 +382,7 @@ class WorkerAdmission:
             finally:
                 cur.close()
             conn.execute("UPDATE activity_history SET metadata_json=?,status='Running',started_at=COALESCE(started_at,?),updated_at=? WHERE id=?", (_json(activity), now, now, job_id)).close()
+            self._require_effect(conn, "admit", activity["worker_operation"])
             conn.commit()
             return AdmissionTicket(job_id, token)
         finally:
@@ -331,8 +394,11 @@ class WorkerAdmission:
         with closing(self.db_factory()) as conn:
             if getattr(conn, "_dialect", "") == "sqlite":
                 conn.execute("BEGIN IMMEDIATE").close()
+            if self._expansion is not None:
+                self._expansion.lock(conn)
             if not self.owns_registration(conn, generation):
                 raise AdmissionError("worker_placement_changed")
+            self._require_effect(conn, "tunnel_control", {"route_generation": generation})
             yield
 
     def shell_input(self, ticket: AdmissionTicket):
@@ -348,6 +414,8 @@ class WorkerAdmission:
         try:
             if getattr(conn, "_dialect", "") == "sqlite":
                 conn.execute("BEGIN IMMEDIATE").close()
+            if self._expansion is not None:
+                self._expansion.lock(conn)
             if not self._serving_member(conn, self.node_name):
                 raise AdmissionError("worker_engine_unavailable")
             row = self._route(conn, self.worker_guid, lock=True)
@@ -366,6 +434,7 @@ class WorkerAdmission:
                     or "receipt_sha256" in current
                     or any(current[key] != value for key, value in ref.items())):
                 raise AdmissionError("worker_shell_operation_unbound" if kind == "shell" else "worker_receipt_unbound")
+            self._require_effect(conn, kind + "_input", current)
             yield conn
         finally:
             conn.close()
@@ -429,6 +498,8 @@ class WorkerAdmission:
             conn = self.db_factory()
             try:
                 self._begin(conn, expected["node_name"])
+                if self._expansion is not None:
+                    self._expansion.lock(conn)
                 serving = self._serving_member(conn, expected["node_name"])
                 row = self._route(conn, expected["worker_guid"], lock=True)
                 _, activity = self._activity(conn, request["job_id"], lock=True)
@@ -469,8 +540,12 @@ class WorkerAdmission:
                     return ack
                 if issued is None:
                     expected["grant_nonce"] = proof["nonce"]
+                    self._require_effect(conn, "grant", expected)
                     activity["worker_operation"] = expected
                     conn.execute("UPDATE activity_history SET metadata_json=? WHERE id=?", (_json(activity), request["job_id"])).close()
+                # A repeated nonce acknowledges the same grant only under
+                # current authority. Withdrawal and receipt paths never issue it.
+                self._require_effect(conn, "grant", expected)
                 conn.commit()
                 ack["status"] = "execute"
             finally:
