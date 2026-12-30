@@ -173,7 +173,19 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v; %s", mode, err, out)
 			}
-			t.Logf("fresh controller %s %+v", mode, facility.takeCost())
+			cost := facility.takeCost()
+			t.Logf("fresh controller %s %+v", mode, cost)
+			if strings.HasPrefix(mode, "await-") {
+				// Observe, then confirm the native wait. A missing role or a new
+				// key report must trigger reconciliation on the very next tick.
+				want := 2
+				if mode != "await-unlock" {
+					want++
+				}
+				if cost.jobs != want {
+					t.Fatalf("%s dispatched %d Jobs, want %d", mode, cost.jobs, want)
+				}
+			}
 		}
 		run("passive")
 		var leased bool
@@ -191,6 +203,11 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			custodySignal(t, root, role)
 		}
 		run("await-unlock")
+		facility.mu.Lock()
+		facility.omitSetupEdge = true
+		facility.mu.Unlock()
+		run("await-repair")
+		run("await-key")
 		custodySignal(t, root, "setup-complete")
 		run("lost-readback")
 		var pending bool
@@ -310,8 +327,14 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 	if s.completed() != (mode == "successor" || mode == "voter") {
 		t.Fatal("unexpected historical stage")
 	}
+	waiting := strings.HasPrefix(mode, "await-")
 	for i := 0; i < 4; i++ {
-		if mode == "await-unlock" || mode == "passive" || mode == "lost-claim" || mode == "lost-readback" {
+		if mode == "await-key" && i == 2 {
+			// A positive status can wake the manager but cannot grant an
+			// unlock. The independently observed native fixture stays locked.
+			s.apiStatus.record(protectedObservationRequest{KeyReported: true, Wire: initialWireGuardFixture(), Expires: time.Now().Add(time.Second * 5).UnixMilli()}, "10.10.0.8")
+		}
+		if waiting || mode == "passive" || mode == "lost-claim" || mode == "lost-readback" {
 			err = c.runOnce(ctx)
 		} else {
 			// Stop at the handoff. No ordinary controller duties are authorized.
@@ -336,7 +359,10 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 			}
 			return
 		}
-		if mode == "await-unlock" {
+		if waiting {
+			if mode == "await-key" && i == 2 {
+				s.apiStatus.last.Store(nil)
+			}
 			if !stage.claimed || stage.completed {
 				t.Fatal("premature completion")
 			}
@@ -370,6 +396,7 @@ func (f *coldControlFixture) takeCost() observationCost {
 }
 
 type coldControlFixture struct {
+	omitSetupEdge                               bool
 	cost                                        observationCost
 	mu                                          sync.Mutex
 	t                                           *testing.T
@@ -537,7 +564,16 @@ func (f *coldControlFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if body := f.objects[path]; body != nil {
 			if strings.HasSuffix(selector, " in ("+strings.Join(setupRoles[:], ",")+")") {
 				body = copyMap(body)
-				body["items"] = anySlice(body["items"])[1:4]
+				items := []any{}
+				for _, raw := range anySlice(body["items"]) {
+					item := raw.(obj)
+					role := nestedMap(nestedMap(item, "metadata"), "labels")["app.kubernetes.io/name"]
+					if role == "api-backend" || role == "webui-frontend" || role == "traefik-edge" && !f.omitSetupEdge {
+						items = append(items, item)
+					}
+				}
+				f.omitSetupEdge = false
+				body["items"] = items
 			}
 			if strings.HasSuffix(selector, " in ("+initialControllerRole+")") {
 				body = copyMap(body)
