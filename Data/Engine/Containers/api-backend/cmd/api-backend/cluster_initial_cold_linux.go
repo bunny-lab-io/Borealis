@@ -115,7 +115,8 @@ func (b *coldInitialController) stage(ctx context.Context) (controllerStage, err
 	return controllerStage{sealed: r.reply.Stage != clusterbootstrap.BoundInitial, claimed: r.reply.Stage == clusterbootstrap.ClaimedInitial || r.reply.Stage == clusterbootstrap.ReadyInitial}, ctx.Err()
 }
 
-// One Job per pending control tick. Read-only probes never enqueue work.
+// At most one Job per pending control tick. Healthy restricted setup
+// can wait without another native action or any extension of authority.
 // A pending action may have committed without a usable Job reply. First
 // reconcile the durable completion, then the current journal stage.
 func (b *coldInitialController) advance(ctx context.Context, c *clusterController) error {
@@ -161,6 +162,11 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 	if err != nil {
 		return hold(nil)
 	}
+	if action == clusterbootstrap.CompleteInitial && previous.reply.AwaitingUnlock &&
+		previous.container == container && time.Until(previous.until) > clusterControllerLeaseRenewInterval &&
+		b.setupWaiting(ctx, s, previous) {
+		return ctx.Err()
+	}
 	deadline, _ := ctx.Deadline()
 	q := clusterbootstrap.InitialRequest{Action: action, Nonce: newClusterUUID(), Binding: initialDigest(a), Node: a.Member.Name, Deployment: a.Deployment,
 		Container: container, ControllerPod: p.podUID, Holder: c.holder, Expires: deadline.UnixMilli()}
@@ -174,6 +180,38 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 	}
 	b.last.Store(&coldInitialReport{container, answer, deadline})
 	return ctx.Err()
+}
+
+// A wait only suppresses work. Re-check current setup placement every tick
+// so a missing role, lost route or API unlock promptly reaches the native
+// reconciler. Neither the report deadline nor the SQL lease is renewed here.
+func (b *coldInitialController) setupWaiting(ctx context.Context, s *initialControllerStartup, previous *coldInitialReport) bool {
+	if s.apiStatus != nil {
+		if report := s.apiStatus.last.Load(); report != nil && report.q.Expires > time.Now().UnixMilli() && report.q.Wire.bound() {
+			return false
+		}
+	}
+	a, p := b.a, b.host.controller
+	get := initialKubeReader(ctx, s.kube)
+	const app = "app.kubernetes.io/name"
+	deps, err := get.byRole(maintenanceAPIOwnerPrefix+"deployments", "apps/v1", "Deployment", app, setupRoles[:])
+	if err != nil || nestedMap(deps["api-backend"], "metadata")["uid"] != previous.reply.Setup["api-backend"] {
+		return false
+	}
+	pods, err := get.byRole("/api/v1/namespaces/borealis/pods", "v1", "Pod", app, setupRoles[:])
+	if err != nil {
+		return false
+	}
+	for _, role := range setupRoles {
+		if ready, err := p.roleOnTarget(get, role, a.Seed.SourceSHA, deps[role], pods[role], true); err != nil || !ready {
+			return false
+		}
+	}
+	if ready, err := p.setupRoutes(get, pods); err != nil || !ready {
+		return false
+	}
+	exp, err := initialMemberLease(ctx, s.pendingDB, a.Seed, a.Release, a.Member, b.holder, a.Origin.System, false)
+	return err == nil && time.Until(exp) > clusterControllerLeaseRenewInterval && time.Until(previous.until) > clusterControllerLeaseRenewInterval && previous == b.last.Load()
 }
 
 func (b *coldInitialController) launch(ctx context.Context, c *clusterController, role string, target protectedLaunchTarget) (protectedLaunchProof, error) {

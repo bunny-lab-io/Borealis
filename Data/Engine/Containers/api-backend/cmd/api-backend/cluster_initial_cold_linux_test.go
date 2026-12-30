@@ -146,6 +146,9 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		info["architecture"], info["operatingSystem"], info["kubeletVersion"] = "amd64", "linux", clusterbootstrap.K3sPins().Version
 		objects["/api/v1/nodes/"+member.Name] = n
 		native.voter = func(ctx context.Context) (clusterbootstrap.K3sJoinedNodeIdentity, string, []byte, error) {
+			facility.mu.Lock()
+			facility.cost.voters++
+			facility.mu.Unlock()
 			data, err := json.Marshal(map[string]any{"members": []any{map[string]any{"ID": member.VoterID, "name": a.VoterName, "peerURLs": []string{"https://" + member.Address + ":2380"}, "clientURLs": []string{"https://" + member.Address + ":2379"}}}})
 			return clusterbootstrap.K3sJoinedNodeIdentity{Hostname: member.Name, MachineID: member.MachineID, BootID: boot, Address: member.Address, K3sVersion: clusterbootstrap.K3sPins().Version}, a.VoterName, data, err
 		}
@@ -161,6 +164,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		currentName := p.member.Name
 		run := func(mode string) {
 			t.Helper()
+			facility.takeCost()
 			exe, err := os.Executable()
 			must(err)
 			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestInitialColdControllerPostgres$")
@@ -169,7 +173,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %v; %s", mode, err, out)
 			}
-			t.Log("fresh controller", mode)
+			t.Logf("fresh controller %s %+v", mode, facility.takeCost())
 		}
 		run("passive")
 		var leased bool
@@ -186,6 +190,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		for _, role := range permanentRoles {
 			custodySignal(t, root, role)
 		}
+		run("await-unlock")
 		custodySignal(t, root, "setup-complete")
 		run("lost-readback")
 		var pending bool
@@ -197,6 +202,34 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		must(a.completed(ctx, k, db))
 		exerciseColdReadback(t, ctx, db, a)
 		run("voter")
+		h.controller.podUID = uid
+		b := coldInitialController{a: a, host: h, holder: holder, runtime: &coldRuntime{a: a, db: db, k: k, holder: holder, revision: s.SourceSHA}}
+		sample := func(name string, ticks int, want int) {
+			t.Helper()
+			facility.takeCost()
+			for range ticks {
+				call, end := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
+				err := b.refreshVoter(call, holder)
+				end()
+				must(err)
+			}
+			cost := facility.takeCost()
+			t.Logf("%s ticks=%d %+v", name, ticks, cost)
+			if cost.jobs != want || cost.voters != want {
+				t.Errorf("%s unexpected observation cost", name)
+			}
+		}
+		sample("fresh voter", 1, 1)
+		sample("healthy", 7, 0)
+		near := *b.runtime.voter.Load()
+		near.until = time.Now().Add(clusterControllerLeaseRenewInterval - time.Second)
+		b.runtime.voter.Store(&near)
+		sample("renewal", 1, 1)
+		sample("renewed", 1, 0)
+		prior := *b.runtime.voter.Load()
+		prior.owner.Attempt++
+		b.runtime.voter.Store(&prior)
+		sample("changed operation attempt", 1, 1)
 		// Retain immutable origin while changing the selected deployment and current
 		// member. Removing access to the fixture journal is independent of SQL.
 		must(os.Rename(host.Path, host.Path+".retained"))
@@ -278,7 +311,7 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 		t.Fatal("unexpected historical stage")
 	}
 	for i := 0; i < 4; i++ {
-		if mode == "passive" || mode == "lost-claim" || mode == "lost-readback" {
+		if mode == "await-unlock" || mode == "passive" || mode == "lost-claim" || mode == "lost-readback" {
 			err = c.runOnce(ctx)
 		} else {
 			// Stop at the handoff. No ordinary controller duties are authorized.
@@ -303,6 +336,14 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 			}
 			return
 		}
+		if mode == "await-unlock" {
+			if !stage.claimed || stage.completed {
+				t.Fatal("premature completion")
+			}
+			if i == 3 {
+				return
+			}
+		}
 		if stage.completed {
 			if !s.completed() || !stage.claimed || !stage.sealed {
 				t.Fatal("stage")
@@ -318,7 +359,18 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 
 const coldPods = "/api/v1/namespaces/borealis/pods"
 
+type observationCost struct{ jobs, requests, jobReads, voters int }
+
+func (f *coldControlFixture) takeCost() observationCost {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v := f.cost
+	f.cost = observationCost{}
+	return v
+}
+
 type coldControlFixture struct {
+	cost                                        observationCost
 	mu                                          sync.Mutex
 	t                                           *testing.T
 	objects                                     map[string]map[string]any
@@ -400,6 +452,10 @@ func (f *coldControlFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	reply := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 	path := r.URL.Path
+	f.cost.requests++
+	if r.Method == "GET" && (strings.HasPrefix(path, initialJobPath+"/") || strings.HasPrefix(r.URL.Query().Get("labelSelector"), "batch.kubernetes.io/controller-uid=")) {
+		f.cost.jobReads++
+	}
 	if r.Method == "POST" && path == initialJobPath {
 		var job obj
 		if json.NewDecoder(r.Body).Decode(&job) != nil {
@@ -408,6 +464,7 @@ func (f *coldControlFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.calls++
+		f.cost.jobs++
 		who := clusterbootstrap.InitialCaller{Job: newClusterUUID(), Pod: newClusterUUID()}
 		meta := clusterSSHStorageMap(job, "metadata")
 		meta["uid"] = who.Job
@@ -478,6 +535,10 @@ func (f *coldControlFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if body := f.objects[path]; body != nil {
+			if strings.HasSuffix(selector, " in ("+strings.Join(setupRoles[:], ",")+")") {
+				body = copyMap(body)
+				body["items"] = anySlice(body["items"])[1:4]
+			}
 			if strings.HasSuffix(selector, " in ("+initialControllerRole+")") {
 				body = copyMap(body)
 				body["items"] = anySlice(body["items"])[:1]
