@@ -1,13 +1,16 @@
 """Inert, offline D1 transfer experiment on caller-owned scratch streams.
 
-No credentials, paths, transport negotiation, publication or installation.
+No credentials, transport negotiation, public distribution or installation.
 A full digest alone permits verified whole-object reuse only. Part digests
 must come from the trusted plan, never from a partial file or a response.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import fcntl
 import hashlib
+import os
+import stat
 
-from engine_input_plan import Content, Root, digest
+from engine_input_plan import Content, Root, digest, regular_reader
 
 PART = 8 << 20
 
@@ -62,7 +65,32 @@ def complete(plan, stream):
     return n == plan.content.size and sha.hexdigest() == plan.content.sha256
 
 
-def resume(plan, stream, current, read_range, capacity):
+def bind_parts(whole, source):
+    """First Engine only. Derive extents while verifying the approved object.
+
+    No on-wire trust format. The receiver must independently obtain the
+    resulting descriptor under the existing operation authority.
+    """
+    if whole.parts:
+        raise ValueError("expected whole object only")
+    sha = hashlib.sha256()
+    parts = []
+    with regular_reader(source, whole.content.size) as reader:
+        remaining = whole.content.size
+        while remaining:
+            size = min(PART, remaining)
+            chunk = reader.read(size)
+            if len(chunk) != size:
+                raise ValueError("source changed")
+            sha.update(chunk)
+            parts.append(digest(chunk))
+            remaining -= size
+        if reader.read(1) or sha.hexdigest() != whole.content.sha256:
+            raise ValueError("untrusted source")
+    return replace(whole, parts=tuple(parts))
+
+
+def resume(plan, stream, current, read_range, capacity, *, retries=0):
     """Simulate bounded part delivery. No autonomous full retry or fallback.
 
     current() returns exactly the approved descriptor or None on expiry,
@@ -74,6 +102,8 @@ def resume(plan, stream, current, read_range, capacity):
         if current() != plan:
             raise PermissionError("transfer authority changed")
 
+    if type(retries) is not int or not 0 <= retries <= 2:
+        raise ValueError("invalid transfer retry budget")
     check()
     missing = missing_parts(plan, stream)
     if missing and not plan.parts:
@@ -82,13 +112,22 @@ def resume(plan, stream, current, read_range, capacity):
         raise ValueError("insufficient reserved capacity")
     sent = 0
     for offset, part in missing:
-        check()
         end = offset + part.size - 1
-        status, interval, data = read_range(offset, end)
-        if status != 206 or interval != f"bytes {offset}-{end}/{plan.content.size}":
-            raise ValueError("range not honored")
-        if len(data) != part.size or digest(data) != part:
-            raise ValueError("bad extent")
+        while True:
+            check()
+            try:
+                status, interval, data = read_range(offset, end)
+            except (ConnectionError, TimeoutError):
+                if not retries:
+                    raise
+            else:
+                if status != 206 or interval != f"bytes {offset}-{end}/{plan.content.size}":
+                    raise ValueError("range not honored")
+                if len(data) == part.size and digest(data) == part:
+                    break
+                if not retries:
+                    raise ValueError("bad extent")
+            retries -= 1  # one aggregate budget, never multiplied by the part count
         check()
         stream.seek(offset)
         if stream.write(data) != part.size:
@@ -99,3 +138,70 @@ def resume(plan, stream, current, read_range, capacity):
         raise ValueError("whole digest mismatch")
     check()
     return sent
+
+
+def receive(plan, folder, current, read_range, capacity, *, retries=0):
+    """Exercise restart on exclusive, private, already budgeted Linux scratch.
+
+    The path is receiver-local. No grant or progress bit is reused from disk.
+    A verified final object is never overwritten. This does not install it.
+    """
+    if not plan.parts or current() != plan:
+        raise PermissionError("unapproved receiver")
+    if folder.resolve() != folder.absolute():
+        raise ValueError("redirected receiver")
+    directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        scope = os.fstat(directory)
+        if scope.st_uid != os.geteuid() or scope.st_mode & 0o077:
+            raise ValueError("private receiver required")
+        fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        name = plan.content.sha256
+        pending = "." + name + ".partial"
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        except FileNotFoundError:
+            if current() != plan:
+                raise PermissionError("transfer authority changed")
+        else:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) not in (0o400, 0o600) or not complete(plan, stream)):
+                    raise ValueError("conflicting destination")
+                if current() != plan:
+                    raise PermissionError("transfer authority changed")
+                # A crash after link but before unlink leaves two references.
+                try:
+                    other = os.stat(pending, dir_fd=directory, follow_symlinks=False)
+                except FileNotFoundError:
+                    if info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o400:
+                        raise ValueError("unexpected destination ownership")
+                    return 0
+                if info.st_nlink != 2 or not os.path.samestat(info, other):
+                    raise ValueError("conflicting partial object")
+                os.fchmod(fd, 0o400)
+                os.fsync(fd)
+                os.unlink(pending, dir_fd=directory)
+                os.fsync(directory)
+                return 0
+        fd = os.open(pending, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "r+b") as stream:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_mode & 0o077):
+                raise ValueError("unsafe partial object")
+            os.fsync(directory)
+            sent = resume(plan, stream, current, read_range, capacity, retries=retries)
+            os.fsync(fd)
+            if current() != plan or not os.path.samestat(info, os.stat(pending, dir_fd=directory, follow_symlinks=False)):
+                raise PermissionError("receiver or authority changed")
+            os.link(pending, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+            os.fchmod(fd, 0o400)
+            os.fsync(fd)
+            os.fsync(directory)
+            os.unlink(pending, dir_fd=directory)
+            os.fsync(directory)
+            return sent
+    finally:
+        os.close(directory)
