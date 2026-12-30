@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -23,6 +24,9 @@ ROLES = ("api-backend", "borealis-operator", "job-scheduler", "postgres-db",
          "remote-desktop-guacd", "site-worker", "traefik-edge", "webui-frontend",
          "wireguard-tunnel")
 MAX_ARCHIVE = (2 << 30) - 1
+INITIAL_DB = "borealis-initial-db"
+INITIAL_DB_SOURCE = "Data/Engine/Containers/api-backend/dist/" + INITIAL_DB
+INITIAL_DB_TARGET = "usr/local/bin/" + INITIAL_DB
 
 
 def unique_object(pairs):
@@ -106,8 +110,58 @@ def build_runtime(source: Path, go_bin: str, *, protected=False) -> Path:
         run([go_bin, "-C", str(dist.parent), "build", "-trimpath", "-buildvcs=false",
              "-ldflags=-buildid=", "-o", str(dist / name), "./cmd/" + name], env=env, timeout=600)
         (dist / name).chmod(0o755)
+    if protected:
+        # A distinct entry point in the same package. Never add this tag to
+        # the shared GOFLAGS used for the API or other runtime roles.
+        # Go permits unknown tags on an older checkout. Require the
+        # separate main source so that checkout cannot package an API here.
+        source_path(source, "Data/Engine/Containers/api-backend/cmd/api-backend/initial_db_entry_linux.go")
+        helper = dist / INITIAL_DB
+        if helper.exists() or helper.is_symlink():
+            raise ValueError("initial database helper output already exists")
+        run([go_bin, "-C", str(dist.parent), "build", "-tags=borealis_c2,borealis_initial_db",
+             "-trimpath", "-buildvcs=false", "-ldflags=-buildid=", "-o", str(helper),
+             "./cmd/api-backend"], env=env, timeout=600)
+        helper.chmod(0o755)
     shutil.copy(dist / "api-backend", dist / "borealis-cluster-controller")
     return manager
+
+
+def private_worker_recipe(snapshot: Path, item: dict, directory: Path) -> Path:
+    # Only this isolated recipe consumes the additional Go output. Retained
+    # Worker images are ineligible here. BuildKit can reuse unchanged layers
+    # and keys the final COPY on the exact output of the protected build.
+    if item.get("context") != "." or item.get("dockerfile") != "Data/Engine/Containers/site-worker/Dockerfile":
+        raise ValueError("unexpected private worker build inputs")
+    source = source_path(snapshot, item["dockerfile"]).read_bytes()
+    helper = source_path(snapshot, INITIAL_DB_SOURCE)
+    if helper != snapshot / INITIAL_DB_SOURCE or helper.stat().st_size == 0:
+        raise ValueError("invalid private database helper")
+    directory.mkdir()
+    recipe = directory / "Dockerfile"
+    recipe.write_bytes(source + f"\nCOPY --chmod=0755 {INITIAL_DB_SOURCE} /{INITIAL_DB_TARGET}\n".encode())
+    return recipe
+
+
+def verify_private_worker(archive: Path, proof: dict, helper: Path) -> None:
+    # The Go verifier has checked the OCI manifest and every compressed
+    # layer. Require the final filesystem layer to contain our build output,
+    # even if an old worker image was returned by the development builder.
+    layer = proof["layers"][-1]["digest"].removeprefix("sha256:")
+    with tarfile.open(archive, "r:") as image:
+        blob = image.extractfile("blobs/sha256/" + layer)
+        with tarfile.open(fileobj=blob, mode="r|gz") as files:
+            found = False
+            for member in files:
+                if member.isdir():
+                    continue
+                if (found or not member.isfile() or member.name.removeprefix("./") != INITIAL_DB_TARGET
+                        or member.mode != 0o755 or member.size != helper.stat().st_size
+                        or hashlib.file_digest(files.extractfile(member), "sha256").hexdigest() != bootstrap.digest(helper)):
+                    raise ValueError("private worker helper layer mismatch")
+                found = True
+            if not found:
+                raise ValueError("missing private worker helper")
 
 
 # Development workers receive only this private BuildKit socket. The release
@@ -263,6 +317,9 @@ def build_assets(*, source: Path, release: str, source_sha: str, repository: str
                     labels = [f"org.opencontainers.image.revision={source_sha}",
                               f"org.opencontainers.image.source=https://github.com/{repository}",
                               f"io.borealis.service={role}"]
+                    protected_worker = protected_inputs is not None and role == "site-worker"
+                    if protected_worker:
+                        dockerfile = private_worker_recipe(snapshot, item, root / "private-worker")
                     if role in layers:
                         proof, copies = layers[role]
                         update.build_layer(run, dev_builder, reuse, role, proof, snapshot, copies,
@@ -274,7 +331,7 @@ def build_assets(*, source: Path, release: str, source_sha: str, repository: str
                         exported = root / "verified-web" / "webui-frontend.oci.tar"
                     elif dev_builder:
                         args = development_image_command(dev_builder, context, dockerfile, item, reference, exported, labels)
-                        if protected_inputs is not None and role == "site-worker":
+                        if protected_worker:
                             args.extend(["--opt", "build-arg:BOREALIS_BUILD_VARIANT=borealis_c2"])
                     else:
                         args = release_image_command(docker, builder, context, dockerfile, item,
@@ -284,7 +341,10 @@ def build_assets(*, source: Path, release: str, source_sha: str, repository: str
                     normalize_index(exported, archive, reference)
                     measured = run([str(verifier), "image-archive-proof", "--archive", str(archive),
                                     "--role", role, "--source-sha", source_sha], timeout=600, capture=True)
-                    images.append(json.loads(measured))
+                    proof = json.loads(measured)
+                    if protected_worker:
+                        verify_private_worker(archive, proof, snapshot / INITIAL_DB_SOURCE)
+                    images.append(proof)
                     exported.unlink()
             finally:
                 if created:

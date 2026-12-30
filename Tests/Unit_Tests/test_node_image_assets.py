@@ -22,10 +22,12 @@ with mock.patch.dict(sys.modules, {"build_node_bootstrap_assets": bootstrap}):
     spec.loader.exec_module(images)
 
 
-def oci_fixture(destination, role, sha, corrupt=False):
+def oci_fixture(destination, role, sha, corrupt=False, *, helper=False):
     layer = io.BytesIO()
     with tarfile.open(fileobj=layer, mode="w") as archive:
-        header = tarfile.TarInfo("example")
+        header = tarfile.TarInfo(images.INITIAL_DB_TARGET if helper else "example")
+        if helper:
+            header.mode = 0o755
         header.size = 4
         archive.addfile(header, io.BytesIO(b"data"))
     digest = lambda raw: "sha256:" + hashlib.sha256(raw).hexdigest()
@@ -128,6 +130,63 @@ class NodeImageAssetsTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.build()
         self.assertTrue((self.root / "assets" / images.INVENTORY).exists())
+
+    def test_private_initializer_is_a_distinct_worker_only_output(self):
+        def compile_role(args, *, env, timeout):
+            output = Path(args[args.index("-o") + 1])
+            self.assertEqual(env["CGO_ENABLED"], "0")
+            self.assertNotIn("borealis_initial_db", env["GOFLAGS"])
+            if output.name == images.INITIAL_DB:
+                self.assertEqual(args[-1], "./cmd/api-backend")
+                self.assertEqual(args[3:-3], ["build", "-tags=borealis_c2,borealis_initial_db",
+                                "-trimpath", "-buildvcs=false", "-ldflags=-buildid="])
+            else:
+                self.assertFalse(any("borealis_initial_db" in arg for arg in args))
+            output.write_bytes(b"data")
+
+        helper = self.source / images.INITIAL_DB_SOURCE
+        with mock.patch.object(bootstrap, "build_manager"), mock.patch.object(images, "run", side_effect=compile_role):
+            images.build_runtime(self.source, "go")
+            self.assertFalse(helper.exists())
+            with self.assertRaises(FileNotFoundError):
+                images.build_runtime(self.source, "go", protected=True)
+            entry = Path("Data/Engine/Containers/api-backend/cmd/api-backend/initial_db_entry_linux.go")
+            (self.source / entry).parent.mkdir(parents=True)
+            (self.source / entry).write_bytes((ROOT / entry).read_bytes())
+            images.build_runtime(self.source, "go", protected=True)
+            self.assertTrue(os.access(helper, os.X_OK))
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                images.build_runtime(self.source, "go", protected=True)
+
+        services = json.loads((ROOT / "Data/Engine/Containers/build-manifest.json").read_bytes())["services"]
+        item = services["site-worker"]
+        dockerfile = self.source / item["dockerfile"]
+        dockerfile.parent.mkdir()
+        original = (ROOT / item["dockerfile"]).read_bytes()
+        dockerfile.write_bytes(original)
+        recipe = images.private_worker_recipe(self.source, item, self.root / "recipe")
+        self.assertEqual(recipe.read_bytes(), original + (
+            b"\nCOPY --chmod=0755 Data/Engine/Containers/api-backend/dist/borealis-initial-db "
+            b"/usr/local/bin/borealis-initial-db\n"))
+        self.assertEqual(dockerfile.read_bytes(), original)
+        for role, other in services.items():
+            self.assertNotIn(images.INITIAL_DB, (ROOT / other["dockerfile"]).read_text())
+            if role != "site-worker":
+                with self.assertRaisesRegex(ValueError, "unexpected private worker"):
+                    images.private_worker_recipe(self.source, other, self.root / "other")
+
+        export = self.root / "worker.oci.tar"
+        for present in (False, True):
+            oci_fixture(export, "site-worker", self.sha, helper=present)
+            archive = self.root / f"worker-{present}.tar"
+            images.normalize_index(export, archive, "docker.io/borealis-engine/site-worker:release-" + self.sha)
+            proof = json.loads(images.run([str(self.verifier), "image-archive-proof", "--archive", str(archive),
+                "--role", "site-worker", "--source-sha", self.sha], capture=True))
+            if present:
+                images.verify_private_worker(archive, proof, helper)
+                helper.write_bytes(b"edit")
+            with self.assertRaisesRegex(ValueError, "helper layer mismatch"):
+                images.verify_private_worker(archive, proof, helper)
 
     def test_corrupt_export_cannot_publish_inventory(self):
         with self.assertRaises(subprocess.CalledProcessError):
