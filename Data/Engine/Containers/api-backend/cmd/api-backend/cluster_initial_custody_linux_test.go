@@ -240,6 +240,10 @@ func TestInitialCustodyCrash(t *testing.T) {
 	c := custodyFixture(t, dir)
 	ownership := func(wantSeal, wantClaim, wantComplete bool) {
 		t.Helper()
+		r, err := clusterbootstrap.InspectInitialReceipt(ctx, c.Path)
+		if err != nil || !r.Valid(c.Intent) || r.Reached(bootstrapSeal) != wantSeal || r.Reached(initialClaim) != wantClaim || r.Reached(initialReady) != wantComplete {
+			t.Fatal("independent custody read differs from installer handoff", r.Sequence, err)
+		}
 		x, y, z, err := c.controllerOwnership(ctx, "70000000-0000-4000-8000-000000000000")
 		if err != nil || x != wantSeal || y != wantClaim || z != wantComplete {
 			t.Fatal(x, y, z, err)
@@ -446,6 +450,9 @@ func TestInitialCustodyDelayedInstaller(t *testing.T) {
 	if _, _, _, err := c.controllerOwnership(ctx, "70000000-0000-4000-8000-000000000000"); !errors.Is(err, clusterbootstrap.ErrMutationJournal) {
 		t.Fatal("accepted conflicting seal", err)
 	}
+	if _, err := clusterbootstrap.InspectInitialReceipt(ctx, c.Path); !errors.Is(err, clusterbootstrap.ErrMutationJournal) {
+		t.Fatal("independent reader accepted conflicting seal", err)
+	}
 }
 
 func TestInitialCustodySignalProfile(t *testing.T) {
@@ -544,6 +551,9 @@ func TestInitialCustodyUntrustedFiles(t *testing.T) {
 			}
 			if _, _, _, err := c.controllerOwnership(ctx, "70000000-0000-4000-8000-000000000000"); !errors.Is(err, clusterbootstrap.ErrMutationJournal) {
 				t.Fatal("untrusted receipt accepted", err)
+			}
+			if _, err := clusterbootstrap.InspectInitialReceipt(ctx, c.Path); !errors.Is(err, clusterbootstrap.ErrMutationJournal) {
+				t.Fatal("independent reader accepted untrusted receipt", err)
 			}
 		})
 	}
