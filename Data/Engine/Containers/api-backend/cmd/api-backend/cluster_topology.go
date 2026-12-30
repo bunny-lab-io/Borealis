@@ -51,6 +51,7 @@ type topologyMember struct {
 type databaseAuthority struct {
 	ClusterUID    string
 	SystemID      uint64
+	Timeline      uint64
 	PrimaryNodeID string
 	// Current, distinct Ready placements with verified storage ownership.
 	ReadyNodes  []string
@@ -132,7 +133,7 @@ func (e topologyEvidence) cleanPreflight() bool {
 		s.EdgeVIP == "" && s.ControlPlaneVIP == "" && s.BaselineSHA == "" && s.BaselineRelease == "" &&
 		e.Operation.ID == "" && e.ExpectedOwner == (operationOwner{}) && e.CurrentOwner == (operationOwner{}) &&
 		len(e.Nodes)+len(e.Voters)+len(e.Enrolled) == 0 && db.ClusterUID == "" && db.PrimaryNodeID == "" &&
-		db.SystemID == 0 && e.DatabaseSystemID == 0 && len(db.ReadyNodes) == 0 && !e.Quorum && !e.Failed
+		db.SystemID == 0 && db.Timeline == 0 && e.DatabaseSystemID == 0 && len(db.ReadyNodes) == 0 && !e.Quorum && !e.Failed
 }
 
 func projectTopology(e topologyEvidence, now time.Time) topologyView {

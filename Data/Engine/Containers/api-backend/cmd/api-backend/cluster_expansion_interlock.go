@@ -126,6 +126,7 @@ func (g expansionGate) lineup() expansionLineup {
 // independently of election. The grant must come from an existing authority.
 type expansionGate struct {
 	quorum, sql                                           expansionFence
+	reclosed, canaryFence                                 expansionFence // exact settled re-close and epoch of its fresh canary
 	actor                                                 initialActor
 	owner                                                 operationOwner
 	until                                                 time.Time
@@ -214,23 +215,64 @@ func (g expansionGate) permits(p expansionProof, from expansionFence, grant expa
 		grant.lineup == g.canary && g.next(p, from, now) == "complete"
 }
 
+// Each protective re-close starts a new drain from the last open fence.
+// The installer origin and the one CNPG policy mutation never advance.
+// Derive only adjacent epochs of the same operation. This calculation is
+// shape validation, never proof of the intervening effect or a grant.
+func (origin expansionFence) cycle(id string, observed expansionFence) (expansionFence, bool) {
+	if observed == origin {
+		return origin, true
+	}
+	if observed.Epoch <= origin.Epoch || observed.Operation != id || id == origin.Operation {
+		return expansionFence{}, false
+	}
+	delta := observed.Epoch - origin.Epoch
+	if observed.Closed != (delta%2 == 1) {
+		return expansionFence{}, false
+	}
+	base := origin
+	if delta > 2 {
+		base.Operation = id
+		base.Epoch += ((delta - 1) / 2) * 2
+	}
+	return base, base.Epoch+3 > base.Epoch && observed == base.transition(id, observed.Closed)
+}
+
+func (m expansionMutation) boundTo(origin expansionFence) bool {
+	if m.From == origin {
+		return true
+	}
+	if m.From.Closed || (m.Action != "open quorum" && m.Action != "reclose quorum") || m.From.Epoch+3 <= m.From.Epoch {
+		return false
+	}
+	_, ok := origin.cycle(m.Owner.ID, m.From)
+	return ok
+}
+
 func (g expansionGate) next(p expansionProof, from expansionFence, now time.Time) string {
 	if !g.controls(p, from, now) || !g.settled || g.pending != nil {
 		return "observe"
 	}
-	closed, next := from.transition(p.operation.ID, true), from.transition(p.operation.ID, false)
+	base, ok := from.cycle(p.operation.ID, g.quorum)
+	if !ok {
+		return "hold"
+	}
+	closed, next := base.transition(p.operation.ID, true), base.transition(p.operation.ID, false)
+	if base != from && g.reclosed != closed {
+		return "hold"
+	}
 	switch {
 	case g.quorum == from && g.sql == from:
 		return "close quorum"
 	case g.quorum == next && g.sql == next: // Recheck replication and committed witness below.
 	case g.quorum != closed:
 		return "hold"
-	case g.sql == from:
+	case g.sql == base:
 		return "drain and record SQL"
 	case g.sql != closed && g.sql != next:
 		return "hold"
 	}
-	if !g.drained || !g.protected || g.canary == (expansionLineup{}) {
+	if !g.drained || !g.protected || g.canary == (expansionLineup{}) || (base != from && g.canaryFence != closed) {
 		return "observe"
 	}
 	primary := g.primary
@@ -336,9 +378,13 @@ func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRe
 	// effect is settled, close at a new epoch under current authority if
 	// the observed protection no longer supports admission. Never roll back
 	// to an old epoch or grant while a re-close itself is uncertain.
-	if g.quorum == from.transition(g.owner.ID, false) && g.sql == g.quorum &&
+	base, valid := from.cycle(g.owner.ID, g.quorum)
+	if !valid || (base != from && g.reclosed != base.transition(g.owner.ID, true)) {
+		return none, false
+	}
+	if g.quorum == base.transition(g.owner.ID, false) && g.sql == g.quorum &&
 		(step != "complete" || !sourceJSONEqual(spec["instances"], 3) || !managedFailoverQuorum(db)) {
-		return expansionMutation{target, g.owner, from, "reclose quorum", expansionBefore(cr)}, true
+		return expansionMutation{target, g.owner, base, "reclose quorum", expansionBefore(cr)}, true
 	}
 	switch step {
 	case "close quorum":
@@ -365,7 +411,7 @@ func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRe
 	if step == "protect replicas" {
 		subject = db
 	}
-	return expansionMutation{target, g.owner, from, step, expansionBefore(subject)}, true
+	return expansionMutation{target, g.owner, base, step, expansionBefore(subject)}, true
 }
 
 // Only the first sender may use an intent just durably reserved under the
@@ -436,9 +482,9 @@ func (m expansionMutation) patch(invalidate bool) map[string]any {
 // Fencing an uncertain request must advance that exact target by a real
 // conditional change. A lease change or the other object's revision cannot
 // cancel an in-flight API request. No policy or gate is changed here.
-func (g expansionGate) invalidate(p expansionProof, obj map[string]any, now time.Time) map[string]any {
+func (g expansionGate) invalidate(p expansionProof, origin expansionFence, obj map[string]any, now time.Time) map[string]any {
 	m := g.pending
-	if m == nil || !g.settled || !g.controls(p, m.From, now) || g.owner.ID != m.Owner.ID || g.owner.Attempt != m.Owner.Attempt ||
+	if m == nil || !g.settled || !m.boundTo(origin) || !g.controls(p, origin, now) || g.owner.ID != m.Owner.ID || g.owner.Attempt != m.Owner.Attempt ||
 		m.Owner.Generation < 1 || g.owner.Generation <= m.Owner.Generation || m.Owner.Holder == "" ||
 		(m.Action != "protect replicas" && m.Action != "open quorum" && m.Action != "close quorum" && m.Action != "reclose quorum") {
 		return nil

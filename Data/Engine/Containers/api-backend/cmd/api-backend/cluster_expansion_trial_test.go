@@ -197,13 +197,13 @@ func TestExpansionConditionalRequests(t *testing.T) {
 						t.Logf("C1 takeover holder=%s generation=%d", s.g.owner.Holder, s.g.owner.Generation)
 						// A change on the other object cannot invalidate the queued CAS.
 						clusterSSHStorageMap(other, "metadata")["resourceVersion"] = "unrelated-change"
-						if s.firstSubmission() != nil || s.g.invalidate(s.p, other, s.now) != nil {
+						if s.firstSubmission() != nil || s.g.invalidate(s.p, s.origin, other, s.now) != nil {
 							t.Fatal("wrong resource fenced")
 						}
 						if _, ok = s.plan(); ok || s.write(s.grant()) {
 							t.Fatal("new effect before predecessor settlement")
 						}
-						invalidate := s.g.invalidate(s.p, target, s.now)
+						invalidate := s.g.invalidate(s.p, s.origin, target, s.now)
 						if invalidate == nil {
 							t.Fatal("successor cannot fence")
 						}
@@ -548,7 +548,7 @@ func TestExpansionConditionalRequestRefusals(t *testing.T) {
 	// A concurrent projection update consumes that exact version. Its
 	// response does not prove the old effect was applied or invalidated.
 	clusterSSHStorageMap(s.cr, "metadata")["resourceVersion"] = "drift"
-	if s.g.invalidate(s.p, s.cr, s.now) != nil || s.deliver(t, s.cr, m.patch(false)) || m.outcome(s.cr) != "unresolved" {
+	if s.g.invalidate(s.p, s.origin, s.cr, s.now) != nil || s.deliver(t, s.cr, m.patch(false)) || m.outcome(s.cr) != "unresolved" {
 		t.Fatal("metadata classified as receipt")
 	}
 	if _, ok = s.plan(); ok {
@@ -597,23 +597,23 @@ func TestExpansionSuccessorFencesAfterStatusChurn(t *testing.T) {
 				altered := make(map[string]any)
 				mergeTrialPatch(altered, target)
 				mergeTrialPatch(altered, change)
-				if s.g.invalidate(s.p, altered, s.now) != nil {
+				if s.g.invalidate(s.p, s.origin, altered, s.now) != nil {
 					t.Fatal("foreign effect treated as harmless drift")
 				}
 			}
-			if s.g.invalidate(s.p, target, s.g.until) != nil {
+			if s.g.invalidate(s.p, s.origin, target, s.g.until) != nil {
 				t.Fatal("expired successor")
 			}
-			fence := s.g.invalidate(s.p, target, s.now)
+			fence := s.g.invalidate(s.p, s.origin, target, s.now)
 			meta["resourceVersion"] = "second-change"
 			if s.deliver(t, target, fence) || s.deliver(t, target, delayed) || m.outcome(target) != "unresolved" {
 				t.Fatal("stale request landed")
 			}
-			fence = s.g.invalidate(s.p, target, s.now)
+			fence = s.g.invalidate(s.p, s.origin, target, s.now)
 			if !s.deliver(t, target, fence) || s.deliver(t, target, delayed) || m.outcome(target) != "invalidated" || s.effects[m.Action] != 0 {
 				t.Fatal("incorrect settlement or duplicate execution")
 			}
-			if _, ok := s.plan(); ok || s.g.invalidate(s.p, target, s.now) != nil {
+			if _, ok := s.plan(); ok || s.g.invalidate(s.p, s.origin, target, s.now) != nil {
 				t.Fatal("intent must be reconciled before progress")
 			}
 			s.g.pending = nil
@@ -625,7 +625,7 @@ func TestExpansionSuccessorFencesAfterStatusChurn(t *testing.T) {
 			s.g.pending = &replanned
 			s.takeover()
 			meta["resourceVersion"] = "post-effect-status"
-			if replanned.outcome(target) != "applied" || s.g.invalidate(s.p, target, s.now) != nil {
+			if replanned.outcome(target) != "applied" || s.g.invalidate(s.p, s.origin, target, s.now) != nil {
 				t.Fatal("prior success overwritten")
 			}
 		})

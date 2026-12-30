@@ -79,13 +79,14 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 		sent++
 		return nil, io.ErrUnexpectedEOF
 	})}}
+	checkpoint := pairCheckpoint(s)
 	adapter := func() *clusterController {
 		t.Helper()
 		w, err := protectedExpansionWriter(kube, s.origin, s.p, func(context.Context, *sql.Tx) (expansionGate, error) { return s.g, nil })
 		if err != nil {
 			t.Fatal(err)
 		}
-		c := clusterController{holder: f.c.holder, store: f.c.store, startup: &initialControllerStartup{pendingDB: db}, runner: &kubernetesClusterStepRunner{kube: kube, protected: &w}}
+		c := clusterController{holder: f.c.holder, store: f.c.store, startup: &initialControllerStartup{pendingDB: db, resume: func(context.Context) (topologyEvidence, error) { return checkpoint, nil }}, runner: &kubernetesClusterStepRunner{kube: kube, protected: &w}}
 		w.witness = func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error) {
 			t.Fatal("requested unapproved policy change")
 			return expansionRead{}, errExpansionHeld
@@ -98,6 +99,16 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 	if err := f.c.reserveClusterSSHPreparedAdmissionRun(ctx, f.op, prepared, preparedAdmissionReservationObservation(t, f, prepared)); err != nil {
 		t.Fatal(err)
 	}
+	checkpoint.Unlocked = false
+	if _, err := adapter().advanceProtectedPair(ctx); !errors.Is(err, errExpansionHeld) || sent != 0 {
+		t.Fatal("locked checkpoint", err)
+	}
+	var reserved bool
+	if err := observer.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM engine.cluster_operation_events
+         WHERE operation_id=$1 AND event_type='expansion_mutation')`, f.op.ID).Scan(&reserved); err != nil || reserved {
+		t.Fatal("reserved while locked", err)
+	}
+	checkpoint.Unlocked = true
 	prior, err := observer.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +127,11 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 	if step, err := adapter().advanceProtectedPair(ctx); !step || !errors.Is(err, errExpansionCommit) || sent != 1 {
 		t.Fatal("missing lost response", step, err, sent)
 	}
+	checkpoint.RecoveryVerified = false
+	if _, err := adapter().advanceProtectedPair(ctx); !errors.Is(err, errExpansionHeld) || sent != 1 {
+		t.Fatal("lost recovery evidence", err)
+	}
+	checkpoint.RecoveryVerified = true
 	for _, expected := range []string{"applied", "drain and record SQL", "observe"} {
 		if step, err := adapter().advanceProtectedPair(ctx); !step || err != nil {
 			t.Fatal("restart", expected, step, err)
@@ -127,4 +143,44 @@ func exerciseProtectedPairAdmission(t *testing.T) {
  FROM engine.cluster_state WHERE id=1 AND active_operation_id=$1`, f.op.ID).Scan(&receipt, &events); err != nil || receipt != expansionWire(closed) || events != "pending,applied" || sent != 1 {
 		t.Fatal("unreconciled admission", err, events, sent)
 	}
+	t.Run("recorded_reclose", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rollbackQuietly(tx)
+		intent := expansionMutation{Target: clusterSSHStorageIdentity{"borealis", s.origin.Projection, "example-12"}, From: s.origin, Owner: s.p.operation, Action: "reclose quorum", Before: sha256HexText("original")}
+		recorded := func(value expansionFence) bool {
+			return recordedExpansionCycle(ctx, tx, s.origin, s.p.operation.ID, value)
+		}
+		later := intent.closure()
+		open := s.origin.transition(intent.Owner.ID, false).transition(intent.Owner.ID, false)
+		add := func(state string, m expansionMutation) {
+			if err := insertClusterEvent(ctx, tx, m.Owner.ID, "", s.origin.Installation, "expansion_mutation", state, "isolated",
+				map[string]any{"intent": expansionWire(m), "attempt": m.Owner.Attempt, "generation": m.Owner.Generation, "target": m.Target.UID}, time.Now().Unix()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if recorded(later) {
+			t.Fatal("unexplained epoch")
+		}
+		previous := intent
+		previous.Owner.Attempt++
+		add("applied", previous)
+		add("pending", intent)
+		if recorded(later) || recorded(open) {
+			t.Fatal("pending or wrong attempt")
+		}
+		add("applied", intent)
+		if !recorded(later) || !recorded(open) || recorded(open.transition(intent.Owner.ID, true)) {
+			t.Fatal("evidence failed to bind exact subsequent cycle")
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($1::text),false)::text WHERE id=1`, expansionWire(open)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readClusterSSHExpansionSource(ctx, tx, s.origin, s.p.operation.ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 }

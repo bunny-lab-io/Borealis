@@ -18,6 +18,7 @@ type protectedPair struct {
 	kube    *kubernetesAPIClient
 	db      *sql.DB
 	binding clusterSSHPreparedStoreBinding
+	resume  func(context.Context) (topologyEvidence, error)
 	witness func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
 }
 
@@ -53,7 +54,7 @@ func (c *clusterController) protectedPair(ctx context.Context, op clusterControl
 		return none, errors.Join(errExpansionHeld, err)
 	}
 	b.requiredMarker = clusterSSHPreparedAdmissionRunning
-	return protectedPair{w, r.kube, db, b, witness}, nil
+	return protectedPair{w: w, kube: r.kube, db: db, binding: b, resume: c.startup.resume, witness: witness}, nil
 }
 
 // Only the existing locked operation can append the next receipt. A previous
@@ -66,7 +67,7 @@ func readProtectedIntent(ctx context.Context, tx *sql.Tx, f expansionFence, op o
 		return nil, nil
 	}
 	var m expansionMutation
-	if err != nil || len(raw) > 4096 || json.Unmarshal([]byte(raw), &m) != nil || expansionWire(m) != raw || m.Owner.ID != op.ID || m.From != f ||
+	if err != nil || len(raw) > 4096 || json.Unmarshal([]byte(raw), &m) != nil || expansionWire(m) != raw || m.Owner.ID != op.ID || !m.boundTo(f) ||
 		m.Before == "" || m.Target.Revision == "" || m.Target.UID == "" || m.patch(false) == nil {
 		return nil, errors.Join(errExpansionHeld, err)
 	}
@@ -92,6 +93,30 @@ func (b protectedPair) record(ctx context.Context, tx *sql.Tx, m expansionMutati
 	return commitExpansion(tx)
 }
 
+// A lease can be renewed while the setup key is locked or the recovery
+// checkpoint is unavailable. Neither condition permits a pair mutation.
+// Sample outside the single-connection control transaction, then bind that
+// observation to the verified operation and the transaction's timeline.
+func (b protectedPair) resumeWindow(ctx context.Context) (uint64, time.Time, error) {
+	if b.resume == nil || ctx.Err() != nil {
+		return 0, time.Time{}, errExpansionHeld
+	}
+	e, err := b.resume(ctx)
+	f := b.w.origin
+	if err != nil || ctx.Err() != nil || !e.State.Enabled || e.Seed.ClusterID != f.Installation ||
+		e.Seed.OperationID != f.Operation || e.Database.ClusterUID != f.Database ||
+		e.Database.SystemID != f.System || e.ProjectionUID != f.Projection || e.Database.Timeline == 0 ||
+		e.CurrentOwner != b.w.proof.operation || e.Operation.Kind != "ssh_onboarding" ||
+		e.Operation.CurrentStep != "apply_membership" || !projectTopology(e, time.Now()).CanResume {
+		return 0, time.Time{}, errors.Join(errExpansionHeld, err)
+	}
+	until := e.ValidUntil
+	if e.LeaseUntil.Before(until) {
+		until = e.LeaseUntil
+	}
+	return e.Database.Timeline, until, nil
+}
+
 // A new intent can send once, in the creating call only. Every later tick,
 // even after a lost COMMIT reply, is restricted to observation or conditional
 // invalidation under a verified successor. A request timeout is not a denial.
@@ -103,6 +128,12 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 		return "hold", errExpansionHeld
 	}
 	w.runtime.revoke()
+	timeline, until, blocked := b.resumeWindow(ctx)
+	if blocked == nil {
+		limited, stop := context.WithDeadline(ctx, until)
+		defer stop()
+		ctx = limited
+	}
 	var first *expansionMutation
 	for {
 		tx, err := w.begin(ctx, b.db, true)
@@ -124,6 +155,11 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 		g, now, err := w.checkObservation(ctx, tx, o)
 		if err != nil || g.current != nil || !g.settled || g.pending != nil && (m == nil || *g.pending != *m) {
 			return "hold", errors.Join(errExpansionHeld, err)
+		}
+		// Preserve independent observation while held, including any lost
+		// reply. Defer all writes, including intent receipts, until eligible.
+		if blocked != nil || timeline != g.primary.timeline || !now.Before(until) {
+			return "observe", errors.Join(errExpansionHeld, blocked)
 		}
 		g.pending = m
 		if m != nil {
@@ -166,6 +202,12 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 				if err = tx.Rollback(); err != nil {
 					return "hold", err
 				}
+				receiptTimeline, expires, err := b.resumeWindow(ctx)
+				if err != nil || receiptTimeline != g.primary.timeline {
+					return "hold", errors.Join(errExpansionHeld, err)
+				}
+				receiptCtx, stop := context.WithDeadline(ctx, expires)
+				defer stop()
 				// Receipt takes its own exclusive lock. Revalidate both the original
 				// pair and absence of an outstanding send under that same lock.
 				observe := w.observe
@@ -180,9 +222,13 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 					if err := settledExpansionIntents(ctx, tx, w.origin.Installation); err != nil {
 						return expansionObservation{}, err
 					}
-					return observe(ctx, tx)
+					observation, err := observe(ctx, tx)
+					if err != nil || observation.gate.primary.timeline != receiptTimeline {
+						return expansionObservation{}, errors.Join(errExpansionHeld, err)
+					}
+					return observation, nil
 				}
-				return step, w.receipt(ctx, b.db, step == "prepare SQL for reopen")
+				return step, w.receipt(receiptCtx, b.db, step == "prepare SQL for reopen")
 			}
 			next, ok := g.plan(w.proof, w.origin, r, o.cluster, o.database, now)
 			if !ok {
@@ -217,9 +263,20 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 // as completion. A later tick records the actual outcome under the SQL lock.
 func (b protectedPair) submit(ctx context.Context, g expansionGate, o expansionObservation, r expansionRead, first *expansionMutation) (string, error) {
 	m := g.pending
-	if m == nil || b.kube == nil || b.w.runtime == nil || m.From != b.w.origin || g.current != nil || ctx.Err() != nil {
+	if m == nil || b.kube == nil || b.w.runtime == nil || !m.boundTo(b.w.origin) || g.current != nil || ctx.Err() != nil {
 		return "hold", errExpansionHeld
 	}
+	// The SQL lock was released before network I/O. A restart, locked
+	// setup or replacement since reservation must cancel even a first send.
+	timeline, until, err := b.resumeWindow(ctx)
+	if err != nil || timeline != g.primary.timeline {
+		return "hold", errors.Join(errExpansionHeld, err)
+	}
+	if g.until.Before(until) {
+		until = g.until
+	}
+	ctx, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
 	path, obj := expansionProjection, o.cluster
 	if m.Action == "protect replicas" {
 		path, obj = clusterSSHStoragePostgresPath, o.database
@@ -231,7 +288,7 @@ func (b protectedPair) submit(ctx context.Context, g expansionGate, o expansionO
 		}
 		patch = g.firstSubmission(b.w.proof, b.w.origin, r, o.cluster, o.database, time.Now())
 	} else {
-		patch = g.invalidate(b.w.proof, obj, time.Now())
+		patch = g.invalidate(b.w.proof, b.w.origin, obj, time.Now())
 	}
 	if patch == nil {
 		return "observe", errExpansionHeld

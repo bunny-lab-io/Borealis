@@ -26,10 +26,11 @@ type initialControllerStartup struct {
 	holder        string
 	activated     func(context.Context) (bool, error)
 	refreshGrant  func(context.Context) error
+	resume        func(context.Context) (topologyEvidence, error)
 	pending       func(*clusterController, bool) (initialBoundary, error)
 	deploymentUID string
 	current       func(context.Context) bool
-	acquire       func(context.Context) bool
+	acquire       func(context.Context) (controllerLeaseRoute, bool)
 }
 type controllerStage struct{ sealed, claimed, completed bool }
 
@@ -64,12 +65,12 @@ func (s *initialControllerStartup) serving(ctx context.Context) bool {
 // Acquiring the ordinary controller lease must not require already holding
 // it. It does require a completed handoff, the live target and a current
 // admission decision. Serving rechecks the actual owner after acquisition.
-func (s *initialControllerStartup) mayAcquire(ctx context.Context) bool {
-	if s.acquire == nil {
-		return s.serving(ctx)
-	}
+func (s *initialControllerStartup) leaseRoute(ctx context.Context) (controllerLeaseRoute, bool) {
 	stage, err := s.stage(ctx)
-	return err == nil && stage.completed && s.acquire(ctx) && ctx.Err() == nil
+	if err != nil || !stage.completed || s.acquire == nil {
+		return controllerLeaseRoute{}, false
+	}
+	return s.acquire(ctx)
 }
 
 func (s *initialControllerStartup) openStore(cfg gatewayConfig) (operatorStore, func(), error) {

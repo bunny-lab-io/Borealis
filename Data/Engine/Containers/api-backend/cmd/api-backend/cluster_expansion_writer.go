@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -172,8 +173,18 @@ func (w expansionWriter) checkObservation(ctx context.Context, tx *sql.Tx, o exp
 	if err != nil || !g.controls(w.proof, w.origin, now) {
 		return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, err)
 	}
+	base, ok := w.origin.cycle(g.owner.ID, veto)
+	if !ok {
+		return expansionGate{}, time.Time{}, errExpansionHeld
+	}
+	g.reclosed = expansionFence{}
+	// A just-applied re-close must be observable while its SQL intent is
+	// still pending. Only a settled readback can enable the next drain.
+	if base != w.origin && g.pending == nil && recordedExpansionCycle(ctx, tx, w.origin, g.owner.ID, veto) {
+		g.reclosed = base.transition(g.owner.ID, true)
+	}
 	g.sql = expansionFence{}
-	for _, receipt := range []expansionFence{w.origin, w.origin.transition(g.owner.ID, true), w.origin.transition(g.owner.ID, false)} {
+	for _, receipt := range []expansionFence{base, base.transition(g.owner.ID, true), base.transition(g.owner.ID, false)} {
 		if recorded == expansionWire(receipt) {
 			g.sql = receipt
 			break
@@ -273,7 +284,11 @@ func (w expansionWriter) receipt(ctx context.Context, db *sql.DB, reopen bool) e
 	if err := settledExpansionEffects(ctx, tx, w.origin.Installation); err != nil {
 		return err
 	}
-	next := w.origin.transition(g.owner.ID, !reopen)
+	next := g.quorum
+	if reopen {
+		next.Closed = false
+		next.Epoch++
+	}
 	change, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state
  SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($3::text),false)::text
  WHERE id=1 AND cluster_id=$1 AND config_json::jsonb->>'expansion_drain'=$2`, w.origin.Installation, expansionWire(g.sql), expansionWire(next))
@@ -364,4 +379,29 @@ func alignedExpansionSenders(g expansionGate, row expansionSQL, senders []expans
 		}
 	}
 	return len(ready) == 2 && synchronousExpansion(row.policy, g.primary.member, eligible, ready, ready, senders, flush)
+}
+
+// An advanced epoch is not a receipt. Only an applied, target-bound re-close
+// under this operation's current attempt can authorize another drain. A lost
+// reply is reconciled first through the normal pending-intent path.
+func recordedExpansionCycle(ctx context.Context, reader clusterSSHParentReader, origin expansionFence, id string, observed expansionFence) bool {
+	base, ok := origin.cycle(id, observed)
+	if !ok || base == origin {
+		return ok
+	}
+	var raw string
+	var attempt int64
+	if err := reader.QueryRowContext(ctx, `SELECT e.details_json::jsonb->>'intent',o.attempt
+ FROM engine.cluster_operation_events e JOIN engine.cluster_operations o ON o.id=e.operation_id
+ WHERE e.cluster_id=$1 AND o.id=$2 AND e.event_type='expansion_mutation' AND e.state='applied'
+ AND e.details_json::jsonb->>'target'=$3
+ AND (e.details_json::jsonb->>'intent')::jsonb->>'Action'='reclose quorum'
+ ORDER BY e.id DESC LIMIT 1`, origin.Installation, id, origin.Projection).Scan(&raw, &attempt); err != nil {
+		return false
+	}
+	var m expansionMutation
+	return len(raw) <= 4096 && json.Unmarshal([]byte(raw), &m) == nil && raw == expansionWire(m) && m.boundTo(origin) &&
+		m.Action == "reclose quorum" && m.closure() == base.transition(id, true) && m.Before != "" && m.Target.UID == origin.Projection &&
+		m.Target.Name == "borealis" && m.Target.Revision != "" && m.Owner.ID == id && attempt > 0 && m.Owner.Attempt == attempt &&
+		m.Owner.Holder != "" && m.Owner.Generation > 0
 }

@@ -1,0 +1,80 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/netip"
+	"strconv"
+	"time"
+)
+
+// A lease may be needed to recover under a closed veto. Match the permanent
+// database identity, not an open epoch, a completed operation or a grant.
+type controllerLeaseRoute struct {
+	origin   expansionFence
+	address  string
+	timeline uint64
+	until    time.Time
+}
+
+func controllerRoute(e topologyEvidence, members []expansionMember, origin expansionFence, now time.Time) (controllerLeaseRoute, bool) {
+	v := projectTopology(e, now)
+	if e.Seed.ClusterID != origin.Installation || e.Database.ClusterUID != origin.Database ||
+		e.Database.SystemID != origin.System || e.ProjectionUID != origin.Projection || !e.State.Enabled ||
+		!e.Fenced || !e.Quorum || e.State.HMRState != "inactive" || !v.DatabaseReady ||
+		(v.Phase != topologySettled && v.Phase != topologyDegraded && v.Phase != topologyTransition) {
+		return controllerLeaseRoute{}, false
+	}
+	target := controllerLeaseRoute{origin: origin, timeline: e.Database.Timeline, until: e.ValidUntil}
+	for _, m := range members {
+		if m.nodeID == e.Database.PrimaryNodeID {
+			if target.address != "" || !clusterSSHStorageInstanceRE.MatchString(m.member) || m.address == "" {
+				return controllerLeaseRoute{}, false
+			}
+			target.address = m.address
+		}
+	}
+	ip, err := netip.ParseAddr(target.address)
+	return target, err == nil && ip.IsGlobalUnicast() && target.valid(now)
+}
+
+func (t controllerLeaseRoute) valid(now time.Time) bool {
+	return t.address != "" && t.timeline > 0 && t.timeline <= 1<<32-1 &&
+		now.Before(t.until) && t.origin.System != 0 && vipScopeUUID(t.origin.Installation) &&
+		vipScopeUUID(t.origin.Projection) && vipScopeUUID(t.origin.Database) && t.origin.Projection != t.origin.Database
+}
+
+// Every bounded lease request dials a new socket. A prior successful probe on
+// a different connection cannot authorize this mutation. Check the endpoint
+// and lock the matching installation in the very statement writing the lease.
+func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecutor, holder string) (bool, error) {
+	if executor == nil || holder == "" || !t.valid(time.Now()) || ctx.Err() != nil {
+		return false, errBootstrapPassive
+	}
+	result, err := executor.ExecContext(ctx, `INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
+ SELECT $1,$2,stamp+$3::bigint,stamp FROM engine.cluster_state s
+ CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS stamp) n
+ WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$4 AND s.hmr_state='inactive'
+ AND (s.config_json::jsonb->>'expansion_drain')::jsonb->>'Installation'=$4
+ AND (s.config_json::jsonb->>'expansion_drain')::jsonb->>'System'=$7
+ AND (s.config_json::jsonb->>'expansion_drain')::jsonb->>'Projection'=$5
+ AND (s.config_json::jsonb->>'expansion_drain')::jsonb->>'Database'=$6
+ AND NOT pg_catalog.pg_is_in_recovery() AND current_setting('transaction_read_only')='off'
+ AND current_setting('synchronous_commit')='on' AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')
+ AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$7
+ AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$8
+ AND host(inet_server_addr())=$9 AND clock_timestamp()<$10
+ AND current_database()=$11 AND current_user=$12
+ FOR SHARE OF s NOWAIT
+ ON CONFLICT(name) DO UPDATE SET holder=EXCLUDED.holder, expires_at=EXCLUDED.expires_at, updated_at=EXCLUDED.updated_at
+ WHERE (engine.cluster_application_leases.holder=EXCLUDED.holder
+ OR engine.cluster_application_leases.expires_at < EXCLUDED.updated_at) AND clock_timestamp()<$10`,
+		clusterControllerLeaseName, holder, int64(clusterControllerLeaseTTL/time.Second),
+		t.origin.Installation, t.origin.Projection, t.origin.Database,
+		strconv.FormatUint(t.origin.System, 10), fmt.Sprintf("%08X", t.timeline), t.address, t.until, "borealis", "borealis")
+	if err != nil {
+		return false, err
+	}
+	rows, err := result.RowsAffected()
+	return rows == 1 && ctx.Err() == nil && time.Now().Before(t.until), err
+}

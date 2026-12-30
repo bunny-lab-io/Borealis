@@ -1598,15 +1598,22 @@ func (c *clusterController) acquireLease(ctx context.Context) (bool, error) {
 	}
 	acquireCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if c.startup != nil && !c.startup.mayAcquire(acquireCtx) {
-		return false, errBootstrapPassive
-	}
 	started := time.Now()
-	executor := c.leaseTransport
-	if executor == nil {
-		executor = c.store.db
+	var owned bool
+	var err error
+	if c.startup != nil {
+		target, ok := c.startup.leaseRoute(acquireCtx)
+		if !ok {
+			return false, errBootstrapPassive
+		}
+		owned, err = target.acquire(acquireCtx, c.leaseTransport, c.holder)
+	} else {
+		executor := c.leaseTransport
+		if executor == nil {
+			executor = c.store.db
+		}
+		owned, err = writeControllerLease(acquireCtx, executor, c.holder, c.now().UTC().Unix())
 	}
-	owned, err := writeControllerLease(acquireCtx, executor, c.holder, c.now().UTC().Unix())
 	if owned && err == nil {
 		c.leaseConfirmedAt.Store(&started)
 	}

@@ -260,15 +260,19 @@ func (h protectedFirstBootHost) startup(w *expansionWriter) (*initialControllerS
 	// The first lease can precede its own runtime grant. It cannot confer
 	// application authority. The fresh sample and protected pool enforce that
 	// at dispatch and again before committing the transaction.
-	start.acquire = func(ctx context.Context) bool {
-		e, _, err := h.runtime(ctx)
-		if err != nil || e.Seed != h.custody.Intent.Seed || e.Database.ClusterUID != w.origin.Database ||
-			e.Database.SystemID != w.origin.System || e.ProjectionUID != w.origin.Projection || !e.State.Enabled ||
-			!e.Fenced || !e.Quorum || e.State.HMRState != "inactive" {
-			return false
+	start.acquire = func(ctx context.Context) (controllerLeaseRoute, bool) {
+		e, members, err := h.runtime(ctx)
+		if err != nil || e.Seed != h.custody.Intent.Seed {
+			return controllerLeaseRoute{}, false
 		}
-		v := projectTopology(e, h.custody.Clock())
-		return v.DatabaseReady && (v.Phase == topologySettled || v.Phase == topologyDegraded || v.Phase == topologyTransition)
+		return controllerRoute(e, members, w.origin, h.custody.Clock())
+	}
+	start.resume = func(ctx context.Context) (topologyEvidence, error) {
+		e, _, err := h.runtime(ctx)
+		if err != nil || e.Seed != h.custody.Intent.Seed || start.holder == "" || e.CurrentOwner.Holder != start.holder {
+			return topologyEvidence{}, errors.Join(errBootstrapPassive, err)
+		}
+		return e, ctx.Err()
 	}
 	start.refreshGrant = func(ctx context.Context) error {
 		e, members, err := h.runtime(ctx)

@@ -268,7 +268,8 @@ func TestInitialProtectedControllerStartup(t *testing.T) {
 	if start.pendingDB == cc.store.db || start.pendingDB.Stats().MaxOpenConnections != 1 {
 		t.Fatal("unrestricted lease pool")
 	}
-	if err := cc.runOnce(ctx); err != nil || start.mayAcquire(ctx) || start.serving(ctx) || lease.calls.Load() != 0 || start.pendingDB.Stats().OpenConnections != 0 {
+	_, eligible := start.leaseRoute(ctx)
+	if err := cc.runOnce(ctx); err != nil || eligible || start.serving(ctx) || lease.calls.Load() != 0 || start.pendingDB.Stats().OpenConnections != 0 {
 		t.Fatal("pre-seal effect", err)
 	}
 	a := newGoAegisService(start.pendingDB, nil)

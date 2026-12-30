@@ -47,9 +47,10 @@ func readClusterSSHExpansionSource(ctx context.Context, reader clusterSSHParentR
 		return clusterSSHQueueSource{}, errClusterConflict
 	}
 	var receipt string
+	var f expansionFence
 	if clusterBootstrapObject([]byte(source.ConfigJSON), map[string]any{"expansion_drain": &receipt}) != nil ||
-		(receipt != start && receipt != expansionWire(origin.transition(operationID, true)) &&
-			receipt != expansionWire(origin.transition(operationID, false))) {
+		len(receipt) > 2048 || json.Unmarshal([]byte(receipt), &f) != nil || receipt != expansionWire(f) ||
+		!recordedExpansionCycle(ctx, reader, origin, operationID, f) {
 		return clusterSSHQueueSource{}, errClusterConflict
 	}
 	return source, nil

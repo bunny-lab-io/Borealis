@@ -269,6 +269,9 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 			t.Fatal(err)
 		}
 	}
+	t.Run("protected_controller_lease", func(t *testing.T) {
+		exerciseProtectedLease(t, ctx, db, s.origin, s.p.timeline)
+	})
 	_, err := db.ExecContext(ctx, `INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
  VALUES ($1,$2,$3,$4)`, clusterControllerLeaseName, s.g.owner.Holder, s.g.until.Unix(), s.now.Unix())
 	must(err)

@@ -96,7 +96,7 @@ func (w expansionWriter) appliedExpansion(o expansionObservation) bool {
 	for action, obj := range map[string]map[string]any{"open quorum": o.cluster, "protect replicas": o.database} {
 		var m expansionMutation
 		raw := expansionAnnotation(obj, expansionReceiptKey)
-		if len(raw) > 4096 || json.Unmarshal([]byte(raw), &m) != nil || m.Action != action || m.From != w.origin ||
+		if len(raw) > 4096 || json.Unmarshal([]byte(raw), &m) != nil || m.Action != action || !m.boundTo(w.origin) ||
 			m.Owner.ID != w.proof.operation.ID || m.Owner.Attempt != w.proof.operation.Attempt || m.Owner.Attempt < 1 ||
 			m.Owner.Holder == "" || m.Owner.Generation < 1 || m.Before == "" || m.outcome(obj) != "applied" {
 			return false
@@ -225,6 +225,9 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 			return err
 		}
 		if e.State.DesiredSize == 3 {
+			if !recordedExpansionCycle(ctx, tx, w.origin, w.proof.operation.ID, sample.grant.fence) {
+				return errExpansionHeld
+			}
 			if err := w.completedExpansion(ctx, tx); err != nil {
 				return err
 			}
@@ -313,7 +316,7 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 		}
 		return sample, true
 	}
-	if f != w.origin.transition(w.proof.operation.ID, false) || w.proof.uid != f.Database || w.proof.operation.ID == w.origin.Operation ||
+	if base, ok := w.origin.cycle(w.proof.operation.ID, f); !ok || f != base.transition(w.proof.operation.ID, false) || w.proof.uid != f.Database || w.proof.operation.ID == w.origin.Operation ||
 		!g.protected || g.canary != g.lineup() || !w.appliedExpansion(o) {
 		return none, false
 	}
@@ -382,7 +385,7 @@ func synchronousExpansion(policy, primary string, eligible map[string]bool, assi
 		seen[s.name] = true
 		// A returning sender can be catching up alongside the verified
 		// synchronous one. Its existence alone neither adds nor removes a vote.
-		if ready[s.name] == "" && textInSet(s.state, "catchup", "streaming") && textInSet(s.sync, "async", "quorum") {
+		if ready[s.name] == "" && textInSet(s.state, "catchup", "streaming") && s.sync == "async" {
 			continue
 		}
 		flush, ok := recoveryDatabaseWAL(s.flush)

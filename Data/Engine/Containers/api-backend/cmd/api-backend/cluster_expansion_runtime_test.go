@@ -387,6 +387,11 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 	}
 	// FQ excludes the primary even when the SQL sender list retains its
 	// name. A returning known peer in catchup does not establish durability.
+	unproved := runtimeFixtureFor(s, 3, 2)
+	unproved.senders = append(unproved.senders, expansionSender{unproved.m[2].member, unproved.m[2].address, "streaming", "quorum", unproved.senders[0].flush})
+	if _, ok := unproved.sample(w); ok {
+		t.Fatal("unverified returning sender could supply the sole synchronous ACK")
+	}
 	recovering := runtimeFixtureFor(s, 3, 2)
 	recovering.sql.policy = `ANY 1 ("borealis-postgres-1", "borealis-postgres-2")`
 	clusterSSHStorageMap(recovering.o.publication, "status")["standbyNames"] = []any{recovering.m[1].member}
@@ -430,6 +435,55 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 	}
 	if s.effects["open quorum"] != 1 || s.effects["protect replicas"] != 1 || s.effects["close quorum"] != 1 {
 		t.Fatal(s.effects)
+	}
+	// Protection lost at an opening must not permanently strand the pair.
+	// Exercise a second loss too. No count or policy submission is repeated.
+	for round := 0; round < 2; round++ {
+		s.testedReplicas()
+		old := s.g.sql
+		delete(s.published, "status")
+		close, ok := s.plan()
+		if !ok || close.Action != "reclose quorum" || !close.boundTo(s.origin) || !s.deliver(t, s.cr, close.patch(false)) {
+			t.Fatal("re-close", round)
+		}
+		reclosed := close.closure()
+		s.testedReplicas()
+		s.g.canary = s.g.lineup()
+		g, _ := s.observe()
+		if g.next(s.p, s.origin, s.now) != "hold" {
+			t.Fatal("unsettled close")
+		}
+		s.g.reclosed = reclosed
+		g, _ = s.observe()
+		if g.next(s.p, s.origin, s.now) != "drain and record SQL" {
+			t.Fatal("missing drain")
+		}
+		s.g.sql = reclosed
+		if s.g.next(s.p, s.origin, s.now) != "observe" {
+			t.Fatal("accepted stale canary")
+		}
+		s.g.canaryFence = reclosed
+		if s.g.next(s.p, s.origin, s.now) != "prepare SQL for reopen" {
+			t.Fatal("re-drain stranded")
+		}
+		s.g.sql = old.transition(s.p.operation.ID, false)
+		open, ok := s.plan()
+		if !ok || open.Action != "open quorum" || open.From != old || !open.boundTo(s.origin) {
+			t.Fatal("reopen", open)
+		}
+		s.g.pending = &open
+		patch := s.firstSubmission()
+		if !s.deliver(t, s.cr, patch) || s.deliver(t, s.cr, patch) || open.outcome(s.cr) != "applied" || close.outcome(s.cr) != "unresolved" {
+			t.Fatal("lost acknowledgement")
+		}
+		s.g.pending = nil
+		g, _ = s.observe()
+		if g.next(s.p, s.origin, s.now) != "complete" || s.effects["protect replicas"] != 1 {
+			t.Fatal("policy replay or transition stranded")
+		}
+		if _, ok := runtimeFixtureFor(s, 3, 2).sample(w); !ok {
+			t.Fatal("recovery did not carry into runtime")
+		}
 	}
 	f := runtimeFixtureFor(s, 3, 2)
 	delete(clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations"), expansionReceiptKey)
