@@ -250,3 +250,40 @@ func TestProtectedGatewayProbesAndPendingFanout(t *testing.T) {
 		}
 	}
 }
+
+func TestProtectedStatementLifetime(t *testing.T) {
+	life, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	tx := protectedTx{ctx: life}
+	first, release := tx.statement(context.Background())
+	deadline, bounded := first.Deadline()
+	end, _ := life.Deadline()
+	if !bounded || !deadline.Equal(end) || first.Err() != nil {
+		t.Fatal("unbounded statement")
+	}
+	release()
+	if first.Err() == nil || life.Err() != nil {
+		t.Fatal("releasing a statement must preserve the transaction")
+	}
+	parent, stop := context.WithTimeout(context.Background(), time.Second/2)
+	defer stop()
+	second, done := tx.statement(parent)
+	defer done()
+	deadline, _ = second.Deadline()
+	end, _ = parent.Deadline()
+	stop()
+	if !deadline.Equal(end) || second.Err() == nil || life.Err() != nil {
+		t.Fatal("caller deadline or cancellation lost")
+	}
+	third, finish := tx.statement(context.Background())
+	defer finish()
+	cancel()
+	select {
+	case <-third.Done():
+		if !errors.Is(third.Err(), context.Canceled) {
+			t.Fatal("active statement survived cancellation")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("transaction cancellation did not reach statement")
+	}
+}

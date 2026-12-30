@@ -186,12 +186,27 @@ func (c *protectedConn) start(ctx context.Context, q string, args []driver.Named
 	}
 	return values, implicit, nil
 }
+
+// BeginTx cancellation alone may wait for a running driver call. Bound the
+// statement itself by both the caller and transaction, including row reads.
+func (t *protectedTx) statement(ctx context.Context) (context.Context, context.CancelFunc) {
+	deadline, _ := t.ctx.Deadline() // BeginTx always sets a bounded lifetime
+	call, cancel := context.WithDeadline(ctx, deadline)
+	stop := context.AfterFunc(t.ctx, cancel)
+	if t.ctx.Err() != nil {
+		cancel()
+	}
+	return call, func() { stop(); cancel() }
+}
+
 func (c *protectedConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	values, implicit, err := c.start(ctx, q, args)
 	if err != nil {
 		return nil, err
 	}
-	result, err := c.current.tx.ExecContext(ctx, q, values...)
+	call, release := c.current.statement(ctx)
+	result, err := c.current.tx.ExecContext(call, q, values...)
+	release()
 	if implicit {
 		if err != nil {
 			_ = c.current.Rollback()
@@ -206,8 +221,10 @@ func (c *protectedConn) QueryContext(ctx context.Context, q string, args []drive
 	if err != nil {
 		return nil, err
 	}
-	rows, err := c.current.tx.QueryContext(ctx, q, values...)
+	call, release := c.current.statement(ctx)
+	rows, err := c.current.tx.QueryContext(call, q, values...)
 	if err != nil {
+		release()
 		if implicit {
 			_ = c.current.Rollback()
 		}
@@ -216,12 +233,13 @@ func (c *protectedConn) QueryContext(ctx context.Context, q string, args []drive
 	names, err := rows.Columns()
 	if err != nil {
 		_ = rows.Close()
+		release()
 		if implicit {
 			_ = c.current.Rollback()
 		}
 		return nil, err
 	}
-	r := &protectedRows{rows: rows, names: names}
+	r := &protectedRows{rows: rows, names: names, release: release}
 	if implicit {
 		r.tx = c.current
 	}
@@ -229,15 +247,20 @@ func (c *protectedConn) QueryContext(ctx context.Context, q string, args []drive
 }
 
 type protectedRows struct {
-	rows  *sql.Rows
-	names []string
-	tx    *protectedTx
+	rows    *sql.Rows
+	names   []string
+	tx      *protectedTx
+	release context.CancelFunc
 }
 
 func (r *protectedRows) Columns() []string { return r.names }
 func (r *protectedRows) finish(err error) error {
 	if closeErr := r.rows.Close(); err == nil {
 		err = closeErr
+	}
+	if r.release != nil {
+		r.release()
+		r.release = nil
 	}
 	if r.tx != nil {
 		t := r.tx
