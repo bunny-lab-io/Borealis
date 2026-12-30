@@ -52,12 +52,26 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 	if complete && bootRequired {
 		recordAdmittedRecoveryArtifact(original.queue.ConfigJSON, details)
 	}
+	member := c.currentMembership()
+	if member != nil {
+		if !bootRequired || member.check(ctx) != nil {
+			return errExpansionHeld
+		}
+		if !complete {
+			b.requiredMarker = clusterSSHPreparedAdmissionRunning
+		}
+	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return errClusterConflict
 	}
 	defer tx.Rollback()
-	now, err := b.lock(ctx, tx)
+	var now int64
+	if member == nil {
+		now, err = b.lock(ctx, tx)
+	} else {
+		now, err = b.lockForExpansion(ctx, tx, member.origin)
+	}
 	if err != nil {
 		return err
 	}
@@ -147,9 +161,9 @@ func (c *clusterController) settleClusterSSHPreparedAdmission(ctx context.Contex
 			_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step=CASE WHEN $3 THEN 'activate_member_boot' ELSE 'complete' END,state=CASE WHEN $3 THEN 'running' ELSE 'succeeded' END,error_text=NULL,finished_at=CASE WHEN $3 THEN NULL ELSE $2::bigint END,updated_at=$2 WHERE id=$1`, operation.ID, now, bootRequired)
 		}
 		if err == nil {
-			result, stateErr := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_size=3,desired_size=3,status='Healthy',
+			result, stateErr := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_size=3,desired_size=3,status=CASE WHEN $4::boolean THEN 'Pending Quorum' ELSE 'Healthy' END,
  config_json=CASE WHEN (config_json::jsonb ?| array['current_admission_operation_id','current_recovery_artifact_admission_id']) THEN (config_json::jsonb-'current_admission_operation_id'-'current_recovery_artifact_admission_id')::text ELSE config_json END,
- active_operation_id=CASE WHEN $3 THEN active_operation_id ELSE NULL END,updated_at=$2 WHERE id=1 AND active_operation_id=$1 AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active')=3`, operation.ID, now, bootRequired)
+ active_operation_id=CASE WHEN $3 THEN active_operation_id ELSE NULL END,updated_at=$2 WHERE id=1 AND active_operation_id=$1 AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active')=3`, operation.ID, now, bootRequired, member != nil)
 			if stateErr != nil {
 				return errClusterConflict
 			}

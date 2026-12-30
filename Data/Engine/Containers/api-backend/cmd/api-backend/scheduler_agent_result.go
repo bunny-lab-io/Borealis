@@ -107,7 +107,7 @@ func (r schedulerAgentResult) boundResult(raw, digest string) (map[string]json.R
 
 // A retry must pass the same authorization and content checks as a first
 // report. Only a successful transaction (including the lease check) can ack.
-func (r schedulerAgentResult) settle(ctx context.Context, tx *sql.Tx) error {
+func (r schedulerAgentResult) settle(ctx context.Context, tx *sql.Tx, protected bool) error {
 	status, digest, err := r.normalized()
 	if err != nil {
 		return err
@@ -149,6 +149,11 @@ func (r schedulerAgentResult) settle(ctx context.Context, tx *sql.Tx) error {
 			return errResultBinding
 		}
 		return nil
+	}
+	if protected {
+		if err := reconcileProtectedScriptReceipt(ctx, tx, raw, r.Job); err != nil {
+			return err
+		}
 	}
 	if !validWorkerChargeLedger(ledger) {
 		return errResultBinding
@@ -321,7 +326,7 @@ func (m *goSchedulerManager) commitPendingAgentResult(ctx context.Context, p pen
 		return err
 	}
 	defer rollbackQuietly(tx)
-	if err = report.settle(ctx, tx); err != nil {
+	if err = report.settle(ctx, tx, m.cfg.protected != nil); err != nil {
 		return err
 	}
 	ack, err := sealQueuedResult(p.key, agentResultCommitted, report)
@@ -393,4 +398,84 @@ func (m *goSchedulerManager) processAgentResults(ctx context.Context) error {
 		}
 	}
 	return failures
+}
+
+// A charged Agent operation can finish before the original dispatch reply.
+// Reconcile only the scheduler's exact prior script reservation, while the
+// elected scheduler still holds the activity and original charge. Failure
+// anywhere in result settlement rolls this update back too.
+func reconcileProtectedScriptReceipt(ctx context.Context, tx *sql.Tx, activity string, job int64) error {
+	meta, err := schedulerAdmissionMetadata(activity)
+	if err != nil {
+		return err
+	}
+	if meta["scheduler_execution_id"] == nil && meta["scheduler_work_id"] == nil && meta["scheduler_holder"] == nil && meta["scheduler_generation"] == nil {
+		return nil
+	}
+	var id, gen int64
+	var holder, execution string
+	if json.Unmarshal(meta["scheduler_execution_id"], &execution) != nil || json.Unmarshal(meta["scheduler_work_id"], &id) != nil ||
+		json.Unmarshal(meta["scheduler_holder"], &holder) != nil || json.Unmarshal(meta["scheduler_generation"], &gen) != nil || id <= 0 || gen <= 0 || holder == "" {
+		return errResultBinding
+	}
+	index, ok := strings.CutPrefix(execution, fmt.Sprintf("work:%d:script:", id))
+	i, e := strconv.ParseUint(index, 10, 63)
+	if !ok || e != nil || strconv.FormatUint(i, 10) != index {
+		return errResultBinding
+	}
+	key := "script:" + index
+	// Do not invert the ordinary work-item -> activity lock order.
+	var raw string
+	if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM engine.job_scheduler_work_items
+ WHERE id=$1 AND kind=$2 AND attempt_count>=$3 FOR UPDATE NOWAIT`, id, schedulerKindScheduledRun, gen).Scan(&raw); err != nil {
+		return err
+	}
+	payload, err := schedulerAdmissionMetadata(raw)
+	if err != nil {
+		return err
+	}
+	var records map[string]schedulerExecutionRecord
+	if err = json.Unmarshal(payload["executions"], &records); err != nil {
+		return errResultBinding
+	}
+	record := records[key]
+	if record.ID != execution || record.ActivityID != job || record.Holder != holder || record.Generation != gen ||
+		record.ResultID != strconv.FormatInt(job, 10) || !stringInSet(record.State, "dispatching", "acknowledged") {
+		return errResultBinding
+	}
+	if record.State == "acknowledged" {
+		return nil
+	}
+	record.State = "acknowledged"
+	return storeSchedulerExecution(withSchedulerExecution(ctx, key), tx, schedulerWorkItem{ID: id}, record)
+}
+
+// Called with the original work item locked. Acknowledged dispatch does not
+// imply successful execution. Preserve both failed and successful receipts.
+func confirmedScriptReceipt(ctx context.Context, tx *sql.Tx, item schedulerWorkItem, job int64) bool {
+	record, err := loadSchedulerExecution(ctx, tx, item)
+	if err != nil || item.Kind != schedulerKindScheduledRun || record.State != "acknowledged" || job <= 0 ||
+		record.ActivityID != job || record.ResultID != strconv.FormatInt(job, 10) || record.Holder != item.LeaseOwner ||
+		record.Generation != item.AttemptCount {
+		return false
+	}
+	var raw, status, stdout, stderr string
+	if tx.QueryRowContext(ctx, `SELECT metadata_json,status,stdout,stderr FROM engine.activity_history
+  WHERE id=$1 AND finished_at IS NOT NULL AND metadata_json::jsonb->>'scheduler_execution_id'=$2
+  AND metadata_json::jsonb->>'scheduler_holder'=$3 AND metadata_json::jsonb->>'scheduler_generation'=$4
+  AND metadata_json::jsonb->>'scheduler_work_id'=$5 FOR SHARE NOWAIT`, job, record.ID, record.Holder,
+		strconv.FormatInt(record.Generation, 10), strconv.FormatInt(item.ID, 10)).Scan(&raw, &status, &stdout, &stderr) != nil {
+		return false
+	}
+	meta, err := schedulerAdmissionMetadata(raw)
+	if err != nil {
+		return false
+	}
+	op, err := schedulerAdmissionMetadata(string(meta[schedulerWorkerOperationKey]))
+	proof, valid := grantedWorkerReceipt(job, op)
+	if err != nil || !valid || proof == nil || proof.kind != "quick_job_run" || proof.digest == "" {
+		return false
+	}
+	digest, err := schedulerTerminalReceiptDigest(job, status, stdout, stderr, proof.token)
+	return err == nil && digest == proof.digest
 }

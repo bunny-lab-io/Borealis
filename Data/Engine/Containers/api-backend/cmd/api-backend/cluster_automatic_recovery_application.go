@@ -207,7 +207,10 @@ func recoverySingleReplica(status map[string]any) bool {
 	return true
 }
 
-func recoveryApplicationCurrentRollout(deployment, rs, pod map[string]any, b clusterAutomaticRecoveryWorkloadBinding, name, node, runtimeImage string) bool {
+// Selection precedes readiness. A process may need to authenticate to the
+// claimed controller before its first Ready probe, never while an old or
+// unobserved ReplicaSet can still be executing.
+func selectedApplicationRollout(deployment, rs, pod map[string]any, image, name, node string) bool {
 	for _, object := range []map[string]any{deployment, rs, pod} {
 		if !recoveryApplicationLabels(clusterSSHStorageMap(clusterSSHStorageMap(object, "metadata"), "labels"), name, node) {
 			return false
@@ -218,23 +221,43 @@ func recoveryApplicationCurrentRollout(deployment, rs, pod map[string]any, b clu
 		generation, genOK := clusterSSHStorageInteger(clusterSSHStorageMap(object, "metadata")["generation"])
 		observed, observedOK := clusterSSHStorageInteger(status["observedGeneration"])
 		replicas, replicasOK := clusterSSHStorageInteger(spec["replicas"])
-		ready, readyOK := clusterSSHStorageInteger(status["readyReplicas"])
-		if !genOK || generation < 1 || !observedOK || generation != observed || !replicasOK || replicas != 1 || !readyOK || ready != 1 || !recoverySingleReplica(status) {
+		if value, exists := status["terminatingReplicas"]; exists {
+			if n, valid := clusterSSHStorageInteger(value); !valid || n != 0 {
+				return false
+			}
+		}
+		active, activeOK := clusterSSHStorageInteger(status["replicas"])
+		if !genOK || generation < 1 || !observedOK || generation != observed || !replicasOK || replicas != 1 || !activeOK || active != 1 {
 			return false
 		}
 		template := clusterSSHStorageMap(spec, "template")
 		labels := clusterSSHStorageMap(clusterSSHStorageMap(template, "metadata"), "labels")
 		if !recoveryApplicationLabels(labels, name, node) || !recoveryApplicationSelector(clusterSSHStorageMap(clusterSSHStorageMap(spec, "selector"), "matchLabels"), labels) ||
 			!recoveryApplicationSelector(clusterSSHStorageMap(clusterSSHStorageMap(spec, "selector"), "matchLabels"), clusterSSHStorageMap(clusterSSHStorageMap(pod, "metadata"), "labels")) ||
-			!recoveryApplicationContainer(clusterSSHStorageMap(template, "spec"), name, b.Image) {
+			!recoveryApplicationContainer(clusterSSHStorageMap(template, "spec"), name, image) {
 			return false
 		}
 	}
-	for _, key := range []string{"availableReplicas", "updatedReplicas"} {
-		v, ok := clusterSSHStorageInteger(clusterSSHStorageMap(deployment, "status")[key])
-		if !ok || v != 1 {
+	updated, ok := clusterSSHStorageInteger(clusterSSHStorageMap(deployment, "status")["updatedReplicas"])
+	return ok && updated == 1
+}
+
+func recoveryApplicationCurrentRollout(deployment, rs, pod map[string]any, b clusterAutomaticRecoveryWorkloadBinding, name, node, runtimeImage string) bool {
+	return selectedApplicationRollout(deployment, rs, pod, b.Image, name, node) &&
+		selectedRolloutReady(deployment, rs, pod, b, name, node, runtimeImage)
+}
+
+func selectedRolloutReady(deployment, rs, pod map[string]any, b clusterAutomaticRecoveryWorkloadBinding, name, node, runtimeImage string) bool {
+	for _, object := range []map[string]any{deployment, rs} {
+		status := clusterSSHStorageMap(object, "status")
+		ready, ok := clusterSSHStorageInteger(status["readyReplicas"])
+		if !ok || ready != 1 || !recoverySingleReplica(status) {
 			return false
 		}
+	}
+	available, ok := clusterSSHStorageInteger(clusterSSHStorageMap(deployment, "status")["availableReplicas"])
+	if !ok || available != 1 {
+		return false
 	}
 	spec, status := clusterSSHStorageMap(pod, "spec"), clusterSSHStorageMap(pod, "status")
 	if spec["nodeName"] != node || !recoveryApplicationContainer(spec, name, b.Image) || status["phase"] != "Running" || !validSourceConditions(status) || !sourceConditionTrue(status, "Ready") {

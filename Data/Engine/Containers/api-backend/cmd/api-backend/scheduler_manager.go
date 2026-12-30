@@ -271,6 +271,20 @@ func (m *goSchedulerManager) runLeader(ctx context.Context) error {
 		case <-minuteTimer.C:
 		}
 		now := time.Now().Unix()
+		if m.cfg.protected != nil {
+			if _, err := m.cfg.protected.currentRuntimeGrant(); err != nil {
+				if clusterWorkerRoutesEnabled() {
+					if e := m.processAgentResults(settlementContext(ctx)); e != nil {
+						log.Printf("terminal settlement deferred: %v", e)
+					}
+				}
+				if !nextTick.After(time.Now()) {
+					nextTick = nextScheduledMinute(time.Now())
+					minuteTimer.Reset(time.Until(nextTick))
+				}
+				continue
+			}
+		}
 		if err := m.heartbeatManager(ctx); err != nil {
 			log.Printf("job-scheduler manager heartbeat failed: %v", err)
 		}
@@ -335,6 +349,13 @@ func (m *goSchedulerManager) acquireSchedulerLeadership(ctx context.Context, hol
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	executor := m.leaseTransport
+	if m.cfg.protected != nil {
+		if d, ok := m.store.db.Driver().(protectedDriver); !ok || d.runtime == nil || d.runtime != m.cfg.protected.runtime {
+			return false, errExpansionHeld
+		}
+		executor = m.store.db
+		ctx = settlementContext(ctx)
+	}
 	if executor == nil {
 		executor = m.store.db
 	}
@@ -373,7 +394,7 @@ func (m *goSchedulerManager) ensureTables(ctx context.Context) error {
 		if !ok || d.runtime == nil || d.runtime != m.cfg.protected.runtime {
 			return errExpansionHeld
 		}
-		return verifySchedulerTables(ctx, m.store.db)
+		return verifySchedulerTables(settlementContext(ctx), m.store.db)
 	}
 	conn, err := m.store.db.Conn(ctx)
 	if err != nil {
@@ -1835,23 +1856,27 @@ func (m *goSchedulerManager) spawnSiteWorker(ctx context.Context, siteID int64) 
 }
 
 func (m *goSchedulerManager) spawnK3sSiteWorker(ctx context.Context, siteID int64, siteName string, workerGUID string, containerName string, remoteOpsPort int64, remoteDesktopPort int64) error {
-	if m.cfg.protected != nil {
+	if m.cfg.protected != nil && !m.canSpawn(ctx) {
 		return errExpansionHeld // never reserve Starting for a held launch
 	}
-	if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, schedulerWorkerObservation{status: schedulerWorkerStatusStarting, lanes: []string{}}, 0, map[string]any{
-		"lifecycle_owner": "borealis-operator",
-		"route_kind":      "site_worker",
-		"worker_guid":     workerGUID,
-	}); err != nil {
-		return err
+	if m.cfg.protected == nil {
+		if err := m.upsertWorker(ctx, workerGUID, containerName, siteID, schedulerWorkerObservation{status: schedulerWorkerStatusStarting, lanes: []string{}}, 0, map[string]any{
+			"lifecycle_owner": "borealis-operator",
+			"route_kind":      "site_worker",
+			"worker_guid":     workerGUID,
+		}); err != nil {
+			return err
+		}
 	}
 	client, err := m.operatorClient()
 	if err != nil {
-		_ = m.stopWorker(ctx, workerGUID, schedulerWorkerStatusLost)
+		if m.cfg.protected == nil {
+			_ = m.stopWorker(ctx, workerGUID, schedulerWorkerStatusLost)
+		}
 		return err
 	}
 	image := schedulerDesiredSiteWorkerImage()
-	response, err := client.launchSiteWorker(ctx, borealisOperatorLaunchSiteWorkerRequest{
+	response, err := m.launchWorker(ctx, client, borealisOperatorLaunchSiteWorkerRequest{
 		PreferredNode:     m.pressurePreference(ctx, workerGUID),
 		SiteID:            siteID,
 		SiteName:          siteName,
@@ -1865,6 +1890,11 @@ func (m *goSchedulerManager) spawnK3sSiteWorker(ctx context.Context, siteID int6
 		// CREATE may have succeeded before its response was lost. Preserve this
 		// original Starting identity until fresh inventory and cleanup reconcile it.
 		return fmt.Errorf("failed to launch K3s %s: %w", containerName, err)
+	}
+	if m.cfg.protected != nil {
+		// Wait for independent ready Pod and Service observations before
+		// publishing a route or acknowledging the placement.
+		return nil
 	}
 	result := schedulerAnyMap(response["result"])
 	pod := schedulerAnyMap(result["pod"])
@@ -2001,7 +2031,7 @@ func (m *goSchedulerManager) reconcileK3sSiteWorkers(ctx context.Context) (resul
 		expectedWorkerGUID := schedulerK3sSiteWorkerGUID(siteID)
 		serviceHost, clusterIPMigrationReason := schedulerK3sSiteWorkerServiceHost(snapshot)
 		ready := boolFromAny(snapshot["ready"]) && cleanText(snapshot["kubernetes_phase"]) == "Running" && cleanText(snapshot["deletion_timestamp"]) == ""
-		if protected && (!ready || workerGUID != expectedWorkerGUID || serviceHost == "" || clusterIPMigrationReason != "") {
+		if protected && (!ready || workerGUID != expectedWorkerGUID || !protectedWorkerService(snapshot, siteID, workerGUID, serviceHost) || clusterIPMigrationReason != "") {
 			inventoryErr = errors.Join(inventoryErr, errExpansionHeld)
 			if err := m.withdrawObservedWorkerPlacement(ctx, snapshot); err != nil {
 				return err

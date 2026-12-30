@@ -282,6 +282,7 @@ func (g *clusterControllerLeaseGuard) Close() {
 }
 
 type kubernetesClusterStepRunner struct {
+	membership                    *protectedMembership
 	protected                     *expansionWriter
 	kube                          *kubernetesAPIClient
 	controllerHolder              string
@@ -326,9 +327,23 @@ func runClusterControllerWithStartup(ctx context.Context, cfg gatewayConfig, sta
 	if !ok {
 		return errors.New("cluster controller requires PostgreSQL operation store")
 	}
-	kube, err := newInClusterKubernetesAPIClient()
-	if err != nil {
-		return err
+	var kube *kubernetesAPIClient
+	if startup != nil {
+		kube = startup.kube
+	}
+	if kube == nil {
+		kube, err = newInClusterKubernetesAPIClient()
+		if err != nil {
+			return err
+		}
+	}
+	if cfg.protected != nil {
+		client := *kube.httpClient
+		if client.Transport == nil {
+			client.Transport = http.DefaultTransport
+		}
+		client.Transport = protectedControlHTTP{client.Transport, cfg.protected.origin}
+		kube.httpClient = &client
 	}
 	hostname, _ := os.Hostname()
 	holder := firstText(strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_CONTROLLER_ID")), strings.TrimSpace(hostname)+"-"+newClusterUUID())
@@ -405,6 +420,9 @@ func clusterControllerEligible() bool {
 func (c *clusterController) healthServer() *http.Server {
 	mux := http.NewServeMux()
 	runner, _ := c.runner.(*kubernetesClusterStepRunner)
+	if c.startup != nil && runner != nil && runner.protected != nil {
+		mux.HandleFunc("POST "+protectedControllerPath, c.serveProtectedObservation)
+	}
 	sourceBroker := newClusterSSHSourceBroker(c.store, runner, c.holder, strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET")))
 	mux.HandleFunc("POST "+clusterSSHSourceBrokerPath, sourceBroker.handle)
 	joinBroker := newClusterSSHJoinBroker(c.store, runner, c.holder, strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET")))
@@ -2732,9 +2750,14 @@ func validateCurrentReleaseAdmission(activeNodes, pendingAdmissions int) error {
 }
 
 func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, operation clusterControllerOperation, activeNodes []clusterControllerNode) error {
-	// Refuse legacy entry before labels, conformance Jobs or storage changes.
+	// The old count-only database path cannot be selected on a protected
+	// runner. Its scoped copy must still prove the exact live reservation.
 	if r.protected != nil {
-		return errExpansionHeld
+		bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx)
+		if bound == nil || bound.check == nil || r.membership == nil || bound.operation.ID != operation.ID ||
+			bound.operation.Attempt != operation.Attempt || bound.check(ctx) != nil || len(activeNodes) != 1 {
+			return errExpansionHeld
+		}
 	}
 	ids := anySlice(operation.Payload["admission_ids"])
 	names := anySlice(operation.Payload["node_names"])
@@ -2803,7 +2826,11 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 			return contain(fmt.Errorf("replacement stopped before database expansion; verify retired claim custody, references and backups: %w", err))
 		}
 	}
-	if err := r.expandCNPGForAdmission(ctx, len(activeNodes) == 2, retired); err != nil {
+	if r.protected == nil {
+		if err := r.expandCNPGForAdmission(ctx, len(activeNodes) == 2, retired); err != nil {
+			return contain(err)
+		}
+	} else if err := r.membership.check(ctx); err != nil {
 		return contain(err)
 	}
 	if retired != nil {

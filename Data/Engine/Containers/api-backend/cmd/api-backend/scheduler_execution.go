@@ -132,7 +132,7 @@ func (m *goSchedulerManager) runScheduledRunWorkItem(ctx context.Context, item s
 			RunMode:     cleanText(payload["run_mode"]),
 			Component:   component,
 		}); err != nil {
-			if errors.Is(err, errScheduledScriptDeferred) {
+			if errors.Is(err, errScheduledScriptDeferred) || (m.cfg.protected != nil && errors.Is(err, errSchedulerOutcomeUnknown)) {
 				return err
 			}
 			dispatchErrors = append(dispatchErrors, err.Error())
@@ -289,6 +289,19 @@ func (m *goSchedulerManager) sendScheduledScript(ctx context.Context, req schedu
 			failure = firstText(err.Error(), state, failure)
 		}
 		_ = m.markScheduledActivityFailed(ctx, activityID, failure)
+		if m.cfg.protected != nil {
+			// An ambiguous HTTP failure cannot contradict an earlier authenticated
+			// terminal result. Without that evidence retain the unresolved dispatch.
+			tx, item, cleanup, e := m.beginOwnedWorkTx(ctx)
+			if e != nil {
+				return errors.Join(errSchedulerOutcomeUnknown, e)
+			}
+			defer cleanup()
+			if item.RunID.Valid && item.RunID.Int64 == req.RunID && confirmedScriptReceipt(ctx, tx, item, activityID) && tx.Commit() == nil {
+				return nil
+			}
+			return errors.Join(errSchedulerOutcomeUnknown, errors.New(failure))
+		}
 		_ = m.failScheduledRun(ctx, req.RunID, failure)
 		return errors.New(failure)
 	}
@@ -881,6 +894,20 @@ func (m *goSchedulerManager) markScheduledActivityFailed(ctx context.Context, ac
 	if record.State == "dispatching" {
 		query = `UPDATE engine.activity_history SET stderr=$1,updated_at=$2 WHERE id=$3`
 		failureText = fmt.Sprintf("%s: %s", errSchedulerOutcomeUnknown, record.ID)
+	}
+	if m.cfg.protected != nil {
+		// A lost dispatch reply can arrive after the Agent result commits.
+		// Preserve its exact bytes so that a lost receipt can settle on replay.
+		if record.ActivityID != activityID || activityID <= 0 {
+			return errSchedulerOwnershipLost
+		}
+		query += ` AND finished_at IS NULL AND lower(status) IN ('queued','pending','running')
+   AND metadata_json::jsonb#>'{worker_operation,receipt_sha256}' IS NULL
+   AND metadata_json::jsonb->>'scheduler_execution_id'=$4`
+		if _, err := tx.ExecContext(ctx, query, failureText, time.Now().Unix(), activityID, record.ID); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, query, failureText, time.Now().Unix(), activityID); err != nil {
 		return err

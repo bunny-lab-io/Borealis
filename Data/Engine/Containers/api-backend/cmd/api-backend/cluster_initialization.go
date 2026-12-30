@@ -143,7 +143,7 @@ func initialMemberLease(ctx context.Context, db *sql.DB, seed installationSeed, 
 	}
 	// Serialize the singleton proof with membership or operation changes.
 	// A single short SQL transaction covers identity, claim and readback.
-	if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes, engine.cluster_operations IN SHARE MODE NOWAIT"); err != nil {
+	if err := lockInitialMembership(ctx, tx); err != nil {
 		return time.Time{}, err
 	}
 	expires, err := pendingMemberLease(ctx, tx, seed, release, member, holder, acquire)
@@ -250,4 +250,9 @@ func finishInitialMembership(ctx context.Context, tx *sql.Tx, seed installationS
 		return errors.Join(errBootstrapPassive, err)
 	}
 	return ctx.Err()
+}
+
+func lockInitialMembership(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes, engine.cluster_operations IN SHARE MODE NOWAIT")
+	return err
 }

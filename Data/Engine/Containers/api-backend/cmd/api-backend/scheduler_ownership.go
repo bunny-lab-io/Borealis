@@ -94,6 +94,18 @@ func (m *goSchedulerManager) heartbeatWorkItem(ctx context.Context, item schedul
 		return false, errSchedulerOwnershipLost
 	}
 	executor := m.leaseTransport
+	if m.cfg.protected != nil {
+		// Work-item renewal is application progress. Unlike the scheduler
+		// leadership lease, it cannot continue under settlement-only authority.
+		if m.store == nil || m.store.db == nil {
+			return false, errExpansionHeld
+		}
+		pool := m.ownershipPool()
+		if d, ok := pool.Driver().(protectedDriver); !ok || d.runtime == nil || d.runtime != m.cfg.protected.runtime {
+			return false, errExpansionHeld
+		}
+		executor = pool
+	}
 	if executor == nil {
 		executor = m.store.db
 	}

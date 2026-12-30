@@ -55,7 +55,7 @@ func custodyFixtureForRelease(t *testing.T, root, release string) *initialCustod
 			o.Origin = verifiedFresh(seed)
 		} else {
 			id.VoterID = 1<<63 + 47
-			id.NodeUID, id.ClusterCADigest = "node", pin("4")
+			id.NodeUID, id.ClusterCADigest = "80000000-0000-4000-8000-000000000000", pin("4")
 			r.ServerVerified, o.KubeSystemUID = true, "40000000-0000-4000-8000-000000000000"
 		}
 		r.DependenciesReady = r.Dependencies == observationPresent

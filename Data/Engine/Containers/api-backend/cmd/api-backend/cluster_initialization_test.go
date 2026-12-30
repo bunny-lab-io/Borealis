@@ -253,6 +253,57 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 	 WHERE id=1 AND cluster_id=$2`, expansionWire(f), s.ClusterID); err != nil {
 		t.Fatal(err)
 	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	checkPending := func(t *testing.T, enabled bool) {
+		t.Helper()
+		p := protectedLaunchProof{Role: "api-backend", Pending: &pendingInstallation{s, m, baseline}, Holder: holder, Setup: true,
+			NodeID: m.NodeID, Generation: s.Generation, Revision: s.SourceSHA, Origin: f, Until: time.Now().Add(4 * time.Second)}
+		proof := func(context.Context) (protectedLaunchProof, error) {
+			next := p
+			next.Until = time.Now().Add(4 * time.Second)
+			return next, nil
+		}
+		pool := sql.OpenDB(protectedConnector{pool: db, writer: expansionWriter{origin: f}, setup: proof})
+		defer pool.Close()
+		if _, err := pool.ExecContext(ctx, "SELECT 1"); (err == nil) != (!enabled && installedRole) {
+			t.Fatal("setup SQL on incorrect role or completed installation", err)
+		}
+		if enabled || !installedRole {
+			return
+		}
+		for _, change := range []func(*protectedLaunchProof){
+			func(p *protectedLaunchProof) { p.Holder = newClusterUUID() },
+			func(p *protectedLaunchProof) { p.Pending = &pendingInstallation{s, m, "dev-" + s.SourceSHA[:12]} },
+			func(p *protectedLaunchProof) { p.Generation++ },
+			func(p *protectedLaunchProof) { p.Setup = false },
+		} {
+			old := p
+			change(&p)
+			if _, err := pool.ExecContext(ctx, "SELECT 1"); err == nil {
+				t.Fatal("unbound setup connection")
+			}
+			p = old
+		}
+		lease, err := pool.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Rollback()
+		if _, err := lease.ExecContext(ctx, "UPDATE engine.cluster_state SET config_json='{}' WHERE id=1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := lease.Commit(); err == nil {
+			t.Fatal("setup commit after drain lost")
+		}
+		t.Run("protected setup and Aegis self fanout", func(t *testing.T) {
+			exerciseInitialSetupSelfFanout(t, pool, func(call context.Context) bool { _, err := pool.ExecContext(call, "SELECT 1"); return err == nil })
+		})
+	}
+	t.Run("restricted SQL before ordinary membership", func(t *testing.T) { checkPending(t, false) })
+	tx = begin()
+	defer tx.Rollback()
 	until, err = pendingMemberLease(ctx, tx, s, baseline, m, holder, true)
 	if err != nil || until.IsZero() {
 		t.Fatal("rollback failed", err)
@@ -280,6 +331,7 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("restricted SQL refused after activation", func(t *testing.T) { checkPending(t, true) })
 	t.Run("approved SSH source survives only this expansion", func(t *testing.T) {
 		tx := begin()
 		defer tx.Rollback()

@@ -48,7 +48,7 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.p.system = s.origin.System
-	s.p.operation = operationOwner{ID: f.op.ID, Holder: f.c.holder, Attempt: f.op.Attempt, Generation: prepared.receipt.Targets[0].Generation}
+	s.p.operation = operationOwner{ID: f.op.ID, Holder: f.c.holder, Attempt: f.op.Attempt, Generation: max(prepared.receipt.Targets[0].Generation, prepared.receipt.Targets[1].Generation)}
 	s.g.owner, s.g.until = s.p.operation, time.Unix(expiry, 0)
 	s.g.primary = expansionPrimary{"borealis-postgres-1", "pv-1", "synthetic-primary", s.origin.System, s.p.timeline}
 	meta := clusterSSHStorageMap(s.cr, "metadata")
@@ -82,14 +82,26 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 	checkpoint := pairCheckpoint(s)
 	adapter := func() *clusterController {
 		t.Helper()
-		w, err := protectedExpansionWriter(kube, s.origin, s.p, func(context.Context, *sql.Tx) (expansionGate, error) { return s.g, nil })
+		evidence := protectedExpansionEvidence{
+			gate: func(context.Context, *sql.Tx) (expansionGate, error) { return s.g, nil },
+			proof: func(_ context.Context, id string, attempt int64) (expansionProof, error) {
+				if id != f.op.ID || attempt != f.op.Attempt {
+					t.Fatal("selected wrong active operation")
+				}
+				return s.p, nil
+			},
+			witness: func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error) {
+				t.Fatal("requested unapproved policy change")
+				return expansionRead{}, errExpansionHeld
+			},
+		}
+		w, err := evidence.writer(kube, s.origin)
 		if err != nil {
 			t.Fatal(err)
 		}
 		c := clusterController{holder: f.c.holder, store: f.c.store, startup: &initialControllerStartup{pendingDB: db, resume: func(context.Context) (topologyEvidence, error) { return checkpoint, nil }}, runner: &kubernetesClusterStepRunner{kube: kube, protected: &w}}
-		w.witness = func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error) {
-			t.Fatal("requested unapproved policy change")
-			return expansionRead{}, errExpansionHeld
+		if w.proof != (expansionProof{}) || w.selectProof == nil {
+			t.Fatal("recovered authority before observing operation")
 		}
 		return &c
 	}
@@ -132,11 +144,49 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 		t.Fatal("lost recovery evidence", err)
 	}
 	checkpoint.RecoveryVerified = true
-	for _, expected := range []string{"applied", "drain and record SQL", "observe"} {
+	// The previous controller applied the close but never saw the reply.
+	// Inspect that one effect under the new independently observed claim.
+	old := adapter()
+	before := f.c.holder
+	f.c.holder = "borealis-controller-02-" + newClusterUUID()
+	f.exec(t, `UPDATE engine.cluster_application_leases SET holder=$2 WHERE name=$1 AND holder=$3`, clusterControllerLeaseName, f.c.holder, before)
+	s.p.operation.Holder = f.c.holder
+	s.g.owner = s.p.operation
+	checkpoint = pairCheckpoint(s)
+	if _, err := adapter().advanceProtectedPair(ctx); !errors.Is(err, errExpansionHeld) || sent != 1 {
+		t.Fatal("same generation assumed custody", err)
+	}
+	s.p.operation.Generation++
+	s.g.owner = s.p.operation
+	checkpoint = pairCheckpoint(s)
+	checkpoint.Fenced = false
+	if _, err := adapter().advanceProtectedPair(ctx); !errors.Is(err, errExpansionHeld) || sent != 1 {
+		t.Fatal("unfenced successor", err)
+	}
+	checkpoint.Fenced = true
+	var priorMapping string
+	for _, expected := range []string{"applied", "continued", "drain and record SQL", "observe"} {
 		if step, err := adapter().advanceProtectedPair(ctx); !step || err != nil {
 			t.Fatal("restart", expected, step, err)
 		}
+		var unchanged bool
+		if err := db.QueryRowContext(ctx, `SELECT payload_json,(payload_json::jsonb-'ssh_pair_auto')=($2::jsonb-'ssh_pair_auto')
+        FROM engine.cluster_operations WHERE id=$1`, f.op.ID, prepared.payload).Scan(&priorMapping, &unchanged); err != nil || !unchanged {
+			t.Fatal("signed content changed", err)
+		}
+		if (expected == "applied") != (preparedExecutor(priorMapping) == before) {
+			t.Fatal("holder transfer preceded outstanding request reconciliation", expected)
+		}
 	}
+	var audit int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_pair_continued'
+     AND details_json::jsonb->>'holder'=$2 AND details_json::jsonb->>'previous_holder'=$3 AND (details_json::jsonb->>'generation')::bigint=$4`, f.op.ID, f.c.holder, before, s.p.operation.Generation).Scan(&audit); err != nil || audit != 1 {
+		t.Fatal("no unique successor receipt", err, audit)
+	}
+	if _, err := old.advanceProtectedPair(ctx); err == nil || sent != 1 {
+		t.Fatal("stale predecessor resumed after mapping")
+	}
+
 	var events, receipt string
 	if err := observer.QueryRowContext(ctx, `SELECT config_json::jsonb->>'expansion_drain',
  (SELECT string_agg(state,',' ORDER BY id) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='expansion_mutation')
@@ -183,4 +233,169 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 		}
 	})
 
+}
+
+// Keep the actual SQL receipt and run both member boot actions. Only the
+// external observations are synthetic. Exercise acknowledgement loss at
+// both the first Job creation and the final projection CAS.
+func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot clusterMemberBootPlan) {
+	t.Helper()
+	r := f.c.runner.(*kubernetesClusterStepRunner)
+	k := *r.kube
+	m := r.membership
+	owner, origin := m.owner, m.origin
+	e := topologyFixture(3, time.Now())
+	e.LeaseUntil = e.ValidUntil
+	e.Seed.ClusterID, e.Seed.OperationID = origin.Installation, origin.Operation
+	e.Handoff.DatabaseUID, e.Handoff.ProjectionUID = origin.Database, origin.Projection
+	e.ProjectionUID = origin.Projection
+	e.KubeSystemUID, e.Handoff.KubeSystemUID = boot.KubeSystemUID, boot.KubeSystemUID
+	e.State.ActiveOperation, e.State.ClusterID, e.State.Status = owner.ID, origin.Installation, "Pending Quorum"
+	e.State.BaselineRelease, e.ServingRelease = "2026.12.1-rc.13", "2026.12.1-rc.13"
+	e.State.Config = map[string]any{"expansion_drain": expansionWire(origin.transition(owner.ID, false))}
+	e.Operation, e.CurrentOwner, e.ExpectedOwner = f.op, owner, owner
+	e.Database.ClusterUID, e.Database.SystemID, e.DatabaseSystemID = origin.Database, origin.System, origin.System
+	e.RecoveryVerified = true
+	for i, x := range boot.Members {
+		e.Enrolled[i].NodeID, e.Enrolled[i].Name, e.Enrolled[i].UID = x.NodeID, x.NodeName, x.NodeUID
+		e.Nodes[i].NodeID, e.Nodes[i].Name, e.Nodes[i].NodeUID = x.NodeID, x.NodeName, x.NodeUID
+		e.Database.ReadyNodes[i] = x.NodeID
+		e.Voters[i].Name = x.NodeName + "-abcdef01"
+		if x.TargetID == "" {
+			e.Seed.OriginalNodeID, e.Seed.MachineID, e.Database.PrimaryNodeID = x.NodeID, e.Enrolled[i].MachineID, x.NodeID
+		}
+	}
+	e.Handoff.Seed = e.Seed
+	s := newExpansionTrial()
+	s.origin = origin
+	old := e.State
+	old.ActiveSize, old.DesiredSize = 1, 1
+	old.EdgeVIP, old.ControlPlaneVIP = "", ""
+	spec, _, err := projectClusterResource(old, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.cr["spec"] = spec
+	before, ok := expansionTarget(s.cr, origin, false)
+	open := expansionMutation{before, owner, origin, "open quorum", "test"}
+	if !ok || !s.deliver(t, s.cr, open.patch(false)) {
+		t.Fatal("missing open receipt")
+	}
+	jobs := map[string]map[string]any{}
+	patched, hideJob := false, false
+	transport := bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+		reply := func(code int, obj any) (*http.Response, error) {
+			return &http.Response{StatusCode: code, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(expansionWire(obj)))}, nil
+		}
+		path := req.URL.Path
+		if path == expansionProjection {
+			if req.Method == "GET" {
+				return reply(200, s.cr)
+			}
+			var patch map[string]any
+			if req.Method != "PATCH" || patched || len(jobs) != 2 || json.NewDecoder(req.Body).Decode(&patch) != nil || !s.deliver(t, s.cr, patch) {
+				t.Fatal("invalid protected projection write")
+			}
+			patched = true
+			return nil, io.ErrUnexpectedEOF
+		}
+		if path == "/api/v1/namespaces/kube-system" {
+			return reply(200, map[string]any{"metadata": map[string]any{"uid": boot.KubeSystemUID}})
+		}
+		for _, x := range boot.Members {
+			if x.TargetID != "" && path == "/api/v1/nodes/"+x.NodeName {
+				return reply(200, map[string]any{"metadata": map[string]any{"name": x.NodeName, "uid": x.NodeUID, "annotations": map[string]any{"etcd.k3s.cattle.io/node-name": x.MemberName}, "labels": map[string]any{"node-role.kubernetes.io/etcd": "true"}}})
+			}
+		}
+		const base = "/apis/batch/v1/namespaces/borealis/jobs"
+		if req.Method == "GET" && strings.HasPrefix(path, base+"/") {
+			if job := jobs[strings.TrimPrefix(path, base+"/")]; job != nil && !hideJob {
+				return reply(200, job)
+			}
+			return reply(404, map[string]any{"kind": "Status", "code": 404})
+		}
+		var job map[string]any
+		if req.Method != "POST" || path != base || json.NewDecoder(req.Body).Decode(&job) != nil {
+			t.Fatal("unexpected boot request", req.Method, path)
+		}
+		meta := clusterSSHStorageMap(job, "metadata")
+		name := cleanText(meta["name"])
+		if name == "" || jobs[name] != nil {
+			t.Fatal("duplicate boot")
+		}
+		meta["uid"] = newClusterUUID()
+		job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
+		jobs[name] = job
+		if len(jobs) == 1 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return reply(201, job)
+	})
+	k.httpClient = &http.Client{Transport: protectedControlHTTP{origin: origin, downstream: transport}}
+	original := *r
+	r.kube = &k
+	m.check = original.verifyAdmissionDatabase
+	b := protectedPair{kube: &k, w: *r.protected, resume: func(context.Context) (topologyEvidence, error) { return e, nil }}
+	b.w.proof.operation = owner
+	m.project = b.projectAdmitted
+	run := func() error { return f.c.activateAdmittedMemberBoot(f.ctx, f.op) }
+	if run() == nil || len(jobs) != 1 {
+		t.Fatal("missing uncertain boot")
+	}
+	hideJob = true
+	if err = run(); !errors.Is(err, errExpansionHeld) || len(jobs) != 1 {
+		t.Fatal("replayed unknown boot Job", err)
+	}
+	hideJob = false
+	m.owner.Generation--
+	if err = run(); !errors.Is(err, errExpansionHeld) || len(jobs) != 1 {
+		t.Fatal("stale generation resumed boot", err)
+	}
+	m.owner = owner
+	if err = run(); err != nil || len(jobs) != 1 {
+		t.Fatal("first readback", err)
+	}
+	if err = run(); err != nil || len(jobs) != 2 {
+		t.Fatal("second boot", err)
+	}
+	e.WorkloadsReady = false
+	if err = run(); !errors.Is(err, errExpansionHeld) || patched {
+		t.Fatal("unready projection", err)
+	}
+	e.WorkloadsReady = true
+	if err = run(); !errors.Is(err, errExpansionCommit) || !patched {
+		t.Fatal("lost projection acknowledgement", err, projectTopology(e, time.Now()).Reason)
+	}
+	if err = run(); err != nil || len(jobs) != 2 {
+		t.Fatal("projection reconciliation", err)
+	}
+	var complete bool
+	if err := f.c.store.db.QueryRowContext(f.ctx, `SELECT s.status='Healthy' AND s.active_operation_id IS NULL AND o.state='succeeded' AND o.current_step='complete'
+ AND s.config_json::jsonb->>'current_admission_operation_id'=o.id
+ AND (SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=o.id AND event_type='member_boot_enabled')=2
+ FROM engine.cluster_state s, engine.cluster_operations o WHERE s.id=1 AND o.id=$1`, f.op.ID).Scan(&complete); err != nil || !complete {
+		t.Fatal("premature or missing settlement", err)
+	}
+	e.State.ActiveOperation = ""
+	e.State.Config["current_admission_operation_id"] = owner.ID
+	evidence := protectedExpansionEvidence{gate: func(context.Context, *sql.Tx) (expansionGate, error) { return expansionGate{}, errExpansionHeld }, witness: func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error) {
+		return expansionRead{}, errExpansionHeld
+	},
+		proof: func(context.Context, string, int64) (expansionProof, error) {
+			p := s.p
+			p.operation, p.system = owner, origin.System
+			return p, nil
+		}}
+	w, err := evidence.writer(&k, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := w.recoveredPair(f.ctx, f.c.store.db, e)
+	if err != nil || recovered.proof.operation != owner || recovered.runtime != w.runtime {
+		t.Fatal("settled receipt selection", err)
+	}
+	e.State.Config["current_admission_operation_id"] = newClusterUUID()
+	if _, err = w.recoveredPair(f.ctx, f.c.store.db, e); err == nil {
+		t.Fatal("foreign completion selected")
+	}
 }

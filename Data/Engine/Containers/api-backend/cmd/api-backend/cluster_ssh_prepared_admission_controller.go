@@ -49,6 +49,11 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 			line += " " + *child
 		}
 		log.Printf("SSH admission blocked operation=%s attempt=%d step=%s %s", operation.ID, operation.Attempt, operation.CurrentStep, line)
+		if c.currentMembership() != nil {
+			// Leave the original reservation intact. A future tick must
+			// reconcile its exact Jobs, proof and attempt before continuing.
+			return errors.Join(errExpansionHeld, cause)
+		}
 		return c.recordSSHPreparedAdmissionBlocked(parent, operation, marker, line)
 	}
 	if err == nil && operation.CurrentStep == "verify_quorum" {
@@ -83,7 +88,25 @@ func (c *clusterController) runSSHPreparedAdmissionParent(parent context.Context
 		}
 		return c.finishClusterSSHPreparedAdmission(transition, operation, original, observation)
 	}
-	if err = c.reserveClusterSSHPreparedAdmissionRun(transition, operation, original, observation); err != nil {
+	if m := c.currentMembership(); m != nil {
+		if operation.CurrentStep == clusterSSHPreparationOperationStep {
+			// Reserve exclusively. Authorization for the subsequent count
+			// and synchronization change belongs to the C2 interlock.
+			if original.authorization.Version != 2 || original.queue.ClusterID != m.origin.Installation || len(original.receipt.Targets) != 2 ||
+				operation.Payload["require_member_boot"] != true || m.check(transition) != nil {
+				return errExpansionHeld
+			}
+			return c.reserveClusterSSHPreparedAdmissionRun(transition, operation, original, observation)
+		}
+		// Already reserved before closure. The current holder has re-read
+		// that reservation and performed independent quorum observations.
+		if !clusterSSHPreparedAdmissionSameObserved(operation, c.holder, original, observation) {
+			return errExpansionHeld
+		}
+		if err := m.startWorkloads(transition, c.store.db, operation, original, c.holder); err != nil {
+			return err
+		}
+	} else if err = c.reserveClusterSSHPreparedAdmissionRun(transition, operation, original, observation); err != nil {
 		return err
 	}
 	fromPreparation := operation.CurrentStep == clusterSSHPreparationOperationStep

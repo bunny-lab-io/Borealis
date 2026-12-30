@@ -57,6 +57,17 @@ func TestSchedulerPostgresAgentResultHandoff(t *testing.T) {
 	f.exec(`INSERT INTO engine.job_scheduler_worker_routes(worker_guid,site_id,container_name,route_name,route_path_prefix,route_file_path,upstream_scheme,upstream_host,upstream_port,status,generation,metadata_json,created_at,updated_at)
 		VALUES($1,$2,$3,$3,'/worker','fixture','http','10.43.12.3',60020,'active',1,$4,1,1)`, worker, f.siteID, name, mustJSON(meta))
 	f.exec(`INSERT INTO engine.job_scheduler_workers(worker_guid,container_name,site_id,status,started_at,last_seen_at,claimed_count,created_at,updated_at) VALUES($1,$2,$3,'running',1,1,1,1,1)`, worker, name, f.siteID)
+	held, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Rollback()
+	if e := settledExpansionEffects(ctx, held, trialInstallation); e != errOutstandingReceipts {
+		t.Fatal("live route charge must prevent drain but permit settlement", e)
+	}
+	if err := held.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		_, _ = db.ExecContext(context.Background(), `DELETE FROM engine.job_scheduler_work_items WHERE kind=$1 AND site_id=$2`, agentResultKind, f.siteID)
 	})

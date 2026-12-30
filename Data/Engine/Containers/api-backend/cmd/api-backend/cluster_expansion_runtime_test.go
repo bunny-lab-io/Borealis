@@ -141,6 +141,8 @@ func exerciseSingleRuntime(t *testing.T, ctx context.Context, db *sql.DB, w expa
 	if err != nil {
 		t.Fatal(err)
 	}
+	oldRequest := context.WithValue(ctx, protectedRequestGrantKey{}, grant)
+	t.Run("process_bound_worker_observation", func(t *testing.T) { testBoundWorker(t, ctx, db, w, grant) })
 	testProtectedRuntimePool(t, db, w, grant)
 	if observations != 1 {
 		t.Fatal("ordinary work repeated controller discovery", observations)
@@ -238,6 +240,11 @@ func exerciseSingleRuntime(t *testing.T, ctx context.Context, db *sql.DB, w expa
 		t.Fatal("re-authorization retained a revoked scope", err)
 	}
 	grant = renewed
+	pool := sql.OpenDB(protectedConnector{pool: db, writer: w})
+	defer pool.Close()
+	if _, e := pool.ExecContext(oldRequest, "SELECT 1"); !errors.Is(e, errExpansionHeld) {
+		t.Fatal("stale request rebound to new grant", e)
+	}
 	// Prime the stronger snapshot before a lease transfer. A later row
 	// lock must reject the old owner, even with an unchanged local sample.
 	strict := sql.TxOptions{Isolation: sql.LevelRepeatableRead}

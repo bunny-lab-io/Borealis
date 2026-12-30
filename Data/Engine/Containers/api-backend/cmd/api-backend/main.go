@@ -23,6 +23,7 @@ type gatewayConfig struct {
 	// Private native composition only. Never populated from process arguments,
 	// environment, API input or an inferred topology.
 	protected        *expansionWriter
+	bootstrap        *privateControllerPlan
 	initialWireGuard initialWireGuardBinding
 	ListenHost       string
 	ListenPort       string
@@ -47,11 +48,14 @@ func main() {
 
 	// A private binary without the trusted host composition has no
 	// fallback to the public startup or credential creation paths.
-	if protectedBuild && cfg.protected == nil {
-		log.Fatal(errBootstrapPassive)
-	}
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	if protectedBuild {
+		if err := runPrivateProcess(rootCtx, cfg); err != nil && rootCtx.Err() == nil {
+			log.Fatal(errBootstrapPassive)
+		}
+		return
+	}
 
 	if clusterbootstrap.IsPairExecutor() {
 		if len(os.Args) == 2 && os.Args[1] == "pair-recovery-check" {
@@ -143,11 +147,18 @@ func main() {
 }
 
 func serveApplication(rootCtx context.Context, cfg gatewayConfig) {
+	serveApplicationAfterSetup(rootCtx, cfg, nil)
+}
+
+func serveApplicationAfterSetup(rootCtx context.Context, cfg gatewayConfig, setup *goAegisService) {
 	auth, closeAuth, err := newAuthService(cfg)
 	if err != nil {
 		log.Fatalf("failed to initialise Go auth service: %v", err)
 	}
 	defer closeAuth()
+	if setup != nil && resumeSetupKey(rootCtx, auth, setup) != nil {
+		log.Fatal(errBootstrapPassive)
+	}
 	aegisClusterServer, aegisClusterExited, err := startAegisClusterKeyServer(auth)
 	if err != nil {
 		log.Fatalf("failed to initialise Aegis cluster key listener: %v", err)

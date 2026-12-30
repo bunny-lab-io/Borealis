@@ -307,7 +307,15 @@ func (m *goSchedulerManager) acknowledgeSchedulerDispatch(ctx context.Context, r
 	}
 	defer cleanup()
 	if err := acknowledgeSchedulerDispatchTx(ctx, tx, item, resultID); err != nil {
-		return err
+		// An exact terminal Agent receipt may have beaten the send reply.
+		if m.cfg.protected == nil || item.Kind != schedulerKindScheduledRun || !errors.Is(err, errSchedulerOwnershipLost) {
+			return err
+		}
+		record, readErr := loadSchedulerExecution(ctx, tx, item)
+		if readErr != nil || record.State != "acknowledged" || record.Holder != item.LeaseOwner || record.Generation != item.AttemptCount ||
+			record.ActivityID <= 0 || record.ResultID != resultID || resultID != fmt.Sprint(record.ActivityID) {
+			return err
+		}
 	}
 	return tx.Commit()
 }

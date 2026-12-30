@@ -86,8 +86,9 @@ func (b clusterSSHPreparedStoreBinding) lock(ctx context.Context, tx *sql.Tx) (i
 }
 
 func (b clusterSSHPreparedStoreBinding) lockForExpansion(ctx context.Context, tx *sql.Tx, origin expansionFence) (int64, error) {
-	if b.operation.CurrentStep != "apply_membership" || b.operation.State != "running" || b.operation.Kind != "ssh_onboarding" ||
-		b.requiredMarker != clusterSSHPreparedAdmissionRunning || b.authority.authorization.Version != 2 || len(b.targets) != 2 ||
+	if (b.operation.CurrentStep != "apply_membership" || b.requiredMarker != clusterSSHPreparedAdmissionRunning) &&
+		(b.operation.CurrentStep != "verify_quorum" || b.requiredMarker != "") || b.operation.State != "running" || b.operation.Kind != "ssh_onboarding" ||
+		b.authority.authorization.Version != 2 || len(b.targets) != 2 ||
 		b.authority.queue.ActiveOperationID != b.operation.ID || b.authority.queue.ClusterID != origin.Installation {
 		return 0, errClusterConflict
 	}

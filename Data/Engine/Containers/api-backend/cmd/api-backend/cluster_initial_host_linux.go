@@ -9,7 +9,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"sync/atomic"
 
 	"borealis/api-backend/internal/clusterbootstrap"
 )
@@ -204,6 +203,7 @@ func (p initialNativePlan) observeInitialProjection(ctx context.Context, intent 
 // These adapters are fixed by the local, authenticated host. The controller
 // receives the one constrained create method, never a shell or file path.
 type protectedFirstBootHost struct {
+	launchState   *initialLaunchState
 	create        func(context.Context, clusterbootstrap.InitialWorkload, func(context.Context) error) error
 	custody       initialCustody
 	controller    initialControllerPlan
@@ -225,13 +225,46 @@ func (h *protectedFirstBootHost) bindExecutor(e clusterbootstrap.InitialWorkload
 			return clusterbootstrap.InitialRecipe{}, clusterbootstrap.ErrSessionAuthority
 		}
 		p, err := resolve(ctx, r)
-		if err != nil || p.Image != images[r.Role] {
+		if err != nil || p.Image != images[r.Role] ||
+			r.Role == "borealis-operator" && !initialDirectEdge(p.Content, r.Cluster, plan.member.Address) {
 			return clusterbootstrap.InitialRecipe{}, clusterbootstrap.ErrSessionAuthority
 		}
 		return p, nil
 	}
 	h.create = e.Create
 	return nil
+}
+
+// The first Worker connects through this member's verified direct address.
+// A locally signed image by itself does not establish that route. Require
+// exactly one literal binding and an explicit empty VIP to override envFrom.
+func initialDirectEdge(content []byte, installation, address string) bool {
+	if len(validateClusterIP("node", address)) != 0 || !vipScopeUUID(installation) || len(content) > 1<<20 {
+		return false
+	}
+	var dep clusterNativeObservationObject
+	if json.Unmarshal(content, &dep) != nil {
+		return false
+	}
+	spec := clusterSSHStorageMap(clusterSSHStorageMap(clusterSSHStorageMap(dep, "spec"), "template"), "spec")
+	containers := anySlice(spec["containers"])
+	if len(containers) != 1 {
+		return false
+	}
+	operator, _ := containers[0].(map[string]any)
+	want := map[string]string{"BOREALIS_INSTALLATION_ID": installation, "BOREALIS_CLUSTER_EDGE_VIP": "", "BOREALIS_ENGINE_DIRECT_EDGE_IP": address}
+	seen := map[string]bool{}
+	for _, v := range anySlice(operator["env"]) {
+		e, _ := v.(map[string]any)
+		name := clusterSSHStorageText(e, "name")
+		if expected, ok := want[name]; ok {
+			if seen[name] || e["name"] != name || e["valueFrom"] != nil || e["value"] != expected {
+				return false
+			}
+			seen[name] = true
+		}
+	}
+	return len(seen) == len(want)
 }
 
 func (h protectedFirstBootHost) startup(w *expansionWriter) (*initialControllerStartup, error) {
@@ -253,6 +286,9 @@ func (h protectedFirstBootHost) startup(w *expansionWriter) (*initialControllerS
 	if err != nil {
 		return nil, err
 	}
+	h.launchState = new(initialLaunchState)
+	start.launch = h.launch
+	start.completed = func() bool { return h.launchState.receipt.Load() != nil }
 	start.current = func(ctx context.Context) bool {
 		g, err := w.currentRuntimeGrant()
 		return err == nil && start.holder != "" && g.owner.Holder == start.holder && ctx.Err() == nil
@@ -280,11 +316,17 @@ func (h protectedFirstBootHost) startup(w *expansionWriter) (*initialControllerS
 			w.runtime.revoke()
 			return errors.Join(errBootstrapPassive, err)
 		}
-		return w.refreshRuntime(ctx, start.pendingDB, e, members)
+		if err := w.refreshRuntime(ctx, start.pendingDB, e, members); err != nil {
+			return err
+		}
+		if err := h.launchState.remember(w, e); err != nil {
+			w.runtime.revoke()
+			return err
+		}
+		return nil
 	}
-	var settled atomic.Bool
 	start.activated = func(ctx context.Context) (bool, error) {
-		if settled.Load() {
+		if start.completed() {
 			return true, nil
 		}
 		if start.pendingDB == nil {
@@ -297,19 +339,79 @@ func (h protectedFirstBootHost) startup(w *expansionWriter) (*initialControllerS
  WHERE id=1 AND cluster_id=$1 AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$2
  AND NOT pg_is_in_recovery()`, w.origin.Installation, strconv.FormatUint(w.origin.System, 10)).Scan(&enabled)
 		if err == nil && enabled {
-			settled.Store(true)
+			// The current owner may serve after the founding member
+			// disappears. Retain only previously sealed, immutable provenance.
+			err = h.rememberReady(ctx)
+			enabled = err == nil
 		}
 		return enabled, err
 	}
 	return start, nil
 }
 
-// The protected selector cannot fall through to ordinary startup on failure.
-func runProtectedInitialController(ctx context.Context, cfg gatewayConfig, host protectedFirstBootHost) error {
-	start, err := host.startup(cfg.protected)
-	if err != nil || ctx.Err() != nil {
-		return errors.Join(errBootstrapPassive, err, ctx.Err())
+// Only trusted native composition can supply the journal and authenticated
+// observers. An ordinary Pod cannot reconstruct these from its environment.
+// The Downward API values constrain the launch, never authorize one.
+type privateControllerPlan struct {
+	host     protectedFirstBootHost
+	evidence protectedExpansionEvidence
+}
+
+func (p privateControllerPlan) compose(ctx context.Context, k *kubernetesAPIClient) (*initialControllerStartup, *expansionWriter, error) {
+	h := p.host
+	m, seed := h.controller.member, h.custody.Intent.Seed
+	pod := os.Getenv("BOREALIS_ENGINE_POD_NAME")
+	if ctx.Err() != nil || k == nil || k.httpClient == nil || !clusterSSHStorageName(pod) ||
+		os.Getenv("BOREALIS_CLUSTER_CONTROLLER_ID") != pod || os.Getenv("BOREALIS_ENGINE_POD_UID") != h.controller.podUID ||
+		os.Getenv("BOREALIS_ENGINE_NODE_NAME") != m.Name || os.Getenv("BOREALIS_INSTALLATION_ID") != seed.ClusterID ||
+		os.Getenv("BOREALIS_ENGINE_SOURCE_SHA") != seed.SourceSHA || os.Getenv("BOREALIS_CLUSTER_ACTION_IMAGE") != h.controller.images["api-backend"] {
+		return nil, nil, errBootstrapPassive
 	}
+	var origin expansionFence
+	err := h.custody.locked(ctx, false, func(j *clusterbootstrap.InitialJournal, receipt initialReceipt) error {
+		// Startup may precede the seal. The independent per-tick startup
+		// boundary still requires seal, verified placement and SQL authority.
+		if !receipt.reached(initialBindController) || receipt.ControllerUID != h.controller.deploymentUID ||
+			receipt.Identity.NodeUID != m.UID || receipt.Identity.VoterID != m.VoterID || j.Check(ctx) != nil {
+			return errBootstrapPassive
+		}
+		r := initialRead{Actor: controller}
+		if err := receipt.attach(&r); err != nil {
+			return err
+		}
+		var err error
+		origin, err = initialExpansionOrigin(r)
+		return err
+	})
+	if err != nil {
+		return nil, nil, errors.Join(errBootstrapPassive, err)
+	}
+	// Private runtime transport wrapping must not replace a host observer's
+	// HTTP client. Share it only between this controller and its writer.
+	local := *k
+	w, err := p.evidence.writer(&local, origin)
+	if err != nil {
+		return nil, nil, errors.Join(errBootstrapPassive, err)
+	}
+	h.controller.images = maps.Clone(h.controller.images)
+	start, err := h.startup(&w)
+	if err != nil || ctx.Err() != nil {
+		return nil, nil, errors.Join(errBootstrapPassive, err, ctx.Err())
+	}
+	start.kube = &local
+	return start, &w, nil
+}
+
+// The protected selector cannot fall through to ordinary startup on failure.
+func runProtectedInitialController(ctx context.Context, cfg gatewayConfig, k *kubernetesAPIClient) error {
+	if !protectedBuild || cfg.bootstrap == nil || cfg.protected != nil || processRoleValue() != initialControllerRole {
+		return errBootstrapPassive
+	}
+	start, w, err := cfg.bootstrap.compose(ctx, k)
+	if err != nil {
+		return err
+	}
+	cfg.bootstrap, cfg.protected = nil, w
 	return runClusterControllerWithStartup(ctx, cfg, start)
 }
 

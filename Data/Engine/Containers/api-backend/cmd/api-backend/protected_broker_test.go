@@ -1,0 +1,137 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+type childOwnership struct{ initialBoundary }
+
+func (childOwnership) controllerOwnership(context.Context, string) (bool, bool, bool, error) {
+	return true, true, true, nil
+}
+func testLaunchObservation(t *testing.T) (*expansionWriter, protectedLaunchProof) {
+	s := newExpansionTrial()
+	s.now = time.Now().UTC()
+	s.origin.Epoch = 1
+	s.g.until = s.now.Add(30 * time.Second)
+	clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations")[expansionClosureKey] = expansionWire(s.origin)
+	w := &expansionWriter{origin: s.origin, runtime: new(expansionRuntime)}
+	sample, ok := runtimeFixtureFor(s, 1, 1).sample(*w)
+	if !ok {
+		t.Fatal("could not observe test primary")
+	}
+	sample.continuity = "incarnation"
+	w.runtime.latest.Store(&sample)
+	return w, protectedLaunchProof{Role: "api-backend", Holder: sample.grant.owner.Holder, Generation: sample.grant.owner.Generation, Revision: strings.Repeat("b", 40), Until: sample.until,
+		PodUID: "99999999-9999-4999-8999-999999999999", DeploymentUID: "66666666-6666-4666-8666-666666666666",
+		ControllerUID: "77777777-7777-4777-8777-777777777777", NodeID: "99999999-9999-4999-8999-999999999998", Origin: s.origin, WireGuard: initialWireGuardFixture()}
+}
+
+func TestProtectedObservationProcess(t *testing.T) {
+	const key = "BOREALIS_BROKER_TEST_CHILD"
+	src, p := testLaunchObservation(t)
+	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("isolated", 8))
+	if os.Getenv(key) == "1" {
+		startup := &initialControllerStartup{holder: p.Holder, boundary: childOwnership{}, deploymentUID: p.ControllerUID,
+			launch: func(ctx context.Context, c *clusterController, role string, target protectedLaunchTarget) (protectedLaunchProof, error) {
+				return p, nil
+			}}
+		controller := clusterController{startup: startup, holder: p.Holder, runner: &kubernetesClusterStepRunner{protected: src}}
+		s := httptest.NewServer(controller.healthServer().Handler)
+		defer s.Close()
+		fmt.Println(s.URL)
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.CommandContext(ctx, exe, "-test.run=^TestProtectedObservationProcess$")
+	child.Env = []string{key + "=1", "GORACE=atexit_sleep_ms=0"}
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Stderr = os.Stderr
+	if err = child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = in.Close()
+		_, _ = io.Copy(io.Discard, out)
+		if err := child.Wait(); err != nil {
+			t.Error(err)
+		}
+	}()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "http://127.0.0.1:") {
+		t.Fatal(line, err)
+	}
+	t.Setenv("BOREALIS_ENGINE_POD_UID", p.PodUID)
+	t.Setenv("BOREALIS_ENGINE_POD_NAME", "backend-1")
+	t.Setenv("BOREALIS_ENGINE_NODE_NAME", "borealis-node-01")
+	t.Setenv("BOREALIS_INSTALLATION_ID", p.Origin.Installation)
+	t.Setenv("BOREALIS_ENGINE_SOURCE_SHA", p.Revision)
+	c, err := newClusterSSHSourceBrokerClientFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.peers = func(context.Context) ([]string, error) { return []string{strings.TrimSpace(line)}, nil }
+	o, err := c.protectedObservation(ctx, p.Role)
+	if err != nil {
+		t.Fatal("authenticated private process read", err)
+	}
+	dst := &expansionWriter{runtime: new(expansionRuntime), origin: p.Origin}
+	if err = o.adopt(dst, nil, time.Now()); err != nil {
+		t.Fatalf("adopt %v valid=%t size=%d", err, o.Request.valid(o.Launch, time.Now()), o.Size)
+	}
+	g, err := dst.currentRuntimeGrant()
+	if err != nil || g.fence != p.Origin || g.owner.Holder != p.Holder {
+		t.Fatal("wrong observation")
+	}
+	before := dst.runtime.latest.Load()
+	dst.runtime.revoke()
+	if o.adopt(dst, before, time.Now()) == nil {
+		t.Fatal("delayed response crossed revoke")
+	}
+	if _, err = c.protectedObservation(ctx, "job-scheduler"); err == nil {
+		t.Fatal("role substitution")
+	}
+	t.Setenv("BOREALIS_ENGINE_POD_UID", p.ControllerUID)
+	if _, err = c.protectedObservation(ctx, p.Role); err == nil {
+		t.Fatal("identity substitution")
+	}
+	t.Setenv("BOREALIS_ENGINE_POD_UID", p.PodUID)
+	// Authenticated ciphertext from a different request must be useless.
+	wire, err := sealInternalObservation(c.responseCipher, protectedControllerPath, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(wire) }))
+	defer fake.Close()
+	c.peers = func(context.Context) ([]string, error) { return []string{fake.URL}, nil }
+	if _, err = c.protectedObservation(ctx, p.Role); err == nil {
+		t.Fatal("stale challenge accepted")
+	}
+	var other protectedObservation
+	if openClusterSSHSourceBroker(c.responseCipher, wire, &other) == nil {
+		t.Fatal("wrong purpose")
+	}
+}

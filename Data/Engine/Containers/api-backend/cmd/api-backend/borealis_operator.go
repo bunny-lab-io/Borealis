@@ -58,6 +58,7 @@ var (
 )
 
 type borealisOperator struct {
+	protected *expansionWriter
 	secret    []byte
 	namespace string
 	kube      *kubernetesAPIClient
@@ -167,7 +168,10 @@ func borealisOperatorClientHealthcheckMode() bool {
 	return processRoleMatches("borealis-operator-healthcheck", "operator-healthcheck")
 }
 
-func runBorealisOperator(ctx context.Context, _ gatewayConfig) error {
+func runBorealisOperator(ctx context.Context, cfg gatewayConfig) error {
+	if protectedBuild && cfg.protected == nil {
+		return errBootstrapPassive
+	}
 	secret := strings.TrimSpace(os.Getenv("BOREALIS_OPERATOR_SECRET"))
 	if secret == "" {
 		return errors.New("BOREALIS_OPERATOR_SECRET is required")
@@ -177,6 +181,7 @@ func runBorealisOperator(ctx context.Context, _ gatewayConfig) error {
 		return err
 	}
 	operator := &borealisOperator{
+		protected: cfg.protected,
 		secret:    []byte(secret),
 		namespace: borealisOperatorNamespace(),
 		kube:      kube,
@@ -241,6 +246,15 @@ func (o *borealisOperator) handleHealthz(w http.ResponseWriter, r *http.Request)
 }
 
 func (o *borealisOperator) handleReady(w http.ResponseWriter, r *http.Request) {
+	if o.protected != nil {
+		if _, err := o.protected.observedGrant(true); err != nil {
+			p, e := readProtectedLaunch(r.Context(), "borealis-operator")
+			if e != nil || !p.Setup || p.Origin != o.protected.origin {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+	}
 	if r.Method != http.MethodGet {
 		writeMethodNotAllowed(w, http.MethodGet)
 		return
@@ -279,7 +293,27 @@ func (o *borealisOperator) handleCommand(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "verb_required", "allowed_verbs": borealisOperatorAllowedVerbs})
 		return
 	}
-	result, status, err := o.executeCommand(r.Context(), verb, req.Params)
+	ctx := r.Context()
+	if o.protected != nil {
+		switch verb {
+		case "VerifySiteWorkerIdentity", "GetClusterSummary", "GetWorkloadStatus", "ListWorkloads", "ListSiteWorkers":
+			if _, err := o.protected.observedGrant(verb == "VerifySiteWorkerIdentity"); err != nil {
+				w.WriteHeader(503)
+				return
+			}
+		case "LaunchSiteWorker":
+			var err error
+			ctx, err = o.authorizeLaunch(r, req)
+			if err != nil {
+				w.WriteHeader(403)
+				return
+			}
+		default:
+			w.WriteHeader(403)
+			return
+		}
+	}
+	result, status, err := o.executeCommand(ctx, verb, req.Params)
 	if err != nil {
 		// Kubernetes removes an isolated Operator from new connections only.
 		// Return the failure without replay and let the next command reselect.
@@ -577,6 +611,9 @@ func (o *borealisOperator) scaleKnownWorkload(ctx context.Context, req borealisO
 
 func (o *borealisOperator) launchSiteWorker(ctx context.Context, req borealisOperatorLaunchSiteWorkerRequest) (map[string]any, int, error) {
 	workerGUID := strings.ToLower(cleanText(req.WorkerGUID))
+	if o.protected != nil && (!o.canSubmit(ctx) || !o.protectedEdge() || workerGUID != schedulerK3sSiteWorkerGUID(req.SiteID) || req.ImageRef != schedulerDesiredSiteWorkerImage()) {
+		return nil, 403, errExpansionHeld
+	}
 	if req.SiteID <= 0 || workerGUID == "" {
 		return nil, http.StatusBadRequest, errors.New("site_id and worker_guid are required")
 	}
@@ -836,6 +873,10 @@ func (o *borealisOperator) listSiteWorkersWithInventory(ctx context.Context, inc
 		inventory, _ = projectOperatorSiteWorkerInventory(exactPods, exactServices, o.namespace)
 	}
 	servicesByGUID := borealisSiteWorkerServiceSummariesByGUID(services)
+	var bindings map[string]string
+	if o.protected != nil && includeInventory {
+		bindings = protectedServiceBindings(exactPods, inventory)
+	}
 	podMetricsByName, _ := o.kubernetesPodMetricsByName(ctx)
 	workers := make([]map[string]any, 0)
 	for _, pod := range pods {
@@ -848,7 +889,7 @@ func (o *borealisOperator) listSiteWorkersWithInventory(ctx context.Context, inc
 			continue
 		}
 		worker := summarizeBorealisSiteWorkerPod(pod)
-		if service := servicesByGUID[cleanText(worker["worker_guid"])]; len(service) > 0 {
+		if service := servicesByGUID[cleanText(worker["worker_guid"])]; len(service) > 0 && (bindings == nil || bindings[cleanText(worker["uid"])] == cleanText(worker["worker_guid"])) {
 			attachBorealisSiteWorkerServiceSummary(worker, service, o.namespace)
 		}
 		if metrics := podMetricsByName[name]; len(metrics) > 0 {
@@ -1533,6 +1574,12 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 		worker := spec["containers"].([]map[string]any)[0]
 		env := worker["env"].([]map[string]any)
 		env = append(env, map[string]any{"name": "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "value": "1"}, map[string]any{"name": "BOREALIS_CLUSTER_EDGE_VIP", "value": os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")})
+		if o.protected != nil {
+			env = append(env, map[string]any{"name": "BOREALIS_INSTALLATION_ID", "value": o.protected.origin.Installation})
+			if os.Getenv("BOREALIS_CLUSTER_EDGE_VIP") == "" {
+				env = append(env, map[string]any{"name": "BOREALIS_ENGINE_DIRECT_EDGE_IP", "value": os.Getenv("BOREALIS_ENGINE_DIRECT_EDGE_IP")})
+			}
+		}
 		for _, key := range []string{"BOREALIS_PUBLIC_HOSTNAME", "BOREALIS_ENGINE_NETWORK_MODE"} {
 			env = append(env, map[string]any{"name": key, "valueFrom": map[string]any{"secretKeyRef": map[string]any{"name": envDefault("BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME", "borealis-api-backend-runtime-env"), "key": key}}})
 		}
@@ -2168,18 +2215,27 @@ func (c *kubernetesAPIClient) getJSON(ctx context.Context, path string, out any)
 
 func (o *borealisOperator) kubePatch(ctx context.Context, apiGroup string, resource string, name string, body any) (map[string]any, error) {
 	var payload map[string]any
+	if o.protected != nil {
+		return nil, errExpansionHeld
+	}
 	err := o.kube.doJSON(ctx, http.MethodPatch, o.kubePath(apiGroup, resource, name), body, "application/strategic-merge-patch+json", &payload, 30*time.Second)
 	return payload, err
 }
 
 func (o *borealisOperator) kubeCreate(ctx context.Context, apiGroup string, resource string, body any) (map[string]any, error) {
 	var payload map[string]any
+	if !o.canSubmit(ctx) {
+		return nil, errExpansionHeld
+	}
 	err := o.kube.doJSON(ctx, http.MethodPost, o.kubePath(apiGroup, resource, ""), body, "application/json", &payload, 30*time.Second)
 	return payload, err
 }
 
 func (o *borealisOperator) kubeDelete(ctx context.Context, apiGroup string, resource string, name string, body any) error {
 	var payload map[string]any
+	if o.protected != nil {
+		return errExpansionHeld
+	}
 	return o.kube.doJSON(ctx, http.MethodDelete, o.kubePath(apiGroup, resource, name), body, "application/json", &payload, 30*time.Second)
 }
 
@@ -2268,6 +2324,9 @@ func (c *borealisOperatorClient) command(ctx context.Context, verb string, param
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(borealisOperatorTokenHeader, c.token)
+	if err := bindWorkerLaunch(ctx, req, borealisOperatorCommandRequest{Verb: verb, Params: params}); err != nil {
+		return nil, err
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, err

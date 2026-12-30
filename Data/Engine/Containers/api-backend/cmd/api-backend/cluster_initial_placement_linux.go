@@ -48,14 +48,18 @@ func (get initialGet) byRole(path, version, kind, key string, roles []string) (m
 	return byRole, nil
 }
 
-func (p initialControllerPlan) placement(ctx context.Context, kube *kubernetesAPIClient, r *initialRead, revision string, claimed bool) error {
-	get := initialGet(func(path string) (map[string]any, error) {
+func initialKubeReader(ctx context.Context, kube *kubernetesAPIClient) initialGet {
+	return initialGet(func(path string) (map[string]any, error) {
 		var obj clusterNativeObservationObject
 		if err := kube.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, &obj); err != nil || ctx.Err() != nil || !recoveryApplicationExactFields(obj) {
 			return nil, fmt.Errorf("initial placement observation unavailable: %w", errBootstrapPassive)
 		}
 		return obj, nil
 	})
+}
+
+func (p initialControllerPlan) placement(ctx context.Context, kube *kubernetesAPIClient, r *initialRead, revision string, claimed bool) error {
+	get := initialKubeReader(ctx, kube)
 	node, err := get("/api/v1/nodes/" + p.member.Name)
 	if err != nil {
 		return err
@@ -98,7 +102,7 @@ func (p initialControllerPlan) placement(ctx context.Context, kube *kubernetesAP
 			clusterSSHStorageMap(dep, "metadata")["uid"] != binding.UID {
 			return fmt.Errorf("%s ownership mismatch: %w", role, errBootstrapPassive)
 		}
-		ready, err := p.roleReady(get, role, revision, dep, pod)
+		ready, err := p.roleOnTarget(get, role, revision, dep, pod, true)
 		if err != nil {
 			return fmt.Errorf("%s rollout: %w", role, err)
 		}
@@ -122,7 +126,7 @@ func (p initialControllerPlan) placement(ctx context.Context, kube *kubernetesAP
 	return ctx.Err()
 }
 
-func (p initialControllerPlan) roleReady(get initialGet, role, revision string, dep, pod map[string]any) (bool, error) {
+func (p initialControllerPlan) roleOnTarget(get initialGet, role, revision string, dep, pod map[string]any, requireReady bool) (bool, error) {
 	imageRole := role
 	if role == initialControllerRole {
 		imageRole = "api-backend"
@@ -188,8 +192,19 @@ func (p initialControllerPlan) roleReady(get initialGet, role, revision string, 
 			return false, errBootstrapPassive
 		}
 	}
+	if !selectedApplicationRollout(dep, rs, pod, image, role, p.member.Name) {
+		// A stale controller may not claim or renew a lease while the
+		// Deployment is rolling. Other roles can wait for reconciliation.
+		if role == initialControllerRole {
+			return false, errBootstrapPassive
+		}
+		return false, nil
+	}
+	if !requireReady {
+		return true, nil
+	}
 	b := clusterAutomaticRecoveryWorkloadBinding{Image: image, ImageID: imageID, ContainerID: cid}
-	return recoveryApplicationCurrentRollout(dep, rs, pod, b, role, p.member.Name, runtime), nil
+	return selectedRolloutReady(dep, rs, pod, b, role, p.member.Name, runtime), nil
 }
 
 // The native observer supplies the original Service UIDs and verifies the

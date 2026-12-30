@@ -214,7 +214,7 @@ func TestInitialProtectedControllerStartup(t *testing.T) {
 			t.Fatal("premature probe")
 			return nil, nil
 		}}
-	plan.member.UID = newClusterUUID()
+	plan.member.UID, plan.member.VoterID = "80000000-0000-4000-8000-000000000000", 1<<63+47
 	for _, role := range permanentRoles {
 		plan.images[role] = "borealis-engine/" + role + "@sha256:" + strings.Repeat("3", 64)
 	}
@@ -253,11 +253,39 @@ func TestInitialProtectedControllerStartup(t *testing.T) {
 	if other.Validate() != nil || h.create(ctx, other, func(context.Context) error { return nil }) == nil {
 		t.Fatal("foreign controller")
 	}
-	start, err := h.startup(&w)
-	if err != nil {
-		t.Fatal(err)
+	kube := &kubernetesAPIClient{httpClient: &http.Client{Transport: bootstrapRoundTripper(func(*http.Request) (*http.Response, error) {
+		t.Fatal("network access before handoff")
+		return nil, errBootstrapPassive
+	})}}
+	p := privateControllerPlan{host: h, evidence: protectedExpansionEvidence{gate: func(context.Context, *sql.Tx) (expansionGate, error) {
+		t.Fatal("admission before handoff")
+		return expansionGate{}, errBootstrapPassive
+	}}}
+	t.Setenv("BOREALIS_ENGINE_POD_NAME", "controller-1")
+	t.Setenv("BOREALIS_CLUSTER_CONTROLLER_ID", "controller-1")
+	t.Setenv("BOREALIS_ENGINE_POD_UID", plan.podUID)
+	t.Setenv("BOREALIS_ENGINE_NODE_NAME", plan.member.Name)
+	t.Setenv("BOREALIS_INSTALLATION_ID", f.Installation)
+	t.Setenv("BOREALIS_ENGINE_SOURCE_SHA", other.Revision)
+	t.Setenv("BOREALIS_CLUSTER_ACTION_IMAGE", plan.images["api-backend"])
+	start, bound, err := p.compose(ctx, kube)
+	if err != nil || bound.origin != f || start.kube == nil || start.kube == kube || start.kube.httpClient != kube.httpClient || bound.selectProof == nil {
+		t.Fatal("verified native composition", err)
 	}
-	cfg := gatewayConfig{DatabaseURL: "postgres://test@localhost:1/unused", protected: &w}
+	for _, alter := range []func(*privateControllerPlan){
+		func(p *privateControllerPlan) { p.host.controller.member.UID = newClusterUUID() },
+		func(p *privateControllerPlan) { p.host.controller.member.VoterID++ },
+		func(p *privateControllerPlan) { p.host.controller.deploymentUID = newClusterUUID() },
+		func(p *privateControllerPlan) { p.host.controller.podUID = newClusterUUID() },
+		func(p *privateControllerPlan) { p.evidence.gate = nil },
+	} {
+		bad := p
+		alter(&bad)
+		if _, _, err := bad.compose(ctx, kube); err == nil {
+			t.Fatal("untrusted controller")
+		}
+	}
+	cfg := gatewayConfig{DatabaseURL: "postgres://test@localhost:1/unused", protected: bound}
 	store, closeStore, err := start.openStore(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -304,7 +332,7 @@ func TestInitialProtectedControllerStartup(t *testing.T) {
 	if err := cc.runOnce(ctx); err == nil || start.serving(ctx) || lease.calls.Load() != 0 {
 		t.Fatal("missing controller transport")
 	}
-	if err := runProtectedInitialController(ctx, gatewayConfig{}, h); err == nil {
+	if err := runProtectedInitialController(ctx, gatewayConfig{}, kube); err == nil {
 		t.Fatal("missing runtime guard")
 	}
 	if err := runProtectedInitialSetup(ctx, cfg, h, nil); err == nil {
@@ -337,5 +365,23 @@ func TestInitialMountedIdentity(t *testing.T) {
 	b.PublicDigest = "sha256:" + strings.Repeat("1", 64)
 	if b.mounted() {
 		t.Fatal("wrong deployment")
+	}
+}
+
+func TestInitialDirectEdge(t *testing.T) {
+	const env = `{"name":"BOREALIS_INSTALLATION_ID","value":"10000000-0000-4000-8000-000000000000"},{"name":"BOREALIS_CLUSTER_EDGE_VIP","value":""},{"name":"BOREALIS_ENGINE_DIRECT_EDGE_IP","value":"10.0.0.1"}`
+	validate := func(items string) bool {
+		raw := `{"spec":{"template":{"spec":{"containers":[{"env":[` + items + `]}]}}}}`
+		return initialDirectEdge([]byte(raw), testSeed().ClusterID, "10.0.0.1")
+	}
+	if !validate(env) {
+		t.Fatal("valid direct edge")
+	}
+	for _, bad := range []string{strings.Replace(env, "10.0.0.1", "10.0.0.2", 1), strings.Replace(env, "10000000-", "20000000-", 1),
+		strings.Replace(env, `"value":""`, `"value":"10.0.0.3"`, 1), env + "," + env, strings.Replace(env, "EDGE_VIP", "OLD_VIP", 1),
+		strings.Replace(env, `"value":""`, `"value":"","valueFrom":{"secretKeyRef":{}}`, 1)} {
+		if validate(bad) {
+			t.Fatal("stale, redirected or ambiguous first edge")
+		}
 	}
 }

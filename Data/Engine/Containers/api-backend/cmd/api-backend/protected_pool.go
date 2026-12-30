@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"time"
 )
 
 // The private application and ownership pools share this boundary. Do not
@@ -14,12 +15,16 @@ import (
 // The inner connection remains pinned through row consumption and commit.
 // Only the bootstrap/lease/settlement protocol can use its own narrow store.
 type protectedConnector struct {
+	setup  pendingSetupProof
 	pool   *sql.DB
 	writer expansionWriter
 	own    bool
 }
 
 func (c protectedConnector) Driver() driver.Driver {
+	if c.setup != nil {
+		return protectedDriver{}
+	}
 	return protectedDriver{enqueue: c.enqueuePair, runtime: c.writer.runtime}
 }
 
@@ -36,7 +41,7 @@ func (c protectedConnector) Close() error {
 	return nil
 }
 func (c protectedConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	if c.pool == nil || c.writer.runtime == nil {
+	if c.pool == nil || (c.writer.runtime == nil) == (c.setup == nil) {
 		return nil, errExpansionHeld
 	}
 	inner, err := c.pool.Conn(ctx)
@@ -47,15 +52,17 @@ func (c protectedConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		_ = inner.Close()
 		return nil, errExpansionHeld
 	}
-	return &protectedConn{inner: inner, writer: c.writer}, nil
+	return &protectedConn{inner: inner, writer: c.writer, setup: c.setup}, nil
 }
 
 type protectedConn struct {
+	setup   pendingSetupProof
 	inner   *sql.Conn
 	writer  expansionWriter
 	current *protectedTx
 }
 type protectedTx struct {
+	pending  *protectedLaunchProof
 	conn     *protectedConn
 	tx       *sql.Tx
 	ctx      context.Context
@@ -96,7 +103,22 @@ func (c *protectedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (dri
 	if c.current != nil || (options.Isolation != sql.LevelReadCommitted && options.Isolation != sql.LevelRepeatableRead && options.Isolation != sql.LevelSerializable) {
 		return nil, errExpansionHeld
 	}
-	grant, err := c.writer.currentRuntimeGrant()
+	var grant expansionGrant
+	var pending *protectedLaunchProof
+	var err error
+	if c.setup != nil {
+		p, e := c.setup(ctx)
+		if e != nil || !p.pendingValid() || p.Origin != c.writer.origin || options.ReadOnly {
+			return nil, errBootstrapPassive
+		}
+		pending = &p
+	} else {
+		grant, err = c.writer.observedGrant(settlementOnly(ctx))
+		if admitted, ok := ctx.Value(protectedRequestGrantKey{}).(expansionGrant); ok && !grant.coversGrant(admitted, time.Now()) {
+			return nil, errExpansionHeld
+		}
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -110,10 +132,10 @@ func (c *protectedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (dri
 		}
 		return nil, err
 	}
-	t := &protectedTx{conn: c, tx: tx, ctx: life, cancel: cancel, grant: grant, opts: options}
+	t := &protectedTx{conn: c, tx: tx, ctx: life, cancel: cancel, grant: grant, opts: options, pending: pending}
 	var ok bool
 	if err = tx.QueryRowContext(life, expansionShared, c.writer.origin.Installation).Scan(&ok); err == nil && ok {
-		err = c.writer.runtimeCheckOptions(life, tx, grant, options)
+		err = t.check()
 	}
 	if err != nil || !ok {
 		_ = t.Rollback()
@@ -124,9 +146,16 @@ func (c *protectedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (dri
 }
 func (t *protectedTx) release()        { t.conn.current = nil; t.cancel() }
 func (t *protectedTx) Rollback() error { defer t.release(); return t.tx.Rollback() }
+func (t *protectedTx) check() error {
+	if t.pending != nil {
+		return t.pending.checkPending(t.ctx, t.tx)
+	}
+	return t.conn.writer.runtimeCheckOptions(t.ctx, t.tx, t.grant, t.opts)
+}
+
 func (t *protectedTx) Commit() error {
 	defer t.release()
-	if err := t.conn.writer.runtimeCheckOptions(t.ctx, t.tx, t.grant, t.opts); err != nil {
+	if err := t.check(); err != nil {
 		_ = t.tx.Rollback()
 		return errors.Join(errExpansionHeld, err)
 	}

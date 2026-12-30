@@ -99,6 +99,16 @@ func runtimeAdmission(cfg gatewayConfig, auth *authService, next http.Handler) h
 				return
 			}
 			if store, ok := auth.store.(*postgresOperatorStore); ok && store != nil && store.db != nil {
+				// The only route eligible during receipt-only recovery has its
+				// own bearer, Pod, assignment, token, digest and queue validation.
+				if r.Method == "POST" && r.URL.Path == "/api/internal/job-scheduler/agent-result" && r.URL.RawPath == "" && r.URL.RawQuery == "" {
+					if d, ok := store.db.Driver().(protectedDriver); ok && d.runtime != nil && d.runtime == cfg.protected.runtime {
+						if _, err := cfg.protected.observedGrant(true); err == nil {
+							schedulerAgentResultHandler(auth)(w, r.WithContext(settlementContext(r.Context())))
+							return
+						}
+					}
+				}
 				grant, err := cfg.protected.currentRuntimeGrant()
 				request := r.WithContext(context.WithValue(r.Context(), protectedRequestGrantKey{}, grant))
 				if d, bound := store.db.Driver().(protectedDriver); err == nil && bound && d.runtime != nil && d.runtime == cfg.protected.runtime && verifyProtectedEffect(request.Context(), auth) == nil {

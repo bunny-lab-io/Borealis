@@ -132,6 +132,11 @@ func (c *clusterController) activateAdmittedMemberBoot(parent context.Context, o
 			if confirmed[member.NodeID] {
 				return nil
 			}
+			if m := c.currentMembership(); m != nil {
+				if err = c.reserveProtectedBoot(native, op, receipt, member, name, *m); err != nil {
+					return err
+				}
+			}
 			err = r.kube.doJSON(native, http.MethodPost, path, manifest, "application/json", &job, 10*time.Second)
 			if kubernetesAPIErrorHasStatus(err, http.StatusConflict) {
 				return nil
@@ -159,6 +164,14 @@ func (c *clusterController) activateAdmittedMemberBoot(parent context.Context, o
 			return reject(check, err)
 		}
 		return record("")
+	}
+	if m := c.currentMembership(); m != nil {
+		if m.project == nil {
+			return errExpansionHeld
+		}
+		if err := m.project(ctx, receipt); err != nil {
+			return err
+		}
 	}
 	return c.recordMemberBootResult(ctx, op, receipt, clusterMemberBootResult{})
 }
@@ -259,6 +272,12 @@ func (c *clusterController) readAdmittedBootAuthority(ctx context.Context, tx *s
 	receipt.namespace, receipt.image = details.Grant.Namespace, details.Grant.Image
 	receipt.clusterSSHAdmittedMembers, err = parseClusterSSHAdmittedMembers(details.Members)
 	canonical, marshalErr := json.Marshal(receipt.clusterSSHAdmittedMembers)
+	if c.currentMembership() != nil {
+		owner = pairExecutionHolder(owner, payload)
+		if err = c.currentMembership().checkBootOwner(ctx, tx, op, c.holder); err != nil {
+			return receipt, nil, err
+		}
+	}
 	if err != nil || marshalErr != nil || details.Grant.Hash != fmt.Sprintf("%x", sha256.Sum256(canonical)) || receipt.Controller != owner || receipt.ClusterID != clusterID ||
 		receipt.OperationID != op.ID || receipt.Attempt != op.Attempt || receipt.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(payload))) ||
 		!reflect.DeepEqual(parseClusterJSON(payload), op.Payload) || !receipt.permitsHolder(c.holder) {
@@ -281,6 +300,9 @@ func (c *clusterController) readAdmittedBootAuthority(ctx context.Context, tx *s
 }
 
 func (c *clusterController) recordMemberBootResult(ctx context.Context, op clusterControllerOperation, expected clusterMemberBootPlan, result clusterMemberBootResult) error {
+	if m := c.currentMembership(); m != nil && m.check(ctx) != nil {
+		return errExpansionHeld
+	}
 	tx, err := c.store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -301,13 +323,21 @@ func (c *clusterController) recordMemberBootResult(ctx context.Context, op clust
 		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state='succeeded',current_step='complete',finished_at=$2,updated_at=$2,error_text=NULL WHERE id=$1`, op.ID, now); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=NULL,config_json=(jsonb_set(COALESCE(NULLIF(config_json,''),'{}')::jsonb-'current_recovery_artifact_admission_id','{current_admission_operation_id}',to_jsonb($2::text))
-			|| CASE WHEN config_json::jsonb ? 'recovery_artifact_origin' THEN jsonb_build_object('current_recovery_artifact_admission_id',$2::text) ELSE '{}'::jsonb END)::text,updated_at=$1 WHERE id=1 AND active_operation_id=$2`, now, op.ID); err != nil {
+		var affected sql.Result
+		affected, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=NULL,status=CASE WHEN $3::boolean THEN 'Healthy' ELSE status END,config_json=(jsonb_set(COALESCE(NULLIF(config_json,''),'{}')::jsonb-'current_recovery_artifact_admission_id','{current_admission_operation_id}',to_jsonb($2::text))
+			|| CASE WHEN config_json::jsonb ? 'recovery_artifact_origin' THEN jsonb_build_object('current_recovery_artifact_admission_id',$2::text) ELSE '{}'::jsonb END)::text,updated_at=$1 WHERE id=1 AND active_operation_id=$2 AND (NOT $3::boolean OR status='Pending Quorum')`, now, op.ID, c.currentMembership() != nil)
+		if err != nil {
 			return err
+		}
+		if count, err := affected.RowsAffected(); err != nil || count != 1 {
+			return errClusterConflict
 		}
 		err = insertClusterEvent(ctx, tx, op.ID, "", current.ClusterID, "operation_succeeded", "succeeded", "Admitted membership and K3s boot activation verified on every joining member.", map[string]any{"attempt": op.Attempt, "step": clusterActivateMemberBoot}, now)
 	} else if !done[member.NodeID] {
 		details := map[string]any{"attempt": op.Attempt, "node_id": member.NodeID, "node_uid": member.NodeUID, "target_id": member.TargetID, "job": result.job, "step": clusterActivateMemberBoot, "observation_elapsed_ms": result.elapsed.Milliseconds()}
+		if m := c.currentMembership(); m != nil {
+			details["holder"], details["generation"] = m.owner.Holder, m.owner.Generation
+		}
 		jobIdentity := result.job
 		if vipScopeUUID(result.jobUID) {
 			details["job_uid"] = result.jobUID

@@ -172,6 +172,18 @@ func (m *goSchedulerManager) reconcileSiteWorkerLifecycle(ctx context.Context, r
 		}
 		observed = true
 	}
+	if m.cfg.protected != nil && observed && refresh && m.canSpawn(ctx) {
+		ids, err := m.siteIDsNeedingWorkers(ctx)
+		if err != nil {
+			return false, err
+		}
+		for _, id := range ids {
+			if err = m.spawnSiteWorker(ctx, id); err != nil {
+				return false, err
+			}
+		}
+		return false, nil
+	}
 	if !observed || m.cfg.protected != nil {
 		// No cached observation may stand in for lifecycle authority.
 		return false, nil

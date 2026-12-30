@@ -71,6 +71,17 @@ func exerciseInitialSetupSelfFanout(t *testing.T, db *sql.DB, current func(conte
 			status.Phase != bootstrapPhaseAdminSetupRequired || status.Peers != 1 {
 			t.Fatalf("%s did not reach the local API over mTLS, HTTP %d peers %d", action, result.Code, status.Peers)
 		}
+		successor := newGoAegisService(db, nil)
+		defer successor.clearActiveKey()
+		if err := resumeSetupKey(ctx, &authService{aegis: successor}, service); err != nil {
+			t.Fatal("failed in-memory setup handoff", err)
+		}
+		if _, err := service.activeKey(); err == nil {
+			t.Fatal("setup retained key after transfer")
+		}
+		if _, err := successor.activeKey(); err != nil {
+			t.Fatal("new gateway missing verified key")
+		}
 	}
 	start("setup", bootstrapPhaseAegisSetupRequired)
 	var token string

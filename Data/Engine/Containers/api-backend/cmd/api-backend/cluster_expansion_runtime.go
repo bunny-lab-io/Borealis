@@ -17,19 +17,31 @@ type expansionRuntime struct {
 	latest atomic.Pointer[expansionSample]
 }
 type expansionSample struct {
+	historical            expansionProof // Immutable acknowledged data only. Never an execution grant.
 	grant                 expansionGrant
 	observed, until       time.Time
 	address, policy       string
+	settlement            bool
+	continuity            string // Opaque continuity marker for process boundaries, never an authorization.
 	size, renewal, expiry int64
 }
 type expansionMember struct{ nodeID, member, address string }
 
 func (r *expansionRuntime) revoke() { r.latest.Store(&expansionSample{until: time.Now()}) }
 
-func (w expansionWriter) currentRuntimeGrant() (expansionGrant, error) {
+// Context never comes from JSON or from caller headers. It is introduced
+// only around the fixed terminal queue, its scheduler leader and table check.
+type terminalSettlement struct{}
+
+func settlementContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, terminalSettlement{}, true)
+}
+func settlementOnly(ctx context.Context) bool                          { return ctx.Value(terminalSettlement{}) == true }
+func (w expansionWriter) currentRuntimeGrant() (expansionGrant, error) { return w.observedGrant(false) }
+func (w expansionWriter) observedGrant(terminal bool) (expansionGrant, error) {
 	if w.runtime != nil {
 		x := w.runtime.latest.Load()
-		if x != nil && x.size > 0 && time.Now().Before(x.until) && !x.grant.fence.Closed &&
+		if x != nil && (terminal || !x.settlement) && x.size > 0 && time.Now().Before(x.until) && !x.grant.fence.Closed &&
 			x.grant.fence.Installation == w.origin.Installation && x.grant.fence.Database == w.origin.Database &&
 			x.grant.fence.System == w.origin.System && x.grant.fence.Projection == w.origin.Projection {
 			return x.grant, nil
@@ -49,7 +61,7 @@ func (s expansionSample) matches(row expansionSQL) bool {
 // its original deadline and only while all material evidence is continuous.
 // No overlap, holder change or revocation can be bridged by a later sample.
 func (s expansionSample) continues(old *expansionSample, now time.Time) bool {
-	return old != nil && old.grant.scope != nil && now.Before(old.until) &&
+	return old != nil && s.settlement == old.settlement && old.grant.scope != nil && now.Before(old.until) &&
 		!s.observed.Before(old.observed) && s.grant.owner == old.grant.owner &&
 		s.grant.fence == old.grant.fence && s.grant.lineup == old.grant.lineup &&
 		s.size == old.size && s.address == old.address && s.policy == old.policy &&
@@ -84,7 +96,7 @@ func (w expansionWriter) runtimeCheckOptions(ctx context.Context, tx *sql.Tx, gr
 		}
 		return errors.Join(errExpansionHeld, err)
 	}
-	if live, e := w.currentRuntimeGrant(); e != nil || !row.now.Before(grant.until) || !live.coversGrant(grant, time.Now()) {
+	if live, e := w.observedGrant(settlementOnly(ctx)); e != nil || !row.now.Before(grant.until) || !live.coversGrant(grant, time.Now()) {
 		return errExpansionHeld
 	}
 	return nil
@@ -108,15 +120,17 @@ func (w expansionWriter) appliedExpansion(o expansionObservation) bool {
 // Short, bounded SQL reads of active work. A terminal work item can still
 // carry an unresolved dispatch. Its status alone cannot release the drain.
 // External and native receipts remain required in gate.settled.
+var errOutstandingReceipts = errors.Join(errExpansionHeld, errors.New("existing worker receipts pending"))
+
 func settledExpansionEffects(ctx context.Context, tx *sql.Tx, installation string) error {
-	var settled bool
+	var settled, charged, dispatching bool
 	err := tx.QueryRowContext(ctx, `SELECT
- NOT EXISTS(SELECT FROM engine.cluster_onboarding_targets WHERE cluster_id=$1 AND
+ EXISTS(SELECT FROM engine.job_scheduler_workers WHERE claimed_count<>0), NOT EXISTS(SELECT FROM engine.cluster_onboarding_targets WHERE cluster_id=$1 AND
  (lease_holder<>'' OR lease_expires_at<>0 OR state='recovery_required'))
- AND NOT EXISTS(SELECT FROM engine.job_scheduler_workers WHERE claimed_count<>0)
- AND NOT EXISTS(SELECT FROM engine.job_scheduler_work_items w
- CROSS JOIN LATERAL jsonb_each(COALESCE(w.payload_json::jsonb->'executions','{}'::jsonb)) e
- WHERE COALESCE(e.value->>'state','') NOT IN ('prepared','acknowledged'))`, installation).Scan(&settled)
+ AND COALESCE(bool_and(COALESCE(e.value->>'state','') IN ('prepared','dispatching','acknowledged')),true),
+ COALESCE(bool_or(e.value->>'state'='dispatching'),false)
+ FROM engine.job_scheduler_work_items w
+ CROSS JOIN LATERAL jsonb_each(COALESCE(w.payload_json::jsonb->'executions','{}'::jsonb)) e`, installation).Scan(&charged, &settled, &dispatching)
 	if err != nil || !settled {
 		return errors.Join(errExpansionHeld, err)
 	}
@@ -126,13 +140,33 @@ func settledExpansionEffects(ctx context.Context, tx *sql.Tx, installation strin
 		return errors.Join(errExpansionHeld, err)
 	}
 	defer rows.Close()
+	missing := false
 	for rows.Next() {
 		var raw string
-		if err := rows.Scan(&raw); err != nil || !schedulerAdmissionEmpty(raw) {
+		if err := rows.Scan(&raw); err != nil {
 			return errors.Join(errExpansionHeld, err)
 		}
+		if !schedulerAdmissionEmpty(raw) {
+			fields, err := schedulerAdmissionMetadata(raw)
+			if err != nil || !validWorkerChargeLedger(fields[schedulerWorkerAdmissionKey]) {
+				return errExpansionHeld
+			}
+			missing = true
+		}
 	}
-	return rows.Err()
+	if rows.Err() != nil {
+		return rows.Err()
+	}
+	// A dispatch may lose its reply after the Worker charged an effect.
+	// Only the exact terminal receipt can settle that execution. Never grant
+	// new work or declare a drain while any dispatch remains unresolved.
+	if missing && (!dispatching || charged) {
+		return errOutstandingReceipts
+	}
+	if charged || dispatching {
+		return errExpansionHeld
+	}
+	return nil
 }
 
 // Check every previous operation, including abandoned attempts. Only a later
@@ -187,6 +221,21 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	}
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
+	if w.selectProof != nil && e.State.DesiredSize == 3 {
+		// Reuse only the acknowledged history across consecutive
+		// observations of the same completed pair. Current authority,
+		// publication and runtime placement are observed on every pass.
+		id, _ := e.State.Config["current_admission_operation_id"].(string)
+		if previous != nil && previous.size == 3 && id != "" && previous.historical.operation.ID == id && time.Now().Before(previous.until) {
+			w.proof = previous.historical
+		} else {
+			selected, err := w.recoveredPair(ctx, db, e)
+			if err != nil {
+				return err
+			}
+			w.proof = selected.proof
+		}
+	}
 	tx, err := w.begin(ctx, db, false)
 	if err != nil {
 		return err
@@ -217,12 +266,29 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	}
 	// Only the transfer boundary needs the historical dispatch census. New
 	// work can remain in flight under the same independently verified owner.
+	sample.historical = w.proof
 	continuous := sample.continues(previous, row.now)
 	if continuous {
 		sample.grant.scope = previous.grant.scope
+		sample.continuity = previous.continuity
 	} else {
+		id, err := newUUID()
+		if err != nil {
+			return errExpansionHeld
+		}
+		sample.continuity = id
+		// During a takeover an old Worker may still owe an exact terminal
+		// receipt. Permit only its existing settlement protocol on a fully
+		// verified open database. Never clear charges based on a lease expiry.
 		if err := settledExpansionEffects(ctx, tx, w.origin.Installation); err != nil {
-			return err
+			if err != errOutstandingReceipts {
+				return err
+			}
+			sample.settlement = true
+			if sample.continues(previous, row.now) {
+				sample.grant.scope = previous.grant.scope
+				sample.continuity = previous.continuity
+			}
 		}
 		if e.State.DesiredSize == 3 {
 			if !recordedExpansionCycle(ctx, tx, w.origin, w.proof.operation.ID, sample.grant.fence) {

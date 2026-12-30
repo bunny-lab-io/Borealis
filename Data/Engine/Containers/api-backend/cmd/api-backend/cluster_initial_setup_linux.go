@@ -68,7 +68,16 @@ func runProtectedInitialSetup(ctx context.Context, cfg gatewayConfig, h protecte
 	if !h.setupCurrent(ctx, store.db) {
 		return errBootstrapPassive
 	}
-	peer, peerDone, err := startScopedAegisServer(auth, func(c context.Context) bool { return h.setupCurrent(c, store.db) })
+	return serveClaimedSetup(ctx, cfg, auth, gateway, func(c context.Context) bool { return h.setupCurrent(c, store.db) }, nil)
+}
+
+// A nil handoff channel means this caller owns only the restricted session.
+// Otherwise drain the setup listeners before ordinary serving may start.
+func serveClaimedSetup(ctx context.Context, cfg gatewayConfig, auth *authService, gateway http.Handler, current func(context.Context) bool, handoff <-chan struct{}) error {
+	if gateway == nil || current == nil || !current(ctx) || processIdentityConsumer == nil || cfg.ShutdownTimeout <= 0 || !aegisClusterFanoutEnabled() || clusterbootstrap.IsPairExecutor() {
+		return errBootstrapPassive
+	}
+	peer, peerDone, err := startScopedAegisServer(auth, current)
 	if err != nil || peer == nil {
 		return errors.Join(errBootstrapPassive, err)
 	}
@@ -80,6 +89,7 @@ func runProtectedInitialSetup(ctx context.Context, cfg gatewayConfig, h protecte
 	go func() { exited <- server.ListenAndServe() }()
 	select {
 	case <-ctx.Done():
+	case <-handoff:
 	case err = <-exited:
 	case err = <-peerDone:
 	}

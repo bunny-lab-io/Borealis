@@ -34,18 +34,27 @@ func queueSourceMatches(before, locked clusterSSHQueueSource, protected bool) bo
 }
 
 func (w expansionWriter) beginQueue(ctx context.Context, db *sql.DB, source clusterSSHQueueSource, operation string) (*sql.Tx, expansionGrant, error) {
-	grant, err := w.currentRuntimeGrant()
-	if err != nil || w.origin.Epoch != 1 || w.proof != (expansionProof{}) || grant.fence != w.origin ||
-		operation == w.origin.Operation || !vipScopeUUID(operation) || source.ClusterID != w.origin.Installation ||
+	if operation == w.origin.Operation || !vipScopeUUID(operation) || source.ClusterID != w.origin.Installation ||
 		source.databaseSystemID != strconv.FormatUint(w.origin.System, 10) {
 		return nil, expansionGrant{}, errExpansionHeld
 	}
-	tx, err := w.begin(ctx, db, true)
+	return w.lockSingle(ctx, db)
+}
+func (w expansionWriter) lockSingle(ctx context.Context, db *sql.DB) (*sql.Tx, expansionGrant, error) {
+	grant, err := w.currentRuntimeGrant()
+	admitted, scoped := ctx.Value(protectedRequestGrantKey{}).(expansionGrant)
+	if err != nil || w.origin.Epoch != 1 || w.proof != (expansionProof{}) || grant.fence != w.origin ||
+		(scoped && !grant.coversGrant(admitted, time.Now())) || (!scoped && w.observe == nil) {
+		return nil, expansionGrant{}, errExpansionHeld
+	}
+	tx, err := w.lockInstallation(ctx, db, true)
 	if err != nil {
 		return nil, expansionGrant{}, err
 	}
-	if w.runtimeCheck(ctx, tx, grant) != nil || settledExpansionIntents(ctx, tx, source.ClusterID) != nil ||
-		settledExpansionEffects(ctx, tx, source.ClusterID) != nil {
+	// A lost response between Service and Pod creation remains charged.
+	var starting bool
+	if tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM engine.job_scheduler_workers WHERE status='starting')`).Scan(&starting) != nil || starting || w.runtimeCheck(ctx, tx, grant) != nil || settledExpansionIntents(ctx, tx, w.origin.Installation) != nil ||
+		settledExpansionEffects(ctx, tx, w.origin.Installation) != nil {
 		_ = tx.Rollback()
 		return nil, expansionGrant{}, errExpansionHeld
 	}

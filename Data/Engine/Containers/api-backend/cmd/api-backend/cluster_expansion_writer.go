@@ -16,12 +16,13 @@ import (
 // locked operation/grant and actual primary, replication and target evidence
 // anew. No snapshot retained by the caller constitutes execution authority.
 type expansionWriter struct {
-	witness    func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
-	proof      expansionProof
-	origin     expansionFence
-	runtime    *expansionRuntime
-	localCheck func(context.Context, *sql.Tx) error
-	observe    func(context.Context, *sql.Tx) (expansionObservation, error)
+	selectProof func(context.Context, string, int64) (expansionWriter, error)
+	witness     func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
+	proof       expansionProof
+	origin      expansionFence
+	runtime     *expansionRuntime
+	localCheck  func(context.Context, *sql.Tx) error
+	observe     func(context.Context, *sql.Tx) (expansionObservation, error)
 }
 
 type expansionObservation struct {
@@ -77,7 +78,16 @@ const (
 // holder. Bound the entire transaction to one lease renewal interval. A separate
 // READ COMMITTED statement must follow lock acquisition.
 func (w expansionWriter) begin(ctx context.Context, db *sql.DB, drain bool) (*sql.Tx, error) {
-	if db == nil || w.observe == nil || !clusterUUIDRE.MatchString(w.origin.Installation) {
+	if w.observe == nil {
+		return nil, errExpansionHeld
+	}
+	return w.lockInstallation(ctx, db, drain)
+}
+
+// A consumer holds an authenticated observation and verifies the live
+// receipt on its own transaction. It never receives Kubernetes credentials.
+func (w expansionWriter) lockInstallation(ctx context.Context, db *sql.DB, drain bool) (*sql.Tx, error) {
+	if db == nil || !clusterUUIDRE.MatchString(w.origin.Installation) {
 		return nil, errExpansionHeld
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -162,6 +172,13 @@ func (w expansionWriter) check(ctx context.Context, tx *sql.Tx) (expansionGate, 
 // generation is supplied by the existing execution owner, never reconstructed
 // from lease updated_at, a Kubernetes revision or a completed operation.
 func (w expansionWriter) checkObservation(ctx context.Context, tx *sql.Tx, o expansionObservation) (expansionGate, time.Time, error) {
+	return w.checkPairObservation(ctx, tx, o, w.proof.operation.Holder)
+}
+
+// A fenced successor may observe or invalidate the previous executor's
+// reserved send before the holder mapping can transfer. SQL execution still
+// requires the current holder, independently of the immutable approval.
+func (w expansionWriter) checkPairObservation(ctx context.Context, tx *sql.Tx, o expansionObservation, executor string) (expansionGate, time.Time, error) {
 	g := o.gate
 	veto, ok := readExpansionClosure(o.cluster, o.database, w.origin)
 	if !ok || g.primary.system != w.origin.System || g.primary.timeline == 0 || g.primary.timeline > 1<<32-1 || g.primary.member == "" || g.primary.history == "" {
@@ -195,14 +212,14 @@ func (w expansionWriter) checkObservation(ctx context.Context, tx *sql.Tx, o exp
 	}
 	g.protected = g.protected && expansionPublication(o.database, o.publication, w.origin, g.primary.member, g.replicas)
 	if w.runtime != nil {
-		var active bool
-		err = tx.QueryRowContext(ctx, `SELECT TRUE FROM engine.cluster_operations o
+		var approval, payload string
+		err = tx.QueryRowContext(ctx, `SELECT o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}',o.payload_json FROM engine.cluster_operations o
   JOIN engine.cluster_state s ON s.active_operation_id=o.id
   WHERE s.id=1 AND s.cluster_id=$1 AND o.id=$2 AND o.attempt=$3 AND o.kind='ssh_onboarding'
-  AND o.state='running' AND o.current_step IN ('apply_membership','verify_quorum')
-  AND o.payload_json::jsonb#>>'{ssh_preparation_authorization,controller_holder}'=$4
-  FOR SHARE OF o NOWAIT`, w.origin.Installation, g.owner.ID, g.owner.Attempt, g.owner.Holder).Scan(&active)
-		if err != nil || !active || row.idle || g.until.Unix() > row.expires {
+  AND o.state='running' AND o.current_step IN ('apply_membership','verify_quorum','activate_member_boot')
+  AND octet_length(o.payload_json)<=262144
+  FOR SHARE OF o NOWAIT`, w.origin.Installation, g.owner.ID, g.owner.Attempt).Scan(&approval, &payload)
+		if err != nil || executor == "" || approval == "" || pairExecutionHolder(approval, payload) != executor || row.idle || g.until.Unix() > row.expires {
 			return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, err)
 		}
 		if g.protected {

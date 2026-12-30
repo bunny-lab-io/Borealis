@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"time"
 )
 
@@ -14,12 +13,13 @@ import (
 // lease renewal. Never run the old count-only path for a protected pair.
 // A receipt in cluster_operation_events is evidence of intent, not a grant.
 type protectedPair struct {
-	w       expansionWriter
-	kube    *kubernetesAPIClient
-	db      *sql.DB
-	binding clusterSSHPreparedStoreBinding
-	resume  func(context.Context) (topologyEvidence, error)
-	witness func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
+	w        expansionWriter
+	kube     *kubernetesAPIClient
+	db       *sql.DB
+	binding  clusterSSHPreparedStoreBinding
+	executor string
+	resume   func(context.Context) (topologyEvidence, error)
+	witness  func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
 }
 
 func (c *clusterController) protectedPair(ctx context.Context, op clusterControllerOperation, w expansionWriter,
@@ -32,7 +32,7 @@ func (c *clusterController) protectedPair(ctx context.Context, op clusterControl
 	r, ok := c.runner.(*kubernetesClusterStepRunner)
 	if !ok || r == nil || r.kube == nil || c.store == nil || c.store.db == nil || w.runtime == nil || w.observe == nil || witness == nil ||
 		c.holder == "" || c.holder != w.proof.operation.Holder || op.ID != w.proof.operation.ID || op.Attempt != w.proof.operation.Attempt ||
-		op.Kind != "ssh_onboarding" || op.CurrentStep != "apply_membership" || op.State != "running" {
+		op.Kind != "ssh_onboarding" || !(op.CurrentStep == "apply_membership" || op.CurrentStep == "verify_quorum") || op.State != "running" {
 		return none, errExpansionHeld
 	}
 	var payload string
@@ -45,16 +45,20 @@ func (c *clusterController) protectedPair(ctx context.Context, op clusterControl
 	if err != nil {
 		return none, err
 	}
-	a, err := parseClusterSSHPreparedAuthority(payload, clusterBaselineExpected(baseline.Release, baseline.SourceSHA), q, op, c.holder)
+	executor := preparedExecutor(payload)
+	a, err := parseClusterSSHPreparedAuthority(payload, clusterBaselineExpected(baseline.Release, baseline.SourceSHA), q, op, executor)
 	if err != nil || a.authorization.Version != 2 {
 		return none, errors.Join(errExpansionHeld, err)
 	}
-	b, err := readClusterSSHPreparedStoreBinding(ctx, db, a, op, c.holder)
+	b, err := readClusterSSHPreparedStoreBinding(ctx, db, a, op, executor)
 	if err != nil || len(b.targets) != 2 || a.queue.ClusterID != w.origin.Installation {
 		return none, errors.Join(errExpansionHeld, err)
 	}
-	b.requiredMarker = clusterSSHPreparedAdmissionRunning
-	return protectedPair{w: w, kube: r.kube, db: db, binding: b, resume: c.startup.resume, witness: witness}, nil
+	b.holder = c.holder
+	if op.CurrentStep == "apply_membership" {
+		b.requiredMarker = clusterSSHPreparedAdmissionRunning
+	}
+	return protectedPair{w: w, kube: r.kube, db: db, binding: b, executor: executor, resume: c.startup.resume, witness: witness}, nil
 }
 
 // Only the existing locked operation can append the next receipt. A previous
@@ -87,7 +91,7 @@ func (b protectedPair) record(ctx context.Context, tx *sql.Tx, m expansionMutati
 			"generation": m.Owner.Generation, "target": m.Target.UID}, now.Unix()); err != nil {
 		return err
 	}
-	if _, err := b.binding.clock(ctx, tx, "apply_membership", 0); err != nil {
+	if _, err := b.binding.clock(ctx, tx, b.binding.operation.CurrentStep, 0); err != nil {
 		return err
 	}
 	return commitExpansion(tx)
@@ -101,13 +105,17 @@ func (b protectedPair) resumeWindow(ctx context.Context) (uint64, time.Time, err
 	if b.resume == nil || ctx.Err() != nil {
 		return 0, time.Time{}, errExpansionHeld
 	}
+	step := b.binding.operation.CurrentStep
+	if step == "" {
+		step = "apply_membership"
+	}
 	e, err := b.resume(ctx)
 	f := b.w.origin
 	if err != nil || ctx.Err() != nil || !e.State.Enabled || e.Seed.ClusterID != f.Installation ||
 		e.Seed.OperationID != f.Operation || e.Database.ClusterUID != f.Database ||
 		e.Database.SystemID != f.System || e.ProjectionUID != f.Projection || e.Database.Timeline == 0 ||
 		e.CurrentOwner != b.w.proof.operation || e.Operation.Kind != "ssh_onboarding" ||
-		e.Operation.CurrentStep != "apply_membership" || !projectTopology(e, time.Now()).CanResume {
+		e.Operation.CurrentStep != step || !projectTopology(e, time.Now()).CanResume {
 		return 0, time.Time{}, errors.Join(errExpansionHeld, err)
 	}
 	until := e.ValidUntil
@@ -152,7 +160,7 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 		if err != nil {
 			return "observe", err
 		}
-		g, now, err := w.checkObservation(ctx, tx, o)
+		g, now, err := w.checkPairObservation(ctx, tx, o, b.executor)
 		if err != nil || g.current != nil || !g.settled || g.pending != nil && (m == nil || *g.pending != *m) {
 			return "hold", errors.Join(errExpansionHeld, err)
 		}
@@ -160,6 +168,11 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 		// reply. Defer all writes, including intent receipts, until eligible.
 		if blocked != nil || timeline != g.primary.timeline || !now.Before(until) {
 			return "observe", errors.Join(errExpansionHeld, blocked)
+		}
+		prior, err := b.priorGeneration(ctx, tx)
+		successor := b.executor != g.owner.Holder
+		if err != nil || g.owner.Generation < prior || successor && g.owner.Generation == prior {
+			return "hold", errors.Join(errExpansionHeld, errors.New("controller claim generation does not fence the previous prepared execution"), err)
 		}
 		g.pending = m
 		if m != nil {
@@ -183,6 +196,14 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 		if m == nil {
 			if err := settledExpansionIntents(ctx, tx, w.origin.Installation); err != nil {
 				return "hold", err
+			}
+			if b.binding.operation.CurrentStep == "apply_membership" {
+				if err := pendingProtectedAdmission(ctx, tx, g.owner.ID); err != nil {
+					return "hold", err
+				}
+			}
+			if successor {
+				return "continued", b.continuePair(ctx, tx, now)
 			}
 		}
 		// Backup coverage is needed for the actual count/policy change,
@@ -249,7 +270,7 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 			first = &next
 			continue
 		}
-		if _, err = b.binding.clock(ctx, tx, "apply_membership", 0); err != nil {
+		if _, err = b.binding.clock(ctx, tx, b.binding.operation.CurrentStep, 0); err != nil {
 			return "hold", err
 		}
 		if err = tx.Rollback(); err != nil {
@@ -295,7 +316,7 @@ func (b protectedPair) submit(ctx context.Context, g expansionGate, o expansionO
 	}
 	b.w.runtime.revoke()
 	var observed clusterNativeObservationObject
-	if err := b.kube.clusterSSHPrivateJSON(ctx, http.MethodPatch, path, patch, &observed); err != nil {
+	if err := b.kube.protectedPatch(ctx, b.w.origin, path, patch, &observed); err != nil {
 		return "observe", errors.Join(errExpansionCommit, err)
 	}
 	return "observe", nil
@@ -313,21 +334,37 @@ func (c *clusterController) advanceProtectedPair(ctx context.Context) (bool, err
 	if w.runtime == nil || c.startup == nil || c.startup.pendingDB == nil {
 		return true, errBootstrapPassive
 	}
-	if w.proof.operation.ID == "" {
+	if w.proof.operation.ID == "" && w.selectProof == nil {
 		return false, nil
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
 	var op clusterControllerOperation
-	err := c.startup.pendingDB.QueryRowContext(ctx, `SELECT o.id,o.kind,o.state,o.current_step,o.attempt
+	var payload string
+	err := c.startup.pendingDB.QueryRowContext(ctx, `SELECT o.id,o.kind,o.state,o.current_step,o.attempt,CASE WHEN octet_length(o.payload_json)<=262144 THEN o.payload_json END
  FROM engine.cluster_state s JOIN engine.cluster_operations o ON o.id=s.active_operation_id
- WHERE s.id=1 AND s.cluster_id=$1 AND o.id=$2`, w.origin.Installation, w.proof.operation.ID).Scan(&op.ID, &op.Kind, &op.State, &op.CurrentStep, &op.Attempt)
+ WHERE s.id=1 AND s.cluster_id=$1 AND o.kind='ssh_onboarding'`, w.origin.Installation).Scan(&op.ID, &op.Kind, &op.State, &op.CurrentStep, &op.Attempt, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	w.runtime.revoke()
 	if err != nil {
 		return true, err
+	}
+	if w.selectProof != nil {
+		w, err = w.selectProof(ctx, op.ID, op.Attempt)
+		if err != nil {
+			return true, err
+		}
+	}
+	if op.ID != w.proof.operation.ID || op.Attempt != w.proof.operation.Attempt || w.proof.operation.Holder != c.holder {
+		return true, errExpansionHeld
+	}
+	op.Payload = parseClusterJSON(payload)
+	if op.CurrentStep == clusterActivateMemberBoot || op.CurrentStep == clusterSSHPreparationOperationStep {
+		b := protectedPair{w: w, kube: r.kube, db: c.startup.pendingDB, resume: c.startup.resume, executor: preparedExecutor(payload), binding: clusterSSHPreparedStoreBinding{operation: op, holder: c.holder}}
+		return true, c.resumeProtectedMembership(parent, op, b)
 	}
 	b, err := c.protectedPair(ctx, op, w, w.witness)
 	if err != nil {
@@ -338,14 +375,11 @@ func (c *clusterController) advanceProtectedPair(ctx context.Context) (bool, err
 		return true, err
 	}
 	if step == "complete" {
-		// A database effect cannot be used as a receipt for workload activation.
-		// The membership owner must independently prove the remaining steps.
-		return true, errProtectedMembershipPending
+		op.Payload = parseClusterJSON(b.binding.authority.payload)
+		return true, c.resumeProtectedMembership(parent, op, b)
 	}
 	return true, nil
 }
-
-var errProtectedMembershipPending = errors.New("database aligned; separate membership and workload receipts required")
 
 func (s *initialControllerStartup) keepCurrent(parent context.Context, renewed <-chan struct{}) func() {
 	if s.refreshGrant == nil {

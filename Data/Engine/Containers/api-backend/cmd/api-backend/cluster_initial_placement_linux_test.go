@@ -16,7 +16,7 @@ import (
 // predicates, including before /ready is allowed. The fixture's host receipts
 // are separate from the objects returned by Kubernetes.
 func TestInitialControllerPlacement(t *testing.T) {
-	for _, mode := range []string{"before claim", "all", "normalized", "wrong registry", "candidate controller", "wrong account", "controller restarting", "missing api-backend", "missing webui-frontend", "missing traefik-edge", "service loss", "stale endpoint", "candidate", "wrong instance", "unowned", "missing deployment", "wrong image", "previous revision", "metadata churn", "history", "pending predecessor", "partial history", "deleted predecessor", "wrong node", "cordoned", "scheduler ineligible", "extra page", "wrong parent", "denied", "cancelled", "old controller", "controller missing"} {
+	for _, mode := range []string{"starting", "scaled down", "old generation", "surge", "terminating replicas", "before claim", "all", "normalized", "wrong registry", "candidate controller", "wrong account", "controller restarting", "controller predecessor", "missing api-backend", "missing webui-frontend", "missing traefik-edge", "service loss", "stale endpoint", "candidate", "wrong instance", "unowned", "missing deployment", "wrong image", "previous revision", "metadata churn", "history", "pending predecessor", "partial history", "deleted predecessor", "wrong node", "cordoned", "scheduler ineligible", "extra page", "wrong parent", "denied", "cancelled", "old controller", "controller missing"} {
 		t.Run(mode, func(t *testing.T) {
 			type obj = map[string]any
 			seed := testSeed()
@@ -37,6 +37,7 @@ func TestInitialControllerPlacement(t *testing.T) {
 				return func(m obj) { l["items"] = append(l["items"].([]any), m) }
 			}
 			const pods = "/api/v1/namespaces/borealis/pods"
+			launch := map[string]protectedLaunchTarget{}
 			dep := list(maintenanceAPIOwnerPrefix+"deployments", "apps/v1", "Deployment")
 			addPod := list(pods, "v1", "Pod")
 			endpoint := list("/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices", "discovery.k8s.io/v1", "EndpointSlice")
@@ -115,6 +116,8 @@ func TestInitialControllerPlacement(t *testing.T) {
 						labels := copyMap(tags)
 						labels["borealis.io/update-candidate"] = "true"
 						pod["metadata"].(obj)["labels"] = labels
+					case "controller predecessor":
+						rs["spec"].(obj)["replicas"] = 0
 					case "wrong account":
 						podSpec["serviceAccountName"] = "default"
 					case "controller restarting":
@@ -125,6 +128,19 @@ func TestInitialControllerPlacement(t *testing.T) {
 					switch mode {
 					case "normalized":
 						running["image"], running["imageID"] = "docker.io/"+image, "docker.io/"+image
+					case "starting":
+						running["ready"], running["started"] = false, false
+						status["conditions"] = []any{obj{"type": "Ready", "status": "False"}}
+						deployment["status"].(obj)["unavailableReplicas"] = 1
+						delete(deployment["status"].(obj), "readyReplicas")
+					case "scaled down":
+						rs["spec"].(obj)["replicas"] = 0
+					case "old generation":
+						rs["metadata"].(obj)["generation"] = 2
+					case "surge":
+						deployment["status"].(obj)["replicas"] = 2
+					case "terminating replicas":
+						deployment["status"].(obj)["terminatingReplicas"] = 1
 					case "wrong registry":
 						running["imageID"] = "example.com/" + image
 					case "wrong instance":
@@ -161,6 +177,15 @@ func TestInitialControllerPlacement(t *testing.T) {
 					}
 				}
 				dep(deployment)
+				if textInSet(role, "api-backend", "job-scheduler", "borealis-operator") {
+					target := protectedLaunchTarget{podName, pUID, p.member.Name}
+					launch[role] = target
+					d, instance := copyMap(deployment), copyMap(pod)
+					d["apiVersion"], d["kind"] = "apps/v1", "Deployment"
+					instance["apiVersion"], instance["kind"] = "v1", "Pod"
+					objects[maintenanceAPIOwnerPrefix+"deployments/"+name] = d
+					objects[pods+"/"+podName] = instance
+				}
 				if role == "api-backend" || role == "webui-frontend" {
 					service := p.apiServiceUID
 					if role == "webui-frontend" {
@@ -201,6 +226,14 @@ func TestInitialControllerPlacement(t *testing.T) {
 			}
 			err := p.placement(ctx, k, &r, seed.SourceSHA, mode != "before claim")
 			switch mode {
+			case "starting", "scaled down", "old generation", "surge", "terminating replicas":
+				if err != nil || r.Setup || r.Roles["api-backend"].Ready {
+					t.Fatal("premature readiness", err)
+				}
+				_, err := p.launchPlacement(initialKubeReader(ctx, k), "api-backend", seed.SourceSHA, launch["api-backend"])
+				if (err == nil) != (mode == "starting") {
+					t.Fatal("launch with disputed rollout", err)
+				}
 			case "before claim":
 				if err != nil || r.ControllerReady || calls.Load() != 4 {
 					t.Fatal("unexpected preclaim", err, calls.Load())
@@ -208,6 +241,19 @@ func TestInitialControllerPlacement(t *testing.T) {
 			case "all", "history", "metadata churn", "normalized":
 				if err != nil || !r.ControllerReady || !r.Setup || calls.Load() != 12 {
 					t.Fatal("initial placement", err, calls.Load())
+				}
+				if len(launch) != 3 {
+					t.Fatal("incomplete private process set")
+				}
+				for role, target := range launch {
+					get := initialKubeReader(ctx, k)
+					if uid, err := p.launchPlacement(get, role, seed.SourceSHA, target); err != nil || uid != r.Roles[role].UID {
+						t.Fatal("missing deployment or wrong pod", role, err)
+					}
+					target.PodUID = newClusterUUID()
+					if _, err := p.launchPlacement(get, role, seed.SourceSHA, target); err == nil {
+						t.Fatal("foreign UID accepted")
+					}
 				}
 				for n, v := range r.Roles {
 					if !v.Ready {

@@ -155,10 +155,26 @@ REVIEWED_ROUTE_TESTS[(
 )] = "Data/Engine/Containers/api-backend/cmd/api-backend/remote_shell_edge_test.go"
 
 
+REVIEWED_ROUTE_TESTS[(
+    "/api/internal/job-scheduler/worker-authority",
+    "Data/Engine/Containers/api-backend/cmd/api-backend/internal_scheduler.go",
+)] = "Data/Engine/Containers/api-backend/cmd/api-backend/protected_worker_test.go"
+
+
+REVIEWED_ROUTE_TESTS[(
+    "POST /internal/cluster/protected-observation",
+    "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_controller.go",
+)] = "Data/Engine/Containers/api-backend/cmd/api-backend/protected_broker_test.go"
+
+
 def classify(pattern: str) -> tuple[str, str]:
     route_path = pattern.split(" ", 1)[-1]
     if route_path == "/api/internal/job-scheduler/worker-shell":
         return "internal-scheduler", "pod-bound-worker-token-signed-shell-and-scheduler-assignment"
+    if route_path == "/internal/cluster/protected-observation":
+        return "internal-cluster", "protected-build-operator-aead-challenge-pod-and-revision"
+    if route_path == "/api/internal/job-scheduler/worker-authority":
+        return "internal-scheduler", "protected-build-pod-bearer-live-route-and-execution-authority"
     if route_path == "/api/internal/job-scheduler/agent-result":
         return "internal-scheduler", "pod-bound-worker-token-and-scheduler-assignment"
     if route_path in {"/health", "/healthz", "/startup", "/ready", "/live"}:

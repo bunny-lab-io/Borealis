@@ -21,6 +21,9 @@ type initialControllerBoundary interface {
 // Supplied only by the protected startup adapter. A durable completion
 // receipt records past work. It cannot replace current runtime authority.
 type initialControllerStartup struct {
+	kube          *kubernetesAPIClient
+	completed     func() bool
+	launch        func(context.Context, *clusterController, string, protectedLaunchTarget) (protectedLaunchProof, error)
 	boundary      initialControllerBoundary
 	pendingDB     *sql.DB
 	holder        string
@@ -37,6 +40,11 @@ type controllerStage struct{ sealed, claimed, completed bool }
 func (s *initialControllerStartup) stage(ctx context.Context) (controllerStage, error) {
 	if s.boundary == nil || s.deploymentUID == "" || ctx.Err() != nil || clusterbootstrap.IsPairExecutor() {
 		return controllerStage{}, errBootstrapPassive
+	}
+	// Completed initialization cannot become pending again. Reuse only
+	// this irreversible historical fact, never a lease or a serving grant.
+	if s.completed != nil && s.completed() {
+		return controllerStage{true, true, true}, nil
 	}
 	sealed, claim, done, err := s.boundary.controllerOwnership(ctx, s.deploymentUID)
 	if err != nil || (!sealed && claim) || (!claim && done) {
@@ -126,7 +134,10 @@ func (s *initialControllerStartup) protect(next http.Handler) http.Handler {
 		stage, err := s.stage(ctx)
 		// A claimed controller can become Ready during restricted setup.
 		// All administrative brokers still require completed initialization.
-		if err == nil && stage.claimed && ((get && r.URL.Path == "/ready") || (stage.completed && s.serving(ctx))) {
+		// A pending peer may authenticate to discover its restricted role.
+		// The broker independently checks the Pod, claim and live lease.
+		launch := r.Method == http.MethodPost && r.URL.RawPath == "" && r.URL.Path == protectedControllerPath && s.launch != nil
+		if err == nil && stage.claimed && ((get && r.URL.Path == "/ready") || launch || (stage.completed && s.serving(ctx))) {
 			next.ServeHTTP(w, r)
 			return
 		}

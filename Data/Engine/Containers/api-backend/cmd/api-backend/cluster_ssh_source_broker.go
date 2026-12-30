@@ -127,6 +127,10 @@ func clusterSSHSourceBrokerCipher(secret, direction string) (cipher.AEAD, error)
 }
 
 func sealClusterSSHSourceBroker(aead cipher.AEAD, value any) ([]byte, error) {
+	return sealInternalObservation(aead, clusterSSHSourceBrokerPath, value)
+}
+
+func sealInternalObservation(aead cipher.AEAD, path string, value any) ([]byte, error) {
 	if aead == nil {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
@@ -135,14 +139,18 @@ func sealClusterSSHSourceBroker(aead cipher.AEAD, value any) ([]byte, error) {
 	if err != nil || len(raw)+aead.Overhead() > clusterSSHSourceBrokerLimit {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}
-	return aead.Seal(nil, nil, raw, []byte(clusterSSHSourceBrokerPath)), nil
+	return aead.Seal(nil, nil, raw, []byte(path)), nil
 }
 
 func openClusterSSHSourceBroker(aead cipher.AEAD, wire []byte, out any) error {
+	return openInternalObservation(aead, clusterSSHSourceBrokerPath, wire, out)
+}
+
+func openInternalObservation(aead cipher.AEAD, path string, wire []byte, out any) error {
 	if aead == nil || len(wire) > clusterSSHSourceBrokerLimit {
 		return clusterbootstrap.ErrPreparationConfig
 	}
-	raw, err := aead.Open(nil, nil, wire, []byte(clusterSSHSourceBrokerPath))
+	raw, err := aead.Open(nil, nil, wire, []byte(path))
 	defer clear(raw)
 	if err != nil || !utf8.Valid(raw) || json.Unmarshal(raw, out) != nil {
 		return clusterbootstrap.ErrPreparationConfig

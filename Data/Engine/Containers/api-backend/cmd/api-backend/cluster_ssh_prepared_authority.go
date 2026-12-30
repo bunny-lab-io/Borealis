@@ -153,7 +153,21 @@ func (c *clusterController) loadClusterSSHPreparedAuthorityWithMarker(ctx contex
 		return fail()
 	}
 	baseline = clusterBaselineExpected(baseline.Release, baseline.SourceSHA)
-	queue, err := readClusterSSHQueueSource(ctx, c.store.db)
+	var queue clusterSSHQueueSource
+	var err error
+	member := c.currentMembership()
+	if operation.CurrentStep == clusterSSHPreparationOperationStep {
+		// No mutation has occurred. Bind the unmodified signed source.
+		member = nil
+	}
+	if member != nil {
+		queue, err = readClusterSSHExpansionSource(ctx, c.store.db, member.origin, operation.ID)
+		if operation.CurrentStep == "apply_membership" {
+			requiredMarker = clusterSSHPreparedAdmissionRunning
+		}
+	} else {
+		queue, err = readClusterSSHQueueSource(ctx, c.store.db)
+	}
 	if err != nil {
 		return fail()
 	}
@@ -171,7 +185,12 @@ func (c *clusterController) loadClusterSSHPreparedAuthorityWithMarker(ctx contex
 	}
 	defer tx.Rollback()
 	binding.requiredMarker = requiredMarker
-	now, err := binding.lock(ctx, tx)
+	var now int64
+	if member != nil {
+		now, err = binding.lockForExpansion(ctx, tx, member.origin)
+	} else {
+		now, err = binding.lock(ctx, tx)
+	}
 	if err != nil || ctx.Err() != nil || tx.Commit() != nil {
 		return fail()
 	}

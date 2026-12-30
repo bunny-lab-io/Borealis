@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -128,5 +129,118 @@ func TestProtectedPairRejectsLegacyEntry(t *testing.T) {
 	}
 	if err := runClusterController(ctx, gatewayConfig{protected: r.protected}); err != errBootstrapPassive {
 		t.Fatal("missing bootstrap proof")
+	}
+}
+
+func TestProtectedControllerSubmission(t *testing.T) {
+	s := newExpansionTrial()
+	clusterSSHStorageMap(s.cr, "metadata")["generation"] = json.Number("1")
+	sent := 0
+	var saved *http.Request
+	guard := protectedControlHTTP{origin: s.origin, downstream: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+		sent++
+		saved = r.Clone(r.Context())
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+	})}
+	kube := kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: guard}}
+	ctx := context.Background()
+	m, ok := s.plan()
+	if !ok {
+		t.Fatal("no original close")
+	}
+	var observed clusterNativeObservationObject
+	for _, method := range []string{http.MethodDelete, http.MethodPut, http.MethodPatch, http.MethodPost} {
+		if err := kube.clusterSSHPrivateJSON(ctx, method, expansionProjection, m.patch(false), &observed); err == nil || sent != 0 {
+			t.Fatal("generic mutation", method)
+		}
+	}
+	forged := m.patch(false)
+	forged["spec"] = map[string]any{"activeSize": 3}
+	if err := kube.protectedPatch(ctx, s.origin, expansionProjection, forged, &observed); err == nil || sent != 0 {
+		t.Fatal("extra fields")
+	}
+	if err := kube.protectedPatch(ctx, s.origin, expansionProjection, m.patch(false), &observed); err != nil || sent != 1 {
+		t.Fatal("original CAS", err, sent)
+	}
+	saved.Body = io.NopCloser(strings.NewReader(expansionWire(m.patch(false))))
+	if _, err := guard.RoundTrip(saved); err == nil || sent != 1 {
+		t.Fatal("permit reused")
+	}
+}
+
+func TestProtectedPairProjection(t *testing.T) {
+	for _, mode := range []string{"direct", "retained", "closed", "foreign VIP", "foreign revision", "foreign request", "lost reply"} {
+		t.Run(mode, func(t *testing.T) {
+			s := newExpansionTrial()
+			state := topologyFixture(3, time.Now()).State
+			f, owner := s.origin, s.p.operation
+			state.ActiveOperation = owner.ID
+			state.ClusterID = f.Installation
+			state.BaselineRelease = "2026.12.1-rc.13"
+			state.Config = map[string]any{"expansion_drain": expansionWire(f.transition(owner.ID, false))}
+			old := state
+			old.ActiveSize, old.DesiredSize = 1, 1
+			old.EdgeVIP, old.ControlPlaneVIP = "", ""
+			if mode == "retained" {
+				old.EdgeVIP, old.ControlPlaneVIP = state.EdgeVIP, state.ControlPlaneVIP
+			}
+			spec, _, err := projectClusterResource(old, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.cr["spec"] = spec
+			id, ok := expansionTarget(s.cr, f, false)
+			if !ok {
+				t.Fatal("missing projection")
+			}
+			m := expansionMutation{id, owner, f, "open quorum", "fixture"}
+			if !s.deliver(t, s.cr, m.patch(false)) {
+				t.Fatal("opening")
+			}
+			switch mode {
+			case "closed":
+				clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations")[expansionClosureKey] = expansionWire(f.transition(owner.ID, true))
+			case "foreign VIP":
+				spec["clusterVIP"] = "10.0.0.23"
+			case "foreign revision":
+				spec["baselineSHA"] = strings.Repeat("9", 40)
+			case "foreign request":
+				owner.Attempt++
+			}
+			count := 0
+			guard := protectedControlHTTP{origin: f, downstream: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path != expansionProjection {
+					t.Fatal("target")
+				}
+				if r.Method != http.MethodGet {
+					var patch map[string]any
+					if r.Method != http.MethodPatch || json.NewDecoder(r.Body).Decode(&patch) != nil || len(patch) != 2 ||
+						len(nestedMap(patch, "metadata")) != 2 || len(nestedMap(patch, "spec")) != 4 || !s.deliver(t, s.cr, patch) {
+						t.Fatal("conditional patch")
+					}
+					count++
+					if mode == "lost reply" {
+						return nil, io.EOF
+					}
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(expansionWire(s.cr)))}, nil
+			})}
+			k := kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: guard}}
+			call := func() error { return k.resizeProtectedProjection(context.Background(), f, owner, state) }
+			err = call()
+			if mode == "lost reply" {
+				if !errors.Is(err, errExpansionCommit) {
+					t.Fatal("missed uncertain outcome", err)
+				}
+				err = call()
+			}
+			if mode == "direct" || mode == "retained" || mode == "lost reply" {
+				if err != nil || call() != nil || count != 1 || m.outcome(s.cr) != "applied" || nestedMap(s.cr, "spec")["clusterVIP"] != state.EdgeVIP {
+					t.Fatal("resize", err, count)
+				}
+			} else if err == nil || count != 0 {
+				t.Fatal("unjustified projection")
+			}
+		})
 	}
 }

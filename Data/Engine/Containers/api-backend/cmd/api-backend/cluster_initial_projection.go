@@ -65,7 +65,7 @@ func (r *kubernetesClusterStepRunner) reconcileProtectedProjection(ctx context.C
 	changes["observedAt"] = observedAt
 	patch := map[string]any{"metadata": map[string]any{"uid": id.UID, "resourceVersion": id.Revision}, "status": changes}
 	var updated clusterNativeObservationObject
-	if err := r.kube.clusterSSHPrivateJSON(ctx, http.MethodPatch, expansionProjection+"/status", patch, &updated); err != nil {
+	if err := r.kube.protectedPatch(ctx, w.origin, expansionProjection+"/status", patch, &updated); err != nil {
 		return errors.Join(errExpansionCommit, err)
 	}
 	next, ok := expansionTarget(updated, w.origin, false)

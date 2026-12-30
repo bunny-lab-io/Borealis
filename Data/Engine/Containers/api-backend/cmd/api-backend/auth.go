@@ -123,9 +123,13 @@ func protectedEngineSecret(cfg gatewayConfig) (string, error) {
 	if cfg.protected == nil {
 		return "", errBootstrapPassive
 	}
-	if _, err := cfg.protected.currentRuntimeGrant(); err != nil {
+	if _, err := cfg.protected.observedGrant(true); err != nil {
 		return "", err
 	}
+	return mountedEngineSecret(cfg)
+}
+
+func mountedEngineSecret(cfg gatewayConfig) (string, error) {
 	if secret := strings.TrimSpace(os.Getenv("SECRET_KEY")); secret != "" {
 		return secret, nil
 	}
