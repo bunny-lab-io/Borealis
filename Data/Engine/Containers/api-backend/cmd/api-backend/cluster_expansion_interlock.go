@@ -1,0 +1,386 @@
+package main
+
+import (
+	"encoding/json"
+	"time"
+)
+
+// Isolated C1 decision and request builders. No startup, admission or live
+// Kubernetes transport is wired here. SQL renewal cannot advance by observation.
+type expansionProof struct {
+	operation               operationOwner
+	uid, version            string
+	system, timeline, flush uint64
+	marker                  string
+}
+
+type expansionRead struct {
+	owner                                                    operationOwner
+	uid, version                                             string
+	primary, marker                                          string
+	system, timeline, replay                                 uint64
+	instances                                                int
+	closed, drained, backup, quorum, authority, sqlAvailable bool
+	requiredSync, policyEffective, synchronizedCanary        bool
+	// Values are distinct verified member IDs with verified storage.
+	ready [3]string
+}
+
+func expansionStep(p expansionProof, r expansionRead) string {
+	if p.uid == "" || p.uid != r.uid || p.operation.ID == "" || p.operation.Attempt < 1 || p.operation.Generation < 1 ||
+		!r.closed || !r.drained || !r.quorum || p.marker == "" || p.flush == 0 || p.system == 0 || p.timeline == 0 {
+		return "hold"
+	}
+	if !r.sqlAvailable || !r.authority || r.owner != p.operation {
+		return "observe"
+	}
+	if p.system != r.system || p.timeline != r.timeline || p.marker != r.marker || r.replay < p.flush || r.primary == "" {
+		return "hold"
+	}
+	if r.instances == 1 && !r.requiredSync {
+		if !r.backup || p.version == "" || r.version != p.version {
+			return "hold"
+		}
+		return "conditional count and sync patch"
+	}
+	if r.instances != 3 || !r.requiredSync {
+		return "hold"
+	}
+	seen := map[string]bool{}
+	for _, id := range r.ready {
+		if id == "" || seen[id] {
+			return "observe"
+		}
+		seen[id] = true
+	}
+	if !seen[r.primary] || !r.policyEffective {
+		return "observe"
+	}
+	if !r.synchronizedCanary {
+		return "reconcile canary"
+	}
+	return "conditional reopen"
+}
+
+const (
+	expansionClosureKey = "engine.borealis.io/write-closure"
+	expansionReceiptKey = "engine.borealis.io/expansion-effect"
+)
+
+// Only the annotation on the bound BorealisCluster can veto across failover.
+// SQL carries a subordinate drain receipt. Neither record is an execution lease.
+type expansionFence struct {
+	Installation, Projection, Database, Operation string
+	System, Epoch                                 uint64
+	Closed                                        bool
+}
+
+func (f expansionFence) transition(operation string, close bool) expansionFence {
+	f.Operation, f.Closed = operation, close
+	f.Epoch++
+	if !close {
+		f.Epoch++
+	}
+	return f
+}
+
+type expansionReplica struct {
+	member, storage                 string
+	system, timeline, replay        uint64
+	acknowledged                    string
+	fencedOldPrimary, provenHistory bool
+}
+
+func (r expansionReplica) covers(p expansionProof) bool {
+	return p.system != 0 && p.timeline != 0 && p.flush != 0 && p.marker != "" &&
+		r.system == p.system && r.replay >= p.flush && r.acknowledged == p.marker &&
+		r.fencedOldPrimary && (r.timeline == p.timeline || (r.timeline > p.timeline && r.provenHistory))
+}
+
+// A new observation per decision, taken under the current controller lease.
+// Bind a takeover to a revalidated operation and settle outstanding effects
+// independently of election. The grant must come from an existing authority.
+type expansionGate struct {
+	quorum, sql                                                   expansionFence
+	actor                                                         initialActor
+	owner                                                         operationOwner
+	until                                                         time.Time
+	votes, lease, sqlCommits, drained, protected, canary, settled bool
+	replicas                                                      [3]expansionReplica
+	pending                                                       *expansionMutation
+	current                                                       *expansionGrant // independent, locked execution-authority observation
+}
+
+type expansionGrant struct {
+	owner operationOwner
+	fence expansionFence
+	until time.Time
+}
+
+func (g expansionGate) controls(p expansionProof, from expansionFence, now time.Time) bool {
+	return g.actor == controller && g.votes && g.sqlCommits && g.lease && !now.IsZero() && now.Before(g.until) &&
+		g.owner == p.operation && g.owner.Holder != "" && g.owner.Generation > 0 && g.owner.Attempt > 0 &&
+		clusterUUIDRE.MatchString(g.owner.ID) && clusterUUIDRE.MatchString(from.Operation) && from.Operation != g.owner.ID &&
+		clusterUUIDRE.MatchString(from.Installation) && clusterUUIDRE.MatchString(from.Projection) &&
+		clusterUUIDRE.MatchString(from.Database) && from.Database == p.uid && from.System != 0 && from.System == p.system &&
+		!from.Closed && from.Epoch != 0 && from.Epoch+3 > from.Epoch
+}
+
+// After an aligned three-member transition, require the pinned operator's
+// current publication to name exactly the observed primary and both distinct
+// standbys. A matching spec alone proves neither reload nor WAL continuity.
+func expansionPublication(db, publication map[string]any, f expansionFence, primary string, replicas [3]expansionReplica) bool {
+	id, ok := expansionTarget(db, f, true)
+	observed, valid := clusterSSHStorageMetadata(publication, "postgresql.cnpg.io/v1", "FailoverQuorum", "borealis")
+	if !ok || !valid || observed.Name != id.Name || nestedMap(publication, "metadata")["namespace"] != "borealis" || !clusterSSHStorageOwner(publication, id) ||
+		!managedFailoverQuorum(db) || !sourceJSONEqual(nestedMap(db, "spec")["instances"], 3) {
+		return false
+	}
+	status := nestedMap(publication, "status")
+	standbys, ok := status["standbyNames"].([]any)
+	if !ok || len(standbys) != 2 || primary == "" || status["primary"] != primary || !sourceJSONEqual(status["standbyNumber"], 1) ||
+		(status["method"] != "any" && status["method"] != "ANY") {
+		return false
+	}
+	names := map[string]bool{primary: true}
+	for _, raw := range standbys {
+		name, ok := raw.(string)
+		if !ok || name == "" || names[name] {
+			return false
+		}
+		names[name] = true
+	}
+	for _, replica := range replicas {
+		if !names[replica.member] {
+			return false
+		}
+		delete(names, replica.member)
+	}
+	return true
+}
+
+// A matching open receipt alone must never authorize a post-expansion write.
+// Validate again inside the shared transaction lock, including after handoff.
+func (g expansionGate) permits(p expansionProof, from expansionFence, grant expansionGrant, now time.Time) bool {
+	return g.current != nil && *g.current == grant && now.Before(grant.until) && grant.owner == g.owner && grant.fence == g.quorum && !grant.fence.Closed &&
+		g.next(p, from, now) == "complete"
+}
+
+func (g expansionGate) next(p expansionProof, from expansionFence, now time.Time) string {
+	if !g.controls(p, from, now) || !g.settled || g.pending != nil {
+		return "observe"
+	}
+	closed, next := from.transition(p.operation.ID, true), from.transition(p.operation.ID, false)
+	switch {
+	case g.quorum == from && g.sql == from:
+		return "close quorum"
+	case g.quorum == next && g.sql == next: // Recheck replication and committed witness below.
+	case g.quorum != closed:
+		return "hold"
+	case g.sql == from:
+		return "drain and record SQL"
+	case g.sql != closed && g.sql != next:
+		return "hold"
+	}
+	if !g.drained || !g.protected || !g.canary {
+		return "observe"
+	}
+	members, volumes := map[string]bool{}, map[string]bool{}
+	for _, replica := range g.replicas {
+		if replica.member == "" || replica.storage == "" || members[replica.member] || volumes[replica.storage] || !replica.covers(p) {
+			return "hold"
+		}
+		members[replica.member], volumes[replica.storage] = true, true
+	}
+	if g.sql == closed {
+		return "prepare SQL for reopen"
+	}
+	if g.quorum == next {
+		return "complete"
+	}
+	return "open quorum"
+}
+
+// Intent is written before transmission. Never move a version between the
+// two objects or replay a previous operation against a recreated object.
+type expansionMutation struct {
+	Target clusterSSHStorageIdentity
+	Owner  operationOwner
+	From   expansionFence
+	Action string
+}
+
+func expansionTarget(obj map[string]any, f expansionFence, policy bool) (clusterSSHStorageIdentity, bool) {
+	version, kind, name, uid := "engine.borealis.io/v1alpha1", "BorealisCluster", "borealis", f.Projection
+	if policy {
+		version, kind, name, uid = "postgresql.cnpg.io/v1", "Cluster", "borealis-postgres", f.Database
+	}
+	id, ok := clusterSSHStorageMetadata(obj, version, kind, "borealis")
+	return id, ok && nestedMap(obj, "metadata")["namespace"] == "borealis" && id.Name == name && id.UID == uid
+}
+
+func expansionWire(value any) string {
+	b, _ := json.Marshal(value) // fixed records with strings, integers and booleans only
+	return string(b)
+}
+
+func expansionAnnotation(obj map[string]any, key string) string {
+	value, _ := nestedMap(nestedMap(obj, "metadata"), "annotations")[key].(string)
+	return value
+}
+
+// Derive both conditional requests from fresh target-specific observations.
+// The approved experiment combines count and policy. Never approve a later
+// count-only request merely because this proposal returned an error.
+func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRead, cr, db map[string]any, now time.Time) (expansionMutation, bool) {
+	var none expansionMutation
+	projection, ok := expansionTarget(cr, from, false)
+	database, dbOK := expansionTarget(db, from, true)
+	if !ok || !dbOK || !g.controls(p, from, now) || !g.settled || g.pending != nil ||
+		expansionAnnotation(cr, expansionClosureKey) != expansionWire(g.quorum) {
+		return none, false
+	}
+	step := g.next(p, from, now)
+	target := projection
+	spec := nestedMap(db, "spec")
+	// An in-flight open can land after authority changed. Once its exact
+	// effect is settled, close at a new epoch under current authority if
+	// the observed protection no longer supports admission. Never roll back
+	// to an old epoch or grant while a re-close itself is uncertain.
+	if g.quorum == from.transition(g.owner.ID, false) && g.sql == g.quorum &&
+		(step != "complete" || !sourceJSONEqual(spec["instances"], 3) || !managedFailoverQuorum(db)) {
+		return expansionMutation{target, g.owner, from, "reclose quorum"}, true
+	}
+	switch step {
+	case "close quorum":
+	case "open quorum":
+		if !sourceJSONEqual(spec["instances"], 3) || !managedFailoverQuorum(db) {
+			return none, false
+		}
+	case "observe":
+		if g.protected || g.canary || !g.drained || g.quorum != from.transition(p.operation.ID, true) || g.sql != g.quorum ||
+			!sourceJSONEqual(spec["instances"], 1) || database.Revision != r.version || expansionStep(p, r) != "conditional count and sync patch" {
+			return none, false
+		}
+		if _, overridden := nestedMap(nestedMap(db, "metadata"), "annotations")["alpha.cnpg.io/failoverQuorum"]; overridden {
+			return none, false
+		}
+		if _, present := nestedMap(spec, "postgresql")["synchronous"]; present {
+			return none, false
+		}
+		step, target = "protect replicas", database
+	default:
+		return none, false
+	}
+	return expansionMutation{target, g.owner, from, step}, true
+}
+
+// Only the first sender may use an intent just durably reserved under the
+// existing owner. Revalidate the exact decision at dispatch, including that
+// resource's UID and version. Recovery handles pending effects by readback
+// or fencing instead of using this path as an automatic retry.
+func (g expansionGate) firstSubmission(p expansionProof, from expansionFence, r expansionRead, cr, db map[string]any, now time.Time) map[string]any {
+	reserved := g.pending
+	if reserved == nil || reserved.Owner != g.owner {
+		return nil
+	}
+	g.pending = nil // local copy excludes only the request being checked
+	fresh, ok := g.plan(p, from, r, cr, db, now)
+	if !ok || fresh != *reserved {
+		return nil
+	}
+	return fresh.patch(false)
+}
+
+// Distinguish a missing annotation or replacement object from an open grant.
+// Canonical, bounded wire data detects unknown fields and duplicate keys.
+// The one proof covers both object identities and this installation.
+func readExpansionClosure(cr, db map[string]any, origin expansionFence) (expansionFence, bool) {
+	var f expansionFence
+	raw := expansionAnnotation(cr, expansionClosureKey)
+	if len(raw) > 2048 || json.Unmarshal([]byte(raw), &f) != nil || expansionWire(f) != raw ||
+		f.Installation != origin.Installation || f.Projection != origin.Projection || f.Database != origin.Database || f.System != origin.System ||
+		f.Epoch < origin.Epoch || !clusterUUIDRE.MatchString(f.Operation) {
+		return expansionFence{}, false
+	}
+	_, ok := expansionTarget(cr, origin, false)
+	_, dbOK := expansionTarget(db, origin, true)
+	if !ok || !dbOK {
+		return expansionFence{}, false
+	}
+	return f, true
+}
+
+func (m expansionMutation) closure() expansionFence {
+	f := m.From.transition(m.Owner.ID, m.Action == "close quorum")
+	if m.Action == "reclose quorum" {
+		f = f.transition(m.Owner.ID, true)
+	}
+	return f
+}
+
+func (m expansionMutation) patch(invalidate bool) map[string]any {
+	stamp := expansionWire(m)
+	if invalidate {
+		stamp = "invalidated:" + stamp
+	}
+	ann := map[string]any{expansionReceiptKey: stamp}
+	body := map[string]any{"metadata": map[string]any{"uid": m.Target.UID, "resourceVersion": m.Target.Revision, "annotations": ann}}
+	if invalidate {
+		return body
+	}
+	switch m.Action {
+	case "close quorum", "open quorum", "reclose quorum":
+		ann[expansionClosureKey] = expansionWire(m.closure())
+	case "protect replicas":
+		body["spec"] = map[string]any{"instances": 3, "postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}}
+	default:
+		return nil
+	}
+	return body
+}
+
+// Fencing an uncertain request must advance that exact target by a real
+// conditional change. A lease change or the other object's revision cannot
+// cancel an in-flight API request. No policy or gate is changed here.
+func (g expansionGate) invalidate(p expansionProof, obj map[string]any, now time.Time) map[string]any {
+	m := g.pending
+	if m == nil || !g.settled || !g.controls(p, m.From, now) || g.owner.ID != m.Owner.ID || g.owner.Attempt != m.Owner.Attempt ||
+		m.Owner.Generation < 1 || g.owner.Generation <= m.Owner.Generation || m.Owner.Holder == "" ||
+		(m.Action != "protect replicas" && m.Action != "open quorum" && m.Action != "close quorum" && m.Action != "reclose quorum") {
+		return nil
+	}
+	id, ok := expansionTarget(obj, m.From, m.Action == "protect replicas")
+	if !ok || id != m.Target {
+		return nil
+	}
+	return m.patch(true)
+}
+
+// A lost reply is reconciled by this effect's marker and owned fields. An
+// unrelated metadata update cannot prove success or absence. Preserve intent
+// on ambiguous results. Recheck safety independently before any new grant.
+func (m expansionMutation) outcome(obj map[string]any) string {
+	id, ok := expansionTarget(obj, m.From, m.Action == "protect replicas")
+	if !ok || id.Name != m.Target.Name || id.UID != m.Target.UID || m.Target.Revision == "" || id.Revision == m.Target.Revision {
+		return "unresolved"
+	}
+	stamp := expansionAnnotation(obj, expansionReceiptKey)
+	if stamp == "invalidated:"+expansionWire(m) {
+		return "invalidated"
+	}
+	if stamp != expansionWire(m) {
+		return "unresolved"
+	}
+	switch m.Action {
+	case "protect replicas":
+		if sourceJSONEqual(nestedMap(obj, "spec")["instances"], 3) && managedFailoverQuorum(obj) {
+			return "applied"
+		}
+	case "close quorum", "open quorum", "reclose quorum":
+		if expansionAnnotation(obj, expansionClosureKey) == expansionWire(m.closure()) {
+			return "applied"
+		}
+	}
+	return "unresolved"
+}

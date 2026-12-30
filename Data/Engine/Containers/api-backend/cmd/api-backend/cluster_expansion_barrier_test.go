@@ -2,6 +2,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"testing"
 )
 
@@ -91,75 +92,88 @@ func TestExpansionBarrierPostgresDrainAndRestart(t *testing.T) {
 	if err := restart.Rollback(); err != nil {
 		t.Fatal(err)
 	}
+	// Lose the first canary acknowledgement. Recover by ID under the
+	// same lock and never apply the business marker or a second canary.
+	for _, expected := range []int64{1, 0} {
+		tx := begin()
+		lock(tx, exclusive, true)
+		gate(tx, "closed:2")
+		result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state
+ SET config_json=jsonb_set(config_json::jsonb,'{fixture_canary}',to_jsonb($2::text))::text
+ WHERE cluster_id=$1 AND NOT (config_json::jsonb ? 'fixture_canary')`, id, trialOperation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != expected {
+			t.Fatalf("canary executions=%d want=%d err=%v", n, expected, err)
+		}
+		finish(tx)
+		var observed string
+		if err := store.db.QueryRowContext(ctx, `SELECT config_json::jsonb->>'fixture_canary' FROM engine.cluster_state WHERE cluster_id=$1`, id).Scan(&observed); err != nil || observed != trialOperation {
+			t.Fatal("canary missing", err)
+		}
+	}
 	retry := begin()
 	lock(retry, exclusive, true)
 	gate(retry, "closed:2")
 	change(retry, "closed:2", "open:3", 1)
 	finish(retry)
-	next := begin()
-	lock(next, shared, true)
-	gate(next, "open:3")
-	finish(next)
+	// Consume the actual SQL witness after acquiring the shared lock.
+	// Matching open records cannot authorize this application update by
+	// themselves. No SQL fixture state is deployed or used as a lease.
+	trial := protectedTrial()
+	trial.origin.Installation = id
+	trial.g.sql.Installation = id
+	clusterSSHStorageMap(clusterSSHStorageMap(trial.cr, "metadata"), "annotations")[expansionClosureKey] = expansionWire(trial.g.sql)
+	grant := trial.grant()
+	grant.fence.Installation = id
+	trial.g.current = &grant
+	receipt := expansionWire(trial.g.sql)
+	bind := begin()
+	lock(bind, exclusive, true)
+	change(bind, "open:3", receipt, 1)
+	finish(bind)
+	update := func(want bool) {
+		t.Helper()
+		tx := begin()
+		lock(tx, shared, true)
+		var recorded string
+		if err := tx.QueryRowContext(ctx, `SELECT config_json::jsonb->>'fixture_barrier' FROM engine.cluster_state WHERE cluster_id=$1`, id).Scan(&recorded); err != nil {
+			t.Fatal(err)
+		}
+		trial.g.sql = expansionFence{}
+		if err := json.Unmarshal([]byte(recorded), &trial.g.sql); err != nil {
+			t.Fatal(err)
+		}
+		if trial.write(grant) {
+			if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{fixture_marker}','18')::text WHERE cluster_id=$1 AND config_json::jsonb->>'fixture_marker'='17'`, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		finish(tx)
+		expected := 17
+		if want {
+			expected = 18
+		}
+		if err := store.db.QueryRowContext(ctx, `SELECT config_json::jsonb->>'fixture_marker' FROM engine.cluster_state WHERE cluster_id=$1`, id).Scan(&marker); err != nil || marker != expected {
+			t.Fatalf("marker=%d want=%d err=%v", marker, expected, err)
+		}
+	}
+	trial.g.lease = false
+	update(false)
+	trial.g.lease = true
+	trial.g.settled = false
+	update(false)
+	trial.g.settled = true
+	update(true)
+	if trial.effects["write"] != 1 {
+		t.Fatal("write count", trial.effects)
+	}
 }
 
 // Simulate control decisions from verified observations, NOT a CNPG emulator.
 // CNPG must be able to reconcile an accepted mutation without another SQL
 // lease write. A conflicting or lost primary is never elected by this code.
-type expansionProof struct {
-	operation               operationOwner
-	uid, version            string
-	system, timeline, flush uint64
-	marker                  string
-}
-
-type expansionRead struct {
-	owner                                                    operationOwner
-	uid, version                                             string
-	primary, marker                                          string
-	system, timeline, replay                                 uint64
-	instances                                                int
-	closed, drained, backup, quorum, authority, sqlAvailable bool
-	requiredSync, policyEffective, synchronizedCanary        bool
-	// Values are distinct verified member IDs with verified storage.
-	ready [3]string
-}
-
-func expansionStep(p expansionProof, r expansionRead) string {
-	if p.uid == "" || p.uid != r.uid || p.operation.ID == "" || p.operation.Attempt < 1 || p.operation.Generation < 1 ||
-		!r.closed || !r.drained || !r.quorum || p.marker == "" || p.flush == 0 || p.system == 0 || p.timeline == 0 {
-		return "hold"
-	}
-	if !r.sqlAvailable || !r.authority || r.owner != p.operation {
-		return "observe"
-	}
-	if p.system != r.system || p.timeline != r.timeline || p.marker != r.marker || r.replay < p.flush || r.primary == "" {
-		return "hold"
-	}
-	if r.instances == 1 && !r.requiredSync {
-		if !r.backup || p.version == "" || r.version != p.version {
-			return "hold"
-		}
-		return "conditional count and sync patch"
-	}
-	if r.instances != 3 || !r.requiredSync {
-		return "hold"
-	}
-	seen := map[string]bool{}
-	for _, id := range r.ready {
-		if id == "" || seen[id] {
-			return "observe"
-		}
-		seen[id] = true
-	}
-	if !seen[r.primary] || !r.policyEffective {
-		return "observe"
-	}
-	if !r.synchronizedCanary {
-		return "reconcile canary"
-	}
-	return "conditional reopen"
-}
-
 func TestExpansionBarrierReconcilesColdReplicas(t *testing.T) {
 	owner := operationOwner{ID: "expand", Holder: "original", Attempt: 1, Generation: 1}
 	p := expansionProof{owner, "cnpg", "12", 1<<61 + 1, 8, 1<<60 + 1, "last-committed"}
