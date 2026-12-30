@@ -15,8 +15,8 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import engine_boot_inputs as boot
 from engine_input_plan import digest, InputPlan, Root
-from engine_transfer_probe import (Delivery, Transfer, bind_parts, delivery_descriptor,
-                                   receive, receive_delivery)
+from engine_transfer_probe import (Delivery, Transfer, bind_parts, boot_scope, delivery_descriptor,
+                                   offer_boot, receive, receive_boot, receive_delivery)
 sys.path.pop(0)
 
 ROOT = Root("owner/project", "qualification", "2026.12.1-rc.1", "a" * 40, "b" * 40)
@@ -189,6 +189,7 @@ class BootInputs(unittest.TestCase):
             operand.write_bytes(b"mocked archive")
             with patch.object(boot, "verify_host_inputs", return_value=()) as verified:
                 plan, _, overlay = boot.protected_boot_plan(src, replace(media, root=dev), private, proof, private_media, "noble", operand=operand)
+                self.assertEqual((plan, overlay), boot.protected_destination(src, replace(media, root=dev), private, proof))
                 self.assertEqual(dict(plan.objects)[boot.QUORUM_OVERLAY], digest(overlay))
                 self.assertEqual(dict(plan.objects)[boot.OPERAND_ARCHIVE], content)
                 verified.assert_called_once()
@@ -406,3 +407,112 @@ class BootInputs(unittest.TestCase):
             with self.assertRaises(OSError):
                 run(10)
             self.assertEqual(source.read_bytes(), payload[::-1])
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux peer credentials")
+    @patch("engine_transfer_probe.PART", 4)
+    def test_bound_first_boot_processes(self):
+        import multiprocessing
+        import socket
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve()
+            src, dst = folder / "source", folder / "receiver"
+            dst.mkdir(mode=0o700)
+            payloads = {boot.OPERAND_ARCHIVE: b"AAAABBBBc", boot.QUORUM_OVERLAY: b"rbac", "catalog": b"engine", "image": b"web"}
+            root = replace(fixture_root(src, payloads), channel="development", release="dev-" + "c" * 64)
+            paths = {name: src / name for name in payloads}
+            names = tuple((name, digest(data)) for name, data in payloads.items())
+            plan = InputPlan(root, names, (), (), (), (), (), (), ())
+            now = int(time.time())
+            scope = boot_scope(plan, "node", "peer", "op", 1, 1, now, now + 90)
+            transcript = folder / "ranges"
+
+            def exchange(fault="", offered=plan, requested=scope):
+                owner = os.getpid()
+                with socket.socket(socket.AF_UNIX) as listener:
+                    listener.settimeout(5)
+                    listener.bind("")
+                    listener.listen()
+                    address = listener.getsockname()
+
+                    class Sender(socket.socket):
+                        def sendall(self, data):
+                            if fault == "replace" and b'"hashes":' in data:
+                                paths[boot.OPERAND_ARCHIVE].write_bytes(b"changed!!")
+                            if data in (b"AAAA", b"BBBB", b"c", b"engi", b"ne", b"rbac", b"web"):
+                                with transcript.open("ab") as out:
+                                    out.write(data + b"\n")
+                            if data == b"BBBB":
+                                if fault == "lost":
+                                    raise ConnectionError("partial range")
+                                if self.damage:
+                                    self.damage = False
+                                    data = b"xxxx"
+                            if fault == "map" and b'"hashes":' in data:
+                                data = data[:-1] + b" "
+                            super().sendall(data)
+
+                    def source():
+                        listener.close()
+                        grant = boot_scope(offered, "node", "peer", "op", 1, 1, now, now + 90)
+                        try:
+                            with Sender(socket.AF_UNIX) as sock:
+                                sock.damage = fault == "corrupt"
+                                sock.connect(address)
+                                offer_boot(sock, owner, src, offered, grant, lambda: grant, paths)
+                        except (OSError, ValueError):
+                            if not fault:
+                                raise
+
+                    child = multiprocessing.get_context("fork").Process(target=source)
+                    child.start()
+                    try:
+                        sock, _ = listener.accept()
+                        with sock:
+                            pid = owner if fault == "peer" else child.pid
+                            def current():
+                                return None if fault == "revoke" and transcript.exists() else requested
+                            return receive_boot(sock, pid, src, plan, requested, current, dst, lambda: 64, retries=1)
+                    finally:
+                        child.join(5)
+                        if child.is_alive():
+                            child.kill()
+                            child.join(5)
+                        self.assertEqual(child.exitcode, 0)
+
+            for name in (boot.OPERAND_ARCHIVE, boot.QUORUM_OVERLAY):
+                with self.assertRaises(ValueError):
+                    boot_scope(replace(plan, objects=tuple(n for n in names if n[0] != name)),
+                               "node", "peer", "op", 1, 1, now, now + 90)
+                paths[name].write_bytes(bytes(len(payloads[name])))
+                with self.assertRaises(ConnectionError):
+                    exchange("tampered")
+                # A trusted peer cannot substitute a self-consistent foreign plan.
+                other = tuple((key, digest(paths[key].read_bytes())) for key in paths)
+                with self.assertRaises(ConnectionError):
+                    exchange("rebound", replace(plan, objects=other))
+                paths[name].write_bytes(payloads[name])
+            with self.assertRaises(ConnectionError):
+                exchange("target", requested=replace(scope, whole=replace(scope.whole, target="other")))
+            for fault in ("peer", "map"):
+                with self.assertRaises(PermissionError):
+                    exchange(fault)
+            self.assertFalse(list(dst.iterdir()))
+            self.assertFalse(transcript.exists())
+            with self.assertRaisesRegex(OSError, "reconnect"):
+                exchange("replace")
+            self.assertFalse(transcript.exists())
+            paths[boot.OPERAND_ARCHIVE].write_bytes(payloads[boot.OPERAND_ARCHIVE])
+            with self.assertRaises(PermissionError):
+                exchange("revoke")
+            self.assertEqual(next(dst.iterdir()).read_bytes(), b"")
+            transcript.unlink()
+            with self.assertRaisesRegex(OSError, "reconnect"):
+                exchange("lost")
+            self.assertEqual(next(dst.iterdir()).read_bytes(), b"AAAA")
+            self.assertEqual(exchange("corrupt"), {boot.OPERAND_ARCHIVE: 5, boot.QUORUM_OVERLAY: 4, "catalog": 6, "image": 3})
+            self.assertEqual(exchange(), dict.fromkeys(payloads, 0))
+            self.assertEqual(transcript.read_bytes().splitlines(), [b"AAAA", b"BBBB", b"BBBB", b"BBBB", b"c", b"rbac", b"engi", b"ne", b"web"])
+            for name, item in names:
+                self.assertEqual((dst / item.sha256).read_bytes(), payloads[name])

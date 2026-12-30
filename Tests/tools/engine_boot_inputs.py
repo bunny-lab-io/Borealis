@@ -383,12 +383,12 @@ def protected_controller(repo, root):
     return raw
 
 
-def protected_boot_plan(repo, plan, producer, proof, directory, suite, *, operand):
-    """Bind the private first-server inputs to the same verified delivery plan.
+def protected_destination(repo, plan, producer, proof):
+    """Rebuild the destination plan from approved inputs, never from a transfer.
 
-    The input plan and native OCI inspector proof come from the trusted local
-    preparation session. Consumers still recheck current authority and bytes.
-    This does not enable private automatic joining or authorize installation.
+    The caller supplies the catalog from inspect_inputs and the existing trusted
+    native inspection. Neither a sender credential nor a range map can replace
+    the pinned index, platform, config, layers and source-controlled overlay.
     """
     extended = with_operand(plan, producer, proof)
     if len(dict(extended.objects)) != len(extended.objects):
@@ -396,6 +396,19 @@ def protected_boot_plan(repo, plan, producer, proof, directory, suite, *, operan
     rbac = protected_controller(repo, extended.root)
     if QUORUM_OVERLAY in dict(extended.objects):
         raise ValueError("controller overlay already supplied")
+    # Use the same object identity for transfer, whole-file reuse and staging.
+    extended = replace(extended, objects=tuple(sorted((*extended.objects, (QUORUM_OVERLAY, digest(rbac))))))
+    return extended, rbac
+
+
+def protected_boot_plan(repo, plan, producer, proof, directory, suite, *, operand):
+    """Bind the private first-server inputs to the same verified delivery plan.
+
+    The input plan and native OCI inspector proof come from the trusted local
+    preparation session. Consumers still recheck current authority and bytes.
+    This does not enable private automatic joining or authorize installation.
+    """
+    extended, rbac = protected_destination(repo, plan, producer, proof)
     host = verify_host_inputs(repo, extended, directory, suite)
     # Development media have an exact authenticated inventory. The separately
     # inspected operand must not be inserted into that directory.
@@ -404,8 +417,6 @@ def protected_boot_plan(repo, plan, producer, proof, directory, suite, *, operan
         raise ValueError("redirected or embedded operand")
     with regular_reader(operand, proof["archive_bytes"]) as stream:
         require("local operand", hashlib.file_digest(stream, "sha256").hexdigest(), proof["archive_sha256"])
-    # Use the same object identity for transfer, whole-file reuse and staging.
-    extended = replace(extended, objects=tuple(sorted((*extended.objects, (QUORUM_OVERLAY, digest(rbac))))))
     return extended, host, rbac
 
 

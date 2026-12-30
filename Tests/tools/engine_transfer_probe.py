@@ -1,4 +1,4 @@
-"""Inert, offline D1 transfer experiment on caller-owned scratch streams.
+"""Offline D1 transfer on private scratch streams and isolated local peers.
 
 No credentials, transport negotiation, public distribution or installation.
 A full digest alone permits verified whole-object reuse only. Part digests
@@ -9,9 +9,13 @@ import fcntl
 import hashlib
 import json
 import os
+import select
+import socket
 import stat
+import struct
 import time
 
+from engine_boot_inputs import OPERAND_ARCHIVE, QUORUM_OVERLAY
 from engine_input_plan import Content, Root, decode, digest, regular_reader
 
 PART = 8 << 20
@@ -125,13 +129,19 @@ class Delivery:
         return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
 
 
+def _part_map(scope, source):
+    parts = bind_parts(scope.whole, source).parts
+    data = scope.encode(parts)
+    if len(data) > 64 << 10:
+        raise ValueError("unbounded part map")
+    return data, parts
+
+
 def delivery_descriptor(repo, release, scope, source, current, *, clock=time.time):
     """First Engine. Only the small commitment goes over the trusted session."""
     scope.validate(repo, release)
     scope.check(current, clock)
-    data = scope.encode(bind_parts(scope.whole, source).parts)
-    if len(data) > 64 << 10:
-        raise ValueError("unbounded part map")
+    data, _ = _part_map(scope, source)
     commitment = digest(data)
     scope.check(current, clock)
     return data, commitment
@@ -146,6 +156,10 @@ def receive_delivery(repo, release, scope, descriptor, authenticated, folder, re
     Neither value can be learned from a response, receiver cache or partial file.
     """
     scope.validate(repo, release)
+    return _receive(scope, descriptor, authenticated, folder, read_range, capacity, retries, clock)
+
+
+def _receive(scope, descriptor, authenticated, folder, read_range, capacity, retries, clock):
     size = scope.whole.content.size
     count = (size + PART - 1) // PART
     if (not isinstance(descriptor, bytes) or not 0 < len(descriptor) <= 64 << 10
@@ -288,3 +302,159 @@ def receive(plan, folder, current, read_range, capacity, *, retries=0):
             return sent
     finally:
         os.close(directory)
+
+
+# Private isolated peers only. The real operation owner supplies scope and the
+# expected child PID out of band. A listening socket, descriptor or receiver
+# file never defines a generation, recipient, approval or input digest.
+def boot_scope(verified, target, fingerprint, operation, generation, attempt, valid_from, expires):
+    """Bind the complete protected_destination plan, including both extra objects."""
+    names = dict(verified.objects)
+    if (verified.root.channel != "development"
+            or not {OPERAND_ARCHIVE, QUORUM_OVERLAY}.issubset(names)
+            or not 2 < len(names) == len(verified.objects) <= 128
+            or any(not isinstance(name, str) or not 0 < len(name) <= 256
+                   or not isinstance(obj, Content) for name, obj in verified.objects)):
+        raise ValueError("incomplete private boot plan")
+    inputs = asdict(verified)
+    del inputs["outstanding"]  # Diagnostic notes do not define any input.
+    raw = json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode()
+    return Delivery("first-boot", Transfer(verified.root, target, fingerprint, operation,
+                                           generation, attempt, digest(raw)), valid_from, expires)
+
+
+def _packet(sock, count):
+    data = bytearray(count)
+    remaining = memoryview(data)
+    deadline = time.monotonic() + 90
+    while remaining:
+        n = sock.recv_into(remaining)
+        if not n or time.monotonic() >= deadline:
+            raise ConnectionError("incomplete delivery")
+        remaining = remaining[n:]
+    return bytes(data)
+
+
+def _session(sock, peer_pid, repo, verified, grant, current):
+    # The initial native control path uses Linux SO_PEERCRED. Pin both sides
+    # to the actual supervised peer, never to a PID supplied on the socket.
+    if (sock.family != socket.AF_UNIX or sock.type != socket.SOCK_STREAM
+            or type(peer_pid) is not int or peer_pid <= 0 or peer_pid == os.getpid() or
+            struct.unpack("iII", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+            != (peer_pid, os.geteuid(), os.getegid())):
+        raise PermissionError("wrong preparation peer")
+    monitor = select.poll()
+    monitor.register(sock, select.POLLRDHUP | select.POLLHUP | select.POLLERR)
+    sock.settimeout(90)
+    verified.root.check(repo)
+    w = grant.whole
+    expected = boot_scope(verified, w.target, w.fingerprint, w.operation, w.generation, w.attempt,
+                          grant.valid_from, grant.expires)
+    if (grant != expected or type(grant.valid_from) is not int or type(grant.expires) is not int
+            or not 0 < grant.valid_from < grant.expires):
+        raise PermissionError("unbound boot plan")
+
+    def check():
+        grant.check(current, time.time)
+        if monitor.poll(0):
+            raise ConnectionError("delivery owner disconnected")
+
+    check()
+    binding = hashlib.sha256(json.dumps(asdict(grant), sort_keys=True).encode()).digest()
+    scopes = tuple(replace(grant, asset=name, whole=replace(w, content=obj)) for name, obj in verified.objects)
+    return binding, scopes, check
+
+
+def offer_boot(sock, peer_pid, repo, verified, grant, current, sources):
+    """First Engine fixture. Verify every approved source before serving any bytes."""
+    binding, scopes, check = _session(sock, peer_pid, repo, verified, grant, current)
+    if set(sources) != {s.asset for s in scopes} or _packet(sock, 32) != binding:
+        raise PermissionError("different boot plan or recipient")
+    maps, parts = [], []
+    for scope in scopes:
+        path = sources[scope.asset]
+        if path.resolve() != path.absolute():
+            raise ValueError("redirected source")
+        check()
+        data, bound = _part_map(scope, path)
+        maps.append(data)
+        parts.append(bound)
+    # Commit all extent maps to this exact peer and operation in one response.
+    check()
+    sock.sendall(binding + b"".join(struct.pack("!I", len(m)) + hashlib.sha256(m).digest() for m in maps))
+    for data in maps:
+        sock.sendall(data)
+    # The client may request only a canonical part of an approved input.
+    last = (-1, -1)
+    retries = 0
+    for _ in range(1 + sum(len(p) + 2 for p in parts)):
+        index, part = struct.unpack("!II", _packet(sock, 8))
+        check()
+        if index == len(scopes) and part == 0:
+            sock.sendall(binding)
+            return
+        if index >= len(scopes) or part >= len(parts[index]) or (index, part) < last:
+            raise ValueError("invalid part request")
+        if index != last[0]:
+            retries = 0
+        if (index, part) == last:
+            retries += 1
+            if retries > 2:
+                raise ValueError("excessive retransmission")
+        last = index, part
+        scope = scopes[index]
+        size, offset = scope.whole.content.size, part * PART
+        with regular_reader(sources[scope.asset], size) as reader:
+            reader.seek(offset)
+            expected = parts[index][part]
+            data = reader.read(expected.size)
+            if len(data) != expected.size or digest(data) != expected:
+                raise ValueError("source changed")
+        check()
+        sock.sendall(struct.pack("!IIII", 206, offset, offset + len(data) - 1, size))
+        sock.sendall(data)
+    raise ValueError("excessive delivery requests")
+
+
+def receive_boot(sock, peer_pid, repo, verified, grant, current, folder, budget, *, retries=0):
+    """Stage a complete first-boot plan under independent, current destination authority.
+
+    The supervisor supplies the trusted catalog, source pins and native operand
+    inspection via protected_destination. Never construct verified from this
+    socket. Range data and descriptors remain untrusted. No activation follows.
+    """
+    binding, scopes, check = _session(sock, peer_pid, repo, verified, grant, current)
+    sock.sendall(binding)
+    if _packet(sock, 32) != binding:
+        raise PermissionError("unbound sender")
+    proofs = []
+    for _ in scopes:
+        size, sha = struct.unpack("!I32s", _packet(sock, 36))
+        if not 0 < size <= 64 << 10:
+            raise ValueError("unbounded part map")
+        proofs.append(Content(sha.hex(), size))
+    maps = [_packet(sock, proof.size) for proof in proofs]
+    if any(digest(data) != proof for data, proof in zip(maps, proofs)):
+        raise PermissionError("unauthenticated boot map")
+    sent = {}
+    for i, (scope, proof, data) in enumerate(zip(scopes, proofs, maps)):
+        def approved():
+            check()
+            return scope, proof
+
+        def fetch(start, end):
+            try:
+                sock.sendall(struct.pack("!II", i, start // PART))
+                status, first, last, size = struct.unpack("!IIII", _packet(sock, 16))
+                return status, f"bytes {first}-{last}/{size}", _packet(sock, end - start + 1)
+            except OSError as exc:
+                # Never retry a partially consumed frame on the same stream.
+                raise OSError("reconnect to resume interrupted delivery") from exc
+
+        sent[scope.asset] = _receive(scope, data, approved, folder, fetch, budget(), retries, time.time)
+    check()
+    sock.sendall(struct.pack("!II", len(scopes), 0))
+    if _packet(sock, 32) != binding:
+        raise PermissionError("unconfirmed transfer")
+    grant.check(current, time.time)
+    return sent
