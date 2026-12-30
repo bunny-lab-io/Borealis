@@ -135,3 +135,14 @@ func (v *ImageInventory) MatchesArchive(proof ImageArchiveProof) error {
 	}
 	return ErrImageArchive
 }
+
+// PinnedImages uses manifest digests exclusively, even when an import
+// carried an immutable build tag for matching a containerd inventory.
+func (v *ImageInventory) PinnedImages() map[string]string {
+	images := map[string]string{}
+	for _, item := range v.Images() {
+		repository, _, _ := strings.Cut(item.Image, ":")
+		images[item.Role] = repository + "@" + item.ManifestDigest
+	}
+	return images
+}

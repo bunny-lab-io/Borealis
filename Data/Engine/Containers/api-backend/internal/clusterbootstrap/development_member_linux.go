@@ -22,16 +22,7 @@ func (c *DevelopmentCatalog) stageMemberImages(ctx context.Context, parent, impo
 	if c.upgrade == nil || imageBoundary(ctx, check) != nil {
 		return "", ErrSessionAuthority
 	}
-	file, err := c.OpenAsset(parent, ImageInventoryName)
-	if err != nil {
-		return "", err
-	}
-	raw, readErr := io.ReadAll(io.LimitReader(file, MaxImageInventoryBytes+1))
-	closeErr := file.Close()
-	if readErr != nil || closeErr != nil {
-		return "", ErrImageArchive
-	}
-	inv, err := ParseImageInventory(raw, c.expected)
+	inv, err := c.ReadImageInventory(parent)
 	if err != nil {
 		return "", err
 	}
@@ -53,10 +44,7 @@ func (c *DevelopmentCatalog) stageMemberImages(ctx context.Context, parent, impo
 	demand := PreparationScratchDemand{Entries: 1}
 	layers := map[string]bool{}
 	for _, proof := range inv.Images() {
-		obj, ok := c.Asset(ImageAssetName(proof.Role))
-		if !ok || obj.SHA256 != proof.ArchiveSHA256 || obj.Bytes != proof.ArchiveBytes {
-			return "", ErrImageArchive
-		}
+		obj, _ := c.Asset(ImageAssetName(proof.Role))
 		name := memberArchiveName(proof)
 		if _, err := images.Lstat(name); err == nil {
 			if verifyPublishedImageFile(ctx, images, name, obj.Bytes, obj.SHA256) != nil {
@@ -150,16 +138,7 @@ func copyVerifiedDevelopmentArchive(ctx context.Context, in io.Reader, out io.Wr
 
 // Re-open the digest-bound runtime manifest before each rollout phase.
 func (c *DevelopmentCatalog) MemberImageManifest(parent, config string) (string, error) {
-	file, err := c.OpenAsset(parent, ImageInventoryName)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	raw, err := io.ReadAll(io.LimitReader(file, MaxImageInventoryBytes+1))
-	if err != nil {
-		return "", err
-	}
-	inv, err := ParseImageInventory(raw, c.expected)
+	inv, err := c.ReadImageInventory(parent)
 	if err != nil {
 		return "", err
 	}
@@ -178,4 +157,29 @@ func (c *DevelopmentCatalog) MemberImageManifest(parent, config string) (string,
 		return "", ErrImageArchive
 	}
 	return filepath.Join(config, name), nil
+}
+
+// ReadImageInventory binds content identities to the selected generation.
+// It grants neither installation nor execution authority.
+func (c *DevelopmentCatalog) ReadImageInventory(parent string) (*ImageInventory, error) {
+	file, err := c.OpenAsset(parent, ImageInventoryName)
+	if err != nil {
+		return nil, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(file, MaxImageInventoryBytes+1))
+	closeErr := file.Close()
+	if readErr != nil || closeErr != nil {
+		return nil, ErrImageArchive
+	}
+	inv, err := ParseImageInventory(raw, c.expected)
+	if err != nil {
+		return nil, err
+	}
+	for _, proof := range inv.Images() {
+		obj, ok := c.Asset(ImageAssetName(proof.Role))
+		if !ok || obj.SHA256 != proof.ArchiveSHA256 || obj.Bytes != proof.ArchiveBytes {
+			return nil, ErrImageArchive
+		}
+	}
+	return inv, nil
 }

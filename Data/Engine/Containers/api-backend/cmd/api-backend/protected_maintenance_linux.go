@@ -27,11 +27,7 @@ func privateRevisionImages(ctx context.Context, release, sha string) (map[string
 	if err != nil {
 		return nil, err
 	}
-	images := map[string]string{}
-	for _, item := range inventory.inventory.Images() {
-		repository, _, _ := strings.Cut(item.Image, ":")
-		images[item.Role] = repository + "@" + item.ManifestDigest
-	}
+	images := inventory.inventory.PinnedImages()
 	for _, role := range permanentRoles {
 		if !(clusterbootstrap.InitialWorkload{Role: role}).ValidImage(images[role]) {
 			return nil, errBootstrapPassive

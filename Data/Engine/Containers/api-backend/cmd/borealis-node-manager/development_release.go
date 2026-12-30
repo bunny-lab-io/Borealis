@@ -128,29 +128,37 @@ func developmentHelperManifest(id, sha string) (*clusterbootstrap.DevelopmentCat
 	if _, ok := catalog.Upgrade(); !ok {
 		return nil, nil, errors.New("development candidate lacks member upgrade binding")
 	}
-	file, err := catalog.OpenAsset(parent, clusterbootstrap.ManifestName)
+	manifest, err := readBootstrapManifest(parent, catalog)
 	if err != nil {
 		return nil, nil, err
+	}
+	return catalog, manifest, nil
+}
+
+func readBootstrapManifest(parent string, catalog *clusterbootstrap.DevelopmentCatalog) (*clusterbootstrap.Manifest, error) {
+	file, err := catalog.OpenAsset(parent, clusterbootstrap.ManifestName)
+	if err != nil {
+		return nil, err
 	}
 	defer file.Close()
 	raw, err := io.ReadAll(io.LimitReader(file, clusterbootstrap.MaxManifestBytes+1))
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	expected, ok := catalog.Asset(clusterbootstrap.ManifestName)
 	digest := sha256.Sum256(raw)
 	if !ok || int64(len(raw)) != expected.Bytes || hex.EncodeToString(digest[:]) != expected.SHA256 {
-		return nil, nil, clusterbootstrap.ErrPreparationConfig
+		return nil, clusterbootstrap.ErrPreparationConfig
 	}
 	manifest, err := clusterbootstrap.ParseManifest(raw, catalog.Expected())
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	asset, ok := catalog.Asset(clusterbootstrap.BundleName)
 	if !ok || asset.SHA256 != manifest.BundleSHA256() || asset.Bytes != manifest.BundleSize() {
-		return nil, nil, clusterbootstrap.ErrPreparationConfig
+		return nil, clusterbootstrap.ErrPreparationConfig
 	}
-	return catalog, manifest, nil
+	return manifest, nil
 }
 
 func verifyServingDevelopmentHelper(processPath, installedPath, revisionPath, digest, revision string) error {
