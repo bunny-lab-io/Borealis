@@ -128,7 +128,7 @@ func (p initialNativePlan) keys(ctx context.Context, owner string) (initialWireG
 
 // Join real native observations and conditional creates to the protected
 // journal. The host still owns preflight, K3s and dependency delivery, native
-// settlement, schema Job evidence, controller creation and each live fence.
+// settlement, controller creation and each live fence.
 // The returned boundary cannot claim controller authority.
 func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initialCustody, error) {
 	if !host.Intent.Valid() || host.Intent.ManifestDigest != p.manifestDigest || host.Read == nil || host.Apply == nil ||
@@ -166,6 +166,13 @@ func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initi
 			return r, id, err
 		}
 		err = p.observeDatabase(ctx, owner, recipe, member, host.Intent, &r)
+		if err == nil && r.SchemaCommitted && host.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
+			q := initialSQLRequest{Intent: host.Intent, Member: member, Storage: r.Bootstrap.Live.Identity}
+			if id.MigrationDigest != "" && id.MigrationDigest != q.migrationDigest() {
+				return r, id, errInitialNative
+			}
+			id.MigrationDigest = q.migrationDigest()
+		}
 		return r, id, err
 	}
 	bound.Apply = func(ctx context.Context, a bootstrapAction, r initialRead, check func(context.Context) error) error {
@@ -189,6 +196,8 @@ func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initi
 			}
 			path = strings.TrimSuffix(clusterSSHStoragePostgresPath, "/borealis-postgres")
 			obj = recipe
+		case initialSchema:
+			return p.installInitialSchema(ctx, member, host.Intent, r, check)
 		case bootstrapSeedSQL:
 			return p.seed(ctx, member, host.Intent, r, check)
 		default:

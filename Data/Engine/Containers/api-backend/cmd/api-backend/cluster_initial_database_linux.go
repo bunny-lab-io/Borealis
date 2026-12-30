@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 // Authenticate the exact input once. Compare live operator-owned defaults and
@@ -99,7 +101,8 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 	}
 	q := newInitialSQL(initialSQLInspect, intent, m, storage)
 	q.Primary = ip
-	if r.SchemaCommitted && o.Live.SchemaVerified {
+	fixed := intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest()
+	if !fixed && r.SchemaCommitted && o.Live.SchemaVerified {
 		q.Action = initialSQLMember
 	}
 	reply, err := p.initialize(ctx, q, func(ctx context.Context) error { return ctx.Err() })
@@ -115,6 +118,18 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 	// The authoritative schema runner supplies independent migration and
 	// vacancy evidence. A missing schema never establishes vacancy.
 	previous := o.Live
+	if fixed {
+		if reply.Schema != observationPresent && reply.Schema != observationAbsent ||
+			reply.Member != observationAbsent && reply.Member != observationPresent ||
+			reply.Schema == observationAbsent && (r.SchemaCommitted || previous.SchemaVerified || reply.Member != observationAbsent || reply.Migration != "") ||
+			reply.Schema == observationPresent && reply.Migration != q.migrationDigest() {
+			return errInitialNative
+		}
+		r.SchemaCommitted = reply.Schema == observationPresent
+		previous.SchemaVerified = r.SchemaCommitted
+		previous.Exclusive = true
+		previous.PositiveVacancy = reply.Member == observationAbsent
+	}
 	if (previous.Identity != (firstDatabase{}) && previous.Identity != storage) ||
 		(previous.RWSystemID != 0 && previous.RWSystemID != storage.SystemID) ||
 		(previous.AttachedNodeID != "" && previous.AttachedNodeID != m.NodeID) ||
@@ -125,7 +140,7 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 	o.Live = databaseObservation{Identity: storage, RWSystemID: storage.SystemID, BoundClaimUID: storage.ClaimUID,
 		PVHandle: storage.VolumeHandle, AttachedNodeID: storage.NodeID, SolePrimary: true, Retain: true, StrictLocal: true,
 		Ready: true, RoleVerified: true, Exclusive: previous.Exclusive, SchemaVerified: previous.SchemaVerified, PositiveVacancy: previous.PositiveVacancy}
-	if r.SchemaCommitted && previous.SchemaVerified {
+	if fixed || r.SchemaCommitted && previous.SchemaVerified {
 		observed := reply.Member
 		if (o.SQL == observationPresent && (observed != observationPresent || o.SQLSeed != intent.Seed || o.SQLDatabaseUID != id.UID)) ||
 			(o.SQL != observationPresent && (o.SQLSeed != (installationSeed{}) || o.SQLDatabaseUID != "")) {
@@ -225,4 +240,17 @@ func (p initialNativePlan) seed(ctx context.Context, m topologyMember, intent in
 	q.Before, q.OS = &r.Bootstrap, p.osVersion
 	_, err := p.initialize(ctx, q, check)
 	return err
+}
+
+func (p initialNativePlan) installInitialSchema(ctx context.Context, m topologyMember, intent initialIntent, r initialRead, check func(context.Context) error) error {
+	q := newInitialSQL(initialSQLSchema, intent, m, r.Bootstrap.First)
+	q.Before = &r.Bootstrap
+	reply, err := p.initialize(ctx, q, check)
+	if err != nil {
+		return err
+	}
+	if reply.Schema != observationPresent || reply.Migration != q.migrationDigest() || reply.Member != observationAbsent {
+		return clusterbootstrap.ErrMutationUnknown
+	}
+	return nil
 }

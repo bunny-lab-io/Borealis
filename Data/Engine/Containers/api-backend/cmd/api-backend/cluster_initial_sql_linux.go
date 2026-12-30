@@ -21,6 +21,7 @@ import (
 // native lock. No secret, raw journal, or caller-selected URL is on the wire.
 const (
 	initialSQLInspect  = "inspect"
+	initialSQLSchema   = "schema"
 	initialSQLMember   = "member"
 	initialSQLSeed     = "seed"
 	initialSQLClosure  = "closure"
@@ -54,6 +55,8 @@ type initialSQLRequest struct {
 // historical evidence, never an execution grant.
 type initialSQLReply struct {
 	Request    string
+	Schema     observedResource `json:",omitempty"`
+	Migration  string           `json:",omitempty"`
 	Member     observedResource `json:",omitempty"`
 	Enabled    bool             `json:",omitempty"`
 	Census     bool             `json:",omitempty"`
@@ -98,7 +101,7 @@ func (q initialSQLRequest) valid(now time.Time) bool {
 		}
 		seen[id] = true
 	}
-	if q.Action != initialSQLSeed && (q.Before != nil || q.OS != "") ||
+	if q.Action != initialSQLSeed && q.Action != initialSQLSchema && (q.Before != nil || q.OS != "") ||
 		q.Action != initialSQLClosure && (q.Projection != "" || q.Published) ||
 		q.Action != initialSQLComplete && (q.Ready != "" || q.Probes != nil || q.Lease != 0) ||
 		q.Action != initialSQLTenure && q.Action != initialSQLComplete && q.Controller != nil {
@@ -120,6 +123,8 @@ func (q initialSQLRequest) valid(now time.Time) bool {
 	switch q.Action {
 	case initialSQLInspect, initialSQLMember:
 		return a == nil
+	case initialSQLSchema:
+		return a == nil && q.schemaApproved() && vipScopeUUID(q.Before.KubeSystemUID) && !seen[q.Before.KubeSystemUID]
 	case initialSQLSeed:
 		b := q.Before
 		return a == nil && b != nil && b.First == d && b.Receipt.Seed == s && b.Receipt.Action == bootstrapHold &&
@@ -174,6 +179,17 @@ func decodeInitialSQLReply(raw []byte, q initialSQLRequest) (initialSQLReply, er
 	}
 	expected := initialSQLReply{Request: r.Request}
 	switch q.Action {
+	case initialSQLSchema, initialSQLInspect:
+		if q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
+			switch {
+			case q.Action == initialSQLInspect && r.Schema == observationAbsent:
+				expected.Schema, expected.Member = observationAbsent, observationAbsent
+			case r.Schema == observationPresent && (r.Member == observationAbsent || q.Action == initialSQLInspect && r.Member == observationPresent):
+				expected.Schema, expected.Member, expected.Migration = observationPresent, r.Member, q.migrationDigest()
+			default:
+				return initialSQLReply{}, errBootstrapPassive
+			}
+		}
 	case initialSQLSeed:
 		expected.Member = observationPresent
 	case initialSQLMember:
@@ -232,7 +248,23 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 		return bad()
 	}
 	r := initialSQLReply{Request: initialDigest(q)}
-	if q.Action == initialSQLInspect {
+	if q.Action == initialSQLSchema || (q.Action == initialSQLInspect || q.Action == initialSQLSeed) && q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
+		var schema initialSQLReply
+		created, e := q.reconcileSchema(ctx, tx, &schema)
+		if e != nil || !current() || !q.valid(time.Now()) {
+			return bad()
+		}
+		if q.Action != initialSQLSeed {
+			schema.Request = r.Request
+			if !created {
+				return schema, tx.Rollback()
+			}
+			if commitExpansion(tx) != nil {
+				return initialSQLReply{}, clusterbootstrap.ErrMutationUnknown
+			}
+			return schema, nil
+		}
+	} else if q.Action == initialSQLInspect {
 		return r, tx.Rollback()
 	}
 	// Match the durable generation in the same transaction as any change.
