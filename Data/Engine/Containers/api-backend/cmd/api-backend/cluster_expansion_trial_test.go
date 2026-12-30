@@ -672,3 +672,25 @@ func TestExpansionWriterTargetReads(t *testing.T) {
 		}
 	}
 }
+
+func TestExpansionWriterRejectsAmbiguousTargets(t *testing.T) {
+	s := protectedTrial()
+	cr := expansionWire(s.cr)
+	for _, malformed := range []string{
+		strings.Replace(cr, `"annotations":{`, `"annotations":{"engine.borealis.io/write-closure":"disputed",`, 1),
+		strings.Replace(cr, `"metadata":{`, `"metadata":{"DeletionTimestamp":"2026-12-30T01:02:03Z",`, 1),
+		strings.Replace(cr, `"annotations":`, `"Annotations":`, 1),
+		strings.Replace(cr, `"metadata":`, `"metadata":{},"metadata":`, 1),
+	} {
+		k := &kubernetesAPIClient{baseURL: "https://kubernetes.fixture", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+			body := expansionWire(s.db)
+			if r.URL.Path == trialProjectionPath {
+				body = malformed
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}}
+		if _, err := k.expansionTargets(context.Background(), expansionGate{}); err == nil {
+			t.Fatal("ambiguous closure observation accepted")
+		}
+	}
+}

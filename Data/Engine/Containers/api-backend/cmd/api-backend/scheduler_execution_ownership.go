@@ -173,6 +173,15 @@ func (m *goSchedulerManager) beginSchedulerDispatch(ctx context.Context, resultI
 		return err
 	}
 	defer cleanup()
+	if err := reserveSchedulerDispatchTx(ctx, tx, item, resultID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// Keep a single dispatch reservation format for ordinary scheduling and
+// the protected expansion transaction. Caller owns work fencing and commit.
+func reserveSchedulerDispatchTx(ctx context.Context, tx *sql.Tx, item schedulerWorkItem, resultID string) error {
 	record, err := loadSchedulerExecution(ctx, tx, item)
 	if err != nil {
 		return err
@@ -184,10 +193,8 @@ func (m *goSchedulerManager) beginSchedulerDispatch(ctx context.Context, resultI
 	if resultID != "" {
 		record.ResultID = resultID
 	}
-	if err := storeSchedulerExecution(ctx, tx, item, record); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return storeSchedulerExecution(ctx, tx, item, record)
+
 }
 
 var errScheduledScriptDeferred = errors.New("scheduled script waiting for its Agent")

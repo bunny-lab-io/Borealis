@@ -241,7 +241,7 @@ func TestExpansionBarrierReconcilesColdReplicas(t *testing.T) {
 func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB, id string) {
 	t.Helper()
 	s := protectedTrial()
-	if err := db.QueryRowContext(ctx, "SELECT system_identifier::text FROM pg_catalog.pg_control_system()").Scan(&s.p.system); err != nil {
+	if err := db.QueryRowContext(ctx, "SELECT system_identifier::text,timeline_id FROM pg_catalog.pg_control_system() CROSS JOIN pg_catalog.pg_control_checkpoint()").Scan(&s.p.system, &s.p.timeline); err != nil {
 		t.Fatal(err)
 	}
 	s.origin.Installation, s.origin.System = id, s.p.system
@@ -286,6 +286,9 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 	defer before.Rollback()
 	held(w.receipt(ctx, db, false))
 	must(before.Rollback())
+	s.g.primary.timeline++
+	held(w.receipt(ctx, db, false)) // Same installation, wrong timeline on the connection.
+	s.g.primary.timeline--
 	s.g.pending = &expansionMutation{}
 	held(w.receipt(ctx, db, false))
 	s.g.pending = nil
@@ -340,12 +343,62 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 		}
 	}
 	count(0)
+	// Cancel after a real store mutation. The parent allows longer than
+	// the renewal period, but the adapter must shorten the lock lifetime.
+	scope, cancel := context.WithCancel(ctx)
+	defer cancel()
+	err = w.write(scope, db, grant, func(call context.Context, tx *sql.Tx) error {
+		deadline, ok := call.Deadline()
+		if !ok || time.Until(deadline) > clusterControllerLeaseAcquireTimeout {
+			t.Fatal("writer can outlive renewal interval")
+		}
+		if err := record(call, tx); err != nil {
+			return err
+		}
+		cancel()
+		<-call.Done()
+		return call.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal("cancellation lost", err)
+	}
+	count(0)
+	// A subsequent drain can obtain the same lock. Database/sql may finish
+	// cancellation asynchronously, so use the driver's ordinary lock wait
+	// bounded by this fixture context rather than sleeping or retrying.
+	_, err = db.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, id)
+	must(err)
 	must(w.write(ctx, db, grant, record))
 	count(1)
+	// Use the existing scheduler store and leadership on this same shard.
+	// No work is sent. An unresolved reservation must preclude a second one.
+	scheduler, schedCtx, enqueue := schedulerOwnershipFixture(t)
+	owner := schedulerTestOwner(t, scheduler, schedCtx, "scheduler-guard/"+newClusterUUID())
+	job := enqueue(schedulerKindServiceAction, "{}")
+	item, err := scheduler.claimNextKindWorkItem(owner, []string{schedulerKindServiceAction})
+	if err != nil || item == nil || item.ID != job {
+		t.Fatal("scheduler claim", err)
+	}
+	workCtx := context.WithValue(owner, schedulerWorkContextKey{}, *item)
+	held(w.reserveDispatch(workCtx, scheduler, stale, "stale"))
+	wrong := *item
+	wrong.AttemptCount++
+	if err := w.reserveDispatch(context.WithValue(owner, schedulerWorkContextKey{}, wrong), scheduler, grant, "foreign"); !errors.Is(err, errSchedulerOwnershipLost) {
+		t.Fatal("wrong work generation", err)
+	}
+	must(w.reserveDispatch(workCtx, scheduler, grant, "reserved"))
+	if err := w.reserveDispatch(workCtx, scheduler, grant, "duplicate"); !errors.Is(err, errSchedulerOutcomeUnknown) {
+		t.Fatal("duplicate", err)
+	}
+	var effect string
+	must(db.QueryRowContext(ctx, `SELECT payload_json::jsonb#>>'{executions,work,result_id}' FROM engine.job_scheduler_work_items WHERE id=$1`, job).Scan(&effect))
+	if effect != "reserved" {
+		t.Fatal("overwritten effect", effect)
+	}
 	_, err = db.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET expires_at=0 WHERE name=$1 AND holder=$2", clusterControllerLeaseName, s.g.owner.Holder)
 	must(err)
 	held(w.write(ctx, db, grant, record))
-	if calls != 5 {
+	if calls != 6 {
 		t.Fatal("unexpected store invocation", calls)
 	}
 	count(1)

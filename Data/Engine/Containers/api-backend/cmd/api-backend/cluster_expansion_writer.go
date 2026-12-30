@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -32,7 +33,17 @@ func (k *kubernetesAPIClient) expansionTargets(ctx context.Context, g expansionG
 	defer cancel()
 	o := expansionObservation{gate: g}
 	read := func(path string, dst *map[string]any) error {
-		return k.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, dst)
+		var obj clusterNativeObservationObject
+		if err := k.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, &obj); err != nil {
+			return err
+		}
+		meta := clusterSSHStorageMap(obj, "metadata")
+		if ctx.Err() != nil || !clusterNativeObservationFieldNames(meta, "annotations", "ownerReferences") ||
+			!clusterNativeObservationFieldNames(clusterSSHStorageMap(meta, "annotations"), expansionClosureKey, expansionReceiptKey) {
+			return errExpansionHeld
+		}
+		*dst = obj
+		return nil
 	}
 	if err := read(clusterSSHStoragePostgresPath, &o.database); err != nil {
 		return expansionObservation{}, err
@@ -59,7 +70,7 @@ const (
 )
 
 // Both locks use the installation, never the attempt, member, timeline or
-// holder. Fail fast so a blocked SQL renewal cannot own recovery. A separate
+// holder. Bound the entire transaction to one lease renewal interval. A separate
 // READ COMMITTED statement must follow lock acquisition.
 func (w expansionWriter) begin(ctx context.Context, db *sql.DB, drain bool) (*sql.Tx, error) {
 	if db == nil || w.observe == nil || !clusterUUIDRE.MatchString(w.origin.Installation) {
@@ -88,7 +99,7 @@ func (w expansionWriter) check(ctx context.Context, tx *sql.Tx) (expansionGate, 
 	}
 	g := o.gate
 	veto, ok := readExpansionClosure(o.cluster, o.database, w.origin)
-	if !ok {
+	if !ok || g.primary.system != w.origin.System || g.primary.timeline == 0 || g.primary.timeline > 1<<32-1 || g.primary.member == "" || g.primary.history == "" {
 		return expansionGate{}, time.Time{}, errExpansionHeld
 	}
 	g.quorum = veto
@@ -103,7 +114,8 @@ func (w expansionWriter) check(ctx context.Context, tx *sql.Tx) (expansionGate, 
  AND l.name=$2 AND l.holder=$3 AND l.expires_at>extract(epoch FROM clock_timestamp())
  AND NOT pg_is_in_recovery() AND current_setting('synchronous_commit')='on'
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$4
- FOR SHARE OF s,l NOWAIT`, w.origin.Installation, clusterControllerLeaseName, w.proof.operation.Holder, strconv.FormatUint(w.origin.System, 10)).Scan(&recorded, &now)
+ AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$5
+ FOR SHARE OF s,l NOWAIT`, w.origin.Installation, clusterControllerLeaseName, w.proof.operation.Holder, strconv.FormatUint(w.origin.System, 10), fmt.Sprintf("%08X", g.primary.timeline)).Scan(&recorded, &now)
 	if err != nil || ctx.Err() != nil || !g.controls(w.proof, w.origin, now) {
 		return expansionGate{}, time.Time{}, errors.Join(errExpansionHeld, err, ctx.Err())
 	}
@@ -128,6 +140,8 @@ func (w expansionWriter) write(ctx context.Context, db *sql.DB, grant expansionG
 	if apply == nil {
 		return errExpansionHeld
 	}
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	defer cancel()
 	tx, err := w.begin(ctx, db, false)
 	if err != nil {
 		return err
@@ -152,6 +166,8 @@ func (w expansionWriter) write(ctx context.Context, db *sql.DB, grant expansionG
 // quorum transition is a separate conditional operation. Never regenerate a
 // receipt from absence or overwrite unrelated state.
 func (w expansionWriter) receipt(ctx context.Context, db *sql.DB, reopen bool) error {
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	defer cancel()
 	tx, err := w.begin(ctx, db, true)
 	if err != nil {
 		return err
@@ -192,4 +208,25 @@ func commitExpansion(tx *sql.Tx) error {
 		return errors.Join(errExpansionCommit, err)
 	}
 	return nil
+}
+
+// The protected scheduler must satisfy both ownership domains on the same
+// connection. A successful reservation is not permission to emit after an
+// interruption. An uncertain record excludes replay and holds subsequent drain.
+func (w expansionWriter) reserveDispatch(ctx context.Context, m *goSchedulerManager, grant expansionGrant, resultID string) error {
+	item, ok := ctx.Value(schedulerWorkContextKey{}).(schedulerWorkItem)
+	if !ok || m == nil || m.store == nil || m.store.db == nil || w.observe == nil {
+		return errSchedulerOwnershipLost
+	}
+	read := w.observe
+	w.observe = func(ctx context.Context, tx *sql.Tx) (expansionObservation, error) {
+		obs, err := read(ctx, tx)
+		if err != nil {
+			return expansionObservation{}, err
+		}
+		return obs, requireSchedulerWork(ctx, tx, item)
+	}
+	return w.write(ctx, m.ownershipPool(), grant, func(ctx context.Context, tx *sql.Tx) error {
+		return reserveSchedulerDispatchTx(ctx, tx, item, resultID)
+	})
 }
