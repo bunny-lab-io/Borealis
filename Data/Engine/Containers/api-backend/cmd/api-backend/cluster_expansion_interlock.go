@@ -254,6 +254,33 @@ type expansionMutation struct {
 	Owner  operationOwner
 	From   expansionFence
 	Action string
+	Before string // bounded digest of the observed pre-effect fields, never a grant
+}
+
+// Status writes and unrelated annotations routinely advance resourceVersion.
+// Bind the previous receipt without recursively embedding it. A generation
+// change or a different owned value is not benign drift.
+func expansionBefore(obj map[string]any) string {
+	meta := clusterSSHStorageMap(obj, "metadata")
+	generation, ok := clusterSSHStorageInteger(meta["generation"])
+	if !ok || generation < 1 {
+		return ""
+	}
+	annotations, ok := meta["annotations"].(map[string]any)
+	if !ok && meta["annotations"] != nil {
+		return ""
+	}
+	fields := []any{generation}
+	for _, key := range []string{expansionReceiptKey, expansionClosureKey, "alpha.cnpg.io/failoverQuorum"} {
+		value, present := annotations[key]
+		if _, valid := value.(string); present && !valid {
+			return ""
+		}
+		fields = append(fields, value)
+	}
+	spec := clusterSSHStorageMap(obj, "spec")
+	sync, present := clusterSSHStorageMap(spec, "postgresql")["synchronous"]
+	return sha256HexText(expansionWire(append(fields, spec["instances"], present, sync)))
 }
 
 func expansionTarget(obj map[string]any, f expansionFence, policy bool) (clusterSSHStorageIdentity, bool) {
@@ -295,7 +322,7 @@ func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRe
 	// to an old epoch or grant while a re-close itself is uncertain.
 	if g.quorum == from.transition(g.owner.ID, false) && g.sql == g.quorum &&
 		(step != "complete" || !sourceJSONEqual(spec["instances"], 3) || !managedFailoverQuorum(db)) {
-		return expansionMutation{target, g.owner, from, "reclose quorum"}, true
+		return expansionMutation{target, g.owner, from, "reclose quorum", expansionBefore(cr)}, true
 	}
 	switch step {
 	case "close quorum":
@@ -318,7 +345,11 @@ func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRe
 	default:
 		return none, false
 	}
-	return expansionMutation{target, g.owner, from, step}, true
+	subject := cr
+	if step == "protect replicas" {
+		subject = db
+	}
+	return expansionMutation{target, g.owner, from, step, expansionBefore(subject)}, true
 }
 
 // Only the first sender may use an intent just durably reserved under the
@@ -397,10 +428,18 @@ func (g expansionGate) invalidate(p expansionProof, obj map[string]any, now time
 		return nil
 	}
 	id, ok := expansionTarget(obj, m.From, m.Action == "protect replicas")
-	if !ok || id != m.Target {
+	if !ok || id.Name != m.Target.Name || id.UID != m.Target.UID || m.Target.Revision == "" {
 		return nil
 	}
-	return m.patch(true)
+	if id.Revision != m.Target.Revision && (m.Before == "" || expansionBefore(obj) != m.Before) {
+		return nil
+	}
+	// Fence only. Use the latest CAS precondition but keep the original
+	// intent in the stamp. A second race must conflict, and a lost reply
+	// still requires an exact readback before another request is allowed.
+	body := m.patch(true)
+	clusterSSHStorageMap(body, "metadata")["resourceVersion"] = id.Revision
+	return body
 }
 
 // A lost reply is reconciled by this effect's marker and owned fields. An

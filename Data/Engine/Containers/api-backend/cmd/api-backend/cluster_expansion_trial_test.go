@@ -555,3 +555,79 @@ func TestExpansionConditionalRequestRefusals(t *testing.T) {
 		t.Fatal("ambiguous request repeated")
 	}
 }
+
+// The earlier metadata-only negative has no generation evidence. These
+// targets include that evidence and still require a real conditional fence.
+func TestExpansionSuccessorFencesAfterStatusChurn(t *testing.T) {
+	for _, policy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("policy=%t", policy), func(t *testing.T) {
+			s := newExpansionTrial()
+			target := s.cr
+			if policy {
+				first, ok := s.plan()
+				if !ok || !s.deliver(t, s.cr, first.patch(false)) {
+					t.Fatal("initial closure")
+				}
+				s.g.quorum, s.g.sql, s.g.drained = first.closure(), first.closure(), true
+				target = s.db
+			}
+			meta := clusterSSHStorageMap(target, "metadata")
+			meta["generation"] = json.Number("41")
+			m, ok := s.plan()
+			if !ok || m.Before == "" || (m.Action == "protect replicas") != policy {
+				t.Fatal("missing target preimage")
+			}
+			s.g.pending = &m
+			delayed := s.firstSubmission()
+			s.takeover()
+			meta["resourceVersion"] = "status-change"
+			target["status"] = map[string]any{"phase": "observing"}
+			meta["labels"] = map[string]any{"trace": "unrelated"}
+			if m.outcome(target) != "unresolved" || s.firstSubmission() != nil {
+				t.Fatal("drift must never count as a receipt")
+			}
+			for _, change := range []map[string]any{
+				{"metadata": map[string]any{"generation": 42}},
+				{"metadata": map[string]any{"annotations": map[string]any{expansionReceiptKey: "other"}}},
+				{"metadata": map[string]any{"annotations": map[string]any{expansionClosureKey: "other"}}},
+				{"metadata": map[string]any{"annotations": map[string]any{"alpha.cnpg.io/failoverQuorum": "false"}}},
+				{"spec": map[string]any{"instances": 2}},
+				{"spec": map[string]any{"postgresql": map[string]any{"synchronous": requiredCNPGSynchronousPolicy()}}},
+			} {
+				altered := make(map[string]any)
+				mergeTrialPatch(altered, target)
+				mergeTrialPatch(altered, change)
+				if s.g.invalidate(s.p, altered, s.now) != nil {
+					t.Fatal("foreign effect treated as harmless drift")
+				}
+			}
+			if s.g.invalidate(s.p, target, s.g.until) != nil {
+				t.Fatal("expired successor")
+			}
+			fence := s.g.invalidate(s.p, target, s.now)
+			meta["resourceVersion"] = "second-change"
+			if s.deliver(t, target, fence) || s.deliver(t, target, delayed) || m.outcome(target) != "unresolved" {
+				t.Fatal("stale request landed")
+			}
+			fence = s.g.invalidate(s.p, target, s.now)
+			if !s.deliver(t, target, fence) || s.deliver(t, target, delayed) || m.outcome(target) != "invalidated" || s.effects[m.Action] != 0 {
+				t.Fatal("incorrect settlement or duplicate execution")
+			}
+			if _, ok := s.plan(); ok || s.g.invalidate(s.p, target, s.now) != nil {
+				t.Fatal("intent must be reconciled before progress")
+			}
+			s.g.pending = nil
+			s.p.version = clusterSSHStorageText(clusterSSHStorageMap(s.db, "metadata"), "resourceVersion")
+			replanned, ok := s.plan()
+			if !ok || replanned.Target.Revision == m.Target.Revision || !s.deliver(t, target, replanned.patch(false)) || s.effects[m.Action] != 1 {
+				t.Fatal("reconciled work stranded")
+			}
+			s.g.pending = &replanned
+			s.takeover()
+			meta["resourceVersion"] = "post-effect-status"
+			if replanned.outcome(target) != "applied" || s.g.invalidate(s.p, target, s.now) != nil {
+				t.Fatal("prior success overwritten")
+			}
+		})
+	}
+}
