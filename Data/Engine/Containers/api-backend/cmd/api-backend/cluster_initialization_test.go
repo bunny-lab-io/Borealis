@@ -418,6 +418,7 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 			t.Fatal("wrong upgrade target")
 		}
 	})
+	t.Run("protected_native_update", func(t *testing.T) { exerciseNativeUpdateReceipt(t, ctx, db, s, m, f, holder) })
 }
 
 func TestTopologyFounderHistoryIsNotAuthority(t *testing.T) {

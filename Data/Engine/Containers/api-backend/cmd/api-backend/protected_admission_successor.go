@@ -110,7 +110,7 @@ func (m protectedMembership) checkBootOwner(ctx context.Context, tx *sql.Tx, op 
 // Use the original decision and locks to journal an attempted Job. A lost
 // response can be reconciled from the exact Job or a committed node receipt.
 // TTL expiry cannot turn an unknown outcome into permission to submit again.
-func (c *clusterController) reserveProtectedBoot(ctx context.Context, op clusterControllerOperation, receipt clusterMemberBootPlan, member clusterSSHAdmittedMember, name string, m protectedMembership) error {
+func (c *clusterController) reserveProtectedBoot(ctx context.Context, op clusterControllerOperation, receipt clusterMemberBootPlan, member clusterSSHAdmittedMember, charge nativeJobCharge, m protectedMembership) error {
 	if m.check == nil || m.check(ctx) != nil {
 		return errExpansionHeld
 	}
@@ -128,8 +128,10 @@ func (c *clusterController) reserveProtectedBoot(ctx context.Context, op cluster
 	if err != nil || pending {
 		return errors.Join(errExpansionHeld, err)
 	}
-	if err = insertClusterEvent(ctx, tx, op.ID, "", current.ClusterID, "member_boot_requested", "running", "Boot reconciliation is reserved for the admitted node.", map[string]any{
-		"holder": m.owner.Holder, "generation": m.owner.Generation, "step": clusterActivateMemberBoot, "attempt": op.Attempt, "node_id": member.NodeID, "node_uid": member.NodeUID, "job": name}, c.now().Unix()); err != nil {
+	if charge.Owner != m.owner || charge.Cluster != current.ClusterID || charge.Node != member.NodeID || charge.NodeUID != member.NodeUID || charge.Approval != current.PayloadSHA256 {
+		return errExpansionHeld
+	}
+	if err = charge.issue(ctx, tx, "member_boot_requested", c.now().Unix()); err != nil {
 		return err
 	}
 	if err = c.checkMemberBootLease(ctx, tx); err != nil {

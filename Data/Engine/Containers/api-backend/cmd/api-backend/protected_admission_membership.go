@@ -12,6 +12,8 @@ import (
 // install its control pool in the ordinary API, controller or background loop.
 type protectedMembership struct {
 	owner   operationOwner
+	prior   nativeJobHistory
+	binding clusterSSHPreparedStoreBinding
 	origin  expansionFence
 	check   func(context.Context) error
 	project func(context.Context, clusterMemberBootPlan) error
@@ -135,19 +137,7 @@ func (b protectedPair) beforeReservation(ctx context.Context) error {
 	return ctx.Err()
 }
 
-// A previous native submission cannot be disproved by a 404 after Job
-// expiry. This event can only veto replay. The existing locked transition
-// to verify_quorum records completion of every action and soak together.
-func pendingProtectedAdmission(ctx context.Context, tx *sql.Tx, id string) error {
-	var attempted bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM engine.cluster_operation_events
- WHERE operation_id=$1 AND event_type='ssh_pair_workloads_started')`, id).Scan(&attempted); err != nil || attempted {
-		return errors.Join(errExpansionHeld, errors.New("reconcile the prepared pair's original native actions before resuming"), err)
-	}
-	return nil
-}
-
-func (m protectedMembership) startWorkloads(ctx context.Context, db *sql.DB, op clusterControllerOperation, a clusterSSHPreparedAuthority, holder string) error {
+func (m *protectedMembership) startWorkloads(ctx context.Context, db *sql.DB, op clusterControllerOperation, a clusterSSHPreparedAuthority, holder string) error {
 	if op.CurrentStep != "apply_membership" || op.ID != m.owner.ID || op.Attempt != m.owner.Attempt || m.owner.Holder != holder || m.owner.Generation <= 0 || m.check == nil {
 		return errExpansionHeld
 	}
@@ -167,15 +157,20 @@ func (m protectedMembership) startWorkloads(ctx context.Context, db *sql.DB, op 
 	if _, err = b.lockForExpansion(ctx, tx, m.origin); err != nil {
 		return err
 	}
-	if err = pendingProtectedAdmission(ctx, tx, op.ID); err != nil {
-		return err
+	started, history, pending, err := readPreparedJobs(ctx, tx, m.origin.Installation, m.owner)
+	if err != nil || pending != nil {
+		return errors.Join(errExpansionHeld, err)
+	}
+	m.prior, m.binding = history, b
+	if started {
+		return nil
 	}
 	now, err := b.clock(ctx, tx, op.CurrentStep, 0)
 	if err != nil {
 		return err
 	}
 	if err = insertClusterEvent(ctx, tx, op.ID, "", m.origin.Installation, "ssh_pair_workloads_started", "running", "The approved pair is entering native workload activation and soak.", map[string]any{
-		"attempt": op.Attempt, "generation": m.owner.Generation, "holder": holder, "step": op.CurrentStep,
+		"native_receipts": true, "attempt": op.Attempt, "generation": m.owner.Generation, "holder": holder, "step": op.CurrentStep,
 	}, now); err != nil {
 		return err
 	}

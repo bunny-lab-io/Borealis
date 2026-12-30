@@ -1,0 +1,215 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+// In the original authenticated singleton SQL fixture, use a real native
+// command, commit, disconnect, and replace the controller. Only external
+// Kubernetes/host observations are synthetic. A history lookup never invokes
+// the irreversible action, including the interval before a lost POST reply.
+func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, seed installationSeed, m topologyMember, f expansionFence, holder string) {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	sched := goSchedulerManager{store: &postgresOperatorStore{db: db}}
+	must(sched.ensureTables(ctx))
+	s := newExpansionTrial()
+	s.origin = f
+	s.now = time.Now()
+	s.g.until = s.now.Add(time.Minute)
+	s.p.system = f.System
+	var addr string
+	must(db.QueryRowContext(ctx, `SELECT host(inet_server_addr()),timeline_id FROM pg_control_checkpoint()`).Scan(&addr, &s.p.timeline))
+	x := runtimeFixtureFor(s, 1, 1)
+	b := testPrivateSource()
+	id := newClusterUUID()
+	image := "private.invalid/action@sha256:" + strings.Repeat("d", 64)
+	op := clusterControllerOperation{Kind: "engine_update", ID: id, Attempt: 1, State: "running", CurrentStep: "expand_schema", TargetRelease: "dev-" + strings.Repeat("c", 64), TargetSHA: strings.Repeat("c", 40),
+		Payload: map[string]any{"scope": "all", "update_node_ids": []any{m.NodeID}, "action_image": image, "source_sha": b.SHA, "source_release": b.Release, "development_version_floor": b.Floor, "source_k3s_version": b.K3s}}
+	tx, err := db.BeginTx(ctx, nil)
+	must(err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET baseline_release=$1,baseline_sha=$2 WHERE cluster_id=$3`, b.Release, b.SHA, seed.ClusterID)
+	must(err)
+	must(b.pin(ctx, tx, seed.ClusterID))
+	_, err = tx.ExecContext(ctx, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,target_release,target_sha,requested_by,payload_json,created_at,updated_at) VALUES($1,'engine_update','running','expand_schema',$2,$3,'isolated',$4,1,1)`, op.ID, op.TargetRelease, op.TargetSHA, marshalClusterJSON(op.Payload))
+	must(err)
+	must(insertClusterEvent(ctx, tx, id, "", f.Installation, "operation_queued", "queued", "isolated", op.Payload, 1))
+	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE cluster_id=$2`, id, seed.ClusterID)
+	must(err)
+	must(tx.Commit())
+	defer func() {
+		for _, q := range []string{`DELETE FROM engine.cluster_operation_events WHERE operation_id=$1`, `UPDATE engine.cluster_state SET active_operation_id=NULL WHERE active_operation_id=$1`, `DELETE FROM engine.cluster_operations WHERE id=$1`} {
+			if _, err := db.ExecContext(ctx, q, id); err != nil {
+				t.Error(err)
+			}
+		}
+	}()
+	e := x.e
+	m.UID = newClusterUUID()
+	e.Enrolled[0] = m
+	e.Nodes[0].NodeID, e.Nodes[0].NodeUID = m.NodeID, m.UID
+	e.Seed, e.Handoff.Seed = seed, seed
+	e.Database.PrimaryNodeID, e.Database.ReadyNodes[0], e.Database.Timeline = m.NodeID, m.NodeID, s.p.timeline
+	e.State.BaselineRelease, e.State.BaselineSHA, e.State.ActiveOperation = b.Release, b.SHA, id
+	e.ServingRelease, e.ServingSHA, e.RecoveryVerified, e.Operation = b.Release, b.SHA, true, op
+	e.CurrentOwner = operationOwner{ID: id, Attempt: 1, Holder: holder, Generation: 9}
+	e.ExpectedOwner = e.CurrentOwner
+	x.o.gate.owner = e.CurrentOwner
+	x.o.gate.addresses[0] = addr
+	meta := clusterSSHStorageMap(x.o.cluster, "metadata")
+	meta["uid"] = f.Projection
+	clusterSSHStorageMap(meta, "annotations")[expansionClosureKey] = expansionWire(f)
+	clusterSSHStorageMap(x.o.database, "metadata")["uid"] = f.Database
+	x.o.cluster["spec"] = map[string]any{"activeSize": 1, "desiredSize": 1, "baselineRelease": b.Release, "baselineSHA": b.SHA, "releaseChannel": "development"}
+	var job map[string]any
+	hidden, posts, queries := false, 0, 0
+	k := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+		reply := func(code int, x any) (*http.Response, error) {
+			return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(expansionWire(x)))}, nil
+		}
+		queries++
+		if req.Method == "POST" {
+			posts++
+			if posts != 1 || json.NewDecoder(req.Body).Decode(&job) != nil {
+				t.Fatal("native replay")
+			}
+			clusterSSHStorageMap(job, "metadata")["uid"] = newClusterUUID()
+			job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
+			return nil, io.ErrUnexpectedEOF
+		}
+		if req.Method != "GET" {
+			t.Fatal(req.Method)
+		}
+		if hidden || job == nil {
+			return reply(404, map[string]any{"kind": "Status", "code": 404})
+		}
+		if strings.HasSuffix(req.URL.Path, "/pods") {
+			return reply(200, map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": []any{sshJoinSourcePod(t, job, newClusterUUID(), "")}})
+		}
+		return reply(200, job)
+	})}}
+	invoke := func() error {
+		w := expansionWriter{origin: f, observe: func(context.Context, *sql.Tx) (expansionObservation, error) { return x.o, nil }}
+		u := privateUpdate{source: b, writer: w, attempt: 1, id: id, step: op.CurrentStep, state: op.State, sha: op.TargetSHA, release: op.TargetRelease, holder: e.CurrentOwner.Holder, node: m.NodeID, kube: k, startup: &initialControllerStartup{pendingDB: db, resume: func(context.Context) (topologyEvidence, error) { return e, nil }}}
+		if err := u.checkpoint(ctx, op, false); err != nil {
+			return err
+		}
+		runner := kubernetesClusterStepRunner{db: db, namespace: "borealis", controllerHolder: u.holder, kube: k, protected: &w}
+		phase := op
+		phase.Payload = copyMap(op.Payload)
+		phase.Payload["schema_phase"] = "expand"
+		return runner.nodeActionJobOnce(context.WithValue(ctx, privateUpdateKey{}, &u), phase, clusterControllerStep{Name: op.CurrentStep, NodeID: m.NodeID}, clusterControllerNode{ID: m.NodeID, Name: m.Name}, "RunSchemaPhase")
+	}
+	// An interrupted pre-dispatch check leaves no issuance or network call.
+	e.Fenced = false
+	if invoke() == nil || queries != 0 {
+		t.Fatal("unfenced dispatch")
+	}
+	e.Fenced = true
+	if err := invoke(); err == nil || posts != 1 {
+		t.Fatal("expected lost POST", err, posts)
+	}
+	hidden = true
+	if err := invoke(); !errors.Is(err, errExpansionHeld) || posts != 1 {
+		t.Fatal("replayed uncertain update", err)
+	}
+	hidden = false
+	successor := newClusterUUID()
+	setHolder := func(previous, next string) {
+		res, err := db.ExecContext(ctx, `UPDATE engine.cluster_application_leases SET holder=$2 WHERE name=$1 AND holder=$3`, clusterControllerLeaseName, next, previous)
+		must(err)
+		if n, _ := res.RowsAffected(); n != 1 {
+			t.Fatal("lease transfer")
+		}
+		e.CurrentOwner.Holder = next
+		e.ExpectedOwner = e.CurrentOwner
+		x.o.gate.owner = e.CurrentOwner
+	}
+	setHolder(holder, successor)
+	defer setHolder(successor, holder)
+	if err := invoke(); !errors.Is(err, errExpansionHeld) || posts != 1 {
+		t.Fatal("same-generation continuation", err)
+	}
+	e.CurrentOwner.Generation++
+	e.ExpectedOwner = e.CurrentOwner
+	x.o.gate.owner = e.CurrentOwner
+	must(invoke())
+	// No terminal step advancement yet. Drop all Job and Pod history.
+	hidden = true
+	before := queries
+	must(invoke())
+	if posts != 1 || queries != before {
+		t.Fatal("receipt not reused")
+	}
+	var n int
+	must(db.QueryRowContext(ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='native_job_outcome'
+ AND details_json::jsonb->>'holder'=$2 AND details_json::jsonb#>>'{native,Charge,Owner,Holder}'=$3`, id, successor, holder).Scan(&n))
+	if n != 1 {
+		t.Fatal("missing unique, attributed native terminal observation")
+	}
+}
+
+func TestProtectedNativeJobOutcome(t *testing.T) {
+	a := nativeJobCharge{Cluster: newClusterUUID(), Phase: "inspect_candidate_health", Action: "InspectCandidateHealth",
+		Node: newClusterUUID(), NodeUID: newClusterUUID(), Approval: strings.Repeat("b", 64),
+		Owner: operationOwner{ID: newClusterUUID(), Attempt: 1, Holder: "owner", Generation: 9}}
+	manifest := clusterActionJobManifest("health", "borealis", "member", "private.invalid/manager@sha256:"+strings.Repeat("a", 64), []string{"client", "--verb", a.Action}, a.Owner.ID, a.Phase)
+	clusterSSHStorageMap(manifest, "spec")["backoffLimit"] = 1
+	nativeJobDefaults(manifest)
+	if err := a.bind(manifest, nativeJobObservation{}); err != nil {
+		t.Fatal(err)
+	}
+	job := sourceActionCopy(t, manifest)
+	uid := newClusterUUID()
+	clusterSSHStorageMap(job, "metadata")["uid"] = uid
+	pods := []map[string]any{sshJoinSourcePod(t, job, newClusterUUID(), ""), sshJoinSourcePod(t, job, newClusterUUID(), "")}
+	retry, good := pods[0], pods[1]
+	status := clusterSSHStorageMap(retry, "status")
+	status["phase"] = "Failed"
+	c := anySlice(status["containerStatuses"])[0].(map[string]any)
+	term := clusterSSHStorageMap(clusterSSHStorageMap(c, "state"), "terminated")
+	term["reason"], term["exitCode"] = "Error", json.Number("128")
+	job["status"] = map[string]any{"succeeded": 1, "failed": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
+	prove := func(used ...map[string]any) nativeJobObservation {
+		o := nativeJobObservation{Charge: a, JobUID: uid}
+		if o.podResults(job, manifest, used) != nil {
+			return nativeJobObservation{}
+		}
+		return o
+	}
+	if got := prove(good, retry); got.Result != "complete" || got.RetryPodUID != nestedMap(retry, "metadata")["uid"] || got.PodUID != nestedMap(good, "metadata")["uid"] {
+		t.Fatal("health retry not bound")
+	}
+	if prove(good).Result != "" || prove(good, good).Result != "" {
+		t.Fatal("missing or duplicate Pod")
+	}
+	term["exitCode"] = json.Number("1")
+	if prove(good, retry).Result != "" {
+		t.Fatal("foreign retry")
+	}
+	job["status"] = map[string]any{"failed": 1, "conditions": []any{map[string]any{"type": "Failed", "status": "True"}}}
+	if got := prove(retry); got.Result != "failed" || got.result() == nil {
+		t.Fatal("failed action not distinguished")
+	}
+	if prove(good).Result != "" {
+		t.Fatal("contradictory terminal evidence accepted")
+	}
+	clusterSSHStorageMap(clusterSSHStorageMap(job, "metadata"), "annotations")["borealis.io/native-submission"] = newClusterUUID()
+	if prove(retry).Result != "" {
+		t.Fatal("foreign submission")
+	}
+}

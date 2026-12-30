@@ -13,13 +13,14 @@ import (
 // lease renewal. Never run the old count-only path for a protected pair.
 // A receipt in cluster_operation_events is evidence of intent, not a grant.
 type protectedPair struct {
-	w        expansionWriter
-	kube     *kubernetesAPIClient
-	db       *sql.DB
-	binding  clusterSSHPreparedStoreBinding
-	executor string
-	resume   func(context.Context) (topologyEvidence, error)
-	witness  func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
+	w           expansionWriter
+	kube        *kubernetesAPIClient
+	db          *sql.DB
+	binding     clusterSSHPreparedStoreBinding
+	executor    string
+	actionImage string
+	resume      func(context.Context) (topologyEvidence, error)
+	witness     func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error)
 }
 
 func (c *clusterController) protectedPair(ctx context.Context, op clusterControllerOperation, w expansionWriter,
@@ -58,7 +59,7 @@ func (c *clusterController) protectedPair(ctx context.Context, op clusterControl
 	if op.CurrentStep == "apply_membership" {
 		b.requiredMarker = clusterSSHPreparedAdmissionRunning
 	}
-	return protectedPair{w: w, kube: r.kube, db: db, binding: b, executor: executor, resume: c.startup.resume, witness: witness}, nil
+	return protectedPair{w: w, kube: r.kube, db: db, binding: b, executor: executor, actionImage: r.actionImage, resume: c.startup.resume, witness: witness}, nil
 }
 
 // Only the existing locked operation can append the next receipt. A previous
@@ -198,8 +199,15 @@ func (b protectedPair) reconcile(ctx context.Context) (string, error) {
 				return "hold", err
 			}
 			if b.binding.operation.CurrentStep == "apply_membership" {
-				if err := pendingProtectedAdmission(ctx, tx, g.owner.ID); err != nil {
+				_, _, pending, err := readPreparedJobs(ctx, tx, w.origin.Installation, g.owner)
+				if err != nil {
 					return "hold", err
+				}
+				if pending != nil {
+					if err = tx.Rollback(); err != nil {
+						return "hold", err
+					}
+					return "observe", b.recoverPreparedJob(ctx, *pending)
 				}
 			}
 			if successor {

@@ -463,6 +463,11 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 		}
 	}()
 	if c.startup != nil {
+		if c.startup.syncInitial != nil {
+			if err := c.startup.syncInitial(ctx, c); err != nil {
+				return err
+			}
+		}
 		stage, err := c.startup.stage(ctx)
 		if err != nil || !stage.sealed {
 			return err
@@ -2809,7 +2814,7 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 		}
 		pending = append(pending, node)
 	}
-	mutated := false
+	mutated := r.membership != nil && len(r.membership.prior) > 0
 	preparedContainment := clusterSSHPreparedAdmissionRuntimeFrom(ctx) != nil
 	contain := func(cause error) error {
 		if !mutated || !preparedContainment {
@@ -2821,6 +2826,11 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 	for _, node := range pending {
 		if err := r.waitNodeReady(ctx, node.Name); err != nil {
 			return contain(err)
+		}
+		// The first native dispatch can only follow both drained label
+		// patches. Reapplying those after a committed exit would undo activation.
+		if r.membership != nil && len(r.membership.prior) > 0 {
+			continue
 		}
 		mutated = true
 		if bound := clusterSSHPreparedAdmissionRuntimeFrom(ctx); bound != nil {
@@ -2891,8 +2901,10 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 				return contain(err)
 			}
 			if action.soakAfter {
-				if err := r.waitOperationSoak(ctx, action.stepName); err != nil {
-					return contain(err)
+				if !r.membership.completed(action.stepName + ":soak") {
+					if err := r.waitOperationSoak(ctx, action.stepName); err != nil {
+						return contain(err)
+					}
 				}
 				if err := r.nodeActionJob(ctx, actionOperation, clusterControllerStep{Name: action.stepName + ":soak", NodeID: node.ID}, node, action.verb); err != nil {
 					return contain(err)
@@ -2901,29 +2913,35 @@ func (r *kubernetesClusterStepRunner) admitPendingMembers(ctx context.Context, o
 		}
 		// Start and prove local WireGuard while all cluster roles remain fenced.
 		// Eligibility is enabled only after active workload soak completes.
-		if err := r.scaleNodeWorkload(ctx, node.Name, "wireguard-tunnel", true); err != nil {
-			return contain(err)
+		if !r.membership.completed("admit:" + node.ID + ":active_health") {
+			if err := r.scaleNodeWorkload(ctx, node.Name, "wireguard-tunnel", true); err != nil {
+				return contain(err)
+			}
 		}
 		healthStep := clusterControllerStep{Name: "admit:" + node.ID + ":active_health", NodeID: node.ID}
 		if err := r.nodeActionJob(ctx, redeploy, healthStep, node, "InspectHealth"); err != nil {
 			return contain(err)
 		}
-		if err := r.waitOperationSoak(ctx, healthStep.Name); err != nil {
-			return contain(err)
+		if !r.membership.completed(healthStep.Name + ":soak") {
+			if err := r.waitOperationSoak(ctx, healthStep.Name); err != nil {
+				return contain(err)
+			}
 		}
 		if err := r.nodeActionJob(ctx, redeploy, clusterControllerStep{Name: healthStep.Name + ":soak", NodeID: node.ID}, node, "InspectHealth"); err != nil {
 			return contain(err)
 		}
-		if err := r.patchNodeLabels(ctx, node.Name, map[string]string{
-			"borealis.io/control-plane-eligible":    "true",
-			"borealis.io/edge-eligible":             "true",
-			"borealis.io/scheduler-eligible":        "true",
-			"borealis.io/postgres-primary-eligible": "true",
-		}); err != nil {
-			return contain(err)
+		if !r.membership.completed("admit:" + node.ID + ":role_health") {
+			if err := r.patchNodeLabels(ctx, node.Name, map[string]string{
+				"borealis.io/control-plane-eligible":    "true",
+				"borealis.io/edge-eligible":             "true",
+				"borealis.io/scheduler-eligible":        "true",
+				"borealis.io/postgres-primary-eligible": "true",
+			}); err != nil {
+				return contain(err)
+			}
 		}
 		activationErr := r.nodeActionJob(ctx, redeploy, clusterControllerStep{Name: "admit:" + node.ID + ":role_health", NodeID: node.ID}, node, "InspectHealth")
-		if activationErr == nil {
+		if activationErr == nil && !r.membership.completed("admit:"+node.ID+":role_health:soak") {
 			activationErr = r.waitOperationSoak(ctx, "admit:"+node.ID+":role_health")
 		}
 		if activationErr == nil {
@@ -4926,16 +4944,31 @@ func (r *kubernetesClusterStepRunner) nodeActionJobOnce(ctx context.Context, ope
 	if preparedRequest != nil {
 		return r.runClusterSSHPreparedAdmissionJob(ctx, operation, step, node, manifest, *preparedRequest)
 	}
+	u, private := ctx.Value(privateUpdateKey{}).(*privateUpdate)
+	var observation nativeJobObservation
+	if private {
+		if u == nil || r.db == nil || r.namespace != "borealis" || cleanText(operation.Payload["action_image"]) != actionImage {
+			return errExpansionHeld
+		}
+		var err error
+		observation, err = u.updateJob(ctx, operation, node, verb, manifest)
+		if err != nil {
+			return err
+		}
+		if observation.Result != "" {
+			if err = u.beforeJob(ctx, operation, nil); err != nil {
+				return err
+			}
+			return observation.result()
+		}
+	}
 	existing, err := r.readActionJob(ctx, path)
 	if err != nil {
 		if !kubernetesAPIErrorHasStatus(err, http.StatusNotFound) {
 			return err
 		}
-		if u, ok := ctx.Value(privateUpdateKey{}).(*privateUpdate); ok {
-			if node.Name != u.name || node.ID != u.node || cleanText(operation.Payload["action_image"]) != actionImage {
-				return errExpansionHeld
-			}
-			if err := u.beforeJob(ctx, operation, jobName); err != nil {
+		if private {
+			if err := u.beforeJob(ctx, operation, &observation.Charge); err != nil {
 				return err
 			}
 		}
@@ -4949,9 +4982,19 @@ func (r *kubernetesClusterStepRunner) nodeActionJobOnce(ctx context.Context, ope
 			}
 		}
 	}
-	u, private := ctx.Value(privateUpdateKey{}).(*privateUpdate)
-	if private && (node.Name != u.name || node.ID != u.node || !u.reserved(ctx, jobName, actionImage)) {
-		return errExpansionHeld
+	if private {
+		if err := observation.identify(existing, manifest); err != nil {
+			return err
+		}
+		if err := observation.persist(ctx, r.db, u.owner); err != nil {
+			return err
+		}
+		return r.waitActionResult(ctx, jobName, false, retryHealthStartup, func(job map[string]any) error {
+			if err := observation.observe(ctx, r.kube, r.db, u.owner, job, manifest); err != nil {
+				return err
+			}
+			return observation.result()
+		})
 	}
 	if err := validateClusterActionJobIdentityForOperation(existing, manifest, operation.Kind == "engine_update" && !private); err != nil {
 		return fmt.Errorf("node action Job %s does not match requested immutable action: %w", jobName, err)
@@ -5494,6 +5537,10 @@ func (r *kubernetesClusterStepRunner) waitClusterInitJob(ctx context.Context, na
 }
 
 func (r *kubernetesClusterStepRunner) waitNodeActionJob(ctx context.Context, name string, allowClusterInitAuthorizationTransition, retryHealthStartup bool) error {
+	return r.waitActionResult(ctx, name, allowClusterInitAuthorizationTransition, retryHealthStartup, nil)
+}
+
+func (r *kubernetesClusterStepRunner) waitActionResult(ctx context.Context, name string, allowClusterInitAuthorizationTransition, retryHealthStartup bool, terminal func(map[string]any) error) error {
 	path := fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", r.namespace, name)
 	pollInterval := r.jobPollInterval
 	if pollInterval <= 0 {
@@ -5525,13 +5572,17 @@ func (r *kubernetesClusterStepRunner) waitNodeActionJob(ctx context.Context, nam
 		} else {
 			authorizationFailureStarted = time.Time{}
 			status := nestedMap(job, "status")
-			if coerceInt64(status["succeeded"]) > 0 {
+			if terminal != nil {
+				if resourceConditionTrue(job, "Complete") || resourceConditionTrue(job, "Failed") {
+					return terminal(job)
+				}
+			} else if coerceInt64(status["succeeded"]) > 0 {
 				return nil
 			}
 			// A failed Pod is terminal for zero-retry Jobs. For a Job with a
 			// retry budget, Kubernetes decides when the failure is terminal.
 			waitingForRetry := retryHealthStartup && coerceInt64(nestedMap(job, "spec")["backoffLimit"]) == 1
-			if resourceConditionTrue(job, "Failed") || (coerceInt64(status["failed"]) > 0 && !waitingForRetry) {
+			if terminal == nil && (resourceConditionTrue(job, "Failed") || (coerceInt64(status["failed"]) > 0 && !waitingForRetry)) {
 				return fmt.Errorf("node action Job %s failed", name)
 			}
 		}

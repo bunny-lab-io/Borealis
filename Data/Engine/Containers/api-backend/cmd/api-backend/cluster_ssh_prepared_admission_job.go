@@ -69,6 +69,17 @@ func (r *kubernetesClusterStepRunner) runClusterSSHPreparedAdmissionJob(ctx cont
 		return errClusterConflict
 	}
 	configureClusterSSHPreparedAdmissionJob(manifest)
+	var evidence *nativeJobObservation
+	if m := r.membership; m != nil && !bound.containmentAttempted {
+		if r.protected == nil || r.db == nil || r.namespace != "borealis" || m.owner.Holder != r.controllerHolder {
+			return errExpansionHeld
+		}
+		observed, err := m.chargePrepared(ctx, r.db, request, manifest)
+		if err != nil || observed.Result != "" {
+			return err
+		}
+		evidence = &observed
+	}
 	var job map[string]any
 	err := r.kube.doJSON(ctx, http.MethodPost, "/apis/batch/v1/namespaces/"+r.namespace+"/jobs", manifest, "application/json", &job, 30*time.Second)
 	uid := cleanText(nestedMap(job, "metadata")["uid"])
@@ -81,17 +92,35 @@ func (r *kubernetesClusterStepRunner) runClusterSSHPreparedAdmissionJob(ctx cont
 			return errClusterConflict
 		}
 		uid = cleanText(nestedMap(job, "metadata")["uid"])
-		if !clusterUUIDRE.MatchString(uid) || uid == "00000000-0000-0000-0000-000000000000" || !validClusterSSHSourceJob(job, manifest, uid) {
+		if !clusterUUIDRE.MatchString(uid) || uid == "00000000-0000-0000-0000-000000000000" || !validClusterSSHSourceJob(job, manifest, uid) || evidence != nil && evidence.identify(job, manifest) != nil {
 			return errClusterConflict
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
 		defer cancel()
+		if evidence != nil && (resourceConditionTrue(job, "Complete") || resourceConditionTrue(job, "Failed")) {
+			// The lost response did not prove non-execution. Retain any
+			// independently verified terminal observation before cleanup.
+			if e := evidence.observe(ctx, r.kube, r.db, r.membership.owner, job, manifest); e != nil {
+				err = errors.Join(err, e)
+			}
+		}
 		if r.containClusterSSHPreparedAdmissionJob(cleanupCtx, bound.cleanupKube, operation, step, node, manifest, uid, request) != nil {
 			return errClusterConflict
 		}
+		if evidence != nil {
+			return errors.Join(errClusterConflict, err)
+		}
 		return errClusterConflict
 	}
-	err = r.waitClusterSSHPreparedAdmissionJob(ctx, r.kube, manifest, uid, request)
+	if evidence != nil {
+		if err = evidence.identify(job, manifest); err != nil {
+			return err
+		}
+		err = evidence.persist(ctx, r.db, r.membership.owner)
+	}
+	if err == nil {
+		err = r.waitPreparedJobResult(ctx, r.kube, manifest, uid, request, evidence)
+	}
 	if err == nil {
 		return nil
 	}
@@ -105,6 +134,11 @@ func (r *kubernetesClusterStepRunner) runClusterSSHPreparedAdmissionJob(ctx cont
 
 func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx context.Context, kube *kubernetesAPIClient,
 	manifest map[string]any, uid string, request clusterbootstrap.PreparedAdmissionRequest) error {
+	return r.waitPreparedJobResult(ctx, kube, manifest, uid, request, nil)
+}
+
+func (r *kubernetesClusterStepRunner) waitPreparedJobResult(ctx context.Context, kube *kubernetesAPIClient,
+	manifest map[string]any, uid string, request clusterbootstrap.PreparedAdmissionRequest, evidence *nativeJobObservation) error {
 	name := cleanText(nestedMap(manifest, "metadata")["name"])
 	path := "/apis/batch/v1/namespaces/" + r.namespace + "/jobs/" + name
 	podsPath := "/api/v1/namespaces/" + r.namespace + "/pods?labelSelector=" + url.QueryEscape("batch.kubernetes.io/controller-uid="+uid)
@@ -186,7 +220,7 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 		jobFailed := !sourceCount(status["failed"], 0) || sourceConditionTrue(status, "Failed") || sourceConditionTrue(status, "FailureTarget")
 		// A terminal Pod can be observed before or after the Job controller.
 		// Never interpret a failed Job alone as a retryable observation.
-		if !validSourceConditions(status) || (jobFailed && (request.Action != "InspectHealth" || !canReobserve ||
+		if !validSourceConditions(status) || (evidence == nil && jobFailed && (request.Action != "InspectHealth" || !canReobserve ||
 			!sourceCount(status["succeeded"], 0) || sourceConditionTrue(status, "Complete") ||
 			(!sourceCount(status["failed"], 0) && !sourceCount(status["failed"], 1)))) {
 			return reject("admission_job_conditions", errClusterConflict)
@@ -204,8 +238,19 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 				return reject("admission_pod_uid_continuity", errClusterConflict)
 			}
 			observedPodUID = podUID
+			if evidence != nil && (sourceConditionTrue(status, "Complete") || sourceConditionTrue(status, "Failed")) {
+				if err := evidence.outcome(job, manifest, pods[0]); err != nil {
+					return reject("native_job_outcome", err)
+				}
+				if err := evidence.persist(ctx, r.db, r.membership.owner); err != nil {
+					return reject("native_job_receipt", err)
+				}
+				return evidence.result()
+			}
 			complete, err := validClusterSSHPreparedAdmissionPod(pods[0], manifest, uid)
-			if err != nil {
+			// In protected mode wait for the Job controller to corroborate
+			// an early container termination before recording it.
+			if err != nil && !(evidence != nil && err == errAdmissionPodTermination) {
 				if err == errAdmissionPodTermination {
 					// The contract already proved one action container and its owner.
 					container, _ := anySlice(nestedMap(pods[0], "status")["containerStatuses"])[0].(map[string]any)
@@ -221,14 +266,15 @@ func (r *kubernetesClusterStepRunner) waitClusterSSHPreparedAdmissionJob(ctx con
 						return errAdmissionHealthWindow
 					}
 					return reject("admission_action_container_termination", err)
+				} else {
+					return reject("admission_pod_contract", err)
 				}
-				return reject("admission_pod_contract", err)
 			}
 			if !jobFailed && complete && sourceConditionTrue(status, "Complete") && sourceCount(status["succeeded"], 1) && sourceCount(status["active"], 0) {
 				return nil
 			}
 		}
-		if jobFailed {
+		if jobFailed && evidence == nil {
 			return reject("admission_job_conditions", errClusterConflict)
 		}
 		select {
@@ -353,6 +399,11 @@ func (r *kubernetesClusterStepRunner) containClusterSSHPreparedAdmissionTargets(
 	bound.containmentAttempted = true
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Minute)
 	defer cancel()
+	if r.membership != nil {
+		if err := r.membership.holdContainment(ctx, r.db); err != nil {
+			return err
+		}
+	}
 	cleanupRunner := *r
 	cleanupRunner.kube = bound.cleanupKube
 	var result error

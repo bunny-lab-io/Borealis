@@ -120,6 +120,25 @@ func (c *clusterController) activateAdmittedMemberBoot(parent context.Context, o
 			}
 			return fmt.Errorf("admitted boot check %s: %w", check, errClusterConflict)
 		}
+		var observed nativeJobObservation
+		m := c.currentMembership()
+		if m != nil {
+			nativeJobDefaults(manifest)
+			charge := nativeJobCharge{Owner: m.owner, Node: member.NodeID, NodeUID: member.NodeUID, Approval: receipt.PayloadSHA256, Action: clusterbootstrap.AdmittedMemberBootVerb, Cluster: receipt.ClusterID, Phase: op.CurrentStep}
+			observed, err = charge.previous(native, c.store.db, manifest)
+			if err != nil {
+				return err
+			}
+			if observed.Result != "" {
+				if err := observed.result(); err != nil {
+					return err
+				}
+				if check, err := r.verifyAdmittedBootTarget(native, req); err != nil {
+					return reject(check, err)
+				}
+				return c.recordMemberBootResult(ctx, op, receipt, clusterMemberBootResult{member: member, job: name, jobUID: observed.JobUID, elapsed: time.Since(started)})
+			}
+		}
 		err := r.kube.getJSON(native, path+"/"+name, &job)
 		if kubernetesAPIErrorHasStatus(err, http.StatusNotFound) {
 			if check, err := r.verifyAdmittedBootTarget(native, req); err != nil {
@@ -132,8 +151,8 @@ func (c *clusterController) activateAdmittedMemberBoot(parent context.Context, o
 			if confirmed[member.NodeID] {
 				return nil
 			}
-			if m := c.currentMembership(); m != nil {
-				if err = c.reserveProtectedBoot(native, op, receipt, member, name, *m); err != nil {
+			if m != nil {
+				if err = c.reserveProtectedBoot(native, op, receipt, member, observed.Charge, *m); err != nil {
 					return err
 				}
 			}
@@ -153,6 +172,17 @@ func (c *clusterController) activateAdmittedMemberBoot(parent context.Context, o
 		metadata := nestedMap(job, "metadata")
 		if !vipScopeUUID(cleanText(metadata["uid"])) || metadata["deletionTimestamp"] != nil {
 			return reject("job_identity", errClusterConflict)
+		}
+		if m != nil {
+			if err = observed.identify(job, manifest); err != nil {
+				return err
+			}
+			if !resourceConditionTrue(job, "Complete") && !resourceConditionTrue(job, "Failed") {
+				return observed.persist(native, c.store.db, m.owner)
+			}
+			if err = observed.observe(native, r.kube, c.store.db, m.owner, job, manifest); err != nil {
+				return err
+			}
 		}
 		if resourceConditionTrue(job, "Failed") || coerceInt64(nestedMap(job, "status")["failed"]) > 0 {
 			return record(r.memberBootFailure(native, job))

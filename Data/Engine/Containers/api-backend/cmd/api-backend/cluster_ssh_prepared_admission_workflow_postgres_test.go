@@ -513,8 +513,14 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer rollbackQuietly(tx)
-				if !errors.Is(pendingProtectedAdmission(f.ctx, tx, f.op.ID), errExpansionHeld) {
-					t.Fatal("no native execution fence")
+				started, history, unknown, err := readPreparedJobs(f.ctx, tx, origin.Installation, n.runner.membership.owner)
+				if err != nil || !started || len(history) != len(expectedActions) || unknown != nil {
+					t.Fatal("incomplete native execution fence", err, len(history))
+				}
+				for _, result := range history {
+					if result.Result != "complete" || result.JobUID == "" || result.PodUID == "" || !errors.Is(result.Charge.issue(f.ctx, tx, "ssh_pair_native", time.Now().Unix()), errExpansionHeld) {
+						t.Fatal("accepted repeated native effect")
+					}
 				}
 				var pending bool
 				if err := tx.QueryRowContext(f.ctx, `SELECT status='Pending Quorum' AND active_operation_id=$1 FROM engine.cluster_state WHERE id=1`, f.op.ID).Scan(&pending); err != nil || !pending {

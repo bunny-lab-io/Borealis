@@ -307,6 +307,14 @@ func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot 
 				return reply(200, map[string]any{"metadata": map[string]any{"name": x.NodeName, "uid": x.NodeUID, "annotations": map[string]any{"etcd.k3s.cattle.io/node-name": x.MemberName}, "labels": map[string]any{"node-role.kubernetes.io/etcd": "true"}}})
 			}
 		}
+		if path == "/api/v1/namespaces/borealis/pods" && req.Method == "GET" {
+			for _, job := range jobs {
+				if req.URL.Query().Get("labelSelector") == "batch.kubernetes.io/controller-uid="+cleanText(nestedMap(job, "metadata")["uid"]) && !hideJob {
+					return reply(200, map[string]any{"apiVersion": "v1", "kind": "PodList", "metadata": map[string]any{}, "items": []any{sshJoinSourcePod(t, job, newClusterUUID(), "")}})
+				}
+			}
+			t.Fatal("unexpected Pod lookup")
+		}
 		const base = "/apis/batch/v1/namespaces/borealis/jobs"
 		if req.Method == "GET" && strings.HasPrefix(path, base+"/") {
 			if job := jobs[strings.TrimPrefix(path, base+"/")]; job != nil && !hideJob {
@@ -352,9 +360,20 @@ func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot 
 		t.Fatal("stale generation resumed boot", err)
 	}
 	m.owner = owner
-	if err = run(); err != nil || len(jobs) != 1 {
-		t.Fatal("first readback", err)
+	// The Job and its action Pod are observed, but the independent check
+	// ahead of the membership commit is interrupted. Lose the entire Job
+	// inventory, then continue under a fresh generation from the receipt.
+	check := m.check
+	m.check = func(context.Context) error { return errExpansionHeld }
+	if err = run(); !errors.Is(err, errExpansionHeld) || len(jobs) != 1 {
+		t.Fatal("lost boot completion", err)
 	}
+	m.check = check
+	hideJob = true
+	if err = run(); err != nil || len(jobs) != 1 {
+		t.Fatal("missing terminal boot evidence", err)
+	}
+	hideJob = false
 	if err = run(); err != nil || len(jobs) != 2 {
 		t.Fatal("second boot", err)
 	}
