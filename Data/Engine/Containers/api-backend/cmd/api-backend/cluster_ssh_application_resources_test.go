@@ -149,18 +149,27 @@ func TestClusterSSHApplicationResourceQuantitiesAndOverflow(t *testing.T) {
 }
 
 func TestClusterSSHApplicationRendererPlacementParity(t *testing.T) {
-	// Parse only literal inventory; never import/run reconciliation or kubectl.
+	// Follow both callers to the shared replica rule without running reconciliation or kubectl.
 	out, err := exec.Command("python3", "-c", `import ast,json,pathlib
 p=pathlib.Path('../../../../../../Data/Engine/K3s/cluster/reconcile-node-workloads.py')
 t=ast.parse(p.read_text())
 v=[ast.literal_eval(n.value) for n in t.body if isinstance(n,ast.Assign) and any(isinstance(x,ast.Name) and x.id=='DEPLOYMENT_SERVICES' for x in n.targets)]
 assert len(v)==1
-f=next(n for n in t.body if isinstance(n,ast.FunctionDef) and n.name=='reconcile_one')
+functions={n.name:n for n in t.body if isinstance(n,ast.FunctionDef)}
+f=functions['render_node_manifest']
+params=[a.arg for a in f.args.args]
+for name,expected in [('reconcile_one','candidate'),('initial_node_layout','False')]:
+    caller=functions[name]
+    calls=[n for n in ast.walk(caller) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id==f.name]
+    assert len(calls)==1, name
+    args=dict(zip(params,calls[0].args))
+    assert ast.unparse(args['base'])=='base' and ast.unparse(args['candidate'])==expected, name
+    assert not any(isinstance(n,ast.Subscript) and isinstance(n.ctx,ast.Store) and isinstance(n.slice,ast.Constant) and n.slice.value=='replicas' for n in ast.walk(caller)), name
 r=[n.value for n in f.body if isinstance(n,ast.Assign) and any(isinstance(x,ast.Subscript) and isinstance(x.value,ast.Name) and x.value.id=='spec' and isinstance(x.slice,ast.Constant) and x.slice.value=='replicas' for x in n.targets)]
 assert len(r)==1 and isinstance(r[0],ast.IfExp)
 assert ast.unparse(r[0].test)=='base in HOST_PORT_DEPLOYMENTS and candidate'
 assert ast.literal_eval(r[0].body)==0 and ast.literal_eval(r[0].orelse)==1
-print(json.dumps(sorted(v[0])))`).Output()
+print(json.dumps(sorted(v[0])))`).CombinedOutput()
 	var names []string
 	if err != nil || json.Unmarshal(out, &names) != nil || !slices.Equal(names, clusterSSHApplicationDeployments) {
 		t.Fatal("renderer deployment inventory drift", err, string(out))
