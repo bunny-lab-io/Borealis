@@ -37,11 +37,17 @@ func testLaunchObservation(t *testing.T) (*expansionWriter, protectedLaunchProof
 		ControllerUID: "77777777-7777-4777-8777-777777777777", NodeID: "99999999-9999-4999-8999-999999999998", Origin: s.origin, WireGuard: initialWireGuardFixture()}
 }
 
+const observationChildKey = "BOREALIS_BROKER_TEST_CHILD"
+
 func TestProtectedObservationProcess(t *testing.T) {
-	const key = "BOREALIS_BROKER_TEST_CHILD"
 	src, p := testLaunchObservation(t)
 	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("isolated", 8))
-	if os.Getenv(key) == "1" {
+	if mode := os.Getenv(observationChildKey); mode == "normal" || mode == "maintenance" {
+		if mode == "maintenance" {
+			p.Maintenance = &maintenanceProof{Operation: "aaaaaaaa-aaaa-4aaa-baaa-aaaaaaaaaaaa", Attempt: 2,
+				Predecessor: "dev-" + strings.Repeat("a", 64), SourceSHA: strings.Repeat("a", 40),
+				Target: "dev-" + strings.Repeat("b", 64), Backup: "sha256:" + strings.Repeat("c", 64)}
+		}
 		startup := &initialControllerStartup{holder: p.Holder, boundary: childOwnership{}, deploymentUID: p.ControllerUID,
 			launch: func(ctx context.Context, c *clusterController, role string, target protectedLaunchTarget) (protectedLaunchProof, error) {
 				return p, nil
@@ -55,45 +61,8 @@ func TestProtectedObservationProcess(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	child := exec.CommandContext(ctx, exe, "-test.run=^TestProtectedObservationProcess$")
-	child.Env = []string{key + "=1", "GORACE=atexit_sleep_ms=0"}
-	out, err := child.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	in, err := child.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	child.Stderr = os.Stderr
-	if err = child.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		_ = in.Close()
-		_, _ = io.Copy(io.Discard, out)
-		if err := child.Wait(); err != nil {
-			t.Error(err)
-		}
-	}()
-	line, err := bufio.NewReader(out).ReadString('\n')
-	if err != nil || !strings.HasPrefix(line, "http://127.0.0.1:") {
-		t.Fatal(line, err)
-	}
-	t.Setenv("BOREALIS_ENGINE_POD_UID", p.PodUID)
-	t.Setenv("BOREALIS_ENGINE_POD_NAME", "backend-1")
-	t.Setenv("BOREALIS_ENGINE_NODE_NAME", "borealis-node-01")
-	t.Setenv("BOREALIS_INSTALLATION_ID", p.Origin.Installation)
-	t.Setenv("BOREALIS_ENGINE_SOURCE_SHA", p.Revision)
-	c, err := newClusterSSHSourceBrokerClientFromEnv()
-	if err != nil {
-		t.Fatal(err)
-	}
-	c.peers = func(context.Context) ([]string, error) { return []string{strings.TrimSpace(line)}, nil }
+	c, closeChild := startObservationChild(t, ctx, p, "normal")
+	defer closeChild()
 	o, err := c.protectedObservation(ctx, p.Role)
 	if err != nil {
 		t.Fatal("authenticated private process read", err)
@@ -134,4 +103,48 @@ func TestProtectedObservationProcess(t *testing.T) {
 	if openClusterSSHSourceBroker(c.responseCipher, wire, &other) == nil {
 		t.Fatal("wrong purpose")
 	}
+}
+
+func startObservationChild(t *testing.T, ctx context.Context, p protectedLaunchProof, mode string) (*clusterSSHSourceBrokerClient, func()) {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.CommandContext(ctx, exe, "-test.run=^TestProtectedObservationProcess$")
+	child.Env = []string{observationChildKey + "=" + mode, "GORACE=atexit_sleep_ms=0"}
+	out, err := child.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	in, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child.Stderr = os.Stderr
+	if err = child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	closeChild := func() {
+		_ = in.Close()
+		_, _ = io.Copy(io.Discard, out)
+		if err := child.Wait(); err != nil {
+			t.Error(err)
+		}
+	}
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if err != nil || !strings.HasPrefix(line, "http://127.0.0.1:") {
+		t.Fatal(line, err)
+	}
+	t.Setenv("BOREALIS_ENGINE_POD_UID", p.PodUID)
+	t.Setenv("BOREALIS_ENGINE_POD_NAME", "backend-1")
+	t.Setenv("BOREALIS_ENGINE_NODE_NAME", "borealis-node-01")
+	t.Setenv("BOREALIS_INSTALLATION_ID", p.Origin.Installation)
+	t.Setenv("BOREALIS_ENGINE_SOURCE_SHA", p.Revision)
+	c, err := newClusterSSHSourceBrokerClientFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.peers = func(context.Context) ([]string, error) { return []string{strings.TrimSpace(line)}, nil }
+	return c, closeChild
 }
