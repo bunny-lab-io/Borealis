@@ -22,6 +22,7 @@ type initialIdentity struct {
 	NodeUID, ClusterCADigest string
 	VoterID                  uint64
 	MigrationDigest          string
+	WireGuard                initialWireGuardBinding
 }
 
 type initialReceipt struct {
@@ -37,7 +38,7 @@ type initialReceipt struct {
 // Reopening the same slot requires affirmative proof of absence and settlement.
 // Uncertain work blocks later steps, including the irreversible seal.
 var initialOrder = []bootstrapAction{
-	initialJournal, initialServer, initialBindServer, initialDependencies,
+	initialJournal, initialServer, initialBindServer, initialDependencies, initialWireGuard,
 	bootstrapCreateDB, bootstrapRecordDB, initialBindStorage, initialSchema,
 	bootstrapSeedSQL, bootstrapCreateCR, bootstrapRecordCR, initialController,
 	initialBindController, bootstrapSeal, initialClaim, initialReady,
@@ -67,6 +68,20 @@ func (p initialReceipt) valid(expected initialIntent) bool {
 	} else if b.KubeSystemUID != "" || id.NodeUID != "" || id.VoterID != 0 || id.ClusterCADigest != "" {
 		return false
 	}
+	switch {
+	case p.reached(bootstrapCreateDB):
+		if !id.WireGuard.bound() {
+			return false
+		}
+	case p.reached(initialWireGuard):
+		if !id.WireGuard.pending() {
+			return false
+		}
+	default:
+		if id.WireGuard != (initialWireGuardBinding{}) {
+			return false
+		}
+	}
 	if p.reached(initialBindStorage) {
 		if d.ClusterUID != b.DatabaseUID || d.NodeID != b.Seed.OriginalNodeID || d.SystemID == 0 || d.ClaimUID == "" || d.PVUID == "" || d.VolumeHandle == "" || d.VolumeUID == "" {
 			return false
@@ -85,6 +100,8 @@ func (p initialReceipt) observed(r initialRead, id initialIdentity) bool {
 	return id.Intent == p.Identity.Intent &&
 		(!p.reached(initialBindServer) || (id.NodeUID == p.Identity.NodeUID && id.ClusterCADigest == p.Identity.ClusterCADigest &&
 			id.VoterID == p.Identity.VoterID && r.Bootstrap.KubeSystemUID == p.Binding.KubeSystemUID)) &&
+		(!p.reached(initialWireGuard) || r.WireGuard.PublicDigest == p.Identity.WireGuard.PublicDigest) &&
+		(!p.reached(bootstrapCreateDB) || r.WireGuard == p.Identity.WireGuard) &&
 		(!p.reached(bootstrapSeedSQL) || (r.SchemaCommitted && id.MigrationDigest == p.Identity.MigrationDigest)) &&
 		(!p.reached(initialBindController) || r.Controller.UID == p.ControllerUID)
 }
@@ -97,15 +114,18 @@ func (p initialReceipt) observed(r initialRead, id initialIdentity) bool {
 // Apply is synchronous and must check immediately before the fixed effect.
 // It may not detach work or leave a child capable of writing after return.
 type initialCustody struct {
-	Path      string
-	Intent    initialIntent
-	Clock     func() time.Time
-	Read      func(context.Context, initialActor) (initialRead, initialIdentity, error)
-	Signal    func(context.Context) (initialSignalProfile, error)
-	Authorize func(context.Context, initialActor, initialRead) error
-	Resolve   func(context.Context, bootstrapAction, initialRead) (observedResource, error)
-	Apply     func(context.Context, bootstrapAction, initialRead, func(context.Context) error) error
-	Workload  func(context.Context, clusterbootstrap.InitialWorkload, func(context.Context) error) error
+	Path   string
+	Intent initialIntent
+	Clock  func() time.Time
+	Read   func(context.Context, initialActor) (initialRead, initialIdentity, error)
+	Signal func(context.Context) (initialSignalProfile, error)
+	// Protected pending startup only. Recheck the request against the
+	// durable seal and observed identity before acquiring the SQL lease.
+	PendingLease func(context.Context, initialRead) (time.Time, error)
+	Authorize    func(context.Context, initialActor, initialRead) error
+	Resolve      func(context.Context, bootstrapAction, initialRead) (observedResource, error)
+	Apply        func(context.Context, bootstrapAction, initialRead, func(context.Context) error) error
+	Workload     func(context.Context, clusterbootstrap.InitialWorkload, func(context.Context) error) error
 }
 
 var errInitialSignalProfile = errors.New("unverified K3s containerd signal policy (#543)")
@@ -170,7 +190,7 @@ func (c *initialCustody) controllerOwnership(ctx context.Context, deploymentUID 
 
 func initialExternal(a bootstrapAction) bool {
 	switch a {
-	case initialServer, initialDependencies, bootstrapCreateDB, initialSchema, bootstrapSeedSQL, bootstrapCreateCR, initialController:
+	case initialServer, initialDependencies, initialWireGuard, bootstrapCreateDB, initialSchema, bootstrapSeedSQL, bootstrapCreateCR, initialController:
 		return true
 	}
 	return false
@@ -214,6 +234,8 @@ func (p initialReceipt) next(a bootstrapAction, r initialRead, id initialIdentit
 	case initialBindServer:
 		p.Binding.KubeSystemUID = o.KubeSystemUID
 		p.Identity.NodeUID, p.Identity.VoterID, p.Identity.ClusterCADigest = id.NodeUID, id.VoterID, id.ClusterCADigest
+	case initialWireGuard, bootstrapCreateDB:
+		p.Identity.WireGuard = r.WireGuard
 	case bootstrapRecordDB:
 		p.Binding.DatabaseUID = o.Database.UID
 	case initialBindStorage:
@@ -258,6 +280,15 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			r.Signal, err = c.Signal(ctx)
 			if err != nil || !r.Signal.matches(r.Bootstrap) {
 				return errInitialSignalProfile
+			}
+		}
+		if actor == controller && c.PendingLease != nil {
+			if err := j.Check(ctx); err != nil {
+				return err
+			}
+			r.LeaseUntil, err = c.PendingLease(ctx, r)
+			if err != nil || r.LeaseUntil.IsZero() {
+				return err
 			}
 		}
 		step := decide(r)

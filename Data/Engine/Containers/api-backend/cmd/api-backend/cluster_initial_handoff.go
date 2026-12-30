@@ -14,6 +14,7 @@ const (
 	initialServer         bootstrapAction = "start embedded server"
 	initialBindServer     bootstrapAction = "bind sole local voter"
 	initialDependencies   bootstrapAction = "prepare pinned dependencies"
+	initialWireGuard      bootstrapAction = "publish initial WireGuard identity"
 	initialSchema         bootstrapAction = "submit serialized schema job"
 	initialBindStorage    bootstrapAction = "bind database and storage"
 	initialController     bootstrapAction = "create final controller"
@@ -36,6 +37,7 @@ type initialRead struct {
 	Bootstrap                               bootstrapObservation
 	Actor                                   initialActor
 	Signal                                  initialSignalProfile
+	WireGuard                               initialWireGuardBinding
 	Intent, Server, Dependencies, SchemaJob observedResource
 	// Verified against the protected installation intent, actual server and
 	// local voting identity, dependency inventories and migration receipt.
@@ -142,6 +144,12 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 		if b.ProjectionUID == "" && (r.Controller != (bootstrapObject{Read: observationAbsent}) || r.ControllerUID != "") {
 			return bootstrapHold
 		}
+		if !r.WireGuard.bound() {
+			if pristine && r.WireGuard.pending() {
+				return initialWireGuard
+			}
+			return bootstrapHold
+		}
 		if b.DatabaseUID == "" && (r.SchemaJob != observationAbsent || r.SchemaJobOwned || r.SchemaCommitted ||
 			(o.Live != (databaseObservation{}) && (o.Database.Read != observationPresent || o.Live.Identity.ClusterUID != o.Database.UID))) {
 			return bootstrapHold
@@ -168,7 +176,7 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 		}
 	} else if r.Actor != controller || !o.Sealed || r.Intent != observationPresent || !r.ServerVerified ||
 		r.Server != observationPresent || !r.DependenciesReady || r.Dependencies != observationPresent || !r.SchemaCommitted ||
-		!o.Live.matches(o.First, b) {
+		!r.WireGuard.bound() || !o.Live.matches(o.First, b) {
 		return bootstrapHold
 	}
 	if r.SchemaJob == observationPresent && !r.SchemaJobOwned {
@@ -243,7 +251,7 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 	if !r.Unlocked {
 		return initialUnlock
 	}
-	if !r.Keys {
+	if !r.Keys || r.SetupInputs.Labels["borealis.io/scheduler-eligible"] != "true" {
 		return bootstrapHold
 	}
 	if missing {

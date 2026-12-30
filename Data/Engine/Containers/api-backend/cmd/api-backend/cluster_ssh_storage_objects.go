@@ -255,7 +255,8 @@ func clusterSSHListItemType(x map[string]any, version, kind string) (map[string]
 		// The typed built-in list endpoints omit TypeMeta on individual
 		// entries. Never infer the type of a custom resource.
 		native := version == "v1" || version == "apps/v1" && kind == "Deployment" ||
-			version == "batch/v1" && kind == "Job" || version == "storage.k8s.io/v1" && kind == "VolumeAttachment"
+			version == "batch/v1" && kind == "Job" || version == "storage.k8s.io/v1" && kind == "VolumeAttachment" ||
+			version == "discovery.k8s.io/v1" && kind == "EndpointSlice"
 		if !native {
 			return nil, false
 		}

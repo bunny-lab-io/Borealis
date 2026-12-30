@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,12 @@ func custodyFixture(t *testing.T, root string) *initialCustody {
 			r.ServerVerified, o.KubeSystemUID = true, "40000000-0000-4000-8000-000000000000"
 		}
 		r.DependenciesReady = r.Dependencies == observationPresent
+		if r.DependenciesReady {
+			r.WireGuard = initialWireGuardFixture()
+			if read(initialWireGuard) == observationAbsent {
+				r.WireGuard.Read, r.WireGuard.UID = observationAbsent, ""
+			}
+		}
 		r.SchemaJobOwned = r.SchemaJob == observationPresent
 		r.SchemaCommitted = read("migration") == observationPresent
 		if r.SchemaCommitted {
@@ -393,7 +400,7 @@ func TestInitialCustodyDelayedInstaller(t *testing.T) {
 	if err != nil || !sealed || !claimed {
 		t.Fatal(sealed, claimed, err)
 	}
-	if err := os.WriteFile(filepath.Join(c.Path, "initial-14.json"), []byte("{}"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(c.Path, fmt.Sprintf("initial-%02d.json", slices.Index(initialOrder, bootstrapSeal)+1)), []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := c.controllerOwnership(ctx, "70000000-0000-4000-8000-000000000000"); !errors.Is(err, clusterbootstrap.ErrMutationJournal) {
@@ -404,7 +411,7 @@ func TestInitialCustodyDelayedInstaller(t *testing.T) {
 func TestInitialCustodySignalProfile(t *testing.T) {
 	ctx, dir := context.Background(), t.TempDir()
 	run := func(c *initialCustody) error { return reconcileInitial(ctx, installer, c, time.Now) }
-	for _, step := range []bootstrapAction{initialJournal, initialServer, initialBindServer, initialDependencies, bootstrapCreateDB} {
+	for _, step := range []bootstrapAction{initialJournal, initialServer, initialBindServer, initialDependencies, initialWireGuard, bootstrapCreateDB} {
 		c := custodyFixture(t, dir)
 		if step == initialBindServer {
 			c.Signal = nil

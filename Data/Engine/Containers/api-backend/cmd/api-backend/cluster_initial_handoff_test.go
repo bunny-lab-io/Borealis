@@ -46,6 +46,10 @@ func (i *restartImage) UnderOwnership(_ context.Context, actor initialActor, dec
 	case initialDependencies:
 		r.Dependencies = observationPresent
 		r.DependenciesReady = true
+		r.WireGuard = initialWireGuardFixture()
+		r.WireGuard.Read, r.WireGuard.UID = observationAbsent, ""
+	case initialWireGuard:
+		r.WireGuard = initialWireGuardFixture()
 	case bootstrapCreateDB:
 		o.Database = bootstrapObject{observationPresent, s, "db", true}
 		// The operator may have created storage before the UID receipt.
@@ -92,8 +96,12 @@ func (i *restartImage) UnderOwnership(_ context.Context, actor initialActor, dec
 	return lostReply
 }
 
+func initialWireGuardFixture() initialWireGuardBinding {
+	return initialWireGuardBinding{observationPresent, "sha256:6c9fbc6c687acc6e994f10b506d0deb13a18d3c61a761a1c76c24e02763eb88d", "80000000-0000-4000-8000-000000000000"}
+}
+
 func setupInputs(name string) initialSetupInputs {
-	return initialSetupInputs{Labels: map[string]string{"kubernetes.io/hostname": name, "borealis.io/engine-node": "true", "borealis.io/application-state": "active", "borealis.io/edge-eligible": "true"},
+	return initialSetupInputs{Labels: map[string]string{"kubernetes.io/hostname": name, "borealis.io/engine-node": "true", "borealis.io/application-state": "active", "borealis.io/edge-eligible": "true", "borealis.io/scheduler-eligible": "true"},
 		NodeReady: true, Schedulable: true, ServicesBound: true, RuntimeMounted: true, AgentStorageBound: true, EdgeTrust: true, AegisPeerTrust: true, WireGuardKeyBound: true}
 }
 
@@ -138,7 +146,7 @@ func TestInitialHandoffRestartAtEveryBoundary(t *testing.T) {
 		}
 		restart()
 	}
-	for _, want := range []bootstrapAction{initialJournal, initialServer, initialBindServer, initialDependencies, bootstrapCreateDB, bootstrapRecordDB,
+	for _, want := range []bootstrapAction{initialJournal, initialServer, initialBindServer, initialDependencies, initialWireGuard, bootstrapCreateDB, bootstrapRecordDB,
 		initialBindStorage, initialSchema, bootstrapSeedSQL, bootstrapCreateCR, bootstrapRecordCR, initialController, initialBindController} {
 		run(controller, bootstrapHold)
 		if want == initialBindServer || want == initialDependencies || want == bootstrapCreateDB {

@@ -38,7 +38,7 @@ func nextInitialRole(r initialRead, step bootstrapAction) string {
 	switch step {
 	case initialSetup:
 	case initialRoles:
-		if !r.Setup || !r.Unlocked || !r.Keys {
+		if !r.Setup || !r.Unlocked || !r.Keys || r.SetupInputs.Labels["borealis.io/scheduler-eligible"] != "true" {
 			return ""
 		}
 		for _, role := range setupRoles {
@@ -80,12 +80,14 @@ func initialSetupOnly(gateway http.Handler, current func(context.Context) bool) 
 			gateway.ServeHTTP(w, r)
 			return
 		}
-		if gateway != nil && current != nil && r.Context().Err() == nil && r.URL.RawPath == "" && current(r.Context()) {
+		if gateway != nil && current != nil && r.Context().Err() == nil && r.URL.RawPath == "" {
 			switch r.Method + " " + r.URL.Path {
 			case "GET /ready", "GET /api/bootstrap/state", "POST /api/bootstrap/aegis/setup", "POST /api/bootstrap/aegis/unlock",
 				"POST /api/bootstrap/admin/setup", "POST /api/bootstrap/admin/mfa/verify":
-				gateway.ServeHTTP(w, r)
-				return
+				if current(r.Context()) && r.Context().Err() == nil {
+					gateway.ServeHTTP(w, r)
+					return
+				}
 			}
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "reason": "initial_setup_only"})

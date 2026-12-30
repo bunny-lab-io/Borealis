@@ -92,6 +92,17 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 	}
 	tx := begin()
 	defer tx.Rollback()
+	var systemID uint64
+	var installedRole bool
+	if err := tx.QueryRowContext(ctx, `SELECT system_identifier::text,
+        current_user='borealis' AND current_database()='borealis' AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')
+        AND current_setting('synchronous_commit')='on'
+        FROM pg_catalog.pg_control_system()`).Scan(&systemID, &installedRole); err != nil {
+		t.Fatal(err)
+	}
+	if initialRWMatches(ctx, tx, 0) || initialRWMatches(ctx, tx, systemID+1) || initialRWMatches(ctx, tx, systemID) != installedRole {
+		t.Fatal("bootstrap RW route and role verification")
+	}
 	if err := seed(tx); err != nil {
 		t.Fatal(err)
 	}
@@ -113,6 +124,64 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 			}
 		}
 	}()
+	// The pending singleton never grants authority. Exercise the same lease
+	// used by the ordinary controller, including expiry and successor turnover.
+	holder := newClusterUUID()
+	check := func(id, release string, want bool) {
+		t.Helper()
+		lease := begin()
+		defer lease.Rollback()
+		expires, e := pendingMemberLease(ctx, lease, s, release, m, id, false)
+		if (e == nil) != want || want && !time.Now().Before(expires) {
+			t.Fatalf("pending lease available=%v expected %v: %v", e == nil, want, e)
+		}
+	}
+	check(holder, "fixture", false)
+	// A misrouted controller must not create a lease on a foreign database.
+	if _, err := initialMemberLease(ctx, db, s, "fixture", m, holder, systemID+1, true); err == nil {
+		t.Fatal("wrong database authorized startup")
+	}
+	probeTx := begin()
+	defer probeTx.Rollback()
+	if _, err := pendingMemberLease(ctx, probeTx, s, "other-release", m, holder, true); err == nil {
+		t.Fatal("wrong release authorized startup")
+	}
+	expires, err := pendingMemberLease(ctx, probeTx, s, "fixture", m, holder, true)
+	if err != nil || expires.IsZero() {
+		t.Fatal("pending lease acquisition", err)
+	}
+	if expires, err := pendingMemberLease(ctx, probeTx, s, "fixture", m, newClusterUUID(), true); err != nil || !expires.IsZero() {
+		t.Fatal("concurrent pending lease acquired", err)
+	}
+	if err := probeTx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
+        VALUES ($1,$2,0,0)`, clusterControllerLeaseName, holder); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := db.ExecContext(ctx, `DELETE FROM engine.cluster_application_leases WHERE name=$1 AND holder=$2`, clusterControllerLeaseName, holder); err != nil {
+			t.Error(err)
+		}
+	}()
+	check(holder, "fixture", false)
+	old := holder
+	holder = newClusterUUID()
+	cc := clusterController{holder: holder, store: &postgresOperatorStore{db: db}, now: time.Now}
+	if ok, err := cc.acquireLease(ctx); err != nil || !ok {
+		holder = old
+		t.Fatal("pending controller could not acquire lease", err)
+	}
+	check(old, "fixture", false)
+	check(holder, "other-release", false)
+	check(holder, "fixture", true)
+	if _, err := initialMemberLease(ctx, db, s, "fixture", m, holder, systemID+1, false); err == nil {
+		t.Fatal("correct holder at the wrong RW authority")
+	}
+	if _, err := initialMemberLease(ctx, db, s, "fixture", m, holder, systemID, true); (err == nil) != installedRole {
+		t.Fatal("unexpected current role admission", err)
+	}
 	tx = begin()
 	defer tx.Rollback()
 	if got, err := observeInitialMember(ctx, tx, s, m, "fixture"); err != nil || got != observationPresent {

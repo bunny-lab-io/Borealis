@@ -709,7 +709,7 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSONWithin(ctx context.Context, m
 			named.missing = missing
 			return err
 		}
-		if named, ok := out.(*automaticNamedNode); ok {
+		if named, ok := out.(interface{ readMissing(string, io.Reader) error }); ok {
 			return named.readMissing(path, response.Body)
 		}
 	}

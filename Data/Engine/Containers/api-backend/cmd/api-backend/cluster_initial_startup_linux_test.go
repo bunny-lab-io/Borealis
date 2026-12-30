@@ -48,6 +48,19 @@ func TestInitialControllerEntry(t *testing.T) {
 	lease := &passiveLease{}
 	start := func() *clusterController {
 		s := &initialControllerStartup{boundary: custodyFixture(t, dir), deploymentUID: "70000000-0000-4000-8000-000000000000"}
+		s.pending = func(c *clusterController, claimed bool) (initialBoundary, error) {
+			h := *s.boundary.(*initialCustody)
+			h.PendingLease = func(ctx context.Context, r initialRead) (time.Time, error) {
+				if !initialLeaseEligible(r, claimed, s.deploymentUID) {
+					return time.Time{}, errBootstrapPassive
+				}
+				if owned, err := writeControllerLease(ctx, lease, c.holder, c.now().Unix()); !owned || err != nil {
+					return time.Time{}, err
+				}
+				return c.now().Add(clusterControllerLeaseTTL), nil
+			}
+			return &h, nil
+		}
 		store, closeStore, err := s.openStore(gatewayConfig{DatabaseURL: "postgres://test@localhost:1/unused"})
 		if err != nil {
 			t.Fatal(err)
@@ -98,6 +111,20 @@ func TestInitialControllerEntry(t *testing.T) {
 		t.Fatal("unbound controller")
 	}
 	cc.startup.deploymentUID = "70000000-0000-4000-8000-000000000000"
+	journal := cc.startup.boundary.(*initialCustody)
+	read := journal.Read
+	journal.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+		r, id, err := read(ctx, actor)
+		r.Bootstrap.Live.Identity.SystemID++
+		return r, id, err
+	}
+	if err := cc.runOnce(ctx); err == nil || lease.calls.Load() != 1 {
+		t.Fatal("lease attempted before database authority", err)
+	}
+	journal.Read = read
+	if err := cc.startup.reconcile(ctx, cc, true); err == nil || lease.calls.Load() != 1 {
+		t.Fatal("lease after mismatched claim", err)
+	}
 	tick() // acknowledgement of claim not retained in this process
 	stage, err := cc.startup.stage(ctx)
 	if err != nil || !stage.claimed || stage.completed {
@@ -130,7 +157,8 @@ func TestInitialRestrictedSetup(t *testing.T) {
 	cipher := &authLoginTestAegis{}
 	auth := newAuthLoginTestService(&authLoginTestStore{}, gate, cipher)
 	current := true
-	gateway := initialSetupGateway(auth, func(context.Context) bool { return current })
+	var observations int
+	gateway := initialSetupGateway(auth, func(context.Context) bool { observations++; return current })
 	check := func(method, path string, status int) {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -148,6 +176,17 @@ func TestInitialRestrictedSetup(t *testing.T) {
 	check("POST", "/api/bootstrap/admin/recover", 503)
 	check("POST", "/internal/cluster/k3s-join-result", 503)
 	check("POST", "/api/bootstrap/%61egis/unlock", 503)
+	if observations != 2 {
+		t.Fatal("unrelated or untrusted request triggered setup observation", observations)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelled := initialSetupGateway(auth, func(ctx context.Context) bool { cancel(); return true })
+	w := httptest.NewRecorder()
+	cancelled.ServeHTTP(w, httptest.NewRequestWithContext(ctx, "POST", "/api/bootstrap/aegis/unlock", strings.NewReader(`{"cipher":"stale"}`)))
+	if w.Code != 503 || cipher.unlockedCipher != "" {
+		t.Fatal("cancelled setup action")
+	}
 	current = false
 	check("GET", "/startup", 200)
 	check("GET", "/live", 200)

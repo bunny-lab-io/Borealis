@@ -440,6 +440,13 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 		if err != nil || !stage.sealed {
 			return err
 		}
+		if !stage.completed {
+			// Pending startup takes at most one guarded action per tick. There
+			// is no background renewal racing the journal or outliving its Pod.
+			pending, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
+			defer cancel()
+			return c.startup.reconcile(pending, c, stage.claimed)
+		}
 	}
 	owned, err := c.acquireLease(ctx)
 	if err != nil || !owned {
@@ -463,10 +470,7 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 		if err != nil || !stage.sealed {
 			return err
 		}
-		if !stage.completed {
-			return c.startup.reconcile(runCtx, c.holder, c.now)
-		}
-		if !c.startup.serving(runCtx) {
+		if !stage.completed || !c.startup.serving(runCtx) {
 			return errBootstrapPassive
 		}
 		if !c.scratchReady {
@@ -1557,28 +1561,35 @@ func (c *clusterController) acquireLease(ctx context.Context) (bool, error) {
 	}
 	acquireCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if c.startup != nil && !c.startup.serving(acquireCtx) {
+		return false, errBootstrapPassive
+	}
 	started := time.Now()
-	now := c.now().UTC().Unix()
-	expires := now + int64(clusterControllerLeaseTTL/time.Second)
 	executor := c.leaseTransport
 	if executor == nil {
 		executor = c.store.db
 	}
-	result, err := executor.ExecContext(acquireCtx, `
+	owned, err := writeControllerLease(acquireCtx, executor, c.holder, c.now().UTC().Unix())
+	if owned && err == nil {
+		c.leaseConfirmedAt.Store(&started)
+	}
+	return owned, err
+}
+
+func writeControllerLease(ctx context.Context, executor leaseExecutor, holder string, now int64) (bool, error) {
+	expires := now + int64(clusterControllerLeaseTTL/time.Second)
+	result, err := executor.ExecContext(ctx, `
 		INSERT INTO engine.cluster_application_leases(name, holder, expires_at, updated_at)
 		VALUES($1,$2,$3,$4)
 		ON CONFLICT(name) DO UPDATE
 		SET holder=EXCLUDED.holder, expires_at=EXCLUDED.expires_at, updated_at=EXCLUDED.updated_at
 		WHERE engine.cluster_application_leases.holder=EXCLUDED.holder
 		   OR engine.cluster_application_leases.expires_at < EXCLUDED.updated_at
-	`, clusterControllerLeaseName, c.holder, expires, now)
+	`, clusterControllerLeaseName, holder, expires, now)
 	if err != nil {
 		return false, err
 	}
 	rows, err := result.RowsAffected()
-	if rows == 1 && err == nil {
-		c.leaseConfirmedAt.Store(&started)
-	}
 	return rows == 1, err
 }
 

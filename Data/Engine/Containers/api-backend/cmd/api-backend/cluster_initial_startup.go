@@ -21,6 +21,7 @@ type initialControllerBoundary interface {
 // receipt records past work. It cannot replace current runtime authority.
 type initialControllerStartup struct {
 	boundary      initialControllerBoundary
+	pending       func(*clusterController, bool) (initialBoundary, error)
 	deploymentUID string
 	current       func(context.Context) bool
 }
@@ -54,12 +55,20 @@ func (s *initialControllerStartup) openStore(cfg gatewayConfig) (operatorStore, 
 	return &postgresOperatorStore{db: db}, func() { _ = db.Close() }, nil
 }
 
-func (s *initialControllerStartup) reconcile(ctx context.Context, holder string, clock func() time.Time) error {
-	return s.boundary.UnderOwnership(ctx, controller, func(r initialRead) bootstrapAction {
-		if ctx.Err() != nil || r.Actor != controller || r.ControllerUID != s.deploymentUID || r.Owner.Holder != holder || holder == "" {
+func (s *initialControllerStartup) reconcile(ctx context.Context, c *clusterController, claimed bool) error {
+	if s.pending == nil || ctx.Err() != nil {
+		return errBootstrapPassive
+	}
+	boundary, err := s.pending(c, claimed)
+	if err != nil || boundary == nil {
+		return errors.Join(errBootstrapPassive, err)
+	}
+	return boundary.UnderOwnership(ctx, controller, func(r initialRead) bootstrapAction {
+		if ctx.Err() != nil || r.Actor != controller || r.ControllerUID != s.deploymentUID || r.Owner.Holder != c.holder || c.holder == "" ||
+			claimed != (r.Bootstrap.Claim == observationPresent) {
 			return bootstrapHold
 		}
-		return initialStep(r, clock())
+		return initialStep(r, c.now())
 	})
 }
 

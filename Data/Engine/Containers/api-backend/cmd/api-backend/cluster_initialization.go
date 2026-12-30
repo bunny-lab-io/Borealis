@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"time"
 )
 
@@ -119,4 +120,71 @@ func seedInitialMember(ctx context.Context, tx *sql.Tx, o bootstrapObservation, 
 // staging step. The future importer must reserve a refresh before any delete.
 func stageInitialRestore(files map[string]engineBackupFile) ([]engineBackupStagedFile, error) {
 	return stageBackupForKeySource(files, true)
+}
+
+// The same pending-member predicate used to reconcile the installation
+// transaction must still hold. Never derive execution authority from historical
+// provenance. Verify expiry on the database clock as well as the dispatch clock.
+func initialMemberLease(ctx context.Context, db *sql.DB, seed installationSeed, release string, member topologyMember, holder string, system uint64, acquire bool) (time.Time, error) {
+	if ctx.Err() != nil || db == nil || holder == "" {
+		return time.Time{}, errBootstrapPassive
+	}
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer tx.Rollback()
+	if !initialRWMatches(ctx, tx, system) {
+		return time.Time{}, errBootstrapPassive
+	}
+	// Serialize the singleton proof with membership or operation changes.
+	// A single short SQL transaction covers identity, claim and readback.
+	if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes, engine.cluster_operations IN SHARE MODE NOWAIT"); err != nil {
+		return time.Time{}, err
+	}
+	expires, err := pendingMemberLease(ctx, tx, seed, release, member, holder, acquire)
+	if err != nil || expires.IsZero() {
+		return time.Time{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return time.Time{}, err
+	}
+	return expires, nil
+}
+
+func pendingMemberLease(ctx context.Context, tx *sql.Tx, seed installationSeed, release string, member topologyMember, holder string, acquire bool) (time.Time, error) {
+	state, err := observeInitialMember(ctx, tx, seed, member, release)
+	if err != nil || state != observationPresent {
+		return time.Time{}, errors.Join(errBootstrapPassive, err)
+	}
+	if acquire {
+		var now int64
+		if err := tx.QueryRowContext(ctx, `SELECT floor(extract(epoch FROM clock_timestamp()))::bigint`).Scan(&now); err != nil {
+			return time.Time{}, err
+		}
+		if owned, err := writeControllerLease(ctx, tx, holder, now); err != nil || !owned {
+			return time.Time{}, err
+		}
+	}
+	var expires int64
+	err = tx.QueryRowContext(ctx, `SELECT expires_at FROM engine.cluster_application_leases
+          WHERE name=$1 AND holder=$2 AND expires_at>extract(epoch FROM clock_timestamp())
+          FOR SHARE NOWAIT`, clusterControllerLeaseName, holder).Scan(&expires)
+	if err != nil || ctx.Err() != nil {
+		return time.Time{}, errors.Join(errClusterControllerLeaseLost, err, ctx.Err())
+	}
+	return time.Unix(expires, 0), nil
+}
+
+// Verify the actual transaction endpoint. Neither the configured URL nor
+// a writable database with the wrong role or system ID is sufficient.
+func initialRWMatches(ctx context.Context, tx clusterAutomaticRecoveryReader, system uint64) bool {
+	var actual string
+	return tx.QueryRowContext(ctx, `SELECT system_identifier::text FROM pg_catalog.pg_control_system()
+      WHERE NOT pg_catalog.pg_is_in_recovery() AND current_database()='borealis' AND current_user='borealis'
+      AND pg_has_role(current_user,'pg_read_all_stats','MEMBER')
+      AND current_setting('transaction_read_only')='off' AND current_setting('synchronous_commit')='on'`).Scan(&actual) == nil &&
+		system != 0 && actual == strconv.FormatUint(system, 10)
 }

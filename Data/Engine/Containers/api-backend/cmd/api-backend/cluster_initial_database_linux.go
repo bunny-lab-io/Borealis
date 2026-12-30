@@ -1,0 +1,207 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+// Authenticate the exact input once. Compare live operator-owned defaults and
+// status separately from Borealis' requested fields.
+func (p initialNativePlan) recipe() (map[string]any, error) {
+	raw := p.cluster
+	if len(raw) == 0 || len(raw) > 1<<20 || fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) != p.clusterDigest {
+		return nil, errInitialNative
+	}
+	doc, err := decodeClusterSSHStorageObject(raw)
+	meta := clusterSSHStorageMap(doc, "metadata")
+	spec := clusterSSHStorageMap(doc, "spec")
+	if err != nil || !clusterNativeObservationExactKeys(doc) || len(doc) != 4 || len(meta) != 3 ||
+		doc["kind"] != "Cluster" || doc["apiVersion"] != "postgresql.cnpg.io/v1" || meta["name"] != "borealis-postgres" ||
+		meta["namespace"] != "borealis" || clusterSSHStorageMap(meta, "labels")["app.kubernetes.io/part-of"] != "borealis" ||
+		!p.initialSpec(spec) {
+		return nil, errInitialNative
+	}
+	return doc, nil
+}
+
+func (p initialNativePlan) initialSpec(spec map[string]any) bool {
+	// Historical image observations allow digest-only references. CNPG
+	// admission needs a version tag bound to the verified index as well.
+	if !strings.HasPrefix(p.operand, clusterSSHPostgresRepository+":") || !strings.Contains(p.operand, "@") ||
+		!validClusterPostgresImageReferences(p.operand, p.postgresIndex) {
+		return false
+	}
+	init := clusterSSHStorageMap(clusterSSHStorageMap(spec, "bootstrap"), "initdb")
+	pg, storage, affinity := clusterSSHStorageMap(spec, "postgresql"), clusterSSHStorageMap(spec, "storage"), clusterSSHStorageMap(spec, "affinity")
+	backup := clusterSSHStorageMap(clusterSSHStorageMap(spec, "backup"), "volumeSnapshot")
+	_, bounded := clusterSSHWorkloadResources("postgres", spec["resources"])
+	roles, _ := clusterSSHStorageMap(spec, "managed")["roles"].([]any)
+	if len(roles) != 1 {
+		return false
+	}
+	role, _ := roles[0].(map[string]any)
+	for _, grant := range []string{"superuser", "createdb", "createrole", "replication", "bypassrls"} {
+		if x, present := role[grant]; present && x != false {
+			return false
+		}
+	}
+	return role["name"] == "borealis" && role["ensure"] == "present" && role["login"] == true && role["inherit"] == true &&
+		clusterSSHStorageStrings(role["inRoles"], "pg_read_all_stats") &&
+		spec["imageName"] == p.operand && spec["instances"] == json.Number("1") && bounded &&
+		spec["failoverDelay"] == json.Number("10") && spec["enableSuperuserAccess"] == false && spec["imageCatalogRef"] == nil &&
+		init["database"] == "borealis" && init["owner"] == "borealis" && clusterSSHStorageMap(init, "secret")["name"] == "borealis-postgres-app" &&
+		clusterSSHStorageMap(spec, "bootstrap")["recovery"] == nil && clusterSSHStorageMap(spec, "bootstrap")["pg_basebackup"] == nil &&
+		storage["storageClass"] == "borealis-longhorn-local" && storage["size"] == "20Gi" &&
+		backup["className"] == "borealis-longhorn-snapshot" && backup["snapshotOwnerReference"] == "backup" &&
+		clusterSSHStorageMap(affinity, "nodeSelector")["borealis.io/engine-node"] == "true" && affinity["enablePodAntiAffinity"] == true &&
+		pg["synchronous"] == nil && clusterSSHStorageMap(pg, "parameters")["synchronous_commit"] == "on"
+}
+
+func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, recipe map[string]any, m topologyMember, intent initialIntent, r *initialRead) error {
+	obj, err := p.named(ctx, clusterSSHStoragePostgresPath)
+	if err != nil {
+		return err
+	}
+	o := &r.Bootstrap
+	if obj == nil {
+		if (o.Database != (bootstrapObject{}) && o.Database != (bootstrapObject{Read: observationAbsent})) || o.Live != (databaseObservation{}) {
+			return errInitialNative
+		}
+		o.Database = bootstrapObject{Read: observationAbsent}
+		return nil
+	}
+	id, ok := clusterSSHStorageMetadata(obj, "postgresql.cnpg.io/v1", "Cluster", "borealis")
+	meta, spec, status := clusterSSHStorageMap(obj, "metadata"), clusterSSHStorageMap(obj, "spec"), clusterSSHStorageMap(obj, "status")
+	want, _ := clusterSSHWorkloadResources("postgres", clusterSSHStorageMap(recipe, "spec")["resources"])
+	actual, bounded := clusterSSHWorkloadResources("postgres", spec["resources"])
+	expected := bootstrapObject{observationPresent, intent.Seed, id.UID, true}
+	if !ok || id.Name != "borealis-postgres" || clusterSSHStorageMap(meta, "annotations")[initialOwnerAnnotation] != owner ||
+		!clusterSSHStorageEmptyList(meta["ownerReferences"]) || !bounded || actual != want || !p.initialSpec(spec) ||
+		(o.Database != (bootstrapObject{}) && o.Database != (bootstrapObject{Read: observationAbsent}) && o.Database != expected) || !r.WireGuard.bound() {
+		return errInitialNative
+	}
+	o.Database = expected
+	// Record the exact create effect even while initdb or CSI is still pending.
+	// Never satisfy storage custody or advance schema on a bare Cluster read.
+	if status["readyInstances"] != json.Number("1") || status["currentPrimary"] == nil {
+		o.Live = databaseObservation{}
+		return nil
+	}
+	storage, err := p.firstStorage(ctx, obj, m)
+	if err != nil || p.rw == nil {
+		return errInitialNative
+	}
+	tx, err := p.rw.BeginTx(ctx, nil)
+	if err != nil {
+		return errInitialNative
+	}
+	defer tx.Rollback()
+	if !initialRWMatches(ctx, tx, storage.SystemID) {
+		return errInitialNative
+	}
+	// The authoritative schema runner supplies independent migration and
+	// vacancy evidence. A missing schema never establishes vacancy.
+	previous := o.Live
+	if (previous.Identity != (firstDatabase{}) && previous.Identity != storage) ||
+		(previous.RWSystemID != 0 && previous.RWSystemID != storage.SystemID) ||
+		(previous.AttachedNodeID != "" && previous.AttachedNodeID != m.NodeID) ||
+		(previous.BoundClaimUID != "" && previous.BoundClaimUID != storage.ClaimUID) ||
+		(previous.PVHandle != "" && previous.PVHandle != storage.VolumeHandle) {
+		return errInitialNative
+	}
+	o.Live = databaseObservation{Identity: storage, RWSystemID: storage.SystemID, BoundClaimUID: storage.ClaimUID,
+		PVHandle: storage.VolumeHandle, AttachedNodeID: storage.NodeID, SolePrimary: true, Retain: true, StrictLocal: true,
+		Ready: true, RoleVerified: true, Exclusive: previous.Exclusive, SchemaVerified: previous.SchemaVerified, PositiveVacancy: previous.PositiveVacancy}
+	if r.SchemaCommitted && previous.SchemaVerified {
+		observed, err := observeInitialMember(ctx, tx, intent.Seed, m, intent.Release)
+		if err != nil || (o.SQL == observationPresent && (observed != observationPresent || o.SQLSeed != intent.Seed || o.SQLDatabaseUID != id.UID)) ||
+			(o.SQL != observationPresent && (o.SQLSeed != (installationSeed{}) || o.SQLDatabaseUID != "")) {
+			return errInitialNative
+		}
+		o.SQL = observed
+		if observed == observationPresent {
+			o.SQLSeed, o.SQLDatabaseUID = intent.Seed, id.UID
+			o.Live.PositiveVacancy = false
+		}
+	}
+	return tx.Rollback()
+}
+
+func (p initialNativePlan) firstStorage(ctx context.Context, obj map[string]any, m topologyMember) (firstDatabase, error) {
+	fail := func() (firstDatabase, error) { return firstDatabase{}, errInitialNative }
+	status := clusterSSHStorageMap(obj, "status")
+	primary := clusterSSHStorageText(status, "currentPrimary")
+	system := clusterSSHStorageText(status, "systemID")
+	number, err := strconv.ParseUint(system, 10, 64)
+	if err != nil || number == 0 || strconv.FormatUint(number, 10) != system || !clusterSSHStorageInstanceRE.MatchString(primary) ||
+		status["targetPrimary"] != primary || status["instances"] != json.Number("1") {
+		return fail()
+	}
+	read := func(path string) map[string]any {
+		var obj clusterNativeObservationObject
+		if p.kube.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, &obj) != nil {
+			return nil
+		}
+		return obj
+	}
+	// Preserve uncertain and deleting Pods. Phase alone does not prove the
+	// retained CNPG bootstrap Job or all its init containers have exited.
+	pods, ok := clusterSSHStorageList(read(clusterSSHStoragePodsPath), "Pod", "borealis", 128)
+	if !ok {
+		return fail()
+	}
+	pods = slices.DeleteFunc(pods, initialCompletedPod)
+	runtime, why := clusterSSHPostgresRuntimeFor(clusterSSHSourceCohort{Members: []clusterSSHSourceMember{{Name: m.Name}}}, obj, pods)
+	if why != "" || runtime.Claims[primary] != m.Name || runtime.Instances != 1 {
+		return fail()
+	}
+	claim := read(clusterSSHStorageClaimsPath + "/" + primary)
+	cs := clusterSSHStorageMap(claim, "spec")
+	name := clusterSSHStorageText(cs, "volumeName")
+	if !clusterSSHStorageName(name) || !clusterSSHStorageOwner(claim, runtime.Owner) ||
+		cs["dataSource"] != nil || cs["dataSourceRef"] != nil {
+		return fail()
+	}
+	pv := read(clusterSSHStoragePVPrefix + name)
+	ps := clusterSSHStorageMap(pv, "spec")
+	if ps["persistentVolumeReclaimPolicy"] != "Retain" || !clusterSSHPostgresVolumeAffinity(ps["nodeAffinity"], m.Name) {
+		return fail()
+	}
+	volume := read(clusterSSHStorageVolumePrefix + name)
+	v, err := inspectClusterVolumeBinding(claim, pv, volume)
+	if err != nil || v.Claim != primary || v.PV != name || v.Bytes != runtime.Bytes || v.StorageClass != runtime.Class ||
+		v.DataLocality != "strict-local" || v.Replicas != 1 || v.State != "attached" || v.Robustness != "healthy" ||
+		clusterSSHStorageMap(volume, "spec")["nodeID"] != m.Name || clusterSSHStorageMap(volume, "status")["currentNodeID"] != m.Name || ctx.Err() != nil {
+		return fail()
+	}
+	return firstDatabase{ClusterUID: runtime.Owner.UID, NodeID: m.NodeID, ClaimUID: v.ClaimUID, PVUID: v.PVUID, VolumeHandle: v.PV, VolumeUID: v.VolumeUID, SystemID: number}, nil
+}
+
+func (p initialNativePlan) seed(ctx context.Context, m topologyMember, intent initialIntent, r initialRead, now time.Time, check func(context.Context) error) error {
+	if p.rw == nil || check(ctx) != nil {
+		return errInitialNative
+	}
+	tx, err := p.rw.BeginTx(ctx, nil)
+	if err != nil {
+		return errInitialNative
+	}
+	defer tx.Rollback()
+	if !initialRWMatches(ctx, tx, r.Bootstrap.First.SystemID) ||
+		seedInitialMember(ctx, tx, r.Bootstrap, m, intent.Release, "amd64", p.osVersion, now) != nil ||
+		check(ctx) != nil || ctx.Err() != nil {
+		return errInitialNative
+	}
+	if tx.Commit() != nil {
+		return clusterbootstrap.ErrMutationUnknown
+	}
+	return nil
+}

@@ -247,17 +247,26 @@ func recoveryApplicationCurrentRollout(deployment, rs, pod map[string]any, b clu
 	runtime, ok := states[0].(map[string]any)
 	state := clusterSSHStorageMap(runtime, "state")
 	_, startedErr := time.Parse(time.RFC3339Nano, clusterSSHStorageText(clusterSSHStorageMap(state, "running"), "startedAt"))
-	return ok && runtime["name"] == name && runtime["image"] == runtimeImage && runtime["imageID"] == b.ImageID && runtime["containerID"] == b.ContainerID &&
+	return ok && runtime["name"] == permanentContainerName(name) && runtime["image"] == runtimeImage && runtime["imageID"] == b.ImageID && runtime["containerID"] == b.ContainerID &&
 		runtime["ready"] == true && runtime["started"] == true && len(state) == 1 && startedErr == nil
+}
+
+func permanentContainerName(role string) string {
+	if role == "borealis-cluster-controller" {
+		return "controller"
+	}
+	return role
 }
 
 func recoveryApplicationContainer(spec map[string]any, name, image string) bool {
 	containers, ok := spec["containers"].([]any)
-	if !ok || len(containers) != 1 || !clusterSSHStorageEmptyList(spec["initContainers"]) || !clusterSSHStorageEmptyList(spec["ephemeralContainers"]) || spec["hostNetwork"] != nil && spec["hostNetwork"] != false {
+	host := name == "traefik-edge" || name == "wireguard-tunnel"
+	if !ok || len(containers) != 1 || !clusterSSHStorageEmptyList(spec["initContainers"]) || !clusterSSHStorageEmptyList(spec["ephemeralContainers"]) ||
+		(host || spec["hostNetwork"] != nil) && spec["hostNetwork"] != host {
 		return false
 	}
 	container, ok := containers[0].(map[string]any)
-	return ok && container["name"] == name && container["image"] == image
+	return ok && container["name"] == permanentContainerName(name) && container["image"] == image
 }
 
 func readClusterAutomaticRecoveryApplication(ctx context.Context, get func(context.Context, string, any) error, probe clusterAutomaticRecoveryApplicationProbe, b clusterAutomaticRecoveryApplicationBinding) (clusterAutomaticRecoveryHealth, error) {

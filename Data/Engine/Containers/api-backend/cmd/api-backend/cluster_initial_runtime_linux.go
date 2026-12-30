@@ -1,0 +1,119 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+// Supplied by the trusted host, under the same verified release as the
+// create-only executor. None of these inputs are accepted via HTTP or a flag.
+type initialControllerPlan struct {
+	member                       topologyMember
+	manifestDigest               string
+	deploymentUID, podUID        string
+	apiServiceUID, webServiceUID string
+	images                       map[string]string
+	workerWindow                 int64
+}
+
+// Join the sealed host journal to the controller's own pool, lease holder and
+// Kubernetes transport. Only the protected startup path can select this. No
+// schema bootstrap, lease issuer, role mutation or recovery loop is added here.
+func protectedInitialController(host initialCustody, plan initialControllerPlan, current func(context.Context) bool) (*initialControllerStartup, error) {
+	m, seed := plan.member, host.Intent.Seed
+	if !host.Intent.valid() || plan.manifestDigest != host.Intent.ManifestDigest || plan.workerWindow < 60 || plan.workerWindow > 3600 ||
+		!vipScopeUUID(plan.apiServiceUID) || !vipScopeUUID(plan.webServiceUID) || plan.apiServiceUID == plan.webServiceUID ||
+		host.Path == "" || host.Read == nil || host.Authorize == nil || host.Workload == nil ||
+		host.Clock == nil || current == nil || !vipScopeUUID(plan.deploymentUID) || !vipScopeUUID(plan.podUID) ||
+		plan.deploymentUID == plan.podUID || !vipScopeUUID(m.UID) || m.MachineID != seed.MachineID ||
+		m.NodeID != seed.OriginalNodeID || !clusterSSHStorageName(m.Name) || len(m.Name) > 63 || m.VoterID == 0 || len(validateClusterIP("node", m.Address)) != 0 {
+		return nil, errBootstrapPassive
+	}
+	plan.images = maps.Clone(plan.images)
+	for _, role := range permanentRoles {
+		if !(clusterbootstrap.InitialWorkload{Role: role}).ValidImage(plan.images[role]) {
+			return nil, errBootstrapPassive
+		}
+	}
+	start := &initialControllerStartup{boundary: &host, deploymentUID: plan.deploymentUID, current: current}
+	start.pending = func(c *clusterController, claimed bool) (initialBoundary, error) {
+		runner, ok := c.runner.(*kubernetesClusterStepRunner)
+		if !ok || runner == nil || runner.namespace != "borealis" || runner.kube == nil || runner.kube.httpClient == nil || c.holder == "" ||
+			runner.controllerHolder != c.holder || c.store == nil || c.store.db == nil || c.store.db != runner.db {
+			return nil, errBootstrapPassive
+		}
+		// Copy per tick. A previous claim observation never overwrites the
+		// journal, and reconcile checks it again inside the exclusive lock.
+		bound := host
+		bound.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+			if actor != controller {
+				return initialRead{}, initialIdentity{}, errBootstrapPassive
+			}
+			r, id, err := host.Read(ctx, actor)
+			if err != nil || id.NodeUID != m.UID || id.VoterID != m.VoterID || r.NodeName != m.Name ||
+				r.Controller.UID != plan.deploymentUID || !r.Controller.InitialFieldsMatch ||
+				!r.Bootstrap.Database.InitialFieldsMatch || !r.Bootstrap.Projection.InitialFieldsMatch ||
+				r.Owner.Holder != "" && r.Owner.Holder != c.holder || r.Owner.ID != seed.OperationID || r.Owner.Generation != seed.Generation {
+				return initialRead{}, initialIdentity{}, errors.Join(errBootstrapPassive, err)
+			}
+			if err = plan.placement(ctx, runner.kube, &r, seed.SourceSHA, claimed); err != nil {
+				return initialRead{}, initialIdentity{}, err
+			}
+			if claimed && r.WorkerInventory && r.Unlocked && r.Keys && r.Scheduler && r.Hosting && r.Edge {
+				r.Sites, err = readClusterSSHWorkerCensus(ctx, runner.db, plan.workerWindow)
+				if err == nil {
+					r.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, runner.db)
+				}
+				if err != nil {
+					return initialRead{}, initialIdentity{}, err
+				}
+			} else {
+				r.WorkerInventory = false
+			}
+			// Requested holder only. The sealed journal and live authority
+			// must match before acquiring or renewing on the verified route.
+			r.Owner.Holder, r.LeaseUntil = c.holder, time.Time{}
+			return r, id, nil
+		}
+		bound.PendingLease = func(ctx context.Context, r initialRead) (time.Time, error) {
+			if !initialLeaseEligible(r, claimed, plan.deploymentUID) {
+				return time.Time{}, errBootstrapPassive
+			}
+			return initialMemberLease(ctx, runner.db, seed, host.Intent.Release, m, c.holder, r.Bootstrap.First.SystemID, true)
+		}
+		bound.Authorize = func(ctx context.Context, actor initialActor, r initialRead) error {
+			if actor != controller || !r.Exclusive || r.Owner.Holder != c.holder || ctx.Err() != nil {
+				return errBootstrapPassive
+			}
+			// Native authority rechecks the effect and current preconditions.
+			// Never retain a SQL connection across that call.
+			if err := host.Authorize(ctx, actor, r); err != nil {
+				return err
+			}
+			_, err := initialMemberLease(ctx, runner.db, host.Intent.Seed, host.Intent.Release, m, c.holder, r.Bootstrap.First.SystemID, false)
+			return err
+		}
+		return &bound, nil
+	}
+	return start, nil
+}
+
+// No SQL lease mutation until the protected host observation agrees with
+// the sealed installation. Lease ownership itself is established in SQL.
+func initialLeaseEligible(r initialRead, claimed bool, deploymentUID string) bool {
+	o := r.Bootstrap
+	if r.Actor != controller || !r.Current || !r.NoConflicts || !r.Exclusive || !r.ServerVerified || !r.DependenciesReady ||
+		r.Server != observationPresent || r.Dependencies != observationPresent || r.SchemaJob == observationUnknown ||
+		r.SchemaJob == observationPresent && !r.SchemaJobOwned || !r.SchemaCommitted || !r.WireGuard.bound() || !r.ControllerStarted || r.Controller.Read != observationPresent ||
+		r.ControllerUID != deploymentUID || r.Controller.UID != deploymentUID || r.Controller.Seed != o.Receipt.Seed ||
+		!r.Controller.InitialFieldsMatch || !o.Sealed || !o.Live.matches(o.First, o.Receipt) ||
+		r.Owner.Attempt < 1 || r.Owner.ID != o.Receipt.Seed.OperationID || r.Owner.Generation != o.Receipt.Seed.Generation {
+		return false
+	}
+	step := nextBootstrapStep(o).Action
+	return claimed && step == bootstrapController || !claimed && step == bootstrapAwaitClaim
+}
