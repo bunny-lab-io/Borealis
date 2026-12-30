@@ -127,6 +127,29 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 	if err := invoke(); !errors.Is(err, errExpansionHeld) || posts != 1 {
 		t.Fatal("replayed uncertain update", err)
 	}
+	// An incremented attempt still cannot issue while a previous POST remains
+	// uncorroborated, even though the deterministic Job name would be new.
+	tx, err = db.BeginTx(ctx, nil)
+	must(err)
+	defer tx.Rollback()
+	jobs, err := readNativeJobs(ctx, tx, f.Installation, id, "")
+	must(err)
+	if len(jobs) != 1 {
+		t.Fatal("uncertain issuance missing")
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET attempt=2 WHERE id=$1`, id)
+	must(err)
+	for _, prior := range jobs {
+		next := prior.Charge
+		next.Owner.Attempt = 2
+		next.Job = clusterActionJobName(id, "attempt:2:"+next.Step)
+		next.Submission = newClusterUUID()
+		if !errors.Is(next.issue(ctx, tx, "private_job_submission", time.Now().Unix()), errExpansionHeld) {
+			t.Fatal("attempt change replayed uncertain effect")
+		}
+	}
+	must(tx.Rollback())
+
 	hidden = false
 	successor := newClusterUUID()
 	setHolder := func(previous, next string) {
@@ -161,6 +184,64 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 	if n != 1 {
 		t.Fatal("missing unique, attributed native terminal observation")
 	}
+	// Reconstruct the settled operation after the original controller and Job
+	// have gone. Distort this isolated transaction only, never the live journal.
+	tx, err = db.BeginTx(ctx, nil)
+	must(err)
+	defer tx.Rollback()
+	must(settledNativePredecessors(ctx, tx, f.Installation, id))
+	if settledNativePredecessors(ctx, tx, f.Installation, "") == nil {
+		t.Fatal("forgot unowned running operation")
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET state='succeeded',current_step='complete',finished_at=2 WHERE id=$1`, id)
+	must(err)
+	must(settledNativePredecessors(ctx, tx, f.Installation, ""))
+	for name, q := range map[string]string{
+		"unconfirmed submission": `DELETE FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='native_job_outcome'`,
+		"orphan outcome":         `DELETE FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='private_job_submission'`,
+		"missing operation":      `DELETE FROM engine.cluster_operations WHERE id=$1`,
+		"malformed":              `UPDATE engine.cluster_operation_events SET details_json='{' WHERE operation_id=$1 AND event_type='native_job_outcome'`,
+		"missing body":           `UPDATE engine.cluster_operation_events SET details_json='{}' WHERE operation_id=$1 AND event_type='native_job_outcome'`,
+		"other target":           `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{node_id}',to_jsonb(operation_id))::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
+		"other request":          `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{native,Charge,Request}',to_jsonb(repeat('f',64)))::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
+		"failed":                 `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{native,Result}','"failed"')::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
+		"expired generation":     `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{generation}','9')::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
+	} {
+		_, err = tx.ExecContext(ctx, "SAVEPOINT predecessor")
+		must(err)
+		_, err = tx.ExecContext(ctx, q, id)
+		must(err)
+		if !errors.Is(settledNativePredecessors(ctx, tx, f.Installation, ""), errExpansionHeld) {
+			t.Fatal("accepted predecessor", name)
+		}
+		_, err = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT predecessor")
+		must(err)
+	}
+}
+
+func TestProtectedNativeHealthWindow(t *testing.T) {
+	base := "admit:" + newClusterUUID() + ":active_health"
+	id := newClusterUUID()
+	a := nativeJobCharge{Cluster: newClusterUUID(), StartBefore: 1, Node: newClusterUUID(), NodeUID: newClusterUUID(), Step: base, Job: clusterActionJobName(id, "attempt:1:"+base), Action: "InspectHealth", Approval: strings.Repeat("b", 64), Owner: operationOwner{ID: id, Attempt: 1, Holder: "owner", Generation: 1}}
+	jobs := nativeJobHistory{a.Job: {Charge: a, Result: "health_window"}}
+	if jobs.settled() {
+		t.Fatal("health window had no followup")
+	}
+	b := a
+	b.Step += ":observation:2"
+	b.Job = clusterActionJobName(id, "attempt:1:"+b.Step)
+	b.Owner.Holder = "successor"
+	b.Owner.Generation++
+	jobs[b.Job] = nativeJobObservation{Charge: b, Result: "complete"}
+	if !jobs.settled() {
+		t.Fatal("confirmed bounded health window")
+	}
+	b.NodeUID = newClusterUUID()
+	jobs[b.Job] = nativeJobObservation{Charge: b, Result: "complete"}
+	if jobs.settled() {
+		t.Fatal("unrelated health window")
+	}
+
 }
 
 func TestProtectedNativeJobOutcome(t *testing.T) {

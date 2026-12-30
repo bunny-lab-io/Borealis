@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
+	"strings"
 
 	"borealis/api-backend/internal/clusterbootstrap"
 )
@@ -67,11 +69,59 @@ func (o nativeJobObservation) terminal() bool {
 		(textInSet(o.Result, "complete", "failed") || o.Result == "health_window" && o.Charge.Action == "InspectHealth" && o.Charge.StartBefore > 0)
 }
 
+const nativeJobEventTypes = "('private_job_submission','member_boot_requested','ssh_pair_native','native_job_identity','native_job_outcome')"
+
+// Read both the observer envelope and the original dispatch. A successor may
+// attest to an earlier dispatch, never issue on its predecessor's behalf.
+func (jobs nativeJobHistory) appendEvent(kind, raw, cluster, id, job string, attempt int64) error {
+	var e struct {
+		Native              nativeJobObservation
+		Job, Step, Holder   string
+		Attempt, Generation int64
+		Node                string `json:"node_id"`
+		NodeUID             string `json:"node_uid"`
+	}
+	if len(raw) > 8192 || json.Unmarshal([]byte(raw), &e) != nil {
+		return errExpansionHeld
+	}
+	o := e.Native
+	c := o.Charge
+	observer := operationOwner{ID: id, Attempt: e.Attempt, Holder: e.Holder, Generation: e.Generation}
+	if !c.valid() || attempt > 0 && e.Attempt > attempt || c.Cluster != cluster || !c.permits(observer) || c.Job != e.Job || c.Phase != e.Step || c.Node != e.Node || c.NodeUID != e.NodeUID ||
+		(job != "" && c.Job != job) || c.Job != clusterActionJobName(id, fmt.Sprintf("attempt:%d:%s", c.Owner.Attempt, c.Step)) {
+		return errExpansionHeld
+	}
+	prev, exists := jobs[c.Job]
+	switch kind {
+	case "native_job_identity", "native_job_outcome":
+		if !exists || c != prev.Charge || !vipScopeUUID(o.JobUID) || prev.Result != "" || (prev.JobUID != "" && o.JobUID != prev.JobUID) {
+			return errExpansionHeld
+		}
+		if kind == "native_job_identity" {
+			if prev.JobUID != "" || o.PodUID != "" || o.RetryPodUID != "" || o.Result != "" {
+				return errExpansionHeld
+			}
+		} else if !o.terminal() {
+			return errExpansionHeld
+		}
+	case "private_job_submission", "member_boot_requested", "ssh_pair_native":
+		if exists || observer != c.Owner || o.JobUID != "" || o.PodUID != "" || o.RetryPodUID != "" || o.Result != "" ||
+			(kind == "member_boot_requested") != (c.Phase == clusterActivateMemberBoot && c.Action == clusterbootstrap.AdmittedMemberBootVerb) ||
+			(kind == "ssh_pair_native") != (c.Phase == "apply_membership" && c.StartBefore > 0) ||
+			kind != "ssh_pair_native" && c.StartBefore != 0 {
+			return errExpansionHeld
+		}
+	default:
+		return errExpansionHeld
+	}
+	jobs[c.Job] = o
+	return nil
+}
+
 func readNativeJobs(ctx context.Context, tx *sql.Tx, cluster, id, job string) (nativeJobHistory, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT event_type,details_json::jsonb->'native' FROM engine.cluster_operation_events
+	rows, err := tx.QueryContext(ctx, `SELECT event_type,details_json FROM engine.cluster_operation_events
  WHERE cluster_id=$1 AND operation_id=$2 AND ($3='' OR details_json::jsonb->>'job'=$3 OR details_json::jsonb#>>'{native,Charge,Job}'=$3)
- AND event_type IN ('private_job_submission','member_boot_requested','ssh_pair_native','native_job_identity','native_job_outcome')
- ORDER BY id`, cluster, id, job)
+ AND event_type IN `+nativeJobEventTypes+` ORDER BY id`, cluster, id, job)
 	if err != nil {
 		return nil, err
 	}
@@ -79,32 +129,78 @@ func readNativeJobs(ctx context.Context, tx *sql.Tx, cluster, id, job string) (n
 	jobs := nativeJobHistory{}
 	for rows.Next() {
 		var kind, raw string
-		var o nativeJobObservation
-		if err = rows.Scan(&kind, &raw); err != nil || len(raw) > 8192 || json.Unmarshal([]byte(raw), &o) != nil ||
-			!o.Charge.valid() || o.Charge.Cluster != cluster || o.Charge.Owner.ID != id || (job != "" && o.Charge.Job != job) {
-			return nil, errExpansionHeld
+		if err = rows.Scan(&kind, &raw); err != nil || jobs.appendEvent(kind, raw, cluster, id, job, 0) != nil {
+			return nil, errors.Join(errExpansionHeld, err)
 		}
-		prev, exists := jobs[o.Charge.Job]
-		switch kind {
-		case "native_job_identity", "native_job_outcome":
-			if !exists || o.Charge != prev.Charge || !vipScopeUUID(o.JobUID) || prev.Result != "" || (prev.JobUID != "" && o.JobUID != prev.JobUID) {
-				return nil, errExpansionHeld
-			}
-			if kind == "native_job_identity" {
-				if prev.JobUID != "" || o.PodUID != "" || o.RetryPodUID != "" || o.Result != "" {
-					return nil, errExpansionHeld
-				}
-			} else if !o.terminal() {
-				return nil, errExpansionHeld
-			}
-		default:
-			if exists || o.JobUID != "" || o.PodUID != "" || o.RetryPodUID != "" || o.Result != "" {
-				return nil, errExpansionHeld
-			}
-		}
-		jobs[o.Charge.Job] = o
 	}
 	return jobs, rows.Err()
+}
+
+// A contained read-only probe timeout is terminal only as part of a bounded
+// observation chain that eventually obtained a positive health receipt.
+func (jobs nativeJobHistory) settled() bool {
+	for _, o := range jobs {
+		if o.Result == "complete" {
+			continue
+		}
+		if o.Result != "health_window" {
+			return false
+		}
+		c := o.Charge
+		base, _, _ := strings.Cut(c.Step, ":observation:")
+		found := false
+		previous := base
+		for i := 2; i <= pairRecoveryAttempts; i++ {
+			step := fmt.Sprintf("%s:observation:%d", base, i)
+			if previous == c.Step {
+				next := jobs[clusterActionJobName(c.Owner.ID, fmt.Sprintf("attempt:%d:%s", c.Owner.Attempt, step))].Charge
+				found = c.permits(next.Owner) && next.Step == step && next.Node == c.Node && next.NodeUID == c.NodeUID && next.Action == c.Action && next.Approval == c.Approval && next.StartBefore > 0
+				break
+			}
+			previous = step
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// One scan on the controller path. Group by operation to avoid retaining all
+// completed history in memory. The active operation is reconciled separately.
+func settledNativePredecessors(ctx context.Context, tx *sql.Tx, cluster, active string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT e.operation_id,o.kind,o.attempt,o.state,e.event_type,e.details_json
+ FROM engine.cluster_operation_events e LEFT JOIN engine.cluster_operations o ON o.id=e.operation_id
+ WHERE e.cluster_id=$1 AND ($2='' OR e.operation_id IS DISTINCT FROM $2)
+ AND e.event_type IN `+nativeJobEventTypes+` ORDER BY e.operation_id,e.id`, cluster, active)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	jobs := nativeJobHistory{}
+	var previous string
+	for rows.Next() {
+		var id, op, state, kind, raw string
+		var attempt int64
+		if err = rows.Scan(&id, &op, &attempt, &state, &kind, &raw); err != nil || attempt < 1 || state != "succeeded" || !textInSet(op, "ssh_onboarding", "engine_update") ||
+			(kind == "private_job_submission" && op != "engine_update") || (textInSet(kind, "member_boot_requested", "ssh_pair_native") && op != "ssh_onboarding") {
+			return errors.Join(errExpansionHeld, err)
+		}
+		if previous != id {
+			if !jobs.settled() {
+				return errExpansionHeld
+			}
+			clear(jobs)
+			previous = id
+		}
+		if jobs.appendEvent(kind, raw, cluster, id, "", attempt) != nil {
+			return errExpansionHeld
+		}
+	}
+	if !jobs.settled() {
+		return errExpansionHeld
+	}
+	return rows.Err()
 }
 
 func (o nativeJobObservation) event(ctx context.Context, tx *sql.Tx, kind string, observer operationOwner, now int64) error {
@@ -297,7 +393,8 @@ func (c nativeJobCharge) issue(ctx context.Context, tx *sql.Tx, kind string, now
 		return errExpansionHeld
 	}
 	for _, prior := range jobs {
-		if prior.Charge.Owner.Attempt == c.Owner.Attempt && (prior.Result == "" || prior.Result == "failed") {
+		// A new attempt cannot settle an earlier host action.
+		if prior.Charge.Owner.Attempt > c.Owner.Attempt || prior.Result == "" || prior.Result == "failed" {
 			return errExpansionHeld
 		}
 	}
