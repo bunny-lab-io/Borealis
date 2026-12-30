@@ -59,8 +59,14 @@ func exerciseColdReadback(t *testing.T, ctx context.Context, db *sql.DB, a initi
 func TestProtectedResumeSurface(t *testing.T) {
 	_, p := testLaunchObservation(t)
 	p.Resume = true
-	serve := resumeGateway(nil, nil, func(c context.Context) (protectedLaunchProof, error) { return p, c.Err() })
-	for route, status := range map[string]int{"GET /startup": 200, "GET /health": 200, "POST /api/agent/heartbeat": 401, "POST /api/bootstrap/admin/setup": 503, "POST /api/bootstrap/aegis/setup": 503, "POST /api/agent/heartbeat?x=1": 503, "GET /api/cluster": 503} {
+	gate := &authLoginTestGate{state: map[string]any{"phase": bootstrapPhaseAegisUnlockRequired, "configured": true, "locked": true}}
+	auth := newAuthLoginTestService(&authLoginTestStore{}, gate, &authLoginTestAegis{})
+	serve := resumeGateway(auth, nil, func(c context.Context) (protectedLaunchProof, error) { return p, c.Err() })
+	for route, status := range map[string]int{
+		"GET /api/bootstrap/state": 200, "POST /api/bootstrap/aegis/unlock": 400,
+		"GET /api/bootstrap/state?x=1": 503, "POST /api/bootstrap/aegis/unlock?x=1": 503,
+		"GET /startup": 200, "GET /health": 200, "POST /api/agent/heartbeat": 401, "POST /api/bootstrap/admin/setup": 503, "POST /api/bootstrap/aegis/setup": 503, "POST /api/agent/heartbeat?x=1": 503, "GET /api/cluster": 503,
+	} {
 		var method, path string
 		for i, c := range route {
 			if c == ' ' {
@@ -75,10 +81,16 @@ func TestProtectedResumeSurface(t *testing.T) {
 		}
 	}
 	p.Until = time.Now()
-	rec := httptest.NewRecorder()
-	serve.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/ready", nil))
-	if rec.Code != 503 {
-		t.Fatal("stale readiness")
+	for _, req := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/ready", nil),
+		httptest.NewRequest(http.MethodGet, "/api/bootstrap/state", nil),
+		httptest.NewRequest(http.MethodPost, "/api/bootstrap/aegis/unlock", nil),
+	} {
+		rec := httptest.NewRecorder()
+		serve.ServeHTTP(rec, req)
+		if rec.Code != 503 {
+			t.Fatalf("stale authority served %s", req.URL.Path)
+		}
 	}
 }
 

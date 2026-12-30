@@ -2,7 +2,7 @@
   {
     "pattern": "/",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 226,
+    "line": 230,
     "class": "fallback",
     "authentication": "shared-public-gate",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -497,7 +497,7 @@
   {
     "pattern": "/api/system/go-backend/status",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 176,
+    "line": 180,
     "class": "operator-api",
     "authentication": "operator-session",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -560,7 +560,7 @@
   {
     "pattern": "/health",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 174,
+    "line": 178,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
@@ -587,7 +587,7 @@
   {
     "pattern": "/live",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 622,
+    "line": 626,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/probe_contracts_test.go",
@@ -605,7 +605,7 @@
   {
     "pattern": "/ready",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 623,
+    "line": 627,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/probe_contracts_test.go",
@@ -623,7 +623,7 @@
   {
     "pattern": "/startup",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/main.go",
-    "line": 621,
+    "line": 625,
     "class": "health",
     "authentication": "none",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/probe_contracts_test.go",
@@ -744,6 +744,15 @@
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
+    "test_exemption": null
+  },
+  {
+    "pattern": "GET /api/bootstrap/state",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/protected_resume.go",
+    "line": 54,
+    "class": "public-bootstrap",
+    "authentication": "bootstrap-contract",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_cold_observer_linux_test.go",
     "test_exemption": null
   },
   {
@@ -1338,6 +1347,15 @@
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
+    "test_exemption": null
+  },
+  {
+    "pattern": "POST /api/bootstrap/aegis/unlock",
+    "source": "Data/Engine/Containers/api-backend/cmd/api-backend/protected_resume.go",
+    "line": 55,
+    "class": "public-bootstrap",
+    "authentication": "bootstrap-contract",
+    "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_cold_observer_linux_test.go",
     "test_exemption": null
   },
   {

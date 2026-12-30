@@ -167,6 +167,12 @@ REVIEWED_ROUTE_TESTS[(
 )] = "Data/Engine/Containers/api-backend/cmd/api-backend/protected_broker_test.go"
 
 
+REVIEWED_ROUTE_TESTS.update({
+    (pattern, f"{SOURCE_ROOT}/protected_resume.go"): f"{SOURCE_ROOT}/cluster_cold_observer_linux_test.go"
+    for pattern in ("GET /api/bootstrap/state", "POST /api/bootstrap/aegis/unlock")
+})
+
+
 def classify(pattern: str) -> tuple[str, str]:
     route_path = pattern.split(" ", 1)[-1]
     if route_path == "/api/internal/job-scheduler/worker-shell":
