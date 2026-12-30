@@ -4,7 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strconv"
+	"strings"
 	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
@@ -137,13 +137,16 @@ func (c protectedConnector) enqueueUpdate(ctx context.Context, actor string, m c
 // cannot service the ordinary controller loop while admission is suspended.
 type privateUpdateKey struct{}
 type privateUpdate struct {
-	id, state, step, holder, node, release, sha, name, address string
-	attempt                                                    int64
-	source                                                     privatePredecessor
-	writer                                                     expansionWriter
-	startup                                                    *initialControllerStartup
-	kube                                                       *kubernetesAPIClient
-	owner                                                      operationOwner
+	access                                                              string // verified Direct mode or the exact retained VIP
+	observing                                                           bool
+	id, state, step, holder, node, nodeUID, release, sha, name, address string
+	attempt                                                             int64
+	source                                                              privatePredecessor
+	writer                                                              expansionWriter
+	startup                                                             *initialControllerStartup
+	kube                                                                *kubernetesAPIClient
+	owner                                                               operationOwner
+	validUntil                                                          time.Time
 }
 
 func (u *privateUpdate) matches(op clusterControllerOperation) bool {
@@ -162,18 +165,10 @@ func (u *privateUpdate) target(op clusterControllerOperation, nodes []clusterCon
 	return u.matches(op) && len(nodes) == 1 && nodes[0].ID == u.node && nodes[0].Name == u.name && u.name != "" &&
 		((nodes[0].ReleaseSHA == u.source.SHA && nodes[0].ReleaseTag == u.source.Release) || (nodes[0].ReleaseSHA == u.sha && nodes[0].ReleaseTag == u.release))
 }
-func (c *clusterController) advanceProtectedUpdate(ctx context.Context, lease *clusterControllerLeaseGuard) (bool, error) {
-	r, ok := c.runner.(*kubernetesClusterStepRunner)
-	if !ok || r == nil || r.protected == nil || c.startup == nil || c.startup.pendingDB == nil {
-		return false, nil
-	}
-	db := c.startup.pendingDB
-	u := &privateUpdate{writer: *r.protected, startup: c.startup, kube: r.kube, holder: c.holder}
+func (u *privateUpdate) read(read context.Context) (clusterControllerOperation, error) {
 	var payload string
 	b := &u.source
-	read, stop := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
-	defer stop()
-	err := db.QueryRowContext(read, `SELECT o.id,o.state,o.current_step,o.attempt,o.target_release,o.target_sha,
+	err := u.startup.pendingDB.QueryRowContext(read, `SELECT o.id,o.state,o.current_step,o.attempt,o.target_release,o.target_sha,
  CASE WHEN octet_length(o.payload_json)<=262144 THEN o.payload_json END,
  s.baseline_release,s.baseline_sha,s.config_json::jsonb->>'k3s_version',
  s.config_json::jsonb->>'development_ancestor_release',s.config_json::jsonb->>'development_ancestor_sha',
@@ -182,6 +177,27 @@ func (c *clusterController) advanceProtectedUpdate(ctx context.Context, lease *c
  FROM engine.cluster_state s JOIN engine.cluster_operations o ON o.id=s.active_operation_id
  WHERE s.id=1 AND o.kind='engine_update' AND s.cluster_id=$1`, u.writer.origin.Installation).
 		Scan(&u.id, &u.state, &u.step, &u.attempt, &u.release, &u.sha, &payload, &b.Release, &b.SHA, &b.K3s, &b.Ancestor, &b.AncestorSHA, &b.Floor, &u.node)
+	if err != nil {
+		return clusterControllerOperation{}, err
+	}
+	op := clusterControllerOperation{Kind: "engine_update", ID: u.id, Attempt: u.attempt, State: u.state, CurrentStep: u.step, TargetSHA: u.sha, TargetRelease: u.release, Payload: parseClusterJSON(payload)}
+	if !u.matches(op) || u.attempt <= 0 || !vipScopeUUID(u.id) || !textInSet(u.state, "queued", "running") ||
+		validateClusterEngineUpdateIdentity(u.release, u.sha, op.Payload) != nil {
+		return clusterControllerOperation{}, errExpansionHeld
+	}
+	return op, nil
+}
+
+func (c *clusterController) advanceProtectedUpdate(ctx context.Context, lease *clusterControllerLeaseGuard) (bool, error) {
+	r, ok := c.runner.(*kubernetesClusterStepRunner)
+	if !ok || r == nil || r.protected == nil || c.startup == nil || c.startup.pendingDB == nil {
+		return false, nil
+	}
+	db := c.startup.pendingDB
+	u := &privateUpdate{writer: *r.protected, startup: c.startup, kube: r.kube, holder: c.holder}
+	read, stop := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	defer stop()
+	op, err := u.read(read)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -192,10 +208,10 @@ func (c *clusterController) advanceProtectedUpdate(ctx context.Context, lease *c
 	if err != nil {
 		return true, err
 	}
-	op := clusterControllerOperation{Kind: "engine_update", ID: u.id, Attempt: u.attempt, State: u.state, CurrentStep: u.step, TargetSHA: u.sha, TargetRelease: u.release, Payload: parseClusterJSON(payload)}
-	if !u.matches(op) || u.attempt <= 0 || !vipScopeUUID(u.id) || !textInSet(u.state, "queued", "running") ||
-		validateClusterEngineUpdateIdentity(u.release, u.sha, op.Payload) != nil {
-		return true, errExpansionHeld
+	if u.step == "verify_cluster" {
+		if err = r.recheckRecoveryPoint(read, op); err != nil {
+			return true, err
+		}
 	}
 	if err = u.checkpoint(read, op, false); err != nil {
 		return true, err
@@ -220,22 +236,7 @@ func (c *clusterController) advanceProtectedUpdate(ctx context.Context, lease *c
 // Reobserve the lease, target and recovery conditions at effect boundaries.
 // No event can grant authority. A missing Job after an intent is unresolved
 // even after the controller changes or Kubernetes garbage-collects the Job.
-func (u *privateUpdate) reserved(ctx context.Context, job, image string) bool {
-	if u.startup == nil || u.startup.pendingDB == nil || !borealisOperatorImmutableImageRefPattern.MatchString(image) {
-		return false
-	}
-	var ok bool
-	err := u.startup.pendingDB.QueryRowContext(ctx, `SELECT count(*)=1 AND bool_and(details_json::jsonb->>'step'=$3
- AND details_json::jsonb->>'attempt'=$4 AND details_json::jsonb->>'action_image'=$5 AND details_json::jsonb->>'node'=$6)
- FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='private_job_submission'
- AND details_json::jsonb->>'job'=$2 AND cluster_id=$7`, u.id, job, u.step, strconv.FormatInt(u.attempt, 10), image, u.node, u.writer.origin.Installation).Scan(&ok)
-	return err == nil && ok
-}
-
-func (u *privateUpdate) beforeJob(ctx context.Context, op clusterControllerOperation, job string) error {
-	if job == "" {
-		return errExpansionHeld
-	}
+func (u *privateUpdate) beforeJob(ctx context.Context, op clusterControllerOperation, job *nativeJobCharge) error {
 	if phase, exists := op.Payload["schema_phase"]; exists {
 		if phase != "expand" || op.CurrentStep != "expand_schema" {
 			return errExpansionHeld
@@ -246,12 +247,15 @@ func (u *privateUpdate) beforeJob(ctx context.Context, op clusterControllerOpera
 	return u.verify(ctx, op, false, job)
 }
 func (u *privateUpdate) checkpoint(ctx context.Context, op clusterControllerOperation, complete bool) error {
-	return u.verify(ctx, op, complete, "")
+	return u.verify(ctx, op, complete, nil)
 }
-func (u *privateUpdate) verify(parent context.Context, op clusterControllerOperation, complete bool, job string) error {
+func (u *privateUpdate) verify(parent context.Context, op clusterControllerOperation, complete bool, job *nativeJobCharge) error {
 	ctx, cancel := context.WithTimeout(parent, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
 	w := u.writer
+	if u.observing && (complete || job != nil || !u.maintenanceStep()) {
+		return errExpansionHeld
+	}
 	if !u.matches(op) || w.origin.Epoch != 1 || w.origin.Closed || w.observe == nil || u.startup == nil || u.startup.resume == nil || u.kube == nil {
 		return errExpansionHeld
 	}
@@ -259,14 +263,15 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 	if err != nil || !u.eligible(e, time.Now(), complete) {
 		return errors.Join(errExpansionHeld, err)
 	}
-	if len(e.Enrolled) != 1 || e.Enrolled[0].NodeID != u.node || e.Enrolled[0].Name == "" || e.Enrolled[0].Address == "" {
+	if len(e.Enrolled) != 1 || e.Enrolled[0].NodeID != u.node || e.Enrolled[0].Name == "" || e.Enrolled[0].Address == "" || !vipScopeUUID(e.Enrolled[0].UID) {
 		return errExpansionHeld
 	}
 	if u.owner == (operationOwner{}) {
 		u.owner = e.CurrentOwner
 		u.name = e.Enrolled[0].Name
+		u.nodeUID = e.Enrolled[0].UID
 		u.address = e.Enrolled[0].Address
-	} else if u.name != e.Enrolled[0].Name || u.address != e.Enrolled[0].Address {
+	} else if u.nodeUID != e.Enrolled[0].UID || u.name != e.Enrolled[0].Name || u.address != e.Enrolled[0].Address {
 		return errExpansionHeld
 	}
 	if u.owner != e.CurrentOwner {
@@ -303,26 +308,70 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 	if !time.Now().Before(g.until) || !time.Now().Before(e.LeaseUntil) || !time.Now().Before(e.ValidUntil) {
 		return errExpansionHeld
 	}
-	if job != "" {
-		var prior bool
-		err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='private_job_submission' AND details_json::jsonb->>'job'=$2)`, u.id, job).Scan(&prior)
-		if err != nil || prior {
-			return errors.Join(errExpansionHeld, err)
-		}
-		err = insertClusterEvent(ctx, tx, u.id, "", f.Installation, "private_job_submission", "running", "Native Job submission reserved.", map[string]any{"job": job, "action_image": op.Payload["action_image"], "node": u.node, "step": u.step, "holder": u.holder, "generation": u.owner.Generation, "attempt": u.attempt}, row.now.Unix())
+	if complete {
+		jobs, err := readNativeJobs(ctx, tx, w.origin.Installation, op.ID, "")
 		if err != nil {
+			return err
+		}
+		if !u.completedRollout(jobs) {
+			return errExpansionHeld
+		}
+	}
+	if job != nil {
+		if err := u.project(ctx, e, o, false); err != nil {
+			return err
+		}
+		if job.Cluster != f.Installation || job.Node != u.node || job.NodeUID != u.nodeUID || job.Owner != u.owner || job.Phase != u.step {
+			return errExpansionHeld
+		}
+		if err = job.issue(ctx, tx, "private_job_submission", row.now.Unix()); err != nil {
 			return err
 		}
 		return commitExpansion(tx)
 	}
+	u.validUntil = time.Now().Add(clusterControllerLeaseRenewInterval)
+	for _, until := range []time.Time{g.until, e.LeaseUntil, e.ValidUntil} {
+		if until.Before(u.validUntil) {
+			u.validUntil = until
+		}
+	}
 	return u.project(ctx, e, o, complete)
 }
+
+// An empty event stream is not evidence of an upgrade. In addition to
+// independent serving observations, require positive native proof of the
+// rollout, promotion and post-restore checks for this exact target.
+func (u privateUpdate) completedRollout(jobs nativeJobHistory) bool {
+	var staged, promoted, verified, released bool
+	for _, o := range jobs {
+		c := o.Charge
+		if !o.terminal() || o.Result != "complete" || !c.permits(u.owner) || c.Node != u.node || c.NodeUID != u.nodeUID {
+			return false
+		}
+		step, ok := strings.CutPrefix(c.Phase, "node:"+u.node+":")
+		if !ok || c.Step != c.Phase {
+			continue
+		}
+		switch step {
+		case "redeploy_revision":
+			staged = c.Action == "RedeployRevision"
+		case "promote_candidate":
+			promoted = c.Action == "PromoteCandidate"
+		case "inspect_role_health":
+			verified = c.Action == "InspectHealth"
+		case "exit_drain":
+			released = c.Action == "ExitApplicationDrain"
+		}
+	}
+	return staged && promoted && verified && released
+}
+
 func (u *privateUpdate) eligible(e topologyEvidence, now time.Time, complete bool) bool {
 	v := projectTopology(e, now)
 	s := e.State
 	if v.Phase != topologyTransition || !v.DatabaseReady || !e.Quorum || v.Votes != 1 || e.CurrentOwner != e.ExpectedOwner ||
 		e.CurrentOwner.Holder != u.holder || e.CurrentOwner.ID != u.id || e.CurrentOwner.Attempt != u.attempt || !now.Before(e.LeaseUntil) ||
-		e.Operation.State != u.state || e.Operation.CurrentStep != u.step || !e.RecoveryVerified || !e.KeysVerified || !e.Fenced || !e.Unlocked ||
+		e.Operation.State != u.state || e.Operation.CurrentStep != u.step || !e.RecoveryVerified || !e.Fenced || ((!u.observing || complete || !u.maintenanceStep()) && (!e.KeysVerified || !e.Unlocked)) ||
 		!s.Enabled || s.HMRState != "inactive" || s.ActiveSize != 1 || s.DesiredSize != 1 || s.ClusterID != u.writer.origin.Installation ||
 		s.BaselineSHA != u.source.SHA || s.BaselineRelease != u.source.Release || e.ProjectionUID != u.writer.origin.Projection ||
 		e.Database.ClusterUID != u.writer.origin.Database || e.Database.SystemID != u.writer.origin.System ||
@@ -331,6 +380,9 @@ func (u *privateUpdate) eligible(e topologyEvidence, now time.Time, complete boo
 	}
 	target := e.ServingRelease == u.release && e.ServingSHA == u.sha
 	if complete {
+		if u.observing {
+			return false
+		}
 		return target && u.step == "verify_cluster" && e.WorkloadsReady && e.EdgeReady
 	}
 	return target || (e.ServingRelease == u.source.Release && e.ServingSHA == u.source.SHA)
@@ -345,6 +397,25 @@ func (u *privateUpdate) project(ctx context.Context, e topologyEvidence, o expan
 	if !ok || !clusterNativeObservationExactKeys(map[string]any(o.cluster)) || !sourceJSONEqual(spec["activeSize"], 1) || !sourceJSONEqual(spec["desiredSize"], 1) || spec["releaseChannel"] != "development" {
 		return errExpansionHeld
 	}
+	// No VIP lease exists on a Direct installation. Absence of a lease is
+	// never proof of that configuration. Bind both independent observations
+	// before dispatch and again before committing the step.
+	access := s.EdgeVIP
+	if access != s.ControlPlaneVIP {
+		return errExpansionHeld
+	}
+	if access == "" {
+		if spec["accessMode"] != "Direct" || spec["clusterVIP"] != nil {
+			return errExpansionHeld
+		}
+		access = "Direct"
+	} else if len(validateClusterIP("cluster_vip", access)) != 0 || spec["clusterVIP"] != access || spec["accessMode"] != nil {
+		return errExpansionHeld
+	}
+	if u.access != "" && access != u.access {
+		return errExpansionHeld
+	}
+	u.access = access
 	// A prior conditional write may have committed with its reply lost.
 	if spec["baselineRelease"] == u.release && spec["baselineSHA"] == u.sha && u.step == "verify_cluster" {
 		return nil

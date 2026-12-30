@@ -8,6 +8,42 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 )
 
+func TestProtectedRolloutCompletion(t *testing.T) {
+	u := privateUpdate{node: newClusterUUID(), nodeUID: newClusterUUID(), owner: operationOwner{ID: newClusterUUID(), Attempt: 1, Holder: "successor", Generation: 2}}
+	prev := u.owner
+	prev.Holder, prev.Generation = "earlier", 1
+	jobs := nativeJobHistory{}
+	if u.completedRollout(jobs) {
+		t.Fatal("absence is not completion")
+	}
+	for step, action := range map[string]string{"redeploy_revision": "RedeployRevision", "promote_candidate": "PromoteCandidate", "inspect_role_health": "InspectHealth", "exit_drain": "ExitApplicationDrain"} {
+		phase := "node:" + u.node + ":" + step
+		jobs[step] = nativeJobObservation{JobUID: newClusterUUID(), PodUID: newClusterUUID(), Result: "complete", Charge: nativeJobCharge{Phase: phase, Step: phase, Action: action, Node: u.node, NodeUID: u.nodeUID, Owner: prev}}
+	}
+	if !u.completedRollout(jobs) {
+		t.Fatal("verified predecessor receipts unavailable")
+	}
+	for k, o := range jobs {
+		delete(jobs, k)
+		if u.completedRollout(jobs) {
+			t.Fatal("missing", k)
+		}
+		changed := o
+		changed.Charge.NodeUID = newClusterUUID()
+		jobs[k] = changed
+		if u.completedRollout(jobs) {
+			t.Fatal("foreign node", k)
+		}
+		changed = o
+		changed.Result = ""
+		jobs[k] = changed
+		if u.completedRollout(jobs) {
+			t.Fatal("unsettled", k)
+		}
+		jobs[k] = o
+	}
+}
+
 func testPrivateSource() privatePredecessor {
 	return privatePredecessor{Release: "dev-" + strings.Repeat("b", 64), SHA: strings.Repeat("b", 40), K3s: clusterbootstrap.K3sPins().Version, Ancestor: "2026.12.1-rc.13", AncestorSHA: strings.Repeat("d", 40), Floor: "2026.12.1"}
 }
@@ -70,6 +106,7 @@ func TestProtectedSingletonUpdate(t *testing.T) {
 		t.Fatal("lost deferred contract")
 	}
 	spec := clusterSSHStorageMap(fixture.o.cluster, "spec")
+	spec["accessMode"] = "Direct"
 	spec["releaseChannel"] = "development"
 	spec["baselineRelease"] = u.release
 	spec["baselineSHA"] = u.sha
