@@ -344,6 +344,32 @@ func TestClusterEnableDerivesAMD64NodeIdentityAndSynchronizesVIPStorage(t *testi
 	}
 }
 
+// A missing VIP must never be interpreted as a request to convert the
+// existing installation or to advertise its management address as a VIP.
+func TestClusterEnableWithNoEdgeCannotAuthorizeConversion(t *testing.T) {
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE", "Enterprise Clustered")
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "2")
+	t.Setenv("BOREALIS_DEPLOYMENT_HOST_VCPU", "16")
+	t.Setenv("BOREALIS_DEPLOYMENT_HOST_MEMORY_MIB", "44690")
+	t.Setenv("BOREALIS_K3S_PROBE_CONFORMANCE", "passed")
+	t.Setenv("BOREALIS_ENGINE_RELEASE_VERSION", "dev-aaaaaaaaaaaa")
+	t.Setenv("BOREALIS_ENGINE_SOURCE_SHA", strings.Repeat("a", 40))
+	t.Setenv("BOREALIS_K3S_VERSION", "v1.36.3+k3s1")
+	t.Setenv("BOREALIS_ENGINE_NODE_NAME", "engine-1")
+	t.Setenv("BOREALIS_ENGINE_MANAGEMENT_IP", "10.20.30.12")
+	store := &clusterTestStore{profile: operatorProfile{Username: "operator", Role: "Admin"}}
+	auth, token := clusterTestAuth(t, store)
+	mux := http.NewServeMux()
+	registerServerClusterRoutes(mux, auth)
+	for _, body := range []string{`{}`, `{"cluster_vip":"10.20.30.12"}`} {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, clusterTestRequest(t, http.MethodPost, "/api/server/cluster/enable", body, token))
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"field":"cluster_vip"`) || store.mutation.Kind != "" {
+			t.Fatalf("invalid conversion request status=%d mutation=%q", rec.Code, store.mutation.Kind)
+		}
+	}
+}
+
 func TestClusterEnableRejectsRetiredTypedConfirmationField(t *testing.T) {
 	t.Setenv("BOREALIS_K3S_PROBE_CONFORMANCE", "passed")
 	t.Setenv("BOREALIS_ENGINE_RELEASE_VERSION", "dev-aaaaaaaaaaaa")

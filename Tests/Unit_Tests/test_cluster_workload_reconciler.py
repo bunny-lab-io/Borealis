@@ -912,6 +912,47 @@ class ClusterWorkloadReconcilerTests(unittest.TestCase):
                 self.assertEqual(inspect.call_args_list, [mock.call(target), mock.call(old)])
                 finish.assert_not_called()
 
+    def test_controller_node_reapply_does_not_copy_bootstrap_owner_or_count(self):
+        import yaml
+
+        base = "borealis-cluster-controller"
+        node = "engine-01"
+        generic = next(doc for doc in yaml.safe_load_all(
+            MODULE_PATH.with_name("controller.yaml").read_text()) if doc["kind"] == "Deployment")
+        generic["metadata"].update(uid="bootstrap", resourceVersion="17", generation=4,
+                                   managedFields=[{"manager": "borealis-engine"}])
+        name = MODULE.deployment_name(base, node)
+        objects = {"deployment/" + base: generic}
+        actions = []
+
+        def kubectl(*args, stdin=None):
+            if args[0] == "apply":
+                self.assertIn("--field-manager=borealis-node-workloads", args)
+                doc = json.loads(stdin)
+                meta = doc["metadata"]
+                self.assertEqual(meta["name"], name)
+                self.assertFalse({"uid", "generation", "managedFields", "resourceVersion"} & meta.keys())
+                self.assertEqual(meta["labels"]["borealis.io/engine-node"], node)
+                self.assertEqual(doc["spec"]["replicas"], 1)
+                actions.append(("apply", doc["spec"]))
+                meta.update(uid="node-controller", resourceVersion="99", generation=1)
+                objects["deployment/" + name] = doc
+            else:
+                self.assertIn("rollout", args)
+                self.assertIn("deployment/" + name, args)
+                actions.append(("ready", name))
+
+        with mock.patch.object(MODULE, "load_json", side_effect=objects.get), mock.patch.object(
+                MODULE, "kubectl", side_effect=kubectl), mock.patch.object(
+                MODULE, "development_catalog_enabled", return_value=False):
+            for replicas in (2, 0):
+                generic["spec"]["replicas"] = replicas
+                self.assertEqual(MODULE.reconcile_one(base, "api-backend", node, "a" * 40,
+                    {"api-backend": "borealis/api-backend@sha256:" + "b" * 64}, False), name)
+                self.assertEqual(generic["spec"]["replicas"], replicas)
+        self.assertEqual([step for step, _ in actions], ["apply", "ready"] * 2)
+        self.assertEqual(actions[0][1], actions[2][1])
+
     def test_conversion_uses_staged_worker_after_stopping_generic_roles(self):
         revision = "a" * 40
         images = {"site-worker": "borealis-engine/site-worker:sha-" + "b" * 12}

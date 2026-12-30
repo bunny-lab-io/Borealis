@@ -131,6 +131,92 @@ class EngineClusterRecoveryTests(unittest.TestCase):
             check=False,
         )
 
+    def test_incomplete_installation_is_not_fresh_even_when_cr_is_absent(self):
+        # The database can record initialization before the CR exists. Only
+        # affirmative absence can permit the fresh-install branch.
+        script = r"""
+K3S_KUBECONFIG="$FIXTURE/config"
+echo fixture > "$K3S_KUBECONFIG"
+k3s_cluster_installed() { return 0; }
+k3s_kubectl() {
+  case "$*" in
+    *"get crd"*) echo "crd/borealisclusters.borealis.io" ;;
+    *"get borealiscluster/"*)
+      case "$MODE" in
+        denied) echo Forbidden >&2; return 1 ;;
+        absent|no_sql) [[ "$*" == *--ignore-not-found* ]] ;;
+        two|one) case "$*" in
+          *"activeSize"*) if [[ "$MODE" == one ]]; then echo 1; else echo 2; fi ;;
+          *) echo borealiscluster/borealis ;;
+        esac ;;
+      esac ;;
+    *"exec postgres-db-0"*) [[ "$MODE" != no_sql ]] || return 1; echo t ;;
+    *) echo unexpected >> "$FIXTURE/writes"; return 1 ;;
+  esac
+}
+rc=0
+cluster_hmr_membership_status || rc=$?
+echo "membership=$rc"
+if count=$(generic_k3s_workload_replicas); then echo "generic=$count"; else echo "generic=held"; fi
+"""
+        for mode, expected in (("denied", 2), ("absent", 0), ("no_sql", 2), ("two", 0), ("one", 0)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                result = self.run_engine_library(script, extra_env={"FIXTURE": directory, "MODE": mode})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f"membership={expected}", result.stdout)
+                # Report the legacy fallback without codifying it as safe.
+                print(f"Replica observation {mode}: {result.stdout.strip().splitlines()}")
+                if mode == "one":
+                    self.assertIn("generic=0", result.stdout)
+                self.assertFalse((pathlib.Path(directory) / "writes").exists())
+
+    def test_controller_reapply_after_handoff_never_reasserts_bootstrap_replicas(self):
+        # Model actual field writes including a lost acknowledgement. The
+        # historical conflict is the negative control, not the expected result.
+        script = r"""
+DEPLOY_DIR="$FIXTURE"
+BUILD_LOG="$FIXTURE/build.log"
+service_image_tag_or_previous() { echo "borealis-engine/$1:sha-0123456789ab"; }
+ensure_cluster_wireguard_routes() { echo route >> "$FIXTURE/effects"; }
+k3s_kubectl() {
+  case "$*" in
+    *"get borealiscluster/borealis"*)
+      case "$PHASE" in
+        seed|missing) return 0 ;;
+        denied) return 1 ;;
+        *) echo "borealis:1:" ;;
+      esac ;;
+    *"get deployment "*) echo "controller-node-01 1" ;;
+    *"cluster-controller."*".yaml")
+      [[ "$*" == *"--field-manager=borealis-engine"* && "$*" != *"--force-conflicts"* ]] || return 1
+      count=$(awk '/^  replicas:/ {print $2}' "${!#}")
+      echo "$PHASE replicas=$count" >> "$FIXTURE/effects"
+      if [[ "$PHASE" != seed && "$count" != 0 ]]; then
+        echo "conflict with kubectl-patch on spec.replicas" >&2
+        return 1
+      fi
+      [[ "$PHASE" != lost ]] ;;
+    *"apply "*|*"rollout status "*) ;;
+    *) return 1 ;;
+  esac
+}
+if [[ "$PHASE" == seed ]]; then
+  ensure_cluster_controller_baseline
+else
+  ensure_cluster_controller_baseline after-handoff
+fi
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            for phase in ("seed", "lost", "denied", "missing", "retry", "repeat"):
+                result = self.run_engine_library(script, extra_env={"FIXTURE": directory, "PHASE": phase})
+                self.assertEqual(result.returncode == 0, phase in ("seed", "retry", "repeat"),
+                                 (phase, result.stderr))
+                if phase == "lost":
+                    self.assertIn("Controller baseline apply failed", result.stderr)
+            self.assertEqual((pathlib.Path(directory) / "effects").read_text().splitlines(),
+                             ["seed replicas=2", "lost replicas=0", "retry replicas=0", "route",
+                              "repeat replicas=0", "route"])
+
     def test_controller_baseline_respects_conversion_scale_ownership(self):
         # The initializer's guarded patch owns replicas=0. Applying the
         # standalone count fails before a later scale command can run.

@@ -78,6 +78,43 @@ class ConversionTests(unittest.TestCase):
                 writers.scale("deployment/api", original, 1)
             run.assert_called_once()
 
+    def test_restart_history_mixed_with_uncertain_sidecars_and_debug_containers(self):
+        # RC12's stale writer population and RC13's Worker producers use
+        # the same criterion. A completed main container is insufficient.
+        for base in set(writers.WRITERS) | {"job-scheduler", "borealis-operator"}:
+            for prefix in ("init", "ephemeral"):
+                with self.subTest(base=base, additional=prefix):
+                    old, current = pod(base), pod(base, "Failed")
+                    current["metadata"]["uid"] = "other"
+                    current["spec"][prefix + "Containers"] = [{"name": "helper"}]
+                    statuses = prefix + "ContainerStatuses"
+                    with patch.object(writers, "items", return_value=[old, current]):
+                        self.assertEqual(writers.executions(base), [current])
+                        for state in ({"running": {}}, {"waiting": {}}, {"terminated": {"exitCode": 0}}):
+                            current["status"][statuses] = [{"name": "helper", "ready": False, "state": state}]
+                            self.assertEqual(writers.executions(base), [current])
+                        current["status"][statuses] = pod("helper")["status"]["containerStatuses"]
+                        self.assertEqual(writers.executions(base), [])
+
+    def test_resume_scale_after_lost_ack_observes_effect_without_replay(self):
+        for change in ("unchanged", "replaced", "advanced", "deleting"):
+            with self.subTest(change=change):
+                target = deployment("borealis-cluster-controller", 2)
+                original = writers.capture(target)
+                with patch.object(writers, "get", return_value=target), patch.object(writers, "run") as send:
+                    # First patch committed, caller exited before the reply.
+                    target["spec"]["replicas"] = 0
+                    target["metadata"]["generation"] += 1
+                    if change == "unchanged":
+                        writers.scale("deployment/controller", original, 0)
+                    else:
+                        field, value = {"replaced": ("uid", "foreign"), "advanced": ("generation", 7),
+                                        "deleting": ("deletionTimestamp", "pending")}[change]
+                        target["metadata"][field] = value
+                        with self.assertRaises(RuntimeError):
+                            writers.scale("deployment/controller", original, 0)
+                    send.assert_not_called()
+
     def test_api_only_recovery(self):
         api = deployment("api-backend", 0)
         bridge = "borealis.io/bridge-config-hash"
