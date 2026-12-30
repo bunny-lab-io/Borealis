@@ -1,3 +1,4 @@
+import base64
 from dataclasses import replace
 import hashlib
 import io
@@ -98,7 +99,13 @@ class BootInputs(unittest.TestCase):
         dockerfile = boot.WEB + "/Dockerfile"
         build = "Data/Engine/Containers/build-manifest.json"
         lock = boot.WEB + "/data/web-interface/package-lock.json"
-        files = {dockerfile: (repo / dockerfile).read_bytes(), build: (repo / build).read_bytes(), lock: b"{}",
+        archive = b"offline-dependency"
+        expected = hashlib.sha512(archive).digest()
+        entry = {"integrity": "sha512-" + base64.b64encode(expected).decode()}
+        packages = {"": {}, "node_modules/one": entry, "node_modules/two": entry,
+                    "node_modules/other": {"os": ["darwin"], "optional": True}}
+        locked = json.dumps({"lockfileVersion": 3, "packages": packages}).encode()
+        files = {dockerfile: (repo / dockerfile).read_bytes(), build: (repo / build).read_bytes(), lock: locked,
                  boot.INITIAL_IMAGES: json.dumps(pins).encode()}
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
@@ -112,12 +119,33 @@ class BootInputs(unittest.TestCase):
             for key, data in node.items():
                 (blobs / key[7:]).write_bytes(data)
             npm = work / digest(files[lock]).sha256
-            (npm / "_cacache").mkdir(parents=True)
+            key = expected.hex()
+            cached = npm / "_cacache/content-v2/sha512" / key[:2] / key[2:4] / key[4:]
+            cached.parent.mkdir(parents=True)
+            cached.write_bytes(archive)
+            self.assertEqual(boot.verify_npm_seed(locked, npm), 1)
             release, buildx = boot.webui_command(src, root, read, layout, npm, work / "public", release_builder="fixture")
             private, buildctl = boot.webui_command(src, dev, read, layout, npm, work / "private")
             self.assertEqual(replace(private, root=root), release)
             self.assertEqual(release.operand, pins["postgres"]["image"])
             self.assertEqual(release.acquisition, "ghcr.io/cloudnative-pg/postgresql@" + index["digest"])
+            media = InputPlan(root, (), (), (), (), (), ((boot.INITIAL_IMAGES, digest(files[boot.INITIAL_IMAGES])),),
+                              (), ("source-postgresql-runtime",))
+            content = digest(b"mocked archive")
+            proof = dict(reference=release.acquisition, index_digest=index["digest"], manifest_digest=manifest["digest"],
+                         config_digest=config["digest"], archive_bytes=content.size, archive_sha256=content.sha256,
+                         layers=[dict(digest="sha256:" + release.operand_layers[0].sha256, blob_bytes=5)])
+            extended = boot.with_operand(media, release, proof)
+            self.assertEqual(extended.objects, ((boot.OPERAND_ARCHIVE, content),))
+            self.assertEqual(media.objects, ())
+            for changed in (dict(manifest_digest=config["digest"]), dict(config_digest=index["digest"]),
+                            dict(index_digest=manifest["digest"]), dict(reference=release.operand), dict(layers=[]),
+                            dict(archive_bytes=1 << 31)):
+                with self.assertRaises(ValueError):
+                    boot.with_operand(media, release, {**proof, **changed})
+            for mismatch in (extended, replace(media, root=dev), replace(media, source_inputs=())):
+                with self.assertRaises(ValueError):
+                    boot.with_operand(mismatch, release, proof)
             self.assertEqual(release.dockerfile.count(b"FROM borealis-node-base AS "), 3)
             self.assertNotIn(b"FROM node:", release.dockerfile)
             for command in (buildx, buildctl):
@@ -129,6 +157,21 @@ class BootInputs(unittest.TestCase):
                     boot.webui_command(src, identity, read, layout, cache, work / "bad", release_builder=builder)
                 self.assertFalse((work / "bad").exists())
 
+            cached.write_bytes(b"corrupted-dependency")
+            refuse(dev)
+            cached.unlink()
+            refuse(root, builder="fixture")
+            real = work / "outside"
+            real.write_bytes(archive)
+            cached.symlink_to(real)
+            refuse(dev)
+            cached.unlink()
+            cached.write_bytes(archive)
+            for invalid in ({"integrity": "sha512-AA=="}, {"optional": True, "cpu": ["x64"]},
+                            {"os": ["darwin"]}, {"cpu": ["!x64"], "optional": True}):
+                bad = json.dumps({"lockfileVersion": 3, "packages": {**packages, "extra": invalid}}).encode()
+                with self.assertRaises(ValueError):
+                    boot.verify_npm_seed(bad, npm)
             refuse(root)
             refuse(dev, builder="fixture")
             refuse(dev, cache=work)

@@ -1,5 +1,6 @@
 """Offline D1 consumers. Nothing here downloads, publishes, installs or grants trust."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import base64
 import gzip
 import hashlib
 import re
@@ -177,8 +178,11 @@ WEB = "Data/Engine/Containers/webui-frontend"
 @dataclass(frozen=True)
 class ProducerInputs:
     root: Root
+    image_lock: Content
     operand: str  # CNPG requires tag+index
     acquisition: str  # native digest-only transport
+    operand_manifest: str
+    operand_config: str
     operand_layers: tuple[Content, ...]
     web_manifest: str
     dockerfile: bytes
@@ -186,10 +190,78 @@ class ProducerInputs:
     context_tree: str
 
 
-def producer_inputs(source, root, read):
+OPERAND_ARCHIVE = "borealis-node-postgresql-linux-amd64.oci.tar"
+
+
+def with_operand(plan, inputs, proof):
+    """Extend a private delivery plan using a trusted local native inspection.
+
+    Never use a receipt from the sender or add this object to the published
+    inventory. The receiver independently stages against the same pins.
+    """
+    require("operand source", plan.root, inputs.root)
+    require("dynamic image slot", plan.dynamic_images, ("source-postgresql-runtime",))
+    require("image lock", dict(plan.source_inputs).get(INITIAL_IMAGES), inputs.image_lock)
+    if OPERAND_ARCHIVE in dict(plan.objects):
+        raise ValueError("ambiguous or historical operand plan")
+    require("transport", proof["reference"], inputs.acquisition)
+    require("operand index", proof["index_digest"], inputs.operand.split("@")[1])
+    require("operand platform", proof["manifest_digest"], inputs.operand_manifest)
+    require("operand config", proof["config_digest"], inputs.operand_config)
+    require("operand layers", [(layer["digest"], layer["blob_bytes"]) for layer in proof["layers"]],
+            [("sha256:" + item.sha256, item.size) for item in inputs.operand_layers])
+    whole = Content(proof["archive_sha256"], proof["archive_bytes"])
+    if whole.size > images.MAX_ARCHIVE:
+        raise ValueError("oversize operand archive")
+    return replace(plan, objects=tuple(sorted((*plan.objects, (OPERAND_ARCHIVE, whole)))))
+
+
+def verify_npm_seed(lock, npm):
+    """Verify the content of the offline Linux/x64 cache once per unique lock entry."""
+    document = decode(lock)
+    require("npm lock format", document.get("lockfileVersion"), 3)
+    packages = document["packages"]
+    if not isinstance(packages, dict) or "" not in packages:
+        raise ValueError("missing npm package table")
+    verified = set()
+    for name, item in packages.items():
+        if name == "":
+            continue
+        matches = True
+        for key, target in (("os", "linux"), ("cpu", "x64")):
+            values = item.get(key, [target])
+            if not isinstance(values, list) or not values or not all(
+                    isinstance(v, str) and re.fullmatch("[a-z0-9_]+", v) for v in values):
+                raise ValueError("unrecognized npm target constraint")
+            matches &= target in values
+        if not matches:
+            if item.get("optional") is not True:
+                raise ValueError("unsupported required npm dependency")
+            continue
+        integrity = item.get("integrity", "")
+        if not isinstance(integrity, str) or not integrity.startswith("sha512-"):
+            raise ValueError("expected a locked npm SHA-512 digest")
+        key = base64.b64decode(integrity[7:], validate=True).hex()
+        if len(key) != 128:
+            raise ValueError("invalid npm archive digest")
+        if key in verified:
+            continue
+        path = npm / "_cacache/content-v2/sha512" / key[:2] / key[2:4] / key[4:]
+        if path.resolve() != path or not path.is_file():
+            raise ValueError("missing or redirected npm archive")
+        with regular_reader(path, path.lstat().st_size) as stream:
+            require("npm archive", hashlib.file_digest(stream, "sha512").hexdigest(), key)
+        verified.add(key)
+    if not verified:
+        raise ValueError("empty Linux/x64 npm dependency set")
+    return len(verified)
+
+
+def producer_inputs(source, root, read, *, npm=None):
     """Use immutable documents only. Caller supplies authenticated root and local OCI reader."""
     root.check(source)
-    pins = decode(source_bytes(source, root, INITIAL_IMAGES))
+    raw_pins = source_bytes(source, root, INITIAL_IMAGES)
+    pins = decode(raw_pins)
     require("producer image set", set(pins), {"postgres", "webui"})
     verified = {}
     for role in ("postgres", "webui"):
@@ -221,15 +293,23 @@ def producer_inputs(source, root, read):
     recipe = (f"FROM {pinned} AS borealis-node-base\n".encode() +
               raw.replace(b"FROM node:22-alpine AS ", b"FROM borealis-node-base AS "))
     lock = source_bytes(source, root, WEB + "/data/web-interface/package-lock.json")
+    lock_id = digest(lock)
+    if npm is not None:
+        if npm.resolve() != npm or npm.name != lock_id.sha256:
+            raise ValueError("lock-specific npm cache required")
+        verify_npm_seed(lock, npm)
     tree = bootstrap.git(source, "rev-parse", root.revision + ":" + WEB)
     acquisition, layers = verified["postgres"]
-    return ProducerInputs(root, pins["postgres"]["image"], acquisition, layers,
-                          web["amd64"], recipe, digest(lock), tree)
+    return ProducerInputs(root, digest(raw_pins), pins["postgres"]["image"], acquisition,
+                          pins["postgres"]["amd64"], pins["postgres"]["config"], layers,
+                          web["amd64"], recipe, lock_id, tree)
 
 
 def webui_command(source, root, read, node, npm, output, *, release_builder=None):
     """Prepare a recipe in isolated scratch. Do not invoke a builder or import an image."""
-    inputs = producer_inputs(source, root, read)
+    if npm is None:
+        raise ValueError("missing offline npm cache")
+    inputs = producer_inputs(source, root, read, npm=npm)
     require("checked-out revision", bootstrap.git(source, "rev-parse", "HEAD"), root.revision)
     require("clean WebUI context", bootstrap.git(source, "status", "--porcelain", "--ignored",
                                                 "--untracked-files=all", "--", WEB), "")
@@ -237,9 +317,8 @@ def webui_command(source, root, read, node, npm, output, *, release_builder=None
     require("production WebUI", (item["dockerfile"], item["context"], item["targets"]["prod"]),
             (WEB + "/Dockerfile", WEB, "prod"))
     context = images.source_path(source, WEB, directory=True)
-    if (node.resolve() != node or npm.resolve() != npm or npm.name != inputs.npm_lock.sha256
-            or not (npm / "_cacache").is_dir() or (npm / "_cacache").is_symlink()):
-        raise ValueError("verified local layout and lock-specific npm cache required")
+    if node.resolve() != node:
+        raise ValueError("verified local layout required")
     for path in (node / "oci-layout", node / "index.json"):
         size = path.lstat().st_size
         if not 0 < size <= oci.MAX_DOCUMENT:

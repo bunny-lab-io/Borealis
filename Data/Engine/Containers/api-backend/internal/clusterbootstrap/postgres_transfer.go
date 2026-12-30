@@ -82,6 +82,18 @@ func ReceivePostgresImage(ctx context.Context, parent, expectedReference string,
 		wire.Version != 1 || wire.Reference != expectedReference || !digestPattern.MatchString(wire.ArchiveSHA256) || wire.ArchiveBytes < 1 || wire.ArchiveBytes > MaxImageArchiveBytes || imageBoundary(ctx, check) != nil {
 		return nil, ErrImageArchive
 	}
+	return stagePostgresPayload(ctx, parent, wire, reader, check, func(ExternalImageProof) bool {
+		var trailer [sha256.Size]byte
+		_, err := io.ReadFull(reader, trailer[:])
+		return err == nil && trailer == sha256.Sum256(raw)
+	})
+}
+
+// Both callers independently establish the transport reference and bound the
+// payload length before reservation. Each must verify its final binding too.
+func stagePostgresPayload(ctx context.Context, parent string, wire postgresTransferMetadata, reader io.Reader,
+	check func(context.Context) error, finish func(ExternalImageProof) bool) (_ *PostgresImage, result error) {
+	expectedReference := wire.Reference
 	directory, err := os.MkdirTemp(parent, "borealis-node-postgresql-received-")
 	if err != nil {
 		return nil, ErrImageArchive
@@ -112,9 +124,7 @@ func ReceivePostgresImage(ctx context.Context, parent, expectedReference string,
 	if err != nil || proof.ArchiveSHA256 != wire.ArchiveSHA256 || f.Sync() != nil || !stagedImageFileMatches(root, postgresArchiveName, f, n) {
 		return nil, ErrImageArchive
 	}
-	var trailer [sha256.Size]byte
-	digest := sha256.Sum256(raw)
-	if _, err := io.ReadFull(reader, trailer[:]); err != nil || trailer != digest || imageBoundary(ctx, check) != nil {
+	if !finish(proof) || imageBoundary(ctx, check) != nil {
 		return nil, ErrImageArchive
 	}
 	if err := f.Close(); err != nil {
