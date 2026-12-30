@@ -65,6 +65,30 @@ func exerciseProtectedQueue(t *testing.T) {
 			if _, err := guarded.queueClusterSSHInspections(ctx, actor, source, pair[:1]); err == nil {
 				t.Fatal("accepted a single target")
 			}
+			// The ordinary singleton still runs without an expansion witness.
+			denyPair := func() {
+				t.Helper()
+				if _, err := guarded.queueClusterSSHInspections(ctx, actor, source, pair); !errors.Is(err, errExpansionHeld) {
+					t.Fatal("queued without a complete proof provider", err)
+				}
+			}
+			denyPair()
+			w.selectProof = func(context.Context, string, int64) (expansionWriter, error) {
+				t.Fatal("selected pair before reservation")
+				return expansionWriter{}, errExpansionHeld
+			}
+			refresh()
+			denyPair()
+			w.witness = func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error) {
+				t.Fatal("requested a witness before reservation")
+				return expansionRead{}, errExpansionHeld
+			}
+			refresh()
+			var reply protectedObservation
+			reply.bind(w.runtime.latest.Load())
+			if !reply.PairReady || reply.Settlement {
+				t.Fatal("lost pair capability at the broker")
+			}
 			stale := source
 			stale.databaseSystemID = ""
 			if _, err := guarded.queueClusterSSHInspections(ctx, actor, stale, pair); err == nil {

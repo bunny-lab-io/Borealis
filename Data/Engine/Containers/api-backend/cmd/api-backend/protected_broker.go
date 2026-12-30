@@ -130,7 +130,6 @@ func (c *clusterController) sendProtectedObservation(w http.ResponseWriter, r *h
 		g, err := writer.observedGrant(true)
 		if err == nil && s != nil && s.grant == g && g.owner.Holder == p.Holder && g.owner.Generation == p.Generation && writer.origin == p.Origin && s.continuity != "" {
 			reply.bind(s)
-			reply.PairReady = !s.settlement && s.size == 1 && writer.selectProof != nil && writer.witness != nil
 		}
 	}
 	a, err := clusterSSHSourceBrokerCipher(secret, "response")
@@ -150,7 +149,7 @@ func (c *clusterController) sendProtectedObservation(w http.ResponseWriter, r *h
 func (o *protectedObservation) bind(s *expansionSample) {
 	g := s.grant
 	l := g.lineup
-	o.Settlement = s.settlement
+	o.Settlement, o.PairReady = s.settlement, s.pairReady
 	o.Owner, o.Fence = g.owner, g.fence
 	o.Primary, o.Storage, o.History, o.Timeline = l.primary.member, l.primary.storage, l.primary.history, l.primary.timeline
 	for i, p := range l.placements {

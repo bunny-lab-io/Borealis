@@ -80,11 +80,15 @@ func (w expansionWriter) commitQueue(ctx context.Context, tx *sql.Tx, grant expa
  AND clock_timestamp()<$4 RETURNING active_operation_id`, operation, now, w.origin.Installation, grant.until).Scan(&id); err != nil || id != operation {
 		return errors.Join(errExpansionHeld, err)
 	}
-	if live, err := w.currentRuntimeGrant(); err != nil || !live.coversGrant(grant, time.Now()) || ctx.Err() != nil {
+	// The authenticated observation can change while the targets are staged.
+	sample := w.runtime.latest.Load()
+	if live, err := sample.verifiedGrant(w.origin, false); err != nil || !sample.pairReady || !live.coversGrant(grant, time.Now()) || ctx.Err() != nil {
 		return errExpansionHeld
 	}
 	// The first durable reservation or unknown commit outcome transfers
 	// responsibility to reconciliation. It never authorizes another enqueue.
-	w.runtime.revoke()
+	if !w.runtime.latest.CompareAndSwap(sample, &expansionSample{until: time.Now()}) {
+		return errExpansionHeld
+	}
 	return commitExpansion(tx)
 }

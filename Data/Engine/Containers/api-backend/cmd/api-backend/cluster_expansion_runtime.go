@@ -39,13 +39,17 @@ func settlementContext(ctx context.Context) context.Context {
 func settlementOnly(ctx context.Context) bool                          { return ctx.Value(terminalSettlement{}) == true }
 func (w expansionWriter) currentRuntimeGrant() (expansionGrant, error) { return w.observedGrant(false) }
 func (w expansionWriter) observedGrant(terminal bool) (expansionGrant, error) {
-	if w.runtime != nil {
-		x := w.runtime.latest.Load()
-		if x != nil && (terminal || !x.settlement) && x.size > 0 && time.Now().Before(x.until) && !x.grant.fence.Closed &&
-			x.grant.fence.Installation == w.origin.Installation && x.grant.fence.Database == w.origin.Database &&
-			x.grant.fence.System == w.origin.System && x.grant.fence.Projection == w.origin.Projection {
-			return x.grant, nil
-		}
+	if w.runtime == nil {
+		return expansionGrant{}, errExpansionHeld
+	}
+	return w.runtime.latest.Load().verifiedGrant(w.origin, terminal)
+}
+
+func (x *expansionSample) verifiedGrant(origin expansionFence, terminal bool) (expansionGrant, error) {
+	if x != nil && (terminal || !x.settlement) && x.size > 0 && time.Now().Before(x.until) && !x.grant.fence.Closed &&
+		x.grant.fence.Installation == origin.Installation && x.grant.fence.Database == origin.Database &&
+		x.grant.fence.System == origin.System && x.grant.fence.Projection == origin.Projection {
+		return x.grant, nil
 	}
 	return expansionGrant{}, errExpansionHeld
 }
@@ -267,6 +271,9 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	// Only the transfer boundary needs the historical dispatch census. New
 	// work can remain in flight under the same independently verified owner.
 	sample.historical = w.proof
+	// A locally refreshed sample and its authenticated wire projection must
+	// agree about whether this controller can take on a new pair.
+	sample.pairReady = sample.size == 1 && w.selectProof != nil && w.witness != nil
 	continuous := sample.continues(previous, row.now)
 	if continuous {
 		sample.grant.scope = previous.grant.scope
@@ -285,6 +292,7 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 				return err
 			}
 			sample.settlement = true
+			sample.pairReady = false
 			if sample.continues(previous, row.now) {
 				sample.grant.scope = previous.grant.scope
 				sample.continuity = previous.continuity
