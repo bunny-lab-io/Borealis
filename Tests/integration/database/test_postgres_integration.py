@@ -204,7 +204,15 @@ def main() -> int:
     parser.add_argument("--initialize-only", action="store_true")
     args = parser.parse_args()
     progress: list[str] = []
-    database.initialise_engine_database(DATABASE_URL, progress_callback=progress.append)
+    # The designated fresh PostgreSQL integration run is the compiler oracle.
+    # --initialize-only also supports callers that provide populated fixtures.
+    if args.initialize_only:
+        database.initialise_engine_database(DATABASE_URL, progress_callback=progress.append)
+    else:
+        from compile_initial_schema import TARGET, build
+
+        if build(DATABASE_URL, progress) != TARGET.read_text():
+            raise AssertionError("Protected initializer differs from the canonical fresh PostgreSQL schema")
     assert "users" in progress and "assemblies.official_assemblies" in progress
     assert_schema_contract()
     if args.initialize_only:
