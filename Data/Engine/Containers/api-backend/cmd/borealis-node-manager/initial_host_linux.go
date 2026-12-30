@@ -14,7 +14,10 @@ import (
 
 // The first host is never a joining SSH session. Do not create this directory
 // or assume a fresh installation while opening a controller observation.
-const initialJournalPath = "/var/lib/borealis/initial-bootstrap"
+// ProtectSystem=strict leaves the manager's configuration tree writable for
+// the existing exclusive lock. The 0700 journal is a sibling of the projected
+// observation directory and must never be mounted into a Pod.
+const initialJournalPath = "/etc/borealis/initial-bootstrap"
 
 type installedInitialHost struct {
 	mu sync.Mutex
@@ -71,12 +74,17 @@ func initialVoterIdentity(p clusterbootstrap.InitialReceipt, node string) (voter
 		}
 		seen[id] = true
 	}
+	intent, err := json.Marshal(p.Identity.Intent)
+	if err != nil {
+		return none, err
+	}
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return none, err
 	}
 	return voterHostIdentity{Installation: s.ClusterID, Namespace: b.KubeSystemUID, NodeUID: p.Identity.NodeUID, Node: node, MachineID: s.MachineID,
-		Deployment: p.ControllerUID, Revision: s.SourceSHA, Completion: fmt.Sprintf("sha256:%x", sha256.Sum256(raw)), VoterID: p.Identity.VoterID}, nil
+		Deployment: p.ControllerUID, Revision: s.SourceSHA, Binding: fmt.Sprintf("sha256:%x", sha256.Sum256(intent)),
+		Completion: fmt.Sprintf("sha256:%x", sha256.Sum256(raw)), VoterID: p.Identity.VoterID}, nil
 }
 
 func initialControllerImage(intent clusterbootstrap.InitialIntent) (string, error) {

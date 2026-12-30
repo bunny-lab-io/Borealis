@@ -13,13 +13,13 @@ import (
 )
 
 type voterHostIdentity struct {
-	Installation, Namespace, NodeUID, Node, MachineID, Deployment, Revision, Image, Completion string
-	VoterID                                                                                    uint64
+	Installation, Namespace, NodeUID, Node, MachineID, Deployment, Revision, Image, Binding, Completion string
+	VoterID                                                                                             uint64
 }
 
 func (h voterHostIdentity) matches(q clusterbootstrap.VoterRequest) bool {
 	return q.Valid(time.Now()) && q.Installation == h.Installation && q.Namespace == h.Namespace && q.NodeUID == h.NodeUID &&
-		q.Node == h.Node && q.Deployment == h.Deployment && q.Revision == h.Revision && q.Completion == h.Completion &&
+		q.Node == h.Node && q.Deployment == h.Deployment && q.Revision == h.Revision && q.Binding == h.Binding && q.Completion == h.Completion &&
 		h.VoterID != 0 && (clusterbootstrap.InitialWorkload{Role: "api-backend"}).ValidImage(h.Image)
 }
 
