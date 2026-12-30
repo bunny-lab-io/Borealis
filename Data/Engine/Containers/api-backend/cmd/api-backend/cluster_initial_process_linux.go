@@ -22,6 +22,15 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 		return errBootstrapPassive
 	}
 	role := processRoleValue()
+	if textInSet(role, initialControllerRole, "api-backend", "job-scheduler") {
+		// Never let a stale standalone route or legacy "disable" or "prefer"
+		// setting reach the protected pool, even for startup health checks.
+		dsn, err := initialSQLRouteURL(cfg.DatabaseURL)
+		if err != nil || cfg.DBSSLMode != "require" {
+			return errBootstrapPassive
+		}
+		cfg.DatabaseURL = dsn
+	}
 	if role == initialControllerRole {
 		if !clusterControllerMode() {
 			return errBootstrapPassive

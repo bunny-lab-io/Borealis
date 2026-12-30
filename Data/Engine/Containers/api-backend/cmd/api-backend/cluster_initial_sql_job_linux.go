@@ -51,9 +51,7 @@ func (l initialSQLLauncher) job(req initialSQLRequest, credential clusterSSHStor
 					"containers": []any{map[string]any{
 						"name": "action", "image": l.image, "imagePullPolicy": "Never",
 						"command": []string{"/usr/local/bin/borealis-initial-db"}, "args": []string{base64.RawURLEncoding.EncodeToString(raw)},
-						"env": []any{map[string]any{"name": "BOREALIS_DATABASE_URL", "valueFrom": map[string]any{"secretKeyRef": map[string]any{
-							"name": initialAppSecret, "key": "uri",
-						}}}},
+						"env":                    []any{initialApplicationURL()},
 						"terminationMessagePath": "/dev/termination-log", "terminationMessagePolicy": "File",
 						"securityContext": map[string]any{"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
 							"runAsNonRoot": true, "runAsUser": 64646, "runAsGroup": 64646, "capabilities": map[string]any{"drop": []string{"ALL"}}},

@@ -31,6 +31,45 @@ func TestProtectedOperatorExclusiveEdge(t *testing.T) {
 	}
 }
 
+func TestProtectedWorkerCredentialAudience(t *testing.T) {
+	w, p := testLaunchObservation(t)
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	t.Setenv("BOREALIS_INSTALLATION_ID", p.Origin.Installation)
+	t.Setenv("BOREALIS_ENGINE_DIRECT_EDGE_IP", "10.0.2.11")
+	t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "")
+	if protectedBuild {
+		o := borealisOperator{protected: w}
+		for _, key := range []string{"BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME", "BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME"} {
+			t.Setenv(key, initialAppSecret)
+			if o.protectedEdge() {
+				t.Fatal("accepted application Secret as a runtime configuration source")
+			}
+			t.Setenv(key, "")
+		}
+	}
+	for _, protection := range []*expansionWriter{nil, w} {
+		o := borealisOperator{namespace: "borealis", protected: protection}
+		pod := o.siteWorkerPodManifest("site-worker-site-1", "site-worker-site-1", "10.43.0.2", 1, "Site", "site", schedulerK3sSiteWorkerGUID(1), "fixture", "small", borealisOperatorResourceProfile{}, 56001, 61001)
+		spec := pod["spec"].(map[string]any)
+		worker := spec["containers"].([]map[string]any)[0]
+		if strings.Contains(mustJSON(spec["initContainers"]), initialAppSecret) || strings.Contains(mustJSON(worker["envFrom"]), initialAppSecret) {
+			t.Fatal("Worker credential audience expanded")
+		}
+		var got, want []map[string]any
+		for _, env := range worker["env"].([]map[string]any) {
+			if env["name"] == "BOREALIS_DB_SSLMODE" || env["name"] == "BOREALIS_DATABASE_URL" {
+				got = append(got, env)
+			}
+		}
+		if protectedBuild && protection != nil {
+			want = []map[string]any{initialApplicationURL(), {"name": "BOREALIS_DB_SSLMODE", "value": "require"}}
+		}
+		if !sourceJSONEqual(got, want) {
+			t.Fatal("unexpected Site Worker database bindings")
+		}
+	}
+}
+
 func testProtectedWorkerLaunch(t *testing.T, ctx context.Context, db *sql.DB, w expansionWriter) {
 	const site int64 = 426
 	guid := schedulerK3sSiteWorkerGUID(site)

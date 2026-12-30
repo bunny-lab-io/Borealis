@@ -138,6 +138,33 @@ class InitialLayoutTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 direct.check()
 
+    def test_fresh_database_uri_audience(self):
+        installed = layout.initial_node_layout(self.templates, "first", REV, self.images, b"local", **HOST)
+        secret = "borealis-postgres-app"
+        for role, doc in installed.items():
+            pod = doc["spec"]["template"]["spec"]
+            eligible = role in {"api-backend", CONTROLLER, "job-scheduler"}
+            container, = pod["containers"]
+            entries = [e for e in container.get("env", []) if e["name"] in {"BOREALIS_DATABASE_URL", "BOREALIS_DB_SSLMODE"}]
+            self.assertEqual(entries, [
+                {"name": "BOREALIS_DATABASE_URL", "valueFrom": {"secretKeyRef": {"name": secret, "key": "uri"}}},
+                {"name": "BOREALIS_DB_SSLMODE", "value": "require"}] if eligible else [])
+            self.assertEqual(json.dumps(pod).count(secret), int(eligible))
+            self.assertNotIn(secret, json.dumps(self.templates[role]))
+            layout.private_database_projection(pod, role, initialize=False)
+            if eligible:
+                with patch.dict(entries[0]["valueFrom"]["secretKeyRef"], {"key": "password"}), self.assertRaises(RuntimeError):
+                    layout.private_database_projection(pod, role, initialize=False)
+                with patch.dict(entries[1], {"value": "prefer"}), self.assertRaises(RuntimeError):
+                    layout.private_database_projection(pod, role, initialize=False)
+            for mutation in ({"envFrom": [{"secretRef": {"name": secret}}]},
+                             {"env": [{"name": "BOREALIS_DATABASE_URL", "value": "old"}]},
+                             {"env": [{"name": "foreign", "valueFrom": {"secretKeyRef": {"name": secret, "key": "uri"}}}]}):
+                templates = copy.deepcopy(self.templates)
+                templates[role]["spec"]["template"]["spec"]["containers"][0].update(mutation)
+                with self.assertRaises((ValueError, RuntimeError)):
+                    layout.initial_node_layout(templates, "first", REV, self.images, b"local", **HOST)
+
     def test_private_voter_isolation(self):
         result = layout.initial_node_layout(self.templates, "first", REV, self.images, b"local", **HOST)
         for role, manifest in result.items():
@@ -242,7 +269,8 @@ class InitialLayoutTests(unittest.TestCase):
 
         api = pods["api-backend"]["spec"]
         container = api["containers"][0]
-        fields = {v["name"]: v["valueFrom"]["fieldRef"]["fieldPath"] for v in container["env"] if "valueFrom" in v}
+        fields = {v["name"]: v["valueFrom"]["fieldRef"]["fieldPath"] for v in container["env"]
+                  if "valueFrom" in v and v["name"] != "BOREALIS_DATABASE_URL"}
         self.assertEqual(fields["BOREALIS_ENGINE_NODE_NAME"], "spec.nodeName")
         self.assertEqual(fields["BOREALIS_ENGINE_POD_UID"], "metadata.uid")
         volumes = {v["name"]: v for v in api["volumes"]}

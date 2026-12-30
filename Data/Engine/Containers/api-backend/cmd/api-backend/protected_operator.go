@@ -168,6 +168,12 @@ func (o *borealisOperator) protectedEdge() bool {
 	if o.protected == nil || !clusterWorkerRoutesEnabled() || o.protected.origin.Installation != os.Getenv("BOREALIS_INSTALLATION_ID") || !vipScopeUUID(o.protected.origin.Installation) {
 		return false
 	}
+	// The worker template references runtime configuration independently.
+	// Never let that selector turn the single-key binding into envFrom.
+	if protectedBuild && (envDefault("BOREALIS_SITE_WORKER_RUNTIME_SECRET_NAME", "") == initialAppSecret ||
+		envDefault("BOREALIS_API_BACKEND_RUNTIME_SECRET_NAME", "") == initialAppSecret) {
+		return false
+	}
 	address := os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")
 	direct := os.Getenv("BOREALIS_ENGINE_DIRECT_EDGE_IP")
 	if (address == "") == (direct == "") {
@@ -237,4 +243,14 @@ func protectedWorkerService(snapshot map[string]any, site int64, guid, host stri
 		snapshot["service_name"] == siteWorkerPodNameForSite(site) && svc["name"] == snapshot["service_name"] &&
 		svc["namespace"] == "borealis" && svc["worker_guid"] == guid && coerceInt64(svc["site_id"]) == site &&
 		svc["cluster_ip"] == host && svc["service_type"] == "ClusterIP"
+}
+
+const initialAppSecret = "borealis-postgres-app"
+
+// Only the fixed initializer and the protected Site Worker use this Pod
+// binding. No database credential is visible to the launching process.
+func initialApplicationURL() map[string]any {
+	return map[string]any{"name": "BOREALIS_DATABASE_URL", "valueFrom": map[string]any{
+		"secretKeyRef": map[string]any{"name": initialAppSecret, "key": "uri"},
+	}}
 }

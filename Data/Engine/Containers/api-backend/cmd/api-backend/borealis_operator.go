@@ -1576,6 +1576,11 @@ func (o *borealisOperator) siteWorkerPodManifest(podName string, serviceName str
 		env = append(env, map[string]any{"name": "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "value": "1"}, map[string]any{"name": "BOREALIS_CLUSTER_EDGE_VIP", "value": os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")})
 		if o.protected != nil {
 			env = append(env, map[string]any{"name": "BOREALIS_INSTALLATION_ID", "value": o.protected.origin.Installation})
+			if protectedBuild {
+				// The worker, never its log initializer or the operator, is
+				// the existing SQL consumer. Explicit bindings override envFrom.
+				env = append(env, initialApplicationURL(), map[string]any{"name": "BOREALIS_DB_SSLMODE", "value": "require"})
+			}
 			if os.Getenv("BOREALIS_CLUSTER_EDGE_VIP") == "" {
 				env = append(env, map[string]any{"name": "BOREALIS_ENGINE_DIRECT_EDGE_IP", "value": os.Getenv("BOREALIS_ENGINE_DIRECT_EDGE_IP")})
 			}

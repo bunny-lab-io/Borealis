@@ -773,6 +773,33 @@ def clean_metadata(
     return {"name": name, "namespace": NAMESPACE, "labels": labels, "annotations": annotations}
 
 
+def private_database_projection(pod, role, *, initialize):
+    """Bind only existing SQL consumers. The operator separately renders its Worker."""
+    container, = pod["containers"]
+    secret = "borealis-postgres-app"
+    eligible = role in {"api-backend", "borealis-cluster-controller", "job-scheduler"}
+    # Existing per-role runtime configuration remains available. The application
+    # credential itself must never become a bulk Secret reference or a volume.
+    if (pod.get("initContainers") or pod.get("ephemeralContainers")
+            or any(ref.get("secretRef", {}).get("name") == secret for ref in container.get("envFrom", []))
+            or any(v.get("secret", {}).get("secretName") == secret
+                   or any(s.get("secret", {}).get("name") == secret for s in v.get("projected", {}).get("sources", []))
+                   for v in pod.get("volumes", []))):
+        raise RuntimeError("disputed database credential audience")
+    bindings = {"BOREALIS_DATABASE_URL": {"valueFrom": {"secretKeyRef": {"name": secret, "key": "uri"}}},
+                "BOREALIS_DB_SSLMODE": {"value": "require"}}
+    found = [v for v in container.get("env", []) if v.get("name") in bindings
+             or v.get("valueFrom", {}).get("secretKeyRef", {}).get("name") == secret]
+    expected = [{"name": k, **v} for k, v in bindings.items()] if eligible else []
+    if initialize:
+        if found:
+            raise RuntimeError("unexpected database credential source in release template")
+        if expected:
+            container.setdefault("env", []).extend(expected)
+    elif len(found) != len(expected) or any(v not in found for v in expected):
+        raise RuntimeError("disputed database credential projection")
+
+
 VOTER_DIR = "/etc/borealis/voter"
 VOTER_VOLUME = {"name": "native-voter", "hostPath": {"path": VOTER_DIR, "type": "Directory"}}
 VOTER_MOUNT = {"name": "native-voter", "mountPath": VOTER_DIR, "readOnly": True}
@@ -877,6 +904,7 @@ class DirectRollout:
                 or labels["app.kubernetes.io/name"] != role + ("-candidate" if candidate else "")
                 or labels[CANDIDATE_LABEL] != str(candidate).lower() or labels["borealis.io/node-workload"] != "true"):
             raise RuntimeError(f"disputed permanent workload {name}")
+        private_database_projection(obj["spec"]["template"]["spec"], role, initialize=False)
         if role in {"api-backend", "borealis-cluster-controller", "job-scheduler", "borealis-operator"}:
             if role == "borealis-cluster-controller":
                 voter_projection(obj["spec"]["template"]["spec"], expected=not candidate, enabled=not candidate)
@@ -1145,6 +1173,7 @@ def initial_node_layout(templates, node, revision, images, network, *, installat
         layout[base] = render_node_manifest(base, service, node, revision, images, False, source,
                                             name, None, None, network, None, None, "", None,
                                             vip="", catalog=False)
+        private_database_projection(layout[base]["spec"]["template"]["spec"], base, initialize=True)
         if base == "borealis-cluster-controller":
             voter_projection(layout[base]["spec"]["template"]["spec"], expected=False, enabled=True)
         if base == "api-backend":

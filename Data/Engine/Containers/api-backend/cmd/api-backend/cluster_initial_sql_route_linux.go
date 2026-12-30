@@ -17,7 +17,6 @@ const (
 	initialRWSlicePath   = "/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3D" + initialRWService
 )
 
-const initialAppSecret = "borealis-postgres-app"
 const initialAppPath = initialSecretPrefix + initialAppSecret
 
 // CNPG 1.30.3 can leave an unowned namesake untouched. Only the original
