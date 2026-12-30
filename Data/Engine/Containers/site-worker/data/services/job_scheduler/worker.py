@@ -411,8 +411,10 @@ def main(*, expansion: WorkerExpansionGuard | None = None) -> None:
     token = read_worker_internal_token(identity_root)
     settings = load_runtime_config(load_session_key=False)
     logger = initialise_engine_logger(settings, name="borealis.site_worker")
-    db_factory = _db_factory(settings.database_url, protected=expansion is not None,
-                             sslmode=settings.db_sslmode if expansion is not None else "prefer")
+    if expansion is None:
+        db_factory = _db_factory(settings.database_url)
+    else:
+        db_factory = _db_factory(settings.database_url, protected=True, sslmode=settings.db_sslmode)
     worker_guid = str(os.environ.get("BOREALIS_SITE_WORKER_GUID") or "").strip()
     site_id = int(str(os.environ.get("BOREALIS_SITE_WORKER_SITE_ID") or "0").strip() or "0")
     container_name = str(os.environ.get("BOREALIS_SITE_WORKER_CONTAINER_NAME") or f"site-worker-{worker_guid}").strip()
