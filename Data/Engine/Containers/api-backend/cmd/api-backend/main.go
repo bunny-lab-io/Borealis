@@ -38,7 +38,7 @@ type gatewayConfig struct {
 	ShutdownTimeout  time.Duration
 }
 
-func main() {
+func runAPICommand() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
 	cfg, err := loadConfig()

@@ -50,6 +50,11 @@ func (d databaseObservation) storageMatches(id firstDatabase, r bootstrapDecisio
 		d.SolePrimary && d.Retain && d.StrictLocal && d.Exclusive && d.Ready && d.RoleVerified
 }
 
+func lockInitialSeed(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes, engine.cluster_operations IN SHARE ROW EXCLUSIVE MODE NOWAIT")
+	return err
+}
+
 // Resolve a lost seed commit using one consistent statement on the RW route.
 // An empty store is an observation, never permission to create. SQL cannot
 // attest the Kubernetes, host, operation or custody bindings by itself.
@@ -96,7 +101,7 @@ func seedInitialMember(ctx context.Context, tx *sql.Tx, o bootstrapObservation, 
 		return errors.New("unverified original member or database")
 	}
 	// Serialize the initial pair even if two old installer processes race.
-	if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes, engine.cluster_operations IN SHARE ROW EXCLUSIVE MODE NOWAIT"); err != nil {
+	if err := lockInitialSeed(ctx, tx); err != nil {
 		return err
 	}
 	observed, err := observeInitialMember(ctx, tx, s, m, release)
@@ -222,7 +227,7 @@ func finishInitialMembership(ctx context.Context, tx *sql.Tx, seed installationS
 	if !clusterProbeSetHealthy(probes) || f.Closed || f.Epoch != 1 || f.Installation != seed.ClusterID || f.Operation != seed.OperationID {
 		return errBootstrapPassive
 	}
-	if _, err := tx.ExecContext(ctx, "LOCK TABLE engine.cluster_state, engine.cluster_nodes, engine.cluster_operations IN SHARE ROW EXCLUSIVE MODE NOWAIT"); err != nil {
+	if err := lockInitialSeed(ctx, tx); err != nil {
 		return err
 	}
 	expires, err := pendingMemberLease(ctx, tx, seed, release, member, holder, false)

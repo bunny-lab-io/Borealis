@@ -81,6 +81,13 @@ func saveInitialAuthority(ctx context.Context, db *sql.DB, a initialAuthority, c
 		return err
 	}
 	defer tx.Rollback()
+	if err := saveInitialAuthorityTx(ctx, tx, a, check); err != nil {
+		return err
+	}
+	return commitExpansion(tx)
+}
+
+func saveInitialAuthorityTx(ctx context.Context, tx *sql.Tx, a initialAuthority, check func(context.Context) error) error {
 	if !initialRWMatches(ctx, tx, a.Origin.System) || lockInitialMembership(ctx, tx) != nil {
 		return errBootstrapPassive
 	}
@@ -110,7 +117,7 @@ func saveInitialAuthority(ctx context.Context, db *sql.DB, a initialAuthority, c
       RETURNING config_json::jsonb->>'initial_origin'`, expansionWire(a)).Scan(&raw); err != nil || raw.String != expansionWire(a) || check(ctx) != nil {
 		return errors.Join(errBootstrapPassive, err)
 	}
-	return commitExpansion(tx)
+	return ctx.Err()
 }
 
 func readInitialAuthority(ctx context.Context, db *sql.DB, installation string) (initialAuthority, bool, error) {

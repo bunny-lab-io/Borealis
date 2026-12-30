@@ -1,0 +1,343 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+// These are single-purpose requests from the original host, not SQL delegated
+// to an application caller. The launcher authenticates the action under the
+// native lock. No secret, raw journal, or caller-selected URL is on the wire.
+const (
+	initialSQLInspect  = "inspect"
+	initialSQLMember   = "member"
+	initialSQLSeed     = "seed"
+	initialSQLClosure  = "closure"
+	initialSQLPublish  = "origin"
+	initialSQLReadback = "readback"
+	initialSQLTenure   = "tenure"
+	initialSQLComplete = "complete"
+)
+
+type initialSQLRequest struct {
+	Action, Nonce, Primary string
+	Attempt, Expires       int64
+	Intent                 initialIntent
+	Member                 topologyMember
+	Storage                firstDatabase
+	Before                 *bootstrapObservation            `json:",omitempty"`
+	OS                     string                           `json:",omitempty"`
+	Projection             string                           `json:",omitempty"`
+	Published              bool                             `json:",omitempty"`
+	Authority              *initialAuthority                `json:",omitempty"`
+	Controller             *clusterbootstrap.InitialRequest `json:",omitempty"`
+	Ready                  string                           `json:",omitempty"`
+	Lease                  int64                            `json:",omitempty"`
+	Probes                 map[string]string                `json:",omitempty"`
+}
+
+// Only a digest of the immutable provenance is returned. A completion is
+// historical evidence, never an execution grant.
+type initialSQLReply struct {
+	Request    string
+	Member     observedResource `json:",omitempty"`
+	Enabled    bool             `json:",omitempty"`
+	Completion string           `json:",omitempty"`
+	Lease      int64            `json:",omitempty"`
+}
+
+func (q initialSQLRequest) valid(now time.Time) bool {
+	m, s, d := q.Member, q.Intent.Seed, q.Storage
+	addr, err := netip.ParseAddr(q.Primary)
+	machine, e := hex.DecodeString(s.MachineID)
+	if err != nil || !addr.Is4() || addr.IsUnspecified() || addr.IsMulticast() || addr.String() != q.Primary ||
+		q.Attempt != 1 || q.Expires <= now.Unix() || q.Expires > now.Unix()+25 ||
+		!q.Intent.valid() || !validClusterBaselineRelease(q.Intent.Release, s.SourceSHA) ||
+		e != nil || len(machine) != 16 || hex.EncodeToString(machine) != s.MachineID ||
+		m.NodeID != s.OriginalNodeID || m.MachineID != s.MachineID || !clusterSSHStorageName(m.Name) ||
+		m.VoterID == 0 || len(validateClusterIP("node", m.Address)) != 0 ||
+		d.SystemID == 0 || d.NodeID != m.NodeID || !clusterSSHStorageName(d.VolumeHandle) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, id := range []string{q.Nonce, s.OperationID, s.ClusterID, m.NodeID, m.UID, d.ClusterUID, d.ClaimUID, d.PVUID, d.VolumeUID} {
+		if !vipScopeUUID(id) || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	if q.Action != initialSQLSeed && (q.Before != nil || q.OS != "") ||
+		q.Action != initialSQLClosure && (q.Projection != "" || q.Published) ||
+		q.Action != initialSQLComplete && (q.Ready != "" || q.Probes != nil || q.Lease != 0) ||
+		q.Action != initialSQLTenure && q.Action != initialSQLComplete && q.Controller != nil {
+		return false
+	}
+	a := q.Authority
+	switch q.Action {
+	case initialSQLInspect, initialSQLMember:
+		return a == nil
+	case initialSQLSeed:
+		b := q.Before
+		return a == nil && b != nil && b.First == d && b.Receipt.Seed == s && b.Receipt.Action == bootstrapHold &&
+			vipScopeUUID(b.KubeSystemUID) && !seen[b.KubeSystemUID] && nextBootstrapStep(*b).Action == bootstrapSeedSQL &&
+			(q.OS == "Ubuntu 24.04" || q.OS == "Ubuntu 26.04")
+	case initialSQLClosure:
+		return a == nil && vipScopeUUID(q.Projection) && !seen[q.Projection]
+	case initialSQLPublish, initialSQLReadback, initialSQLTenure, initialSQLComplete:
+		if a == nil || !a.valid() || a.initialIntent != q.Intent || a.Member != m || a.Storage != d || a.Origin != q.origin(a.Origin.Projection) {
+			return false
+		}
+	default:
+		return false
+	}
+	if q.Action == initialSQLPublish || q.Action == initialSQLReadback {
+		return true
+	}
+	c := q.Controller
+	if c == nil || !c.Valid(now) || c.Expires < q.Expires*1000 || c.Binding != initialDigest(*a) || c.Node != m.Name || c.Deployment != a.Deployment || c.Revision != "" {
+		return false
+	}
+	if q.Action == initialSQLTenure {
+		return c.Action == clusterbootstrap.ClaimInitial || c.Action == clusterbootstrap.CompleteInitial
+	}
+	return c.Action == clusterbootstrap.CompleteInitial && q.Lease >= q.Expires && clusterBootstrapDigestPattern.MatchString(q.Ready) &&
+		len(q.Probes) == 9 && clusterProbeSetHealthy(q.probeSet())
+}
+
+func (q initialSQLRequest) probeSet() map[string]any {
+	probes := make(map[string]any, len(q.Probes))
+	for k, v := range q.Probes {
+		if v != "passed" && v != "healthy" {
+			return nil
+		}
+		probes[k] = v
+	}
+	return probes
+}
+func (q initialSQLRequest) origin(projection string) expansionFence {
+	s := q.Intent.Seed
+	return expansionFence{Installation: s.ClusterID, Projection: projection, Database: q.Storage.ClusterUID, Operation: s.OperationID, Epoch: 1, System: q.Storage.SystemID}
+}
+
+func decodeInitialSQLReply(raw []byte, q initialSQLRequest) (initialSQLReply, error) {
+	var r initialSQLReply
+	if len(raw) > 2048 || json.Unmarshal(raw, &r) != nil || r.Request != initialDigest(q) || !q.valid(time.Now()) {
+		return initialSQLReply{}, errBootstrapPassive
+	}
+	enc, _ := json.Marshal(r)
+	if !bytes.Equal(raw, enc) {
+		return initialSQLReply{}, errBootstrapPassive
+	}
+	expected := initialSQLReply{Request: r.Request}
+	switch q.Action {
+	case initialSQLSeed:
+		expected.Member = observationPresent
+	case initialSQLMember:
+		if r.Member != observationPresent && r.Member != observationAbsent {
+			return initialSQLReply{}, errBootstrapPassive
+		}
+		expected.Member = r.Member
+	case initialSQLReadback:
+		if r.Enabled && clusterBootstrapDigestPattern.MatchString(r.Completion) {
+			expected.Enabled = true
+			expected.Completion = r.Completion
+		}
+	case initialSQLTenure:
+		if r.Lease <= time.Now().Unix() || r.Lease > time.Now().Unix()+20 {
+			return initialSQLReply{}, errBootstrapPassive
+		}
+		expected.Lease = r.Lease
+	case initialSQLComplete:
+		expected.Enabled = true
+		expected.Completion = q.Ready
+	}
+	if r != expected {
+		return initialSQLReply{}, errBootstrapPassive
+	}
+	return r, nil
+}
+
+// Retain the irreversible seed binding inside the original cluster record.
+// This digest records provenance, never permission to retry a missing effect.
+func (q initialSQLRequest) seedDigest() string {
+	return initialDigest([]any{q.Intent, q.Member, q.Storage})
+}
+
+func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply, error) {
+	bad := func() (initialSQLReply, error) { return initialSQLReply{}, errBootstrapPassive }
+	if !protectedBuild || db == nil || !q.valid(time.Now()) {
+		return bad()
+	}
+	ctx, stop := context.WithDeadline(ctx, time.Unix(q.Expires, 0))
+	defer stop()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return bad()
+	}
+	defer tx.Rollback()
+	current := func() bool {
+		var ok bool
+		return ctx.Err() == nil && tx.QueryRowContext(ctx, `SELECT inet_server_addr()=$1::inet AND inet_server_port()=5432 AND
+   extract(epoch FROM clock_timestamp()) < $2 AND session_user='borealis'`, q.Primary, q.Expires).Scan(&ok) == nil && ok
+	}
+	if !current() || !initialRWMatches(ctx, tx, q.Storage.SystemID) {
+		return bad()
+	}
+	r := initialSQLReply{Request: initialDigest(q)}
+	if q.Action == initialSQLInspect {
+		return r, tx.Rollback()
+	}
+	// Match the durable generation in the same transaction as any change.
+	// Acquire the stronger lock up front for writes to prevent duplicate Jobs
+	// from both observing a vacant slot or upgrading shared locks.
+	s := q.Intent.Seed
+	if q.Action != initialSQLMember && q.Action != initialSQLReadback && q.Action != initialSQLTenure {
+		if err = lockInitialSeed(ctx, tx); err != nil {
+			return bad()
+		}
+	} else if lockInitialMembership(ctx, tx) != nil {
+		return bad()
+	}
+	var enabled bool
+	var seed, origin, complete, drain sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT enabled=1,config_json::jsonb->>'initial_seed',config_json::jsonb->>'initial_origin',
+    config_json::jsonb->>'initial_completion',config_json::jsonb->>'expansion_drain' FROM engine.cluster_state
+    WHERE id=1 AND cluster_id=$1`, s.ClusterID).Scan(&enabled, &seed, &origin, &complete, &drain)
+	absent := errors.Is(err, sql.ErrNoRows)
+	if absent {
+		if q.Action != initialSQLMember && q.Action != initialSQLSeed {
+			return bad()
+		}
+	} else if err != nil || seed.String != q.seedDigest() || enabled != complete.Valid {
+		return bad()
+	}
+	if enabled {
+		if q.Authority == nil || origin.String != expansionWire(*q.Authority) || (q.Action != initialSQLReadback && q.Action != initialSQLComplete) ||
+			!clusterBootstrapDigestPattern.MatchString(complete.String) || q.Action == initialSQLComplete && q.Ready != complete.String {
+			return bad()
+		}
+		r.Enabled, r.Completion = true, complete.String
+		return r, tx.Rollback()
+	}
+	observed, err := observeInitialMember(ctx, tx, s, q.Member, q.Intent.Release)
+	if err != nil || absent != (observed == observationAbsent) {
+		return bad()
+	}
+	switch q.Action {
+	case initialSQLMember:
+		r.Member = observed
+		return r, tx.Rollback()
+	case initialSQLSeed:
+		if !absent && (origin.Valid || drain.Valid) {
+			return bad()
+		}
+		if absent {
+			if seedInitialMember(ctx, tx, *q.Before, q.Member, q.Intent.Release, "amd64", q.OS, time.Now()) != nil {
+				return bad()
+			}
+			var got string
+			if tx.QueryRowContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,
+   '{initial_seed}',to_jsonb($1::text),true)::text WHERE id=1 AND enabled=0 AND cluster_id=$2
+   AND NOT(config_json::jsonb ? 'initial_seed') RETURNING config_json::jsonb->>'initial_seed'`, q.seedDigest(), s.ClusterID).Scan(&got) != nil || got != q.seedDigest() {
+				return bad()
+			}
+		}
+		r.Member = observationPresent
+	case initialSQLClosure:
+		if origin.Valid || seedExpansionReceipt(ctx, tx, q.origin(q.Projection), s, q.Published) != nil {
+			return bad()
+		}
+	case initialSQLPublish:
+		if saveInitialAuthorityTx(ctx, tx, *q.Authority, func(context.Context) error { return ctx.Err() }) != nil {
+			return bad()
+		}
+	default:
+		a := q.Authority
+		if a == nil || origin.String != expansionWire(*a) || drain.String != expansionWire(a.Origin) {
+			return bad()
+		}
+		switch q.Action {
+		case initialSQLReadback:
+			return r, tx.Rollback()
+		case initialSQLTenure:
+			// Only the existing pending controller acquires a lease. The native
+			// attestor may verify it, never issue or extend it on a delayed request.
+			exp, e := pendingMemberLease(ctx, tx, s, q.Intent.Release, q.Member, q.Controller.Holder, false)
+			if e != nil {
+				return bad()
+			}
+			r.Lease = exp.Unix()
+			return r, tx.Rollback()
+		case initialSQLComplete:
+			if a.persistCompletion(ctx, tx, q.Ready) != nil || finishInitialMembership(ctx, tx, s, q.Intent.Release, q.Member, q.Controller.Holder, time.Unix(q.Lease, 0), a.Origin, q.probeSet()) != nil {
+				return bad()
+			}
+			r.Enabled, r.Completion = true, q.Ready
+		default:
+			return bad()
+		}
+	}
+	if !current() || !q.valid(time.Now()) {
+		return bad()
+	}
+	if commitExpansion(tx) != nil {
+		return initialSQLReply{}, clusterbootstrap.ErrMutationUnknown
+	}
+	return r, nil
+}
+
+func decodeInitialSQLRequest(input string) (initialSQLRequest, error) {
+	var q initialSQLRequest
+	if len(input) > 32<<10 {
+		return q, errBootstrapPassive
+	}
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(input)
+	if err != nil || base64.RawURLEncoding.EncodeToString(raw) != input || json.Unmarshal(raw, &q) != nil || !q.valid(time.Now()) {
+		return initialSQLRequest{}, errBootstrapPassive
+	}
+	canonical, _ := json.Marshal(q)
+	if !bytes.Equal(raw, canonical) {
+		return initialSQLRequest{}, errBootstrapPassive
+	}
+	return q, nil
+}
+
+// Match the projected key, not arbitrary libpq syntax. In particular, query
+// parameters cannot replace the host, endpoint, role, credentials or options.
+func initialSQLRouteURL(raw string) (string, error) {
+	if len(raw) > 4096 || strings.ContainsAny(raw, "\r\n\t#") {
+		return "", errBootstrapPassive
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil || u.User.Username() != "borealis" || u.Scheme != "postgresql" || u.Path != "/borealis" || u.RawPath != "" || u.Fragment != "" || u.ForceQuery {
+		return "", errBootstrapPassive
+	}
+	pass, ok := u.User.Password()
+	if !ok || pass == "" || strings.ContainsAny(pass, "\x00\r\n") {
+		return "", errBootstrapPassive
+	}
+	switch strings.TrimSuffix(u.Host, ":5432") {
+	case "borealis-postgres-rw", "borealis-postgres-rw.borealis", "borealis-postgres-rw.borealis.svc", "borealis-postgres-rw.borealis.svc.cluster.local":
+	default:
+		return "", errBootstrapPassive
+	}
+	// A missing parameter retains lib/pq's require default. Never downgrade
+	// the projected mode, nor accept caller-supplied certificate paths.
+	switch u.RawQuery {
+	case "", "sslmode=require", "sslmode=verify-ca", "sslmode=verify-full":
+	default:
+		return "", errBootstrapPassive
+	}
+	return u.String(), nil
+}
