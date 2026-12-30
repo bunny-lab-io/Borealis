@@ -64,6 +64,7 @@ type actionRequest struct {
 }
 
 type manager struct {
+	initial         *initialDeliveryAuthority
 	memberLifecycle sync.Mutex
 	removalArmed    chan struct{}
 	repoRoot        string
@@ -316,6 +317,10 @@ func client(args []string) {
 	etcdMemberName := flags.String("etcd-member-name", "", "Expected K3s etcd member name")
 	repair := flags.String("original-engine", "", "Original Engine repair request")
 	admittedBoot := flags.String("admitted-boot", "", "Exact admitted-member boot activation request")
+	var initial string
+	if clusterbootstrap.PrivateInitialization {
+		flags.StringVar(&initial, "initial-workload", "", "Private initial role delivery")
+	}
 	preparedAdmission := flags.String("prepared-admission", "", "Exact private prepared admission request")
 	_ = flags.Parse(args)
 	allowed := map[string]bool{
@@ -334,7 +339,7 @@ func client(args []string) {
 		clusterbootstrap.PreparedAdmissionVerb:  true,
 		clusterbootstrap.AdmittedMemberBootVerb: true, clusterbootstrap.OriginalEngineRepairVerb: true,
 	}
-	if !allowed[strings.TrimSpace(*verb)] {
+	if !allowed[strings.TrimSpace(*verb)] && !(clusterbootstrap.PrivateInitialization && *verb == clusterbootstrap.InitialWorkloadVerb) {
 		fatalf("unsupported fixed verb %q", *verb)
 	}
 	params := map[string]any{}
@@ -407,6 +412,15 @@ func client(args []string) {
 			fatalf("invalid removal identity: %v", err)
 		}
 	}
+	var delivery clusterbootstrap.InitialDelivery
+	if initial != "" || *verb == clusterbootstrap.InitialWorkloadVerb {
+		var e error
+		delivery, e = clusterbootstrap.DecodeInitialDelivery(initial, time.Now())
+		if e != nil || *verb != clusterbootstrap.InitialWorkloadVerb || len(params) != 0 || flags.NArg() != 0 {
+			fatalf("initial workload request rejected")
+		}
+		params["payload"] = initial
+	}
 	raw, _ := json.Marshal(actionRequest{Verb: strings.TrimSpace(*verb), Params: params})
 	socketPath := envDefault("BOREALIS_NODE_MANAGER_SOCKET", defaultSocketPath)
 	secretPath := envDefault("BOREALIS_NODE_MANAGER_SECRET_PATH", defaultSecretPath)
@@ -451,6 +465,17 @@ func client(args []string) {
 	responseRaw, _ := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if response.StatusCode != http.StatusOK {
 		fatalf("node-manager action rejected HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(responseRaw)))
+	}
+	if *verb == clusterbootstrap.InitialWorkloadVerb {
+		var ack struct {
+			OK     bool
+			Verb   string
+			Result struct{ Nonce, Deployment string }
+		}
+		if json.Unmarshal(responseRaw, &ack) != nil || !ack.OK || ack.Verb != *verb || ack.Result.Nonce != delivery.Nonce || ack.Result.Deployment != delivery.Workload.Deployment() || !delivery.Valid(time.Now()) {
+			fatalf("initial workload result unconfirmed")
+		}
+		return
 	}
 	if strings.TrimSpace(*verb) == clusterbootstrap.OriginalEngineRepairVerb {
 		if err := recordOriginalRepairAck(responseRaw, repairTarget); err != nil {
@@ -646,7 +671,12 @@ func (m *manager) handleAction(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), nodeManagerActionTimeout(request.Verb))
 	defer cancel()
-	result, err := m.execute(ctx, request)
+	var result map[string]any
+	if clusterbootstrap.PrivateInitialization && request.Verb == clusterbootstrap.InitialWorkloadVerb && m.initial != nil {
+		result, err = m.acceptInitialDelivery(ctx, raw, request)
+	} else {
+		result, err = m.execute(ctx, request)
+	}
 	if err != nil {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "node_action_failed", "message": err.Error(), "verb": request.Verb})
 		return

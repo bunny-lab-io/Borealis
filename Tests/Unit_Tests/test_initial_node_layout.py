@@ -16,6 +16,7 @@ layout = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(layout)
 CONTROLLER = "borealis-cluster-controller"
 REV = "b" * 40
+HOST = {"installation": "00000001-0000-4000-8000-000000000000", "direct_ip": "192.168.10.5"}
 
 
 def sources():
@@ -72,7 +73,7 @@ class InitialLayoutTests(unittest.TestCase):
         inputs = copy.deepcopy(self.templates)
         with patch.object(layout, "kubectl", side_effect=AssertionError("unexpected cluster discovery")), \
                 patch.object(layout, "development_catalog_enabled", side_effect=AssertionError):
-            manifests = layout.initial_node_layout(inputs, "first", REV, self.images, b"local")
+            manifests = layout.initial_node_layout(inputs, "first", REV, self.images, b"local", **HOST)
         self.assertEqual(inputs, self.templates)
         self.assertEqual(len(manifests), 8)
         for base, m in manifests.items():
@@ -107,7 +108,7 @@ class InitialLayoutTests(unittest.TestCase):
         # the controller and restricted setup roles may run at this checkpoint.
         labels = {"kubernetes.io/hostname": "first", "borealis.io/engine-node": "true",
                   "borealis.io/application-state": "active", "borealis.io/edge-eligible": "true"}
-        roles = layout.initial_node_layout(self.templates, "first", REV, self.images, b"local")
+        roles = layout.initial_node_layout(self.templates, "first", REV, self.images, b"local", **HOST)
         setup = (CONTROLLER, "api-backend", "webui-frontend", "traefik-edge")
         pods = {r: roles[r]["spec"]["template"] for r in setup}
         for role, template in pods.items():
@@ -169,6 +170,30 @@ class InitialLayoutTests(unittest.TestCase):
                 if mount["name"] in (volume, "wireguard-secrets", "aegis-mtls"):
                     self.assertTrue(mount["readOnly"])
 
+    def test_private_process_bindings(self):
+        roles = layout.initial_node_layout(self.templates, "first", REV, self.images, b"local", **HOST)
+        for name in ("api-backend", CONTROLLER, "job-scheduler", "borealis-operator"):
+            pod = roles[name]["spec"]["template"]["spec"]
+            env = pod["containers"][0]["env"]
+            fields = {"BOREALIS_ENGINE_NODE_NAME": "spec.nodeName", "BOREALIS_ENGINE_POD_NAME": "metadata.name",
+                      "BOREALIS_ENGINE_POD_UID": "metadata.uid"}
+            for key, path in fields.items():
+                entry, = [e for e in env if e["name"] == key]
+                self.assertEqual(entry["valueFrom"]["fieldRef"]["fieldPath"], path)
+                self.assertNotIn("value", entry)
+            values = {v["name"]: v.get("value") for v in env}
+            self.assertEqual(values["BOREALIS_INSTALLATION_ID"], HOST["installation"])
+            self.assertEqual(values["BOREALIS_PROCESS_ROLE"], name)
+            self.assertEqual(values["BOREALIS_ENGINE_SOURCE_SHA"], REV)
+            if name == "borealis-operator":
+                self.assertEqual(values["BOREALIS_ENGINE_DIRECT_EDGE_IP"], HOST["direct_ip"])
+                self.assertEqual(values["BOREALIS_SITE_WORKER_IMAGE"], self.images["site-worker"])
+                self.assertEqual(values["BOREALIS_CLUSTER_EDGE_VIP"], "")
+            self.assertFalse(any(v["name"] == "manager-token" for v in pod.get("volumes", [])))
+        for bad in ({"installation": ""}, {"direct_ip": "127.0.0.1"}, {"direct_ip": "fe80::1"}, {"direct_ip": "8.8.8.8"}):
+            with self.assertRaises(ValueError):
+                layout.initial_node_layout(self.templates, "first", REV, self.images, b"local", **{**HOST, **bad})
+
     def test_reject_unschedulable_setup_or_stale_source(self):
         hard = {"requiredDuringSchedulingIgnoredDuringExecution": [{"topologyKey": "kubernetes.io/hostname"}]}
         for role, change in ((CONTROLLER, {"schedulerName": "other"}),
@@ -185,9 +210,9 @@ class InitialLayoutTests(unittest.TestCase):
                 else:
                     pod[key] = value
             with self.assertRaisesRegex(ValueError, "placement"):
-                layout.initial_node_layout(templates, "first", REV, self.images, b"local")
+                layout.initial_node_layout(templates, "first", REV, self.images, b"local", **HOST)
         with self.assertRaisesRegex(ValueError, "API source"):
-            layout.initial_node_layout(self.templates, "first", "c" * 40, self.images, b"local")
+            layout.initial_node_layout(self.templates, "first", "c" * 40, self.images, b"local", **HOST)
 
     def test_no_fallback_or_live_adoption(self):
         for edit in (lambda t: t.pop(CONTROLLER), lambda t: t[CONTROLLER]["metadata"].update(uid="live"),
@@ -195,6 +220,6 @@ class InitialLayoutTests(unittest.TestCase):
             copy_of = copy.deepcopy(self.templates)
             edit(copy_of)
             with self.assertRaises(ValueError):
-                layout.initial_node_layout(copy_of, "first", REV, self.images, b"local")
+                layout.initial_node_layout(copy_of, "first", REV, self.images, b"local", **HOST)
         with self.assertRaises(ValueError):
-            layout.initial_node_layout(self.templates, "first", REV, {**self.images, "api-backend": "latest"}, b"local")
+            layout.initial_node_layout(self.templates, "first", REV, {**self.images, "api-backend": "latest"}, b"local", **HOST)

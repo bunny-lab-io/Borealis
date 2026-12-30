@@ -930,12 +930,18 @@ def render_node_manifest(base, service, node, revision, images, candidate, sourc
     return manifest
 
 
-def initial_node_layout(templates, node, revision, images, network):
+def initial_node_layout(templates, node, revision, images, network, *, installation, direct_ip):
     """In-memory release templates only. No discovery, generic replica defaults or apply.
 
     The installer may create only the final controller. All remaining objects
     belong to the claimed controller, subject to the setup and unlock gates.
     """
+    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", installation):
+        raise ValueError("invalid installation identity")
+    address = ipaddress.IPv4Address(direct_ip)
+    if (not isinstance(direct_ip, str) or str(address) != direct_ip or address.is_loopback
+            or not any(address in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
+        raise ValueError("invalid direct edge address")
     if (not NODE_RE.fullmatch(node) or not SHA_RE.fullmatch(revision) or network not in (b"local", b"public")
             or set(templates) != set(DEPLOYMENT_SERVICES)):
         raise ValueError("incomplete first member inputs")
@@ -993,6 +999,20 @@ def initial_node_layout(templates, node, revision, images, network):
             if sources != [revision]:
                 raise ValueError("API source revision mismatch")
             set_container_environment(api, "BOREALIS_API_BACKGROUND_LOOPS", "0")
+        if base in {"api-backend", "job-scheduler", "borealis-operator", "borealis-cluster-controller"}:
+            container = layout[base]["spec"]["template"]["spec"]["containers"][0]
+            fields = {"BOREALIS_ENGINE_NODE_NAME": "spec.nodeName", "BOREALIS_ENGINE_POD_NAME": "metadata.name",
+                      "BOREALIS_ENGINE_POD_UID": "metadata.uid"}
+            env = container.setdefault("env", [])
+            env[:] = [item for item in env if item.get("name") not in fields]
+            env.extend({"name": key, "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": value}}}
+                       for key, value in fields.items())
+            set_container_environment(container, "BOREALIS_PROCESS_ROLE", base)
+            set_container_environment(container, "BOREALIS_INSTALLATION_ID", installation)
+            set_container_environment(container, "BOREALIS_ENGINE_SOURCE_SHA", revision)
+            if base == "borealis-operator":
+                set_container_environment(container, "BOREALIS_ENGINE_DIRECT_EDGE_IP", direct_ip)
+                set_container_environment(container, "BOREALIS_SITE_WORKER_IMAGE", staged_site_worker_image(images))
         if predicates:
             affinity = layout[base]["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]
             term = affinity["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]
