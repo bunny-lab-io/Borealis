@@ -1,0 +1,24 @@
+{
+  "apiVersion": "v1",
+  "kind": "List",
+  "items": [
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "Role",
+      "metadata": {"namespace": "borealis", "name": "borealis-controller-quorum"},
+      "rules": [{
+        "apiGroups": ["postgresql.cnpg.io"],
+        "resources": ["failoverquorums"],
+        "resourceNames": ["borealis-postgres"],
+        "verbs": ["get"]
+      }]
+    },
+    {
+      "apiVersion": "rbac.authorization.k8s.io/v1",
+      "kind": "RoleBinding",
+      "metadata": {"namespace": "borealis", "name": "borealis-controller-quorum"},
+      "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-controller-quorum"},
+      "subjects": [{"kind": "ServiceAccount", "namespace": "borealis", "name": "borealis-cluster-controller"}]
+    }
+  ]
+}

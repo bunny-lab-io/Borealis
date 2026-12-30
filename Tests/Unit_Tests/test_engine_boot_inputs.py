@@ -106,7 +106,8 @@ class BootInputs(unittest.TestCase):
                     "node_modules/other": {"os": ["darwin"], "optional": True}}
         locked = json.dumps({"lockfileVersion": 3, "packages": packages}).encode()
         files = {dockerfile: (repo / dockerfile).read_bytes(), build: (repo / build).read_bytes(), lock: locked,
-                 boot.INITIAL_IMAGES: json.dumps(pins).encode()}
+                 boot.INITIAL_IMAGES: json.dumps(pins).encode(),
+                 boot.QUORUM_OVERLAY: (repo / boot.QUORUM_OVERLAY).read_bytes()}
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
             src, layout = work / "repo", work / "node"
@@ -138,6 +139,49 @@ class BootInputs(unittest.TestCase):
             extended = boot.with_operand(media, release, proof)
             self.assertEqual(extended.objects, ((boot.OPERAND_ARCHIVE, content),))
             self.assertEqual(media.objects, ())
+            with self.assertRaisesRegex(ValueError, "private controller"):
+                boot.protected_controller(src, root)
+            raw = boot.protected_controller(src, dev)
+            self.assertEqual(raw, files[boot.QUORUM_OVERLAY])
+            role, binding = json.loads(raw)["items"]
+            def allowed(ns="borealis", account="borealis-cluster-controller", subject_ns="borealis",
+                        resource="failoverquorums", name="borealis-postgres", verb="get", group="postgresql.cnpg.io"):
+                subject = dict(kind="ServiceAccount", name=account, namespace=subject_ns)
+                return (binding["kind"] == "RoleBinding" and role["kind"] == "Role"
+                        and role["metadata"]["namespace"] == ns == binding["metadata"]["namespace"]
+                        and binding["roleRef"]["name"] == role["metadata"]["name"]
+                        and binding["roleRef"]["kind"] == role["kind"] and subject in binding["subjects"]
+                        and any(verb in r["verbs"] and resource in r["resources"] and group in r["apiGroups"]
+                                and name in r["resourceNames"] for r in role["rules"]))
+            self.assertTrue(allowed())
+            for change in [dict(ns="default"), dict(subject_ns="default"), dict(name="other"), dict(name=""),
+                           dict(account="site-worker"), dict(account="default"), dict(resource="secrets"),
+                           dict(group=""), dict(resource="failoverquorums/status"),
+                           *(dict(verb=v) for v in ("list", "watch", "create", "delete", "update", "patch", "*"))]:
+                self.assertFalse(allowed(**change), change)
+            for before, after in [(b'"Role"', b'"ClusterRole"'), (b'"get"', b'"get","watch"'),
+                                  (b'"borealis-postgres"', b'"*"'), (b'"borealis"', b'"default"')]:
+                with patch.object(boot, "source_bytes", return_value=raw.replace(before, after)):
+                    with self.assertRaisesRegex(ValueError, "quorum overlay"):
+                        boot.protected_controller(src, dev)
+            private_media = work / "candidate"
+            private_media.mkdir()
+            operand = work / boot.OPERAND_ARCHIVE
+            operand.write_bytes(b"mocked archive")
+            with patch.object(boot, "verify_host_inputs", return_value=()) as verified:
+                plan, _, overlay = boot.protected_boot_plan(src, replace(media, root=dev), private, proof, private_media, "noble", operand=operand)
+                self.assertEqual(dict(plan.objects)[boot.QUORUM_OVERLAY], digest(overlay))
+                self.assertEqual(dict(plan.objects)[boot.OPERAND_ARCHIVE], content)
+                verified.assert_called_once()
+                link = work / "link"
+                link.symlink_to(work, target_is_directory=True)
+                for path in (private_media / boot.OPERAND_ARCHIVE, link / boot.OPERAND_ARCHIVE, work / "other"):
+                    with self.assertRaisesRegex(ValueError, "redirected or embedded"):
+                        boot.protected_boot_plan(src, replace(media, root=dev), private, proof,
+                                                 private_media, "noble", operand=path)
+                operand.write_bytes(b"broken archive")
+                with self.assertRaisesRegex(ValueError, "local operand"):
+                    boot.protected_boot_plan(src, replace(media, root=dev), private, proof, private_media, "noble", operand=operand)
             for changed in (dict(manifest_digest=config["digest"]), dict(config_digest=index["digest"]),
                             dict(index_digest=manifest["digest"]), dict(reference=release.operand), dict(layers=[]),
                             dict(archive_bytes=1 << 31)):

@@ -202,6 +202,13 @@ def validate_cluster_controller_contract() -> None:
         validate_replica_retirement_access(retirement_objects)
     except (OSError, yaml.YAMLError) as exc:
         fail(f"cannot parse cluster controller manifest: {exc}")
+    # This grant belongs only to the private preparation overlay. Ensure
+    # that ordinary controller roles do not already confer it via another rule.
+    for item in objects + retirement_objects:
+        for rule in (item or {}).get("rules", []):
+            if (set(rule.get("apiGroups", [])) & {"postgresql.cnpg.io", "*"}
+                    and set(rule.get("resources", [])) & {"failoverquorums", "*"}):
+                fail("ordinary controller manifests may not grant protected quorum access")
     deployments = [
         item
         for item in objects

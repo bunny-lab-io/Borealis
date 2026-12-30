@@ -359,3 +359,51 @@ def webui_command(source, root, read, node, npm, output, *, release_builder=None
     cmd[-1:-1] = ["--build-context", f"borealis-node-base=oci-layout://{node}@{inputs.web_manifest}",
                   "--build-context", f"borealis-npm-seed={npm}", "--build-arg", "NPM_CONFIG_OFFLINE=true"]
     return inputs, cmd
+
+
+# Only the protected private preparer consumes this overlay. In particular,
+# controller.yaml and the published install manifest remain unchanged.
+QUORUM_OVERLAY = "Data/Engine/K3s/cluster/protected/quorum.json"
+
+
+def protected_controller(repo, root):
+    if root.channel != "development":
+        raise ValueError("private controller only")
+    root.check(repo)
+    raw = source_bytes(repo, root, QUORUM_OVERLAY)
+    version = "rbac.authorization.k8s.io"
+    common = {"apiVersion": version + "/v1",
+              "metadata": {"namespace": "borealis", "name": "borealis-controller-quorum"}}
+    rule = {"apiGroups": ["postgresql.cnpg.io"], "resources": ["failoverquorums"],
+            "resourceNames": ["borealis-postgres"], "verbs": ["get"]}
+    ref = {"apiGroup": version, "kind": "Role", "name": common["metadata"]["name"]}
+    account = {"kind": "ServiceAccount", "name": "borealis-cluster-controller", "namespace": "borealis"}
+    require("quorum overlay", decode(raw), {"apiVersion": "v1", "kind": "List", "items": [
+        dict(common, kind="Role", rules=[rule]), dict(common, kind="RoleBinding", roleRef=ref, subjects=[account])]})
+    return raw
+
+
+def protected_boot_plan(repo, plan, producer, proof, directory, suite, *, operand):
+    """Bind the private first-server inputs to the same verified delivery plan.
+
+    The input plan and native OCI inspector proof come from the trusted local
+    preparation session. Consumers still recheck current authority and bytes.
+    This does not enable private automatic joining or authorize installation.
+    """
+    extended = with_operand(plan, producer, proof)
+    if len(dict(extended.objects)) != len(extended.objects):
+        raise ValueError("ambiguous preparation assets")
+    rbac = protected_controller(repo, extended.root)
+    if QUORUM_OVERLAY in dict(extended.objects):
+        raise ValueError("controller overlay already supplied")
+    host = verify_host_inputs(repo, extended, directory, suite)
+    # Development media have an exact authenticated inventory. The separately
+    # inspected operand must not be inserted into that directory.
+    if (operand.name != OPERAND_ARCHIVE or operand.resolve() != operand.absolute()
+            or operand.is_relative_to(directory.resolve()) or not operand.is_absolute()):
+        raise ValueError("redirected or embedded operand")
+    with regular_reader(operand, proof["archive_bytes"]) as stream:
+        require("local operand", hashlib.file_digest(stream, "sha256").hexdigest(), proof["archive_sha256"])
+    # Use the same object identity for transfer, whole-file reuse and staging.
+    extended = replace(extended, objects=tuple(sorted((*extended.objects, (QUORUM_OVERLAY, digest(rbac))))))
+    return extended, host, rbac
