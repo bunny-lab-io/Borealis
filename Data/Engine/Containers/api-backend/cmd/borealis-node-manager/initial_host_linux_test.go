@@ -9,6 +9,18 @@ import (
 	"testing"
 )
 
+func TestInitialMachineRefusesForeignCustody(t *testing.T) {
+	name, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range []string{strings.ToLower(name), strings.ToLower(name) + "-other"} {
+		if boot, err := verifyInitialMachine(host, "not-the-machine"); err == nil || boot != "" {
+			t.Fatal("foreign receipt trusted at startup")
+		}
+	}
+}
+
 func TestInitialHostDirectoryBoundary(t *testing.T) {
 	path := strings.TrimPrefix(initialJournalPath, "/")
 	parent := filepath.Dir(path)

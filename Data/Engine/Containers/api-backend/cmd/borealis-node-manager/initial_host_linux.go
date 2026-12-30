@@ -115,6 +115,9 @@ func (m *manager) observeInitialStartup(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 	p, _, err := m.installedReceipt(ctx, clusterbootstrap.VoterRequest{})
+	if err == nil {
+		_, err = verifyInitialMachine(m.nodeName, p.Binding.Seed.MachineID)
+	}
 	if err != nil {
 		state := "unverified"
 		if errors.Is(err, clusterbootstrap.ErrMutationBusy) {

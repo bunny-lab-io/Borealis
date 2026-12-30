@@ -157,20 +157,28 @@ func (h voterHostIdentity) controller(raw []byte, q clusterbootstrap.VoterReques
 	return len(volumes) == 0
 }
 
-func readNativeVoter(ctx context.Context, h voterHostIdentity, q clusterbootstrap.VoterRequest, check func(context.Context) error) (clusterbootstrap.VoterObservation, error) {
-	var none clusterbootstrap.VoterObservation
+func verifyInitialMachine(node, machineID string) (string, error) {
 	name, err := os.Hostname()
-	if err != nil || strings.ToLower(name) != h.Node {
-		return none, clusterbootstrap.ErrSessionAuthority
+	if err != nil || strings.ToLower(name) != node {
+		return "", clusterbootstrap.ErrSessionAuthority
 	}
 	boot, err := readBootstrapSourceBoot()
 	if err != nil {
-		return none, clusterbootstrap.ErrSessionAuthority
+		return "", clusterbootstrap.ErrSessionAuthority
 	}
 	boot = strings.TrimSuffix(boot, "\n")
 	machine, err := readBootstrapPublicFile("/etc/machine-id", 128)
-	if err != nil || strings.TrimSpace(string(machine)) != h.MachineID {
-		return none, clusterbootstrap.ErrSessionAuthority
+	if err != nil || machineID == "" || strings.TrimSpace(string(machine)) != machineID {
+		return "", clusterbootstrap.ErrSessionAuthority
+	}
+	return boot, nil
+}
+
+func readNativeVoter(ctx context.Context, h voterHostIdentity, q clusterbootstrap.VoterRequest, check func(context.Context) error) (clusterbootstrap.VoterObservation, error) {
+	var none clusterbootstrap.VoterObservation
+	boot, err := verifyInitialMachine(h.Node, h.MachineID)
+	if err != nil {
+		return none, err
 	}
 	root, err := os.OpenRoot("/")
 	if err != nil {
