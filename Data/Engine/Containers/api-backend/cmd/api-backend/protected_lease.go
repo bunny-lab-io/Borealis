@@ -51,7 +51,10 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
 	if executor == nil || holder == "" || !t.valid(time.Now()) || ctx.Err() != nil {
 		return false, errBootstrapPassive
 	}
-	result, err := executor.ExecContext(ctx, `INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
+	// PostgreSQL 19 returns the displaced tuple while it still owns the
+	// row lock. Charge one generation on takeover (including expiration
+	// with the same holder). Ordinary renewal does not allocate another.
+	result, err := executor.ExecContext(ctx, `WITH acquired AS (INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
  SELECT $1,$2,stamp+$3::bigint,stamp FROM engine.cluster_state s
  CROSS JOIN (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS stamp) n
  WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$4 AND s.hmr_state='inactive'
@@ -66,9 +69,19 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
  AND host(inet_server_addr())=$9 AND clock_timestamp()<$10
  AND current_database()=$11 AND current_user=$12
  FOR SHARE OF s NOWAIT
- ON CONFLICT(name) DO UPDATE SET holder=EXCLUDED.holder, expires_at=EXCLUDED.expires_at, updated_at=EXCLUDED.updated_at
- WHERE (engine.cluster_application_leases.holder=EXCLUDED.holder
- OR engine.cluster_application_leases.expires_at < EXCLUDED.updated_at) AND clock_timestamp()<$10`,
+ ON CONFLICT(name) DO UPDATE SET holder=EXCLUDED.holder,
+ (updated_at,expires_at)=(SELECT stamp,stamp+$3::bigint FROM
+ (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS stamp WHERE EXCLUDED.name=$1 OFFSET 0) t)
+ WHERE engine.cluster_application_leases.updated_at<=EXCLUDED.updated_at
+ AND (engine.cluster_application_leases.holder=EXCLUDED.holder
+ OR engine.cluster_application_leases.expires_at < EXCLUDED.updated_at) AND clock_timestamp()<$10
+ RETURNING NEW.holder,NEW.updated_at, OLD.holder IS DISTINCT FROM NEW.holder OR OLD.expires_at<=NEW.updated_at AS changed
+ ), receipt AS (
+ INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+ SELECT $4,'controller_tenure','succeeded','Acquired the protected SQL controller lease.',
+ jsonb_build_object('holder',holder,'database',$6::text,'projection',$5::text)::text,updated_at FROM acquired WHERE changed
+ )
+ SELECT 1 FROM acquired`,
 		clusterControllerLeaseName, holder, int64(clusterControllerLeaseTTL/time.Second),
 		t.origin.Installation, t.origin.Projection, t.origin.Database,
 		strconv.FormatUint(t.origin.System, 10), fmt.Sprintf("%08X", t.timeline), t.address, t.until, "borealis", "borealis")

@@ -108,4 +108,19 @@ func exerciseProtectedLease(t *testing.T, ctx context.Context, db *sql.DB, origi
 	bad.timeline++
 	check(bad, actual, "current", false)
 	check(route, actual, "current", true)
+	count := func(want int) {
+		t.Helper()
+		var got int
+		if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='controller_tenure'", origin.Installation).Scan(&got); err != nil || got != want {
+			t.Fatalf("tenures %d want %d: %v", got, want, err)
+		}
+	}
+	count(1)
+	for i, holder := range []string{"current", "successor"} {
+		if _, err := tx.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET expires_at=1 WHERE name=$1", clusterControllerLeaseName); err != nil {
+			t.Fatal(err)
+		}
+		check(route, actual, holder, true)
+		count(i + 2)
+	}
 }
