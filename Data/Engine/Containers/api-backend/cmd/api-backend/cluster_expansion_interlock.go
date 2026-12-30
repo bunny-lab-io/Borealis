@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"sort"
 	"time"
 )
 
@@ -87,7 +88,7 @@ func (f expansionFence) transition(operation string, close bool) expansionFence 
 type expansionReplica struct {
 	member, storage                 string
 	system, timeline, replay        uint64
-	acknowledged                    string
+	acknowledged, history           string
 	fencedOldPrimary, provenHistory bool
 }
 
@@ -97,24 +98,50 @@ func (r expansionReplica) covers(p expansionProof) bool {
 		r.fencedOldPrimary && (r.timeline == p.timeline || (r.timeline > p.timeline && r.provenHistory))
 }
 
+// Primary observation comes from the current writable server, independently
+// of the operator publication. History identifies the verified timeline
+// ancestry: timeline numbers alone can be reused by divergent branches.
+type expansionPrimary struct {
+	member, storage, history string
+	system, timeline         uint64
+}
+
+type expansionLineup struct {
+	primary    expansionPrimary
+	placements [3]struct{ member, storage string }
+}
+
+// Bind the witness and grant to stable facts, not sample order or advancing LSN.
+func (g expansionGate) lineup() expansionLineup {
+	l := expansionLineup{primary: g.primary}
+	for i, r := range g.replicas {
+		l.placements[i].member, l.placements[i].storage = r.member, r.storage
+	}
+	sort.Slice(l.placements[:], func(i, j int) bool { return l.placements[i].member < l.placements[j].member })
+	return l
+}
+
 // A new observation per decision, taken under the current controller lease.
 // Bind a takeover to a revalidated operation and settle outstanding effects
 // independently of election. The grant must come from an existing authority.
 type expansionGate struct {
-	quorum, sql                                                   expansionFence
-	actor                                                         initialActor
-	owner                                                         operationOwner
-	until                                                         time.Time
-	votes, lease, sqlCommits, drained, protected, canary, settled bool
-	replicas                                                      [3]expansionReplica
-	pending                                                       *expansionMutation
-	current                                                       *expansionGrant // independent, locked execution-authority observation
+	quorum, sql                                           expansionFence
+	actor                                                 initialActor
+	owner                                                 operationOwner
+	until                                                 time.Time
+	votes, lease, sqlCommits, drained, protected, settled bool
+	primary                                               expansionPrimary
+	canary                                                expansionLineup
+	replicas                                              [3]expansionReplica
+	pending                                               *expansionMutation
+	current                                               *expansionGrant // independent, locked execution-authority observation
 }
 
 type expansionGrant struct {
-	owner operationOwner
-	fence expansionFence
-	until time.Time
+	owner  operationOwner
+	fence  expansionFence
+	until  time.Time
+	lineup expansionLineup
 }
 
 func (g expansionGate) controls(p expansionProof, from expansionFence, now time.Time) bool {
@@ -136,9 +163,14 @@ func expansionPublication(db, publication map[string]any, f expansionFence, prim
 		!managedFailoverQuorum(db) || !sourceJSONEqual(nestedMap(db, "spec")["instances"], 3) {
 		return false
 	}
+	state := nestedMap(db, "status")
+	if primary == "" || state["currentPrimary"] != primary || state["targetPrimary"] != primary ||
+		!sourceJSONEqual(state["readyInstances"], 3) {
+		return false
+	}
 	status := nestedMap(publication, "status")
 	standbys, ok := status["standbyNames"].([]any)
-	if !ok || len(standbys) != 2 || primary == "" || status["primary"] != primary || !sourceJSONEqual(status["standbyNumber"], 1) ||
+	if !ok || len(standbys) != 2 || status["primary"] != primary || !sourceJSONEqual(status["standbyNumber"], 1) ||
 		(status["method"] != "any" && status["method"] != "ANY") {
 		return false
 	}
@@ -163,7 +195,7 @@ func expansionPublication(db, publication map[string]any, f expansionFence, prim
 // Validate again inside the shared transaction lock, including after handoff.
 func (g expansionGate) permits(p expansionProof, from expansionFence, grant expansionGrant, now time.Time) bool {
 	return g.current != nil && *g.current == grant && now.Before(grant.until) && grant.owner == g.owner && grant.fence == g.quorum && !grant.fence.Closed &&
-		g.next(p, from, now) == "complete"
+		grant.lineup == g.canary && g.next(p, from, now) == "complete"
 }
 
 func (g expansionGate) next(p expansionProof, from expansionFence, now time.Time) string {
@@ -182,15 +214,29 @@ func (g expansionGate) next(p expansionProof, from expansionFence, now time.Time
 	case g.sql != closed && g.sql != next:
 		return "hold"
 	}
-	if !g.drained || !g.protected || !g.canary {
+	if !g.drained || !g.protected || g.canary == (expansionLineup{}) {
 		return "observe"
 	}
+	primary := g.primary
+	if primary.history == "" || primary.system != p.system || g.canary != g.lineup() {
+		return "hold"
+	}
+	found := false
 	members, volumes := map[string]bool{}, map[string]bool{}
 	for _, replica := range g.replicas {
+		if replica.timeline != primary.timeline || replica.history != primary.history {
+			return "hold"
+		}
+		if replica.member == primary.member && replica.storage == primary.storage {
+			found = true
+		}
 		if replica.member == "" || replica.storage == "" || members[replica.member] || volumes[replica.storage] || !replica.covers(p) {
 			return "hold"
 		}
 		members[replica.member], volumes[replica.storage] = true, true
+	}
+	if !found {
+		return "hold"
 	}
 	if g.sql == closed {
 		return "prepare SQL for reopen"
@@ -258,7 +304,7 @@ func (g expansionGate) plan(p expansionProof, from expansionFence, r expansionRe
 			return none, false
 		}
 	case "observe":
-		if g.protected || g.canary || !g.drained || g.quorum != from.transition(p.operation.ID, true) || g.sql != g.quorum ||
+		if g.protected || g.canary != (expansionLineup{}) || !g.drained || g.quorum != from.transition(p.operation.ID, true) || g.sql != g.quorum ||
 			!sourceJSONEqual(spec["instances"], 1) || database.Revision != r.version || expansionStep(p, r) != "conditional count and sync patch" {
 			return none, false
 		}

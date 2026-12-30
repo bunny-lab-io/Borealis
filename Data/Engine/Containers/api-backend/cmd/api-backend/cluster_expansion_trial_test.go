@@ -98,7 +98,7 @@ func (s *expansionTrial) observe() (expansionGate, expansionRead) {
 	}
 	s.g.quorum = q
 	fresh := s.g
-	fresh.protected = fresh.protected && expansionPublication(s.db, s.published, s.origin, "a", fresh.replicas)
+	fresh.protected = fresh.protected && expansionPublication(s.db, s.published, s.origin, fresh.primary.member, fresh.replicas)
 	r := expansionRead{owner: s.g.owner, uid: s.p.uid, version: s.p.version, primary: "a", marker: s.p.marker,
 		system: s.p.system, timeline: s.p.timeline, replay: s.p.flush, instances: 1, closed: q.Closed, drained: s.g.drained,
 		backup: true, quorum: s.g.votes, authority: s.g.lease, sqlAvailable: s.g.sqlCommits}
@@ -118,7 +118,7 @@ func (s *expansionTrial) firstSubmission() map[string]any {
 func (s *expansionTrial) write(grant expansionGrant) bool {
 	q, ok := readExpansionClosure(s.cr, s.db, s.origin)
 	s.g.quorum = q
-	if !ok || !expansionPublication(s.db, s.published, s.origin, "a", s.g.replicas) || !s.g.permits(s.p, s.origin, grant, s.now) {
+	if !ok || !expansionPublication(s.db, s.published, s.origin, s.g.primary.member, s.g.replicas) || !s.g.permits(s.p, s.origin, grant, s.now) {
 		return false
 	}
 	s.effects["write"]++
@@ -126,7 +126,7 @@ func (s *expansionTrial) write(grant expansionGrant) bool {
 }
 
 func (s *expansionTrial) grant() expansionGrant {
-	return expansionGrant{s.g.owner, s.origin.transition(trialOperation, false), s.g.until}
+	return expansionGrant{s.g.owner, s.origin.transition(trialOperation, false), s.g.until, s.g.lineup()}
 }
 
 func (s *expansionTrial) takeover() {
@@ -139,6 +139,8 @@ func (s *expansionTrial) takeover() {
 
 func (s *expansionTrial) testedReplicas() {
 	s.g.protected = true // independent effective reload observation
+	s.g.primary = expansionPrimary{"a", "pv-a", "history-11", s.p.system, s.p.timeline}
+	s.db["status"] = map[string]any{"currentPrimary": "a", "targetPrimary": "a", "readyInstances": 3}
 	s.published = map[string]any{
 		"kind": "FailoverQuorum", "apiVersion": "postgresql.cnpg.io/v1",
 		"metadata": map[string]any{"namespace": "borealis", "name": "borealis-postgres", "uid": "88888888-8888-4888-8888-888888888888", "resourceVersion": "q-7",
@@ -146,7 +148,7 @@ func (s *expansionTrial) testedReplicas() {
 		"status": map[string]any{"primary": "a", "method": "any", "standbyNumber": 1, "standbyNames": []any{"c", "b"}},
 	}
 	for i, id := range []string{"a", "b", "c"} {
-		s.g.replicas[i] = expansionReplica{id, "pv-" + id, s.p.system, s.p.timeline, s.p.flush, s.p.marker, true, false}
+		s.g.replicas[i] = expansionReplica{id, "pv-" + id, s.p.system, s.p.timeline, s.p.flush, s.p.marker, "history-11", true, false}
 	}
 }
 
@@ -260,9 +262,9 @@ func TestExpansionConditionalRequests(t *testing.T) {
 						}
 						s.g.sqlCommits = true
 						s.testedReplicas()
+						s.g.canary = s.g.lineup()
 						missing := s.g.replicas[2]
 						s.g.replicas[2] = expansionReplica{}
-						s.g.canary = true
 						if s.g.next(s.p, s.origin, s.now) != "hold" {
 							t.Fatal("allowed missing placement")
 						}
@@ -278,7 +280,7 @@ func TestExpansionConditionalRequests(t *testing.T) {
 					t.Fatal("open records issued a grant")
 				}
 				s.g.current = &current
-				if prior.owner != s.g.owner && s.write(expansionGrant{prior.owner, prior.fence, s.g.until}) {
+				if prior.owner != s.g.owner && s.write(expansionGrant{prior.owner, prior.fence, s.g.until, current.lineup}) {
 					t.Fatal("stale grant survived")
 				}
 				if !s.write(current) {
@@ -379,8 +381,9 @@ func protectedTrial() *expansionTrial {
 	spec := clusterSSHStorageMap(s.db, "spec")
 	spec["instances"] = 3
 	clusterSSHStorageMap(spec, "postgresql")["synchronous"] = requiredCNPGSynchronousPolicy()
-	s.g.drained, s.g.canary = true, true
+	s.g.drained = true
 	s.testedReplicas()
+	s.g.canary = s.g.lineup()
 	grant := s.grant()
 	s.g.current = &grant
 	return s
@@ -406,16 +409,22 @@ func TestExpansionReopenRejectsStaleGrant(t *testing.T) {
 		"pending policy":        func(s *expansionTrial) { s.g.pending = &expansionMutation{} },
 		"missing voter":         func(s *expansionTrial) { s.g.votes = false },
 		"quorum reset":          func(s *expansionTrial) { s.g.protected = false },
-		"canary lost":           func(s *expansionTrial) { s.g.canary = false },
+		"canary lost":           func(s *expansionTrial) { s.g.canary = expansionLineup{} },
 		"database UID":          func(s *expansionTrial) { clusterSSHStorageMap(s.db, "metadata")["uid"] = trialCR },
 		"policy reverted": func(s *expansionTrial) {
 			delete(clusterSSHStorageMap(clusterSSHStorageMap(s.db, "spec"), "postgresql"), "synchronous")
 		},
-		"database system":        func(s *expansionTrial) { s.p.system++ },
-		"replay behind":          func(s *expansionTrial) { s.g.replicas[1].replay-- },
-		"missing earlier marker": func(s *expansionTrial) { s.g.replicas[0].acknowledged = "ack-17/ack-19" },
-		"old primary unfenced":   func(s *expansionTrial) { s.g.replicas[1].fencedOldPrimary = false },
-		"unproven promotion":     func(s *expansionTrial) { s.g.replicas[1].timeline++; s.g.replicas[1].replay++ },
+		"database system":          func(s *expansionTrial) { s.p.system++ },
+		"replay behind":            func(s *expansionTrial) { s.g.replicas[1].replay-- },
+		"missing earlier marker":   func(s *expansionTrial) { s.g.replicas[0].acknowledged = "ack-17/ack-19" },
+		"old primary unfenced":     func(s *expansionTrial) { s.g.replicas[1].fencedOldPrimary = false },
+		"primary mismatch":         func(s *expansionTrial) { clusterSSHStorageMap(s.db, "status")["currentPrimary"] = "b" },
+		"primary switching":        func(s *expansionTrial) { clusterSSHStorageMap(s.db, "status")["targetPrimary"] = "c" },
+		"incomplete readiness":     func(s *expansionTrial) { clusterSSHStorageMap(s.db, "status")["readyInstances"] = 2 },
+		"primary storage mismatch": func(s *expansionTrial) { s.g.primary.storage = "pv-c"; s.g.canary = s.g.lineup() },
+		"sibling history":          func(s *expansionTrial) { s.g.replicas[1].history = "history-other" },
+		"one advanced replica":     func(s *expansionTrial) { s.g.replicas[1].timeline++; s.g.replicas[1].provenHistory = true },
+		"unproven promotion":       func(s *expansionTrial) { s.g.replicas[1].timeline++; s.g.replicas[1].replay++ },
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := protectedTrial()
@@ -427,11 +436,33 @@ func TestExpansionReopenRejectsStaleGrant(t *testing.T) {
 		})
 	}
 	s := protectedTrial()
-	s.g.replicas[1].timeline++
-	s.g.replicas[1].provenHistory = true
-	expired := s.grant()
+	prior := s.grant()
+	// All members prove the same descendant branch, the old writer is
+	// fenced, and the independent current primary agrees with CNPG.
+	s.g.primary = expansionPrimary{"b", "pv-b", "history-12", s.p.system, s.p.timeline + 1}
+	s.db["status"] = map[string]any{"currentPrimary": "b", "targetPrimary": "b", "readyInstances": 3}
+	status := clusterSSHStorageMap(s.published, "status")
+	status["primary"], status["standbyNames"] = "b", []any{"a", "c"}
+	for i := range s.g.replicas {
+		replica := &s.g.replicas[i]
+		replica.timeline++
+		replica.history, replica.provenHistory = "history-12", true
+	}
+	if s.g.next(s.p, s.origin, s.now) != "hold" || s.write(prior) {
+		t.Fatal("reused old canary after promotion")
+	}
+	s.g.canary = s.g.lineup()
+	fresh := s.grant()
+	if s.write(prior) || s.write(fresh) {
+		t.Fatal("promotion inherited or issued authority")
+	}
+	s.g.current = &fresh
+	expired := fresh
 	expired.until = s.now
-	if s.write(expired) || !s.write(s.grant()) || s.effects["write"] != 1 {
+	// Query order and normal WAL advancement do not revoke a valid grant.
+	s.g.replicas[0], s.g.replicas[2] = s.g.replicas[2], s.g.replicas[0]
+	s.g.replicas[1].replay++
+	if s.write(expired) || s.write(prior) || !s.write(fresh) || s.effects["write"] != 1 {
 		t.Fatal("recovery or expiry")
 	}
 }

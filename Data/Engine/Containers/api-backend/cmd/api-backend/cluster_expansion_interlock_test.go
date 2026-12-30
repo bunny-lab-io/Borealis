@@ -24,7 +24,7 @@ func TestExpansionInterlockRestarts(t *testing.T) {
 	closed, open := old.transition(p.operation.ID, true), old.transition(p.operation.ID, false)
 	g := expansionGate{actor: controller, quorum: old, sql: old, owner: owner, until: now.Add(time.Minute), votes: true, lease: true, sqlCommits: true, settled: true}
 	permits := func(g expansionGate, f expansionFence) bool {
-		return g.permits(p, old, expansionGrant{g.owner, f, g.until}, now)
+		return g.permits(p, old, expansionGrant{g.owner, f, g.until, g.lineup()}, now)
 	}
 	check := func(g expansionGate, want string) {
 		t.Helper()
@@ -60,11 +60,12 @@ func TestExpansionInterlockRestarts(t *testing.T) {
 	check(g, "observe") // successful lease renewal cannot adopt the previous owner’s plan
 	p.operation = g.owner
 	g.protected = true
+	g.primary = expansionPrimary{"A", "a", "history-11", p.system, p.timeline}
 	for i := range g.replicas {
-		g.replicas[i] = expansionReplica{string(rune(65 + i)), string(rune(97 + i)), p.system, p.timeline, p.flush, p.marker, true, false}
+		g.replicas[i] = expansionReplica{string(rune(65 + i)), string(rune(97 + i)), p.system, p.timeline, p.flush, p.marker, "history-11", true, false}
 	}
 	check(g, "observe")
-	g.canary = true
+	g.canary = g.lineup()
 	check(g, "prepare SQL for reopen")
 	g.sql = open // SQL commit acknowledgement lost, restart here
 	check(g, "open quorum")
@@ -81,13 +82,16 @@ func TestExpansionInterlockRestarts(t *testing.T) {
 	}
 	g.replicas[1].timeline++
 	g.replicas[1].provenHistory = true
+	check(g, "hold")
+	g.replicas[1].timeline--
+	g.replicas[1].provenHistory = false
 	check(g, "open quorum")
 	g.quorum = open // CAS reply lost
 	check(g, "complete")
 	if permits(g, open) {
 		t.Fatal("open gate issued authority")
 	}
-	g.current = &expansionGrant{owner: g.owner, fence: open, until: g.until}
+	g.current = &expansionGrant{owner: g.owner, fence: open, until: g.until, lineup: g.lineup()}
 	if !permits(g, open) || permits(g, old) {
 		t.Fatal("grant mismatch")
 	}
