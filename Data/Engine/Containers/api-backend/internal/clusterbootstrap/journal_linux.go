@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -148,6 +150,63 @@ func (s mutationState) valid() bool {
 	return pending <= 1 && (s.Version >= 3) == continued && (s.Version == 4) == hostContinued
 }
 
+// The initial host and the joining host serialize on the same lock. Passive
+// observation must not create a lock file, even on an uninitialized host.
+func lockMutationRoot(path string, create bool) (*os.Root, *os.File, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, nil, ErrMutationJournal
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil || abs != real {
+		return nil, nil, ErrMutationJournal
+	}
+	root, err := os.OpenRoot(abs)
+	if err != nil {
+		return nil, nil, ErrMutationJournal
+	}
+	info, err := root.Stat(".")
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		root.Close()
+		return nil, nil, ErrMutationJournal
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || int(stat.Uid) != os.Geteuid() {
+		root.Close()
+		return nil, nil, ErrMutationJournal
+	}
+	var lock *os.File
+	if create {
+		lock, err = root.OpenFile("mutation.lock", os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
+	}
+	if create && err == nil {
+		// Establish exact permissions only for a file this call created. Never
+		// repair permissions on an existing foreign/unsafe lock file.
+		if lock.Chmod(0o600) != nil {
+			lock.Close()
+			root.Close()
+			return nil, nil, ErrMutationJournal
+		}
+	} else if !create || errors.Is(err, os.ErrExist) {
+		lock, err = root.OpenFile("mutation.lock", os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	}
+	if err != nil {
+		root.Close()
+		return nil, nil, ErrMutationJournal
+	}
+	if !mutationFileValid(lock, 0) {
+		lock.Close()
+		root.Close()
+		return nil, nil, ErrMutationJournal
+	}
+	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
+		lock.Close()
+		root.Close()
+		return nil, nil, ErrMutationBusy
+	}
+	return root, lock, nil
+}
+
 func mutationFileValid(file *os.File, maxSize int64) bool {
 	info, err := file.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 || info.Size() > maxSize {
@@ -198,53 +257,9 @@ func openMutationJournal(ctx context.Context, path string, owner SessionBinding,
 		}
 		return nil
 	}
-	abs, err := filepath.Abs(path)
+	root, lock, err := lockMutationRoot(path, true)
 	if err != nil {
-		return nil, ErrMutationJournal
-	}
-	real, err := filepath.EvalSymlinks(abs)
-	if err != nil || abs != real {
-		return nil, ErrMutationJournal
-	}
-	root, err := os.OpenRoot(abs)
-	if err != nil {
-		return nil, ErrMutationJournal
-	}
-	info, err := root.Stat(".")
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
-		root.Close()
-		return nil, ErrMutationJournal
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(stat.Uid) != os.Geteuid() {
-		root.Close()
-		return nil, ErrMutationJournal
-	}
-	lock, err := root.OpenFile("mutation.lock", os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
-	if err == nil {
-		// Establish exact permissions only for a file this call created. Never
-		// repair permissions on an existing foreign/unsafe lock file.
-		if lock.Chmod(0o600) != nil {
-			lock.Close()
-			root.Close()
-			return nil, ErrMutationJournal
-		}
-	} else if errors.Is(err, os.ErrExist) {
-		lock, err = root.OpenFile("mutation.lock", os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	}
-	if err != nil {
-		root.Close()
-		return nil, ErrMutationJournal
-	}
-	if !mutationFileValid(lock, 0) {
-		lock.Close()
-		root.Close()
-		return nil, ErrMutationJournal
-	}
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		lock.Close()
-		root.Close()
-		return nil, ErrMutationBusy
+		return nil, err
 	}
 	j := &MutationJournal{root: root, lock: lock, check: checked, executor: executor, quiescent: quiescent}
 	fail := func(err error) (*MutationJournal, error) { j.Close(); return nil, err }
@@ -304,47 +319,58 @@ func (j *MutationJournal) persist(ctx context.Context) error {
 		j.failed = true
 		return ErrMutationJournal
 	}
+	if err := publishJournalFile(ctx, j.root, mutationJournalName, raw, false, j.authority); err != nil {
+		j.failed = true
+		return err
+	}
+	return nil
+}
+
+// Only publish fixed, package-owned names inside a locked private root.
+func publishJournalFile(ctx context.Context, root *os.Root, destination string, raw []byte, createOnly bool, check func(context.Context) error) error {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		j.failed = true
 		return ErrMutationJournal
 	}
 	temporary := "mutation-next-" + hex.EncodeToString(nonce[:])
-	file, err := j.root.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	file, err := root.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		j.failed = true
 		return ErrMutationJournal
 	}
-	defer j.root.Remove(temporary)
+	defer root.Remove(temporary)
 	if file.Chmod(0o600) != nil {
 		file.Close()
-		j.failed = true
 		return ErrMutationJournal
 	}
 	_, writeErr := file.Write(raw)
 	syncErr := file.Sync()
 	closeErr := file.Close()
 	if writeErr != nil || syncErr != nil || closeErr != nil {
-		j.failed = true
 		return ErrMutationJournal
 	}
-	if j.authority(ctx) != nil {
-		j.failed = true
+	if check(ctx) != nil {
 		return ErrSessionAuthority
 	}
-	if j.root.Rename(temporary, mutationJournalName) != nil {
-		j.failed = true
+	if createOnly {
+		dir, err := root.Open(".")
+		if err != nil {
+			return ErrMutationJournal
+		}
+		moveErr := unix.Renameat2(int(dir.Fd()), temporary, int(dir.Fd()), destination, unix.RENAME_NOREPLACE)
+		closeErr := dir.Close()
+		if moveErr != nil || closeErr != nil {
+			return ErrMutationJournal
+		}
+	} else if root.Rename(temporary, destination) != nil {
 		return ErrMutationJournal
 	}
-	directory, err := j.root.Open(".")
+	directory, err := root.Open(".")
 	if err != nil {
-		j.failed = true
 		return ErrMutationJournal
 	}
 	syncErr = directory.Sync()
 	closeErr = directory.Close()
 	if syncErr != nil || closeErr != nil {
-		j.failed = true
 		return ErrMutationJournal
 	}
 	return nil

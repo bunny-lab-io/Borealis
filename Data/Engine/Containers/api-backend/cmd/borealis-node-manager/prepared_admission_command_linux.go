@@ -22,11 +22,18 @@ import (
 // or move into a separate service. Existing systemd actions retain their own
 // service/journal reconciliation requirements.
 func runPreparedAdmissionCommand(ctx context.Context, workdir, binary string, args ...string) ([]byte, error) {
+	return runPreparedAdmissionInput(ctx, workdir, nil, binary, args...)
+}
+
+func runPreparedAdmissionInput(ctx context.Context, workdir string, input []byte, binary string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	command := exec.Command(binary, args...)
 	command.Dir = workdir
+	if input != nil {
+		command.Stdin = bytes.NewReader(input)
+	}
 	command.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	var output bytes.Buffer
 	command.Stdout, command.Stderr = &output, &output
