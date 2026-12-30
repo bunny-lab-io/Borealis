@@ -24,16 +24,21 @@ func TestInitialSQLIdentity(t *testing.T) {
 }
 
 func TestProjectedSQLDestination(t *testing.T) {
-	good := "postgresql://borealis:fixture@borealis-postgres-rw.borealis.svc:5432/borealis"
-	for _, suffix := range []string{"", "?sslmode=require", "?sslmode=verify-full"} {
+	good := "postgresql://borealis:fixture@borealis-postgres-rw.borealis:5432/borealis"
+	if v, e := initialSQLRouteURL(good); e != nil || v != good+"?sslmode=require" {
+		t.Fatal("pinned CNPG uri does not require TLS")
+	}
+	for _, suffix := range []string{"?sslmode=require", "?sslmode=verify-ca", "?sslmode=verify-full"} {
 		if v, e := initialSQLRouteURL(good + suffix); e != nil || v != good+suffix {
 			t.Fatal("valid projected key denied")
 		}
 	}
-	for _, bad := range []string{strings.Replace(good, "-rw", "-ro", 1), strings.Replace(good, "-rw.borealis.svc", "-rw.other", 1),
+	for _, bad := range []string{strings.Replace(good, "-rw", "-ro", 1), strings.Replace(good, "-rw.borealis", "-rw.other", 1),
+		strings.Replace(good, ".borealis:", ":", 1), strings.Replace(good, ".borealis:", ".borealis.svc.cluster.local:", 1),
+		strings.Replace(good, ":5432", "", 1),
 		strings.Replace(good, "borealis:fixture", "postgres:fixture", 1), strings.Replace(good, ":5432", ":5433", 1),
 		good + "?sslmode=disable", good + "?host=other", good + "?sslmode=require&user=postgres", good + "#fragment", good + "/other",
-		"host=postgres-db", strings.Replace(good, "-postgres-rw.borealis.svc", "", 1)} {
+		"host=postgres-db", strings.Replace(good, "-postgres-rw.borealis", "", 1)} {
 		if v, e := initialSQLRouteURL(bad); e == nil || v != "" {
 			t.Fatal("unexpected destination accepted")
 		}

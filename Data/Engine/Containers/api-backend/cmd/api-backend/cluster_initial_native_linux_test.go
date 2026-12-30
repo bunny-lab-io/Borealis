@@ -84,7 +84,7 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 	doc["metadata"] = map[string]any{"name": "borealis-postgres", "namespace": "borealis", "labels": map[string]any{"app.kubernetes.io/part-of": "borealis"}}
 	spec := clusterSSHStorageMap(doc, "spec")
 	spec["failoverDelay"], spec["enableSuperuserAccess"], spec["imageName"] = 10, false, operand
-	spec["bootstrap"] = map[string]any{"initdb": map[string]any{"database": "borealis", "owner": "borealis", "secret": map[string]string{"name": "borealis-postgres-app"}}}
+	spec["bootstrap"] = map[string]any{"initdb": map[string]any{"database": "borealis", "owner": "borealis"}}
 	spec["managed"] = map[string]any{"roles": []any{map[string]any{"name": "borealis", "ensure": "present", "login": true, "inherit": true, "inRoles": []string{"pg_read_all_stats"}}}}
 	spec["postgresql"] = map[string]any{"parameters": map[string]string{"synchronous_commit": "on"}}
 	spec["backup"] = map[string]any{"volumeSnapshot": map[string]string{"className": "borealis-longhorn-snapshot", "snapshotOwnerReference": "backup"}}
@@ -145,6 +145,11 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 			name, kind, group := initialWireGuardName, "secrets", ""
 			if path == clusterSSHStoragePostgresPath {
 				name, kind, group = "borealis-postgres", "clusters", "postgresql.cnpg.io"
+			} else if path == initialAppPath {
+				if req.Header.Get("Accept") != "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1" {
+					t.Fatal("full credential request")
+				}
+				name = initialAppSecret
 			} else if path == expansionProjection {
 				name, kind, group = "borealis", "borealisclusters", "engine.borealis.io"
 			} else if path != secretPath {
@@ -223,6 +228,11 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 		t.Fatal("unsettled request advanced", err)
 	}
 	unsettled = false
+	f.objects[initialAppPath] = sshStorageObject("meta.k8s.io/v1", "PartialObjectMetadata", "borealis", initialAppSecret)
+	if err := run(); !errors.Is(err, errInitialNative) || posts != 1 {
+		t.Fatal("foreign namesake permitted CNPG creation", err, posts)
+	}
+	delete(f.objects, initialAppPath)
 	if err := run(); !errors.Is(err, clusterbootstrap.ErrMutationUnknown) || posts != 2 {
 		t.Fatal("first database submission", err, posts)
 	}
@@ -250,6 +260,12 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 		t.Fatal("incompatible initial sizing", err)
 	}
 	requested["instances"] = 1
+	initdb := clusterSSHStorageMap(clusterSSHStorageMap(requested, "bootstrap"), "initdb")
+	initdb["secret"] = map[string]any{"name": initialAppSecret}
+	if err := run(); !errors.Is(err, errInitialNative) {
+		t.Fatal("user-provided source accepted", err)
+	}
+	delete(initdb, "secret")
 	role := clusterSSHStorageMap(requested, "managed")["roles"].([]any)[0].(map[string]any)
 	role["superuser"] = true
 	if err := run(); !errors.Is(err, errInitialNative) {

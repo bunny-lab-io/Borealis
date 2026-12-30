@@ -25,7 +25,7 @@ func runTestInitializer(ctx context.Context, q initialSQLRequest) (initialSQLRep
 		return initialSQLReply{}, err
 	}
 	cmd := exec.CommandContext(ctx, "/borealis-initial-db", base64.RawURLEncoding.EncodeToString(raw))
-	cmd.Env = []string{"BOREALIS_DATABASE_URL=postgresql://borealis:fixture@borealis-postgres-rw:5432/borealis?sslmode=require", "PGOPTIONS=--invalid-setting"}
+	cmd.Env = []string{"BOREALIS_DATABASE_URL=postgresql://borealis:fixture@borealis-postgres-rw.borealis:5432/borealis", "PGOPTIONS=--invalid-setting"}
 	output, err := cmd.CombinedOutput()
 	if len(output) != 0 {
 		return initialSQLReply{}, errors.New("initializer emitted unexpected diagnostics")

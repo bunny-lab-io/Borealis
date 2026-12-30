@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -38,7 +39,6 @@ func (p initialNativePlan) initialSpec(spec map[string]any) bool {
 		!validClusterPostgresImageReferences(p.operand, p.postgresIndex) {
 		return false
 	}
-	init := clusterSSHStorageMap(clusterSSHStorageMap(spec, "bootstrap"), "initdb")
 	pg, storage, affinity := clusterSSHStorageMap(spec, "postgresql"), clusterSSHStorageMap(spec, "storage"), clusterSSHStorageMap(spec, "affinity")
 	backup := clusterSSHStorageMap(clusterSSHStorageMap(spec, "backup"), "volumeSnapshot")
 	_, bounded := clusterSSHWorkloadResources("postgres", spec["resources"])
@@ -56,8 +56,7 @@ func (p initialNativePlan) initialSpec(spec map[string]any) bool {
 		clusterSSHStorageStrings(role["inRoles"], "pg_read_all_stats") &&
 		spec["imageName"] == p.operand && spec["instances"] == json.Number("1") && bounded &&
 		spec["failoverDelay"] == json.Number("10") && spec["enableSuperuserAccess"] == false && spec["imageCatalogRef"] == nil &&
-		init["database"] == "borealis" && init["owner"] == "borealis" && clusterSSHStorageMap(init, "secret")["name"] == "borealis-postgres-app" &&
-		clusterSSHStorageMap(spec, "bootstrap")["recovery"] == nil && clusterSSHStorageMap(spec, "bootstrap")["pg_basebackup"] == nil &&
+		initialGeneratedCredential(spec) && role["passwordSecret"] == nil && (role["disablePassword"] == nil || role["disablePassword"] == false) &&
 		storage["storageClass"] == "borealis-longhorn-local" && storage["size"] == "20Gi" &&
 		backup["className"] == "borealis-longhorn-snapshot" && backup["snapshotOwnerReference"] == "backup" &&
 		clusterSSHStorageMap(affinity, "nodeSelector")["borealis.io/engine-node"] == "true" && affinity["enablePodAntiAffinity"] == true &&
@@ -104,6 +103,12 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 		q.Action = initialSQLMember
 	}
 	reply, err := p.initialize(ctx, q, func(ctx context.Context) error { return ctx.Err() })
+	if errors.Is(err, errInitialCredentialPending) {
+		// The operator may publish the Secret version after the primary
+		// becomes Ready. A later reconciliation will reread both objects.
+		o.Live = databaseObservation{}
+		return nil
+	}
 	if err != nil {
 		return err
 	}

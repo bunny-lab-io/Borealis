@@ -101,8 +101,11 @@ render_k3s_postgres_statefulset_manifest postgres:fixture fixture 999 999 \
             db = cluster["spec"]
             self.assertEqual((db["storage"]["storageClass"], db["imageName"], db["instances"], db["resources"]),
                              (storage["metadata"]["name"], image, 1, expected))
-            self.assertEqual(db["bootstrap"], {"initdb": {"database": "borealis", "owner": "borealis",
-                                                         "secret": {"name": "borealis-postgres-app"}}})
+            self.assertEqual(db["bootstrap"], {"initdb": {"database": "borealis", "owner": "borealis"}})
+            # Only fresh bootstrap requests operator-generated credentials.
+            template = (CLUSTER / "postgres.yaml").read_text()
+            legacy = list(yaml.safe_load_all(RENDERER.render(template, profile, 1)))[2]
+            self.assertEqual(legacy["spec"]["bootstrap"]["initdb"]["secret"], {"name": "borealis-postgres-app"})
             self.assertNotIn("synchronous", db["postgresql"])
             self.assertEqual(schedule["spec"]["backupOwnerReference"], "cluster")
         for args in (("1", "3Gi", "postgres:latest"), ("1", "3Gi", image + "\n"), ("99m", "2Gi", image)):

@@ -122,4 +122,10 @@ def initial_cluster(cpu_limit, memory_limit, operand):
     manifest = render_profile(template, resources, 1)
     if "imageName:" in manifest:
         raise ValueError("conflicting operand source")
+    # Pinned CNPG generates its application Secret only when initdb has no
+    # explicit source. Never change the shared conversion or recovery input.
+    source = "      secret: {name: borealis-postgres-app}\n"
+    if manifest.count(source) != 1:
+        raise ValueError("expected exactly one application credential source")
+    manifest = manifest.replace(source, "", 1)
     return manifest.replace("  instances: 1\n", f"  instances: 1\n  imageName: {operand}\n", 1)

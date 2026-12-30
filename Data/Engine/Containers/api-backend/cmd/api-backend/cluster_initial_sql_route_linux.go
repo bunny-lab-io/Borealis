@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
 	"strconv"
 )
 
@@ -14,8 +17,84 @@ const (
 	initialRWSlicePath   = "/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices?labelSelector=kubernetes.io%2Fservice-name%3D" + initialRWService
 )
 
+const initialAppSecret = "borealis-postgres-app"
+const initialAppPath = initialSecretPrefix + initialAppSecret
+
+// CNPG 1.30.3 can leave an unowned namesake untouched. Only the original
+// authorized host asks for metadata. Neither the controller nor this client
+// receives a copy of the credential from the operator.
+type initialAppMetadata struct {
+	clusterNativeObservationObject
+	missing bool
+}
+
+func (*initialAppMetadata) partialMetadataPath() string { return initialAppPath }
+
+func (o *initialAppMetadata) readMissing(path string, body io.Reader) error {
+	missing, err := originalResourceMissing(path, initialSecretPrefix, "secrets", "", body)
+	o.missing = missing
+	return err
+}
+
+var errInitialCredentialPending = errors.New("waiting for CNPG application credential reconciliation")
+
+func readInitialAppMetadata(ctx context.Context, k *kubernetesAPIClient) (initialAppMetadata, error) {
+	var o initialAppMetadata
+	if k.clusterSSHPrivateJSON(ctx, http.MethodGet, initialAppPath, nil, &o) != nil ||
+		ctx.Err() != nil || o.missing != (o.clusterNativeObservationObject == nil) || (!o.missing && len(o.clusterNativeObservationObject) != 3) {
+		return initialAppMetadata{}, errInitialNative
+	}
+	return o, nil
+}
+
+// A nil Cluster requires positive absence immediately before creation. An
+// existing installation, restore or update may not use this fresh-only path.
+func observeInitialCredential(ctx context.Context, k *kubernetesAPIClient, cluster map[string]any) (clusterSSHStorageIdentity, error) {
+	var none clusterSSHStorageIdentity
+	o, err := readInitialAppMetadata(ctx, k)
+	if err != nil {
+		return none, err
+	}
+	if cluster == nil {
+		if !o.missing {
+			return none, errInitialNative
+		}
+		return none, nil
+	}
+	obj := o.clusterNativeObservationObject
+	owner, ok := clusterSSHStorageMetadata(cluster, "postgresql.cnpg.io/v1", "Cluster", "borealis")
+	if !ok || owner.Name != "borealis-postgres" || !initialGeneratedCredential(clusterSSHStorageMap(cluster, "spec")) {
+		return none, errInitialNative
+	}
+	if o.missing {
+		return none, errInitialCredentialPending
+	}
+	id, ok := clusterSSHStorageMetadata(obj, "meta.k8s.io/v1", "PartialObjectMetadata", "borealis")
+	labels := clusterSSHStorageMap(clusterSSHStorageMap(obj, "metadata"), "labels")
+	if !ok || id.Name != initialAppSecret || id.UID == owner.UID || !clusterSSHStorageOwner(obj, owner) ||
+		labels["cnpg.io/cluster"] != owner.Name || labels["cnpg.io/userType"] != "app" ||
+		labels["app.kubernetes.io/managed-by"] != "cloudnative-pg" || labels["cnpg.io/reload"] != "true" {
+		return none, errInitialNative
+	}
+	// A rotation can precede the operator's status update. Wait without
+	// accepting old status, replacing a Secret or retrying a pending mutation.
+	versions := clusterSSHStorageMap(clusterSSHStorageMap(cluster, "status"), "secretsResourceVersion")
+	if id.Revision != versions["applicationSecretVersion"] {
+		return none, errInitialCredentialPending
+	}
+	return id, nil
+}
+
+func initialGeneratedCredential(spec map[string]any) bool {
+	bootstrap := clusterSSHStorageMap(spec, "bootstrap")
+	init := clusterSSHStorageMap(bootstrap, "initdb")
+	_, supplied := init["secret"]
+	return !supplied && len(bootstrap) == 1 && init["database"] == "borealis" && init["owner"] == "borealis"
+}
+
 type initialSQLRoute struct {
 	service, pod, address string
+	credential            clusterSSHStorageIdentity
 }
 
 // Check both ends of the Service binding. The helper separately checks
@@ -37,6 +116,10 @@ func (l initialSQLLauncher) route(ctx context.Context, storage firstDatabase, m 
 		status["systemID"] != strconv.FormatUint(storage.SystemID, 10) || status["instances"] != json.Number("1") ||
 		status["readyInstances"] != json.Number("1") || clusterSSHStorageMap(cluster, "spec")["instances"] != json.Number("1") {
 		return none, errInitialNative
+	}
+	credential, err := observeInitialCredential(ctx, l.kube, cluster)
+	if err != nil {
+		return none, err
 	}
 	service, err := get(initialRWServicePath)
 	svc, ok := clusterSSHStorageMetadata(service, "v1", "Service", "borealis")
@@ -91,5 +174,5 @@ func (l initialSQLLauncher) route(ctx context.Context, storage firstDatabase, m 
 		!recoveryApplicationIP(ip) || ip == spec["clusterIP"] || !clusterSSHStorageStrings(endpoint["addresses"], ip) {
 		return none, errInitialNative
 	}
-	return initialSQLRoute{service: svc.UID, pod: id.UID, address: ip}, ctx.Err()
+	return initialSQLRoute{service: svc.UID, pod: id.UID, address: ip, credential: credential}, ctx.Err()
 }

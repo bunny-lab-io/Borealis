@@ -677,6 +677,14 @@ func (c *kubernetesAPIClient) clusterSSHPrivateJSONWithin(ctx context.Context, m
 	}
 	request.Header.Set("Authorization", "Bearer "+c.token)
 	request.Header.Set("Accept", "application/json")
+	if partial, ok := out.(interface{ partialMetadataPath() string }); ok {
+		if method != http.MethodGet || body != nil || path != partial.partialMetadataPath() {
+			return clusterbootstrap.ErrPreparationConfig
+		}
+		// Never negotiate a full object as fallback. The caller also checks
+		// the returned kind before accepting any metadata.
+		request.Header.Set("Accept", "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1")
+	}
 	if body != nil {
 		if method == http.MethodPatch {
 			request.Header.Set("Content-Type", "application/merge-patch+json")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -20,16 +21,17 @@ type initialSQLLauncher struct {
 	image string
 }
 
-// Match the CNPG initializer's one-key audience in Engine.sh. In particular
-// this is NOT a node action Pod: no socket, mounts, token or host credential.
-func (l initialSQLLauncher) job(req initialSQLRequest) (string, map[string]any, error) {
+// The fresh-only initializer uses one application key. Bind the Job to
+// the observed credential revision so a retry cannot adopt an older result.
+func (l initialSQLLauncher) job(req initialSQLRequest, credential clusterSSHStorageIdentity) (string, map[string]any, error) {
 	raw, err := json.Marshal(req)
-	if !protectedBuild || err != nil || base64.RawURLEncoding.EncodedLen(len(raw)) > 32<<10 || !req.valid(time.Now()) || !vipScopeUUID(req.Nonce) ||
+	if !protectedBuild || credential.Name != initialAppSecret || !vipScopeUUID(credential.UID) || credential.Revision == "" ||
+		err != nil || base64.RawURLEncoding.EncodedLen(len(raw)) > 32<<10 || !req.valid(time.Now()) || !vipScopeUUID(req.Nonce) ||
 		!(clusterbootstrap.InitialWorkload{Role: "site-worker"}).ValidImage(l.image) {
 		return "", nil, errInitialNative
 	}
 	name := "borealis-initial-db-" + strings.ReplaceAll(req.Nonce, "-", "")
-	step := "initial-db:" + req.Nonce
+	step := "initial-db:" + req.Nonce + ":" + initialDigest(credential)
 	job := map[string]any{
 		"apiVersion": "batch/v1", "kind": "Job",
 		"metadata": map[string]any{
@@ -50,7 +52,7 @@ func (l initialSQLLauncher) job(req initialSQLRequest) (string, map[string]any, 
 						"name": "action", "image": l.image, "imagePullPolicy": "Never",
 						"command": []string{"/usr/local/bin/borealis-initial-db"}, "args": []string{base64.RawURLEncoding.EncodeToString(raw)},
 						"env": []any{map[string]any{"name": "BOREALIS_DATABASE_URL", "valueFrom": map[string]any{"secretKeyRef": map[string]any{
-							"name": "borealis-api-backend-runtime-env", "key": "BOREALIS_DATABASE_URL",
+							"name": initialAppSecret, "key": "uri",
 						}}}},
 						"terminationMessagePath": "/dev/termination-log", "terminationMessagePolicy": "File",
 						"securityContext": map[string]any{"allowPrivilegeEscalation": false, "readOnlyRootFilesystem": true,
@@ -122,11 +124,14 @@ func (l initialSQLLauncher) run(ctx context.Context, req initialSQLRequest, chec
 		return none, errInitialNative
 	}
 	route, err := l.route(ctx, req.Storage, req.Member)
+	if errors.Is(err, errInitialCredentialPending) {
+		return none, err
+	}
 	if err != nil || req.Primary != "" && route.address != req.Primary {
 		return none, fmt.Errorf("initializer RW route: %w", errInitialNative)
 	}
 	req.Primary = route.address
-	name, want, err := l.job(req)
+	name, want, err := l.job(req, route.credential)
 	if err != nil || l.kube == nil || check == nil || check(ctx) != nil || ctx.Err() != nil {
 		return none, errInitialNative
 	}
@@ -147,6 +152,13 @@ func (l initialSQLLauncher) run(ctx context.Context, req initialSQLRequest, chec
 		if l.kube.clusterSSHPrivateJSON(ctx, http.MethodPost, initialJobPath+"?dryRun=All&fieldValidation=Strict", want, &dry) != nil ||
 			!initialSQLJobMatches(dry, want, clusterSSHStorageText(clusterSSHStorageMap(dry, "metadata"), "uid")) {
 			return none, fmt.Errorf("initializer Job admission: %w", errInitialNative)
+		}
+		// Admission may have stalled across a rotation or owner change. A
+		// resourceVersion binds the exact object inspected before dry-run.
+		observed, readErr := readInitialAppMetadata(ctx, l.kube)
+		now, ok := clusterSSHStorageMetadata(observed.clusterNativeObservationObject, "meta.k8s.io/v1", "PartialObjectMetadata", "borealis")
+		if readErr != nil || !ok || now != route.credential {
+			return none, errInitialNative
 		}
 		if check(ctx) != nil || !req.valid(time.Now()) || ctx.Err() != nil {
 			return none, clusterbootstrap.ErrSessionAuthority

@@ -205,7 +205,10 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 	current := func() bool {
 		var ok bool
 		return ctx.Err() == nil && tx.QueryRowContext(ctx, `SELECT inet_server_addr()=$1::inet AND inet_server_port()=5432 AND
-   extract(epoch FROM clock_timestamp()) < $2 AND session_user='borealis'`, q.Primary, q.Expires).Scan(&ok) == nil && ok
+   extract(epoch FROM clock_timestamp()) < $2 AND session_user='borealis' AND current_user=session_user AND
+   r.rolcanlogin AND r.rolinherit AND NOT (r.rolsuper OR r.rolcreatedb OR r.rolcreaterole OR r.rolreplication OR r.rolbypassrls)
+   FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.oid=d.datdba
+   WHERE d.datname=current_database() AND r.rolname=current_user`, q.Primary, q.Expires).Scan(&ok) == nil && ok
 	}
 	if !current() || !initialRWMatches(ctx, tx, q.Storage.SystemID) {
 		return bad()
@@ -359,15 +362,15 @@ func initialSQLRouteURL(raw string) (string, error) {
 	if !ok || pass == "" || strings.ContainsAny(pass, "\x00\r\n") {
 		return "", errBootstrapPassive
 	}
-	switch strings.TrimSuffix(u.Host, ":5432") {
-	case "borealis-postgres-rw", "borealis-postgres-rw.borealis", "borealis-postgres-rw.borealis.svc", "borealis-postgres-rw.borealis.svc.cluster.local":
-	default:
+	// CNPG 1.30.3 emits the exact namespaced host and port under uri.
+	// Do not accept the fqdn-uri key or a namespace-relative service alias.
+	if u.Host != initialRWService+".borealis:5432" || u.String() != raw {
 		return "", errBootstrapPassive
 	}
-	// A missing parameter retains lib/pq's require default. Never downgrade
-	// the projected mode, nor accept caller-supplied certificate paths.
 	switch u.RawQuery {
-	case "", "sslmode=require", "sslmode=verify-ca", "sslmode=verify-full":
+	case "":
+		u.RawQuery = "sslmode=require"
+	case "sslmode=require", "sslmode=verify-ca", "sslmode=verify-full":
 	default:
 		return "", errBootstrapPassive
 	}

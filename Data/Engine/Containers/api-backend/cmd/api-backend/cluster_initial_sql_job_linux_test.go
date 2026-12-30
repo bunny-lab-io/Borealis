@@ -37,7 +37,7 @@ func testSQLLauncher(t *testing.T, q initialSQLRequest) (initialSQLLauncher, *in
 	cluster := sshStorageObject("postgresql.cnpg.io/v1", "Cluster", "borealis", "borealis-postgres")
 	clusterSSHStorageMap(cluster, "metadata")["uid"] = q.Storage.ClusterUID
 	const podName = "borealis-postgres-1"
-	cluster["spec"] = map[string]any{"instances": 1}
+	cluster["spec"] = map[string]any{"instances": 1, "bootstrap": map[string]any{"initdb": map[string]any{"database": "borealis", "owner": "borealis"}}}
 	cluster["status"] = map[string]any{"instances": 1, "systemID": strconv.FormatUint(q.Storage.SystemID, 10), "currentPrimary": podName, "targetPrimary": podName, "readyInstances": 1}
 	f.objects[clusterSSHStoragePostgresPath] = cluster
 	labels := map[string]any{"cnpg.io/cluster": "borealis-postgres", "cnpg.io/instanceRole": "primary"}
@@ -45,6 +45,13 @@ func testSQLLauncher(t *testing.T, q initialSQLRequest) (initialSQLLauncher, *in
 		meta := clusterSSHStorageMap(obj, "metadata")
 		return []any{map[string]any{"apiVersion": obj["apiVersion"], "kind": obj["kind"], "uid": meta["uid"], "name": meta["name"], "controller": true}}
 	}
+	secret := sshStorageObject("meta.k8s.io/v1", "PartialObjectMetadata", "borealis", initialAppSecret)
+	sm := clusterSSHStorageMap(secret, "metadata")
+	sm["ownerReferences"] = owner(cluster)
+	sm["labels"] = map[string]any{"cnpg.io/cluster": "borealis-postgres", "cnpg.io/userType": "app", "cnpg.io/reload": "true", "app.kubernetes.io/managed-by": "cloudnative-pg"}
+	sm["resourceVersion"] = "12"
+	clusterSSHStorageMap(cluster, "status")["secretsResourceVersion"] = map[string]any{"applicationSecretVersion": "12"}
+	f.objects[initialAppPath] = secret
 	f.service = sshStorageObject("v1", "Service", "borealis", initialRWService)
 	clusterSSHStorageMap(f.service, "metadata")["ownerReferences"] = owner(cluster)
 	f.service["spec"] = map[string]any{"selector": labels, "type": "ClusterIP", "clusterIP": "10.43.1.7", "ports": []any{
@@ -92,6 +99,8 @@ func (f *initialSQLFacility) transport(r *http.Request) (*http.Response, error) 
 			f.dry++
 			f.admitted = b
 			switch f.fault {
+			case "credential changed before send":
+				clusterSSHStorageMap(f.objects[initialAppPath], "metadata")["uid"] = newClusterUUID()
 			case "denied":
 				return reply(403, "sensitive admission text")
 			case "admission expansion":
@@ -129,7 +138,7 @@ func (f *initialSQLFacility) transport(r *http.Request) (*http.Response, error) 
 		if err != nil || !bytes.Equal(wire, expected) || !sourceJSONEqual(c["command"], []string{"/usr/local/bin/borealis-initial-db"}) ||
 			len(anySlice(c["args"])) != 1 || len(refs) != 1 || c["envFrom"] != nil || c["volumeMounts"] != nil ||
 			spec["automountServiceAccountToken"] != false || spec["serviceAccountName"] != "default" || spec["volumes"] != nil ||
-			clusterSSHStorageMap(clusterSSHStorageMap(refs[0].(map[string]any), "valueFrom"), "secretKeyRef")["name"] != "borealis-api-backend-runtime-env" {
+			!sourceJSONEqual(refs[0], map[string]any{"name": "BOREALIS_DATABASE_URL", "valueFrom": map[string]any{"secretKeyRef": map[string]string{"name": "borealis-postgres-app", "key": "uri"}}}) {
 			f.t.Fatal("initializer exceeded its projected-key or executable boundary")
 		}
 		msg, _ := json.Marshal(initialSQLReply{Request: initialDigest(f.req)})
@@ -142,6 +151,8 @@ func (f *initialSQLFacility) transport(r *http.Request) (*http.Response, error) 
 		f.pod["status"] = map[string]any{"phase": "Succeeded", "containerStatuses": []any{status}}
 		f.job["status"] = map[string]any{"succeeded": 1, "conditions": []any{map[string]any{"type": "Complete", "status": "True"}}}
 		switch f.fault {
+		case "credential changed after send":
+			clusterSSHStorageMap(f.objects[initialAppPath], "metadata")["uid"] = newClusterUUID()
 		case "lost response":
 			return nil, io.ErrUnexpectedEOF
 		case "replacement":
@@ -164,6 +175,17 @@ func (f *initialSQLFacility) transport(r *http.Request) (*http.Response, error) 
 		return reply(201, job)
 	}
 	if r.Method == http.MethodGet {
+		if path == initialAppPath {
+			if r.Header.Get("Accept") != "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1" {
+				f.t.Fatal("requested credential payload")
+			}
+			if f.fault == "credential denied" {
+				return reply(403, "must not be retained")
+			}
+			if f.objects[path] == nil {
+				return reply(404, map[string]any{"apiVersion": "v1", "kind": "Status", "status": "Failure", "code": 404, "reason": "NotFound", "details": map[string]string{"name": initialAppSecret, "kind": "secrets"}})
+			}
+		}
 		if obj, ok := f.objects[path]; ok {
 			return reply(200, obj)
 		}
@@ -194,6 +216,93 @@ func (f *initialSQLFacility) transport(r *http.Request) (*http.Response, error) 
 	}
 	f.t.Fatalf("unapproved initializer request %s %s", r.Method, path)
 	return nil, io.EOF
+}
+
+func TestInitialCredential(t *testing.T) {
+	if !protectedBuild {
+		return
+	}
+	ctx := context.Background()
+	authority := func(context.Context) error { return nil }
+	for _, mode := range []string{"credential denied", "unowned", "wrong UID", "ambiguous owner", "terminating", "wrong database", "restore", "supplied source", "wrong role", "wrong manager", "full Secret", "credential changed before send", "credential changed after send"} {
+		t.Run(mode, func(t *testing.T) {
+			q := testSQLInspection()
+			l, f := testSQLLauncher(t, q)
+			f.fault = mode
+			s := f.objects[initialAppPath]
+			m := clusterSSHStorageMap(s, "metadata")
+			label := clusterSSHStorageMap(m, "labels")
+			refs := m["ownerReferences"].([]any)
+			bootstrap := clusterSSHStorageMap(clusterSSHStorageMap(f.objects[clusterSSHStoragePostgresPath], "spec"), "bootstrap")
+			switch mode {
+			case "unowned":
+				delete(m, "ownerReferences")
+			case "wrong UID":
+				refs[0].(map[string]any)["uid"] = newClusterUUID()
+			case "ambiguous owner":
+				m["ownerReferences"] = append(refs, refs[0])
+			case "terminating":
+				m["deletionTimestamp"] = "2026-12-30T00:00:00Z"
+			case "wrong database":
+				clusterSSHStorageMap(bootstrap, "initdb")["owner"] = "postgres"
+			case "restore":
+				bootstrap["recovery"] = map[string]any{}
+			case "supplied source":
+				clusterSSHStorageMap(bootstrap, "initdb")["secret"] = map[string]string{"name": initialAppSecret}
+			case "wrong role":
+				label["cnpg.io/userType"] = "superuser"
+			case "wrong manager":
+				label["app.kubernetes.io/managed-by"] = "foreign"
+			case "full Secret":
+				s["kind"] = "Secret"
+				s["apiVersion"] = "v1"
+				s["data"] = map[string]string{"uri": "withheld"}
+			}
+			_, err := l.run(ctx, q, authority)
+			if mode == "credential changed after send" {
+				if !errors.Is(err, clusterbootstrap.ErrMutationUnknown) || f.writes != 1 {
+					t.Fatalf("lost credential binding: %v", err)
+				}
+			} else if err == nil || errors.Is(err, errInitialCredentialPending) || f.writes != 0 {
+				t.Fatalf("credential conflict accepted or treated as ordinary delay: %v", err)
+			}
+		})
+	}
+	q := testSQLInspection()
+	l, f := testSQLLauncher(t, q)
+	s := f.objects[initialAppPath]
+	if _, err := observeInitialCredential(ctx, l.kube, nil); err == nil {
+		t.Fatal("would initialize with existing credential")
+	}
+	delete(f.objects, initialAppPath)
+	if _, err := observeInitialCredential(ctx, l.kube, nil); err != nil {
+		t.Fatal("positive absence rejected", err)
+	}
+	if _, err := l.run(ctx, q, authority); !errors.Is(err, errInitialCredentialPending) || f.dry != 0 {
+		t.Fatal("absent credential authorized a Job", err)
+	}
+	f.objects[initialAppPath] = s
+	clusterSSHStorageMap(s, "metadata")["resourceVersion"] = "13"
+	if _, err := l.run(ctx, q, authority); !errors.Is(err, errInitialCredentialPending) || f.dry != 0 {
+		t.Fatal("stale operator status authorized a Job", err)
+	}
+	versions := clusterSSHStorageMap(clusterSSHStorageMap(f.objects[clusterSSHStoragePostgresPath], "status"), "secretsResourceVersion")
+	versions["applicationSecretVersion"] = "13"
+	if _, err := l.run(ctx, q, authority); err != nil || f.writes != 1 {
+		t.Fatal("failed to resume on current credential", err)
+	}
+	clusterSSHStorageMap(s, "metadata")["resourceVersion"] = "14"
+	versions["applicationSecretVersion"] = "14"
+	if _, err := l.run(ctx, q, authority); !errors.Is(err, clusterbootstrap.ErrMutationUnknown) || f.writes != 1 {
+		t.Fatal("accepted stale Job receipt across rotation", err)
+	}
+	q.Nonce = newClusterUUID()
+	f.req = q
+	f.job, f.pod = nil, nil
+	f.writes = 0
+	if _, err := l.run(ctx, q, authority); err != nil || f.writes != 1 {
+		t.Fatal("new independent observation did not bind refreshed credential", err)
+	}
 }
 
 func TestInitialSQLJob(t *testing.T) {

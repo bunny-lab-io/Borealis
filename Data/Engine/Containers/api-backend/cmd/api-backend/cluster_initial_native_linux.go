@@ -183,6 +183,10 @@ func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initi
 				"metadata": map[string]any{"name": initialWireGuardName, "namespace": "borealis"},
 				"data":     map[string][]byte{"server_private.key": []byte(pair.Private + "\n"), "server_public.key": []byte(pair.Public + "\n")}}
 		case bootstrapCreateDB:
+			// CNPG will not take ownership of an existing foreign Secret.
+			if _, err := observeInitialCredential(ctx, p.kube, nil); err != nil {
+				return err
+			}
 			path = strings.TrimSuffix(clusterSSHStoragePostgresPath, "/borealis-postgres")
 			obj = recipe
 		case bootstrapSeedSQL:
