@@ -71,7 +71,7 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 			return errBootstrapPassive
 		}
 		a, enabled, err := readInitialAuthority(ctx, db, media.intent.Seed.ClusterID)
-		if err != nil || enabled || !a.matches(r) || a.initialIntent != media.intent ||
+		if err != nil || enabled && (!r.reached(initialReady) || a.completed(ctx, k, db) != nil) || !a.matches(r) || a.initialIntent != media.intent ||
 			a.Deployment != p.deploymentUID || a.Member != p.member || !maps.Equal(a.Images, pins) ||
 			a.APIServiceUID != p.apiServiceUID || a.WebServiceUID != p.webServiceUID || a.ClusterDigest != native.clusterDigest {
 			return errors.Join(errBootstrapPassive, err)
@@ -86,17 +86,29 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 	h.controller.images = pins
 	return &clusterbootstrap.InitialManager{Node: p.member.Name, Control: func(ctx context.Context, q clusterbootstrap.InitialRequest, who clusterbootstrap.InitialCaller, container string, peer func(context.Context) error) (clusterbootstrap.InitialAnswer, error) {
 		a, enabled, err := readInitialAuthority(ctx, db, h.custody.Intent.Seed.ClusterID)
-		if err != nil || enabled || !q.Valid(time.Now()) || q.Binding != binding || binding != initialDigest(a) ||
+		if err != nil || enabled && q.Action != clusterbootstrap.ObserveInitial || !q.Valid(time.Now()) || q.Binding != binding || binding != initialDigest(a) ||
 			q.Node != p.member.Name || a.Deployment != q.Deployment || !validClusterSSHPreparationDigest(container) || peer == nil || peer(ctx) != nil {
 			return clusterbootstrap.InitialAnswer{}, errors.Join(errBootstrapPassive, err)
 		}
 		plan := h.controller
+		revision := a.Seed.SourceSHA
+		if enabled {
+			revision = q.Revision
+			if !clusterControllerSHARegex.MatchString(revision) {
+				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
+			}
+			if _, err := plan.selectInstalled(ctx, k, db, a, q.Node, revision, false); err != nil || plan.deploymentUID != q.Deployment || plan.member != a.Member {
+				return clusterbootstrap.InitialAnswer{}, errors.Join(errBootstrapPassive, err)
+			}
+		} else if q.Revision != "" {
+			return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
+		}
 		plan.podUID, plan.origin, plan.clusterDigest = q.ControllerPod, a.Origin, a.ClusterDigest
 		verify := func(call context.Context, initial bool) error {
-			if ctx.Err() != nil || !q.Valid(time.Now()) || peer(call) != nil || a.peerJob(call, k, q, who, container, initial) != nil {
+			if ctx.Err() != nil || !q.Valid(time.Now()) || peer(call) != nil || a.peerJob(call, k, q, who, container, plan.images["api-backend"], initial) != nil {
 				return errBootstrapPassive
 			}
-			active, err := plan.callerContainer(call, k, q.Holder, a.Seed.SourceSHA, q.Action == clusterbootstrap.ObserveInitial)
+			active, err := plan.callerContainer(call, k, q.Holder, revision, q.Action == clusterbootstrap.ObserveInitial)
 			if err != nil || active != q.Container {
 				return errBootstrapPassive
 			}
@@ -104,6 +116,21 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 		}
 		if verify(ctx, true) != nil {
 			return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
+		}
+		if enabled {
+			// The host cannot reclaim authority. For the same original
+			// controller only, attest current local membership and boot.
+			if native.voter == nil || a.completed(ctx, k, db) != nil {
+				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
+			}
+			var r initialRead
+			var id initialIdentity
+			var name, boot string
+			member, err := native.identity(ctx, a.initialIntent, &r, &id, &name, &boot)
+			if err != nil || member != a.Member || name != a.VoterName || r.Bootstrap.KubeSystemUID != a.Namespace || verify(ctx, false) != nil {
+				return clusterbootstrap.InitialAnswer{}, errors.Join(errBootstrapPassive, err)
+			}
+			return clusterbootstrap.InitialAnswer{Caller: who, Challenge: q.Challenge(), Stage: clusterbootstrap.ReadyInitial, VoterBoot: boot, Receipt: a.voterReceipt(q, boot)}, ctx.Err()
 		}
 		return h.initialExchange(ctx, k, db, plan, a, q, who, func(call context.Context) error { return verify(call, false) })
 	}}, nil

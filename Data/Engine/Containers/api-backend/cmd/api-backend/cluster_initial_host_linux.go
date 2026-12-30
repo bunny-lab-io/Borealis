@@ -133,7 +133,7 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 		}
 		var id initialIdentity
 		var name string
-		member, err := plan.identity(ctx, m.intent, &r, &id, &name)
+		member, err := plan.identity(ctx, m.intent, &r, &id, &name, nil)
 		if err != nil {
 			return err
 		}

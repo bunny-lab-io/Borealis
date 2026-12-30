@@ -13,9 +13,9 @@ import (
 
 // Keep the existing one-attempt source Job and local socket custody. The only
 // new selector invokes a fixed bootstrap RPC, with a public request digest.
-func (a initialAuthority) job(q clusterbootstrap.InitialRequest) (string, map[string]any) {
+func (a initialAuthority) job(q clusterbootstrap.InitialRequest, image string) (string, map[string]any) {
 	name := "borealis-source-" + strings.ReplaceAll(q.Nonce, "-", "")
-	manifest := clusterSSHSourceJobManifest(name, q.Nonce, a.Images["api-backend"], a.Member.Name, a.Seed.OperationID)
+	manifest := clusterSSHSourceJobManifest(name, q.Nonce, image, a.Member.Name, a.Seed.OperationID)
 	c := anySlice(nestedMap(nestedMap(nestedMap(manifest, "spec"), "template"), "spec")["containers"])[0].(map[string]any)
 	c["command"] = []string{"/usr/local/bin/borealis-node-manager", "initial-controller-client"}
 	c["args"] = []string{q.Nonce, expansionWire(q)}
@@ -61,14 +61,14 @@ func readInitialJob(ctx context.Context, k *kubernetesAPIClient, want map[string
 
 // Never adopt a Job on a missing POST response. Uncertain claim or completion
 // outcomes require another passive native read and SQL readback before progress.
-func (a initialAuthority) dispatch(ctx context.Context, k *kubernetesAPIClient, q clusterbootstrap.InitialRequest) (clusterbootstrap.InitialAnswer, error) {
+func (a initialAuthority) dispatch(ctx context.Context, k *kubernetesAPIClient, q clusterbootstrap.InitialRequest, image string) (clusterbootstrap.InitialAnswer, error) {
 	var none clusterbootstrap.InitialAnswer
-	if !a.valid() || !q.Valid(time.Now()) || q.Binding != initialDigest(a) || q.Node != a.Member.Name || q.Deployment != a.Deployment {
+	if !(clusterbootstrap.InitialWorkload{Role: "api-backend"}).ValidImage(image) || !a.valid() || !q.Valid(time.Now()) || q.Binding != initialDigest(a) || q.Node != a.Member.Name || q.Deployment != a.Deployment {
 		return none, errBootstrapPassive
 	}
 	ctx, done := context.WithDeadline(ctx, time.UnixMilli(q.Expires))
 	defer done()
-	_, want := a.job(q)
+	_, want := a.job(q, image)
 	var job map[string]any
 	if k.preparedMembershipJobJSON(ctx, http.MethodPost, initialJobPath, want, &job) != nil {
 		return none, fmt.Errorf("initial authority create reply: %w", clusterbootstrap.ErrMutationUnknown)
@@ -100,8 +100,8 @@ func (a initialAuthority) dispatch(ctx context.Context, k *kubernetesAPIClient, 
 	}
 }
 
-func (a initialAuthority) peerJob(ctx context.Context, k *kubernetesAPIClient, q clusterbootstrap.InitialRequest, who clusterbootstrap.InitialCaller, container string, initial bool) error {
-	_, want := a.job(q)
+func (a initialAuthority) peerJob(ctx context.Context, k *kubernetesAPIClient, q clusterbootstrap.InitialRequest, who clusterbootstrap.InitialCaller, container, imageRef string, initial bool) error {
+	_, want := a.job(q, imageRef)
 	// Pod status can lag the first RPC. Wait only on an unambiguous
 	// pre-execution observation, never after acquiring custody.
 	for delay := 100 * time.Millisecond; ; delay *= 2 {
@@ -126,7 +126,7 @@ func (a initialAuthority) peerJob(ctx context.Context, k *kubernetesAPIClient, q
 		_, started := time.Parse(time.RFC3339Nano, clusterSSHStorageText(nestedMap(nestedMap(c, "state"), "running"), "startedAt"))
 		image := func(key string) string { return strings.TrimPrefix(clusterSSHStorageText(c, key), "docker.io/") }
 		if c["containerID"] != "containerd://"+container || started != nil ||
-			!maintenanceArtifactImageMatches(strings.TrimPrefix(a.Images["api-backend"], "docker.io/"), image("image"), image("imageID")) {
+			!maintenanceArtifactImageMatches(strings.TrimPrefix(imageRef, "docker.io/"), image("image"), image("imageID")) {
 			return errBootstrapPassive
 		}
 		return ctx.Err()

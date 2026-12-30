@@ -14,10 +14,11 @@ import (
 // Per-process pending observations. An interrupted caller must observe the
 // native journal again. A completed successor never contacts the founder.
 type coldInitialController struct {
-	a      initialAuthority
-	host   protectedFirstBootHost
-	holder string
-	last   atomic.Pointer[coldInitialReport]
+	runtime *coldRuntime
+	a       initialAuthority
+	host    protectedFirstBootHost
+	holder  string
+	last    atomic.Pointer[coldInitialReport]
 }
 type coldInitialReport struct {
 	container string
@@ -51,45 +52,10 @@ func composeColdController(ctx context.Context, cfg gatewayConfig, db *sql.DB, k
 		if err := a.completed(call, &local, db); err != nil {
 			return nil, nil, err
 		}
-		var release, base, application, reason string
-		var m topologyMember
-		m.Name = name
-		n := clusterControllerNode{Name: name}
-		err = db.QueryRowContext(call, `SELECT n.id,n.management_ip,s.baseline_release,s.baseline_sha,n.release_tag,n.release_sha,n.application_state,COALESCE(n.drain_reason,'')
-FROM engine.cluster_state s JOIN engine.cluster_nodes n ON n.node_name=$2
-WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND n.membership_state='Active'`, a.Seed.ClusterID, name).Scan(&n.ID, &m.Address, &release, &base, &n.ReleaseTag, &n.ReleaseSHA, &application, &reason)
-		m.NodeID = n.ID
-		if err != nil || !vipScopeUUID(n.ID) || len(validateClusterIP("node", m.Address)) != 0 || !validClusterBaselineRelease(release, base) {
-			return nil, nil, errors.Join(errBootstrapPassive, err)
+		update, err = p.selectInstalled(call, &local, db, a, name, rev, candidate)
+		if err != nil {
+			return nil, nil, err
 		}
-		if candidate || application != "active" || reason != "" || n.ReleaseTag != release || n.ReleaseSHA != base || rev != base {
-			update = privateUpdate{writer: expansionWriter{origin: a.Origin}, startup: &initialControllerStartup{pendingDB: db}, name: name, address: m.Address}
-			op, err := update.read(call)
-			if err != nil || !update.target(op, []clusterControllerNode{n}) || !update.maintenanceStep() || update.source.SHA != base || update.source.Release != release ||
-				!(application == "drained" && reason == firstText(cleanText(op.Payload["reason"]), op.Kind) || application == "active" && reason == "") ||
-				!(rev == update.sha || !candidate && rev == base) {
-				return nil, nil, errors.Join(errBootstrapPassive, err)
-			}
-			if rev == update.sha {
-				release = update.release
-			}
-		}
-		if release != a.Release || rev != a.Seed.SourceSHA {
-			p.images, err = privateRevisionImages(call, release, rev)
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		deployment := nodeWorkloadDeploymentName(initialControllerRole, name)
-		if candidate {
-			deployment = maintenanceCandidateName(initialControllerRole, name)
-		}
-		selected, err := initialKubeReader(call, &local)(maintenanceAPIOwnerPrefix + "deployments/" + deployment)
-		d, ok := clusterSSHStorageMetadata(selected, "apps/v1", "Deployment", "borealis")
-		if err != nil || !ok || !vipScopeUUID(d.UID) {
-			return nil, nil, errBootstrapPassive
-		}
-		p.member, p.deploymentUID = m, d.UID
 	} else if candidate || name != a.Member.Name || rev != a.Seed.SourceSHA {
 		return nil, nil, errBootstrapPassive
 	}
@@ -101,17 +67,14 @@ WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND n.membership_state='Active'
 		return s, &expansionWriter{origin: a.Origin, runtime: new(expansionRuntime)}, err
 	}
 	var status coldAPIStatus
-	runtime, evidence, err := newColdControllerRuntime(ctx, cfg, db, &local, a, &status)
-	if err != nil || runtime == nil {
-		return nil, nil, errors.Join(errBootstrapPassive, err)
-	}
-	w, err := evidence.writer(&local, a.Origin)
+	runtime := &coldRuntime{a: a, db: db, k: &local, api: &status, holder: pod, revision: rev}
+	w, err := (protectedExpansionEvidence{gate: runtime.locked}).writer(&local, a.Origin)
 	if err != nil {
 		return nil, nil, err
 	}
 	h := protectedFirstBootHost{launchState: new(initialLaunchState), controller: p, custody: initialCustody{Intent: a.initialIntent, Clock: time.Now}}
 	h.runtime = func(ctx context.Context) (topologyEvidence, []expansionMember, error) {
-		e, members, err := runtime(ctx)
+		e, members, err := runtime.observe(ctx)
 		if err != nil || e.ServingSHA != rev || p.caller(ctx, &local, pod, rev, false) != nil {
 			return topologyEvidence{}, nil, errors.Join(errBootstrapPassive, err)
 		}
@@ -122,11 +85,22 @@ WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND n.membership_state='Active'
 		}
 		return topologyEvidence{}, nil, errBootstrapPassive
 	}
-	cold := &coldInitialController{a: a, host: h, holder: pod}
+	cold := &coldInitialController{runtime: runtime, a: a, host: h, holder: pod}
 	s := &initialControllerStartup{kube: &local, deploymentUID: p.deploymentUID, remote: cold.stage, syncInitial: cold.advance, launch: cold.launch}
 	s.completed = func() bool { return h.launchState.completed.Load() != nil }
 	s.apiStatus = &status
 	h.bindRuntime(s, &w)
+	acquire := s.acquire
+	s.acquire = func(ctx context.Context) (controllerLeaseRoute, bool) {
+		// A long update may outlive its first native observation. Its
+		// renewal loop must refresh the evidence without replaying the step.
+		if v := runtime.voter.Load(); v == nil || time.Until(v.until) <= clusterControllerLeaseRenewInterval {
+			if cold.refreshVoter(ctx, s.holder) != nil {
+				return controllerLeaseRoute{}, false
+			}
+		}
+		return acquire(ctx)
+	}
 	if enabled {
 		h.launchState.completed.Store(&a.WireGuard)
 	}
@@ -146,14 +120,19 @@ func (b *coldInitialController) stage(ctx context.Context) (controllerStage, err
 // reconcile the durable completion, then the current journal stage.
 func (b *coldInitialController) advance(ctx context.Context, c *clusterController) error {
 	s := c.startup
-	if s.completed() {
-		return nil
-	}
 	if c.holder != b.holder || s.holder != b.holder || s.pendingDB == nil || s.kube == nil {
 		return errBootstrapPassive
 	}
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
 	defer cancel()
+	if s.completed() {
+		// A successor can verify provenance without the founder. Only
+		// the unchanged singleton uses the original native voter check.
+		if b.host.controller.member.Name != b.a.Member.Name {
+			return nil
+		}
+		return b.refreshVoter(ctx, c.holder)
+	}
 	hold := func(err error) error { b.last.Store(nil); return errors.Join(errBootstrapPassive, err) }
 	a, enabled, err := readInitialAuthority(ctx, s.pendingDB, b.a.Seed.ClusterID)
 	if err != nil || initialDigest(a) != initialDigest(b.a) {
@@ -185,7 +164,7 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 	deadline, _ := ctx.Deadline()
 	q := clusterbootstrap.InitialRequest{Action: action, Nonce: newClusterUUID(), Binding: initialDigest(a), Node: a.Member.Name, Deployment: a.Deployment,
 		Container: container, ControllerPod: p.podUID, Holder: c.holder, Expires: deadline.UnixMilli()}
-	answer, err := a.dispatch(ctx, s.kube, q)
+	answer, err := a.dispatch(ctx, s.kube, q, a.Images["api-backend"])
 	if err != nil {
 		return hold(err)
 	}
@@ -232,4 +211,54 @@ func (b *coldInitialController) launch(ctx context.Context, c *clusterController
 		proof.Pending = &pendingInstallation{b.a.Seed, b.a.Member, b.a.Release}
 	}
 	return proof, ctx.Err()
+}
+
+// Use identical current-release selection on both sides of native
+// observation. Neither endpoint may nominate an unverified controller.
+func (p *initialControllerPlan) selectInstalled(call context.Context, k *kubernetesAPIClient, db *sql.DB, a initialAuthority, name, rev string, candidate bool) (privateUpdate, error) {
+	var update privateUpdate
+	var release, base, application, reason string
+	var m topologyMember
+	m.Name = name
+	n := clusterControllerNode{Name: name}
+	err := db.QueryRowContext(call, `SELECT n.id,n.management_ip,s.baseline_release,s.baseline_sha,n.release_tag,n.release_sha,n.application_state,COALESCE(n.drain_reason,'')
+FROM engine.cluster_state s JOIN engine.cluster_nodes n ON n.node_name=$2
+WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND n.membership_state='Active'`, a.Seed.ClusterID, name).Scan(&n.ID, &m.Address, &release, &base, &n.ReleaseTag, &n.ReleaseSHA, &application, &reason)
+	m.NodeID = n.ID
+	if m.NodeID == a.Member.NodeID && m.Name == a.Member.Name && m.Address == a.Member.Address {
+		m = a.Member
+	}
+	if err != nil || !vipScopeUUID(n.ID) || len(validateClusterIP("node", m.Address)) != 0 || !validClusterBaselineRelease(release, base) {
+		return update, errors.Join(errBootstrapPassive, err)
+	}
+	if candidate || application != "active" || reason != "" || n.ReleaseTag != release || n.ReleaseSHA != base || rev != base {
+		update = privateUpdate{writer: expansionWriter{origin: a.Origin}, startup: &initialControllerStartup{pendingDB: db}, name: name, address: m.Address}
+		op, err := update.read(call)
+		if err != nil || !update.target(op, []clusterControllerNode{n}) || !update.maintenanceStep() || update.source.SHA != base || update.source.Release != release ||
+			!(application == "drained" && reason == firstText(cleanText(op.Payload["reason"]), op.Kind) || application == "active" && reason == "") ||
+			!(rev == update.sha || !candidate && rev == base) {
+			return update, errors.Join(errBootstrapPassive, err)
+		}
+		if rev == update.sha {
+			release = update.release
+		}
+	}
+	if release != a.Release || rev != a.Seed.SourceSHA {
+		p.images, err = privateRevisionImages(call, release, rev)
+		if err != nil {
+			return update, err
+		}
+	}
+	deployment := nodeWorkloadDeploymentName(initialControllerRole, name)
+	if candidate {
+		deployment = maintenanceCandidateName(initialControllerRole, name)
+	}
+	selected, err := initialKubeReader(call, k)(maintenanceAPIOwnerPrefix + "deployments/" + deployment)
+	d, ok := clusterSSHStorageMetadata(selected, "apps/v1", "Deployment", "borealis")
+	if err != nil || !ok || !vipScopeUUID(d.UID) {
+		return update, errBootstrapPassive
+	}
+	p.member, p.deploymentUID = m, d.UID
+
+	return update, call.Err()
 }

@@ -70,7 +70,7 @@ func (p initialNativePlan) named(ctx context.Context, path string) (map[string]a
 	return observed.clusterNativeObservationObject, nil
 }
 
-func (p initialNativePlan) identity(ctx context.Context, intent initialIntent, r *initialRead, id *initialIdentity, voterName *string) (topologyMember, error) {
+func (p initialNativePlan) identity(ctx context.Context, intent initialIntent, r *initialRead, id *initialIdentity, voterName, boot *string) (topologyMember, error) {
 	var node json.RawMessage
 	var ns clusterNativeObservationObject
 	invalid := func() (topologyMember, error) { return topologyMember{}, errInitialNative }
@@ -87,6 +87,9 @@ func (p initialNativePlan) identity(ctx context.Context, intent initialIntent, r
 		(id.NodeUID != "" && id.NodeUID != n.NodeUID) || (id.VoterID != 0 && id.VoterID != v.ID) ||
 		(r.NodeName != "" && r.NodeName != n.Hostname) {
 		return invalid()
+	}
+	if boot != nil {
+		*boot = expected.BootID
 	}
 	if voterName != nil {
 		*voterName = name
@@ -154,7 +157,7 @@ func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initi
 		if err != nil || r.Server != observationPresent || !r.ServerVerified {
 			return r, id, err
 		}
-		member, err = p.identity(ctx, host.Intent, &r, &id, nil)
+		member, err = p.identity(ctx, host.Intent, &r, &id, nil, nil)
 		if err != nil || !r.DependenciesReady || r.Dependencies != observationPresent {
 			return r, id, err
 		}

@@ -24,11 +24,15 @@ func custodyFixture(t *testing.T, root string) *initialCustody {
 
 func custodyFixtureForRelease(t *testing.T, root, release string) *initialCustody {
 	t.Helper()
+	return custodyFixtureForSeed(t, root, release, testSeed())
+}
+
+func custodyFixtureForSeed(t *testing.T, root, release string, seed installationSeed) *initialCustody {
+	t.Helper()
 	path := filepath.Join(root, "host")
 	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		t.Fatal(err)
 	}
-	seed := testSeed()
 	pin := func(s string) string { return "sha256:" + strings.Repeat(s, 64) }
 	intent := initialIntent{seed, release, pin("1"), pin("2"), pin("3")}
 	file := func(a bootstrapAction) string { return filepath.Join(root, strings.ReplaceAll(string(a), "/", "_")) }
@@ -44,7 +48,9 @@ func custodyFixtureForRelease(t *testing.T, root, release string) *initialCustod
 	}
 	c := &initialCustody{Path: path, Intent: intent, Clock: time.Now}
 	c.Signal = func(ctx context.Context) (initialSignalProfile, error) {
-		return initialSignalFixture("40000000-0000-4000-8000-000000000000"), ctx.Err()
+		v := initialSignalFixture("40000000-0000-4000-8000-000000000000")
+		v.MachineID = seed.MachineID
+		return v, ctx.Err()
 	}
 	c.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
 		absent := bootstrapObject{Read: observationAbsent}

@@ -56,7 +56,10 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		var system uint64
 		must(db.QueryRowContext(ctx, "SELECT system_identifier::text FROM pg_catalog.pg_control_system()").Scan(&system))
 		root := t.TempDir()
-		host := custodyFixtureForRelease(t, root, "2026.12.1-rc.13")
+		seed := testSeed()
+		seed.MachineID = strings.Repeat("a", 32)
+		p.member.MachineID = seed.MachineID
+		host := custodyFixtureForSeed(t, root, "2026.12.1-rc.13", seed)
 		p.manifestDigest = host.Intent.ManifestDigest
 		p.clusterDigest = host.Intent.ProfileDigest
 		s := host.Intent.Seed
@@ -126,6 +129,26 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		k := &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}
 		media := initialHostMedia{intent: host.Intent, images: p.images}
 		native := initialNativePlan{kube: k, rw: db, clusterDigest: a.ClusterDigest, manifestDigest: a.ManifestDigest}
+		member := a.Member
+		boot := newClusterUUID()
+		ns := sshStorageObject("v1", "Namespace", "", "kube-system")
+		clusterSSHStorageMap(ns, "metadata")["uid"] = a.Namespace
+		objects["/api/v1/namespaces/kube-system"] = ns
+		n := objects["/api/v1/nodes/"+member.Name]
+		status := clusterSSHStorageMap(n, "status")
+		status["addresses"] = []any{map[string]any{"type": "InternalIP", "address": member.Address}}
+		labels := clusterSSHStorageMap(n, "metadata")["labels"].(map[string]string)
+		for _, role := range []string{"control-plane", "edge", "scheduler", "postgres-primary"} {
+			labels["borealis.io/"+role+"-eligible"] = "true"
+		}
+		info := clusterSSHStorageMap(status, "nodeInfo")
+		info["machineID"], info["bootID"] = member.MachineID, boot
+		info["architecture"], info["operatingSystem"], info["kubeletVersion"] = "amd64", "linux", clusterbootstrap.K3sPins().Version
+		objects["/api/v1/nodes/"+member.Name] = n
+		native.voter = func(ctx context.Context) (clusterbootstrap.K3sJoinedNodeIdentity, string, []byte, error) {
+			data, err := json.Marshal(map[string]any{"members": []any{map[string]any{"ID": member.VoterID, "name": a.VoterName, "peerURLs": []string{"https://" + member.Address + ":2380"}, "clientURLs": []string{"https://" + member.Address + ":2379"}}}})
+			return clusterbootstrap.K3sJoinedNodeIdentity{Hostname: member.Name, MachineID: member.MachineID, BootID: boot, Address: member.Address, K3sVersion: clusterbootstrap.K3sPins().Version}, a.VoterName, data, err
+		}
 		foreign := media
 		foreign.images = maps.Clone(media.images)
 		delete(foreign.images, "api-backend")
@@ -173,6 +196,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		run("finish")
 		must(a.completed(ctx, k, db))
 		exerciseColdReadback(t, ctx, db, a)
+		run("voter")
 		// Retain immutable origin while changing the selected deployment and current
 		// member. Removing access to the fixture journal is independent of SQL.
 		must(os.Rename(host.Path, host.Path+".retained"))
@@ -250,7 +274,7 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 	s.pendingDB = db
 	s.holder = os.Getenv("BOREALIS_CLUSTER_CONTROLLER_ID")
 	c := &clusterController{startup: s, holder: s.holder, now: time.Now, runner: &kubernetesClusterStepRunner{protected: w, kube: s.kube, namespace: "borealis"}}
-	if s.completed() != (mode == "successor") {
+	if s.completed() != (mode == "successor" || mode == "voter") {
 		t.Fatal("unexpected historical stage")
 	}
 	for i := 0; i < 4; i++ {

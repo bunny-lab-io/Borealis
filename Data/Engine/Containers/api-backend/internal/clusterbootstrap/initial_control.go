@@ -26,6 +26,7 @@ const (
 // The binding commits the entire immutable native plan and journal identity.
 // No paths, arbitrary actions, leases or credentials are accepted on the wire.
 type InitialRequest struct {
+	Revision                                                                   string `json:",omitempty"`
 	Action, Nonce, Binding, Node, Deployment, Holder, ControllerPod, Container string
 	Expires                                                                    int64
 }
@@ -36,6 +37,8 @@ type InitialAnswer struct {
 	// Current placement observed under the host lock during restricted setup.
 	// This is a veto only. Readers still check current SQL authority and Pod.
 	Setup map[string]string
+	// Nonempty only for a read-only observation of the enabled singleton.
+	VoterBoot string `json:",omitempty"`
 }
 
 func (r InitialRequest) Challenge() string {
@@ -43,7 +46,7 @@ func (r InitialRequest) Challenge() string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
 }
 func (r InitialRequest) Valid(now time.Time) bool {
-	return (r.Action == ObserveInitial || r.Action == ClaimInitial || r.Action == CompleteInitial) &&
+	return (r.Revision == "" || (r.Action == ObserveInitial && shaPattern.MatchString(r.Revision))) && (r.Action == ObserveInitial || r.Action == ClaimInitial || r.Action == CompleteInitial) &&
 		digestPattern.MatchString(r.Container) && nonzeroPreparationUUID(r.Nonce) && nonzeroPreparationUUID(r.ControllerPod) && nonzeroPreparationUUID(r.Deployment) &&
 		r.Deployment != r.ControllerPod && r.Nonce != r.ControllerPod && r.Nonce != r.Deployment &&
 		sessionHostname.MatchString(r.Node) && len(r.Holder) <= 253 && strings.HasPrefix(r.Holder, "borealis-cluster-controller-") &&
@@ -83,6 +86,9 @@ func (q InitialRequest) caller(w InitialCaller) bool {
 func (a InitialAnswer) valid(q InitialRequest, who InitialCaller) bool {
 	if a.Caller != who || a.Challenge != q.Challenge() || !q.caller(who) || !strings.HasPrefix(a.Receipt, "sha256:") ||
 		!digestPattern.MatchString(a.Receipt[7:]) {
+		return false
+	}
+	if a.VoterBoot != "" && (q.Action != ObserveInitial || a.Stage != ReadyInitial || !nonzeroPreparationUUID(a.VoterBoot)) {
 		return false
 	}
 	switch a.Stage {
