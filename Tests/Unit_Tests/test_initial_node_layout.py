@@ -1,6 +1,7 @@
 """Render actual Engine templates in library mode without Kubernetes or host discovery."""
 import copy
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -68,6 +69,74 @@ class InitialLayoutTests(unittest.TestCase):
         cls.templates = {name: obj for (kind, name), obj in cls.resources.items() if kind == "Deployment"}
         cls.images = {s: "borealis-engine/" + s + "@sha256:" + "e" * 64
                       for s in {*layout.DEPLOYMENT_SERVICES.values(), "site-worker"}}
+
+    def test_direct_update_preserves_placement_without_generic_templates(self):
+        node, target = "first", "e" * 40
+        ident = HOST["installation"]
+        uid, projection = ident.replace("1-", "2-"), ident.replace("1-", "3-")
+        release = "dev-" + "a" * 64
+        path = Path("/etc/borealis/image-manifest-" + release + ".json")
+        selector = ",".join([ident, projection, uid, HOST["direct_ip"]])
+        raw = {"source_sha": target, "channel": "development", "project": "borealis-engine",
+               "mode": "prod", "release": release, "services": {
+                   key: {"image": val, "manifest_digest": val.split("@")[1]}
+                   for key, val in self.images.items()}}
+        fence = {"Projection": projection, "Installation": ident, "Closed": False, "Epoch": 1, "System": 123}
+        cluster = {"kind": "BorealisCluster", "apiVersion": "engine.borealis.io/v1alpha1",
+            "metadata": {"name": "borealis", "namespace": "borealis", "uid": projection, "annotations": {
+            "engine.borealis.io/initial-owner": "sha256:" + "c" * 64,
+            "engine.borealis.io/write-closure": json.dumps(fence),
+            "borealis.io/initial-completion": "sha256:" + "e" * 64}},
+            "spec": {"accessMode": "Direct", "activeSize": 1, "desiredSize": 1, "releaseChannel": "development"}}
+        objects = {"node/" + node: {"metadata": {"uid": uid, "name": node, "labels": {"borealis.io/engine-node": "true"}},
+                   "status": {"conditions": [{"type": "Ready", "status": "True"}], "addresses": [{"type": "InternalIP", "address": HOST["direct_ip"]}]}},
+                   "borealiscluster.engine.borealis.io/borealis": cluster}
+        installed = layout.initial_node_layout(self.templates, node, REV, self.images, b"local", **HOST)
+        for role, dep in installed.items():
+            dep["metadata"]["uid"] = "original-" + role
+            objects["deployment/" + dep["metadata"]["name"]] = dep
+
+        def kubectl(*args, stdin=None):
+            if args[0] == "apply":
+                obj = json.loads(stdin)
+                key = "deployment/" + obj["metadata"]["name"]
+                obj["metadata"]["uid"] = objects.get(key, {}).get("metadata", {}).get("uid", key)
+                objects[key] = obj
+            elif "get" in args and "--ignore-not-found" in args:
+                self.assertIn("-candidate", args[3])
+            elif "delete" in args:
+                self.assertIn("-candidate", args[3])
+                del objects[args[3]]
+            elif "rollout" not in args and "scale" not in args:
+                self.fail(args)
+            return ""
+
+        with patch.object(Path, "read_text", return_value=json.dumps(raw)), patch.object(Path, "is_symlink", return_value=False), \
+                patch.object(layout, "load_json", side_effect=objects.get), patch.object(layout, "kubectl", side_effect=kubectl), \
+                patch.object(layout, "development_catalog_enabled", return_value=False), \
+                patch.object(layout, "cluster_virtual_ip", side_effect=AssertionError), \
+                patch.object(layout, "refresh_generic_template_images", side_effect=AssertionError):
+            direct = layout.DirectRollout(selector, node, target, path, self.images)
+            for role, service in layout.DEPLOYMENT_SERVICES.items():
+                args = dict(network=b"local", direct=direct)
+                name = layout.reconcile_one(role, service, node, target, self.images, True, **args)
+                candidate = objects["deployment/" + name]
+                direct.verify(candidate, role, candidate=True)
+                name = layout.promote_one(role, node, target, self.images, **args)
+                replacement = objects["deployment/" + name]
+                direct.verify(replacement, role)
+                self.assertEqual(replacement["metadata"]["uid"], installed[role]["metadata"]["uid"])
+            with self.assertRaises(RuntimeError):
+                layout.DirectRollout(selector, node, REV, path, self.images)
+            for key, bad in (("accessMode", ""), ("clusterVIP", "10.0.1.2"), ("desiredSize", 3)):
+                with patch.dict(cluster["spec"], {key: bad}), self.assertRaises(RuntimeError):
+                    direct.check()
+            with patch.dict(objects, {"node/" + node: None}), self.assertRaises(RuntimeError):
+                direct.check()
+            fence["Closed"] = True
+            cluster["metadata"]["annotations"]["engine.borealis.io/write-closure"] = json.dumps(fence)
+            with self.assertRaises(RuntimeError):
+                direct.check()
 
     def test_direct_layout(self):
         inputs = copy.deepcopy(self.templates)
