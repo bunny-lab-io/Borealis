@@ -74,7 +74,7 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 	meta["uid"] = f.Projection
 	clusterSSHStorageMap(meta, "annotations")[expansionClosureKey] = expansionWire(f)
 	clusterSSHStorageMap(x.o.database, "metadata")["uid"] = f.Database
-	x.o.cluster["spec"] = map[string]any{"activeSize": 1, "desiredSize": 1, "baselineRelease": b.Release, "baselineSHA": b.SHA, "releaseChannel": "development"}
+	x.o.cluster["spec"] = map[string]any{"activeSize": 1, "desiredSize": 1, "accessMode": "Direct", "baselineRelease": b.Release, "baselineSHA": b.SHA, "releaseChannel": "development"}
 	var job map[string]any
 	hidden, posts, queries := false, 0, 0
 	k := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
@@ -127,28 +127,32 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 	if err := invoke(); !errors.Is(err, errExpansionHeld) || posts != 1 {
 		t.Fatal("replayed uncertain update", err)
 	}
-	// An incremented attempt still cannot issue while a previous POST remains
-	// uncorroborated, even though the deterministic Job name would be new.
-	tx, err = db.BeginTx(ctx, nil)
-	must(err)
-	defer tx.Rollback()
-	jobs, err := readNativeJobs(ctx, tx, f.Installation, id, "")
-	must(err)
-	if len(jobs) != 1 {
-		t.Fatal("uncertain issuance missing")
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET attempt=2 WHERE id=$1`, id)
-	must(err)
-	for _, prior := range jobs {
-		next := prior.Charge
-		next.Owner.Attempt = 2
-		next.Job = clusterActionJobName(id, "attempt:2:"+next.Step)
-		next.Submission = newClusterUUID()
-		if !errors.Is(next.issue(ctx, tx, "private_job_submission", time.Now().Unix()), errExpansionHeld) {
-			t.Fatal("attempt change replayed uncertain effect")
+	// An incremented attempt cannot adopt an earlier charge or replay a
+	// completed effect, even though the deterministic Job name would be new.
+	checkAttempt := func() {
+		tx, err := db.BeginTx(ctx, nil)
+		must(err)
+		defer tx.Rollback()
+		jobs, err := readNativeJobs(ctx, tx, f.Installation, id, "")
+		must(err)
+		if len(jobs) != 1 {
+			t.Fatal("issuance missing")
 		}
+		_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET attempt=2 WHERE id=$1`, id)
+		must(err)
+		for _, prior := range jobs {
+			next := prior.Charge
+			next.Owner = e.CurrentOwner
+			next.Owner.Attempt = 2
+			next.Job = clusterActionJobName(id, "attempt:2:"+next.Step)
+			next.Submission = newClusterUUID()
+			if !errors.Is(next.issue(ctx, tx, "private_job_submission", time.Now().Unix()), errExpansionHeld) {
+				t.Fatal("attempt change replayed effect")
+			}
+		}
+		must(tx.Rollback())
 	}
-	must(tx.Rollback())
+	checkAttempt()
 
 	hidden = false
 	successor := newClusterUUID()
@@ -184,6 +188,7 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 	if n != 1 {
 		t.Fatal("missing unique, attributed native terminal observation")
 	}
+	checkAttempt()
 	// Reconstruct the settled operation after the original controller and Job
 	// have gone. Distort this isolated transaction only, never the live journal.
 	tx, err = db.BeginTx(ctx, nil)

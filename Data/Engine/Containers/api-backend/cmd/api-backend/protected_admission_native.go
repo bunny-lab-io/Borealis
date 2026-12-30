@@ -394,7 +394,7 @@ func (c nativeJobCharge) issue(ctx context.Context, tx *sql.Tx, kind string, now
 	}
 	for _, prior := range jobs {
 		// A new attempt cannot settle an earlier host action.
-		if prior.Charge.Owner.Attempt > c.Owner.Attempt || prior.Result == "" || prior.Result == "failed" {
+		if !prior.Charge.permits(c.Owner) || prior.Result == "" || prior.Result == "failed" {
 			return errExpansionHeld
 		}
 	}
