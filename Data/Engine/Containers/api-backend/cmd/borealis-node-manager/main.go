@@ -65,6 +65,7 @@ type actionRequest struct {
 
 type manager struct {
 	initial         *initialDeliveryAuthority
+	bootstrap       *clusterbootstrap.InitialManager
 	memberLifecycle sync.Mutex
 	removalArmed    chan struct{}
 	repoRoot        string
@@ -110,6 +111,10 @@ func main() {
 		join(os.Args[2:])
 	case "client":
 		client(os.Args[2:])
+	case "initial-controller-client":
+		if !clusterbootstrap.PrivateInitialization || initialControllerClient(os.Args[2:]) != nil {
+			fatalf("initial authority unavailable")
+		}
 	case "source-membership-client":
 		if err := sourceMembershipClient(os.Args[2:]); err != nil {
 			if failure, ok := err.(clusterbootstrap.MembershipFailure); ok && failure.ExitCode() != 1 {
@@ -537,6 +542,9 @@ func serve() {
 	mux.HandleFunc("POST /v1/action", m.authorized(m.handleAction))
 	mux.HandleFunc("POST "+clusterbootstrap.K3sJoinSourceSocketPath, m.authorized(m.handleSourceJoinMaterial))
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	if clusterbootstrap.PrivateInitialization {
+		server.ConnContext = initialPeerContext
+	}
 	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	m.removalArmed = make(chan struct{}, 1)
@@ -649,6 +657,21 @@ func (m *manager) handleAction(w http.ResponseWriter, r *http.Request) {
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&request); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid_json", "message": err.Error()})
+		return
+	}
+	if clusterbootstrap.PrivateInitialization && request.Verb == clusterbootstrap.InitialControlVerb {
+		if m.bootstrap == nil || m.bootstrap.Node != m.nodeName {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "initial_authority_unavailable"})
+			return
+		}
+		bound := *m.bootstrap
+		bound.Peer = initialPeer
+		answer, err := bound.Accept(r.Context(), raw)
+		if err != nil {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"error": "initial_authority_unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "verb": request.Verb, "result": answer})
 		return
 	}
 	if strings.TrimSpace(request.Verb) == "InspectVIPNetwork" {
@@ -1651,6 +1674,15 @@ func (m *manager) redeployRevision(ctx context.Context, targetSHA, snapshot, pre
 			return nil, err
 		}
 		engineEnv = append(engineEnv, "BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE="+snapshot, "BOREALIS_CLUSTER_SNAPSHOT_MANAGER_SHA256="+helper.ManagerSHA256())
+		if clusterbootstrap.PrivateInitialization && preparedManifestSHA == "" {
+			selector, err := m.directSelector(ctx)
+			if err != nil {
+				return nil, err
+			}
+			if selector != "" {
+				engineEnv = append(engineEnv, selector)
+			}
+		}
 	}
 	engineEnv = append(engineEnv,
 		"BOREALIS_CLUSTER_DEPLOYMENT_MODE=candidate",
@@ -1792,6 +1824,16 @@ func (m *manager) promoteCandidate(ctx context.Context, targetSHA, snapshot stri
 		if snapshot != "" || ctx.Value(preparedAdmissionCheckKey{}) != nil {
 			args = append(args, "--verify-running-images")
 		}
+		if clusterbootstrap.PrivateInitialization && snapshot != "" && ctx.Value(preparedAdmissionCheckKey{}) == nil {
+			selector, e := m.directSelector(ctx)
+			if e != nil {
+				return e
+			}
+			if selector != "" {
+				output, err = run(ctx, m.repoRoot, "/usr/bin/env", append([]string{selector, "/usr/bin/python3"}, args...)...)
+				return err
+			}
+		}
 		output, err = run(ctx, m.repoRoot, "/usr/bin/python3", args...)
 		return err
 	}
@@ -1906,12 +1948,29 @@ func (m *manager) inspectHealth(ctx context.Context) (map[string]any, error) {
 		if err != nil {
 			return fail("read_cluster", errors.New("K3s cluster health inspection failed"))
 		}
-		clusterVIP, err := clusterVirtualIP([]byte(cluster))
+		edge, err := clusterVirtualIP([]byte(cluster))
+		if clusterbootstrap.PrivateInitialization {
+			direct, e := observeDirectMember(m.nodeName, []byte(cluster), []byte(node))
+			if e != nil {
+				return fail("cluster_edge", e)
+			}
+			if direct != nil {
+				if link, e := sourceManagementLink(ctx, direct.Address); e != nil || !link.MatchesAddress(direct.Address) {
+					return fail("direct_edge_address", errDirectMember)
+				}
+				if err := probeTCP(ctx, direct.Address, 443); err != nil {
+					return fail("direct_edge_tcp", err)
+				}
+				edge, err = "", nil
+			}
+		}
 		if err != nil {
 			return fail("cluster_vip", err)
 		}
-		if err := probeTCP(ctx, clusterVIP, 443); err != nil {
-			return fail("vip_tcp", fmt.Errorf("Cluster Virtual IP probe failed: %w", err))
+		if edge != "" {
+			if err := probeTCP(ctx, edge, 443); err != nil {
+				return fail("vip_tcp", fmt.Errorf("Cluster Virtual IP probe failed: %w", err))
+			}
 		}
 	}
 	requiredWorkloads := []string{"api-backend", "job-scheduler"}

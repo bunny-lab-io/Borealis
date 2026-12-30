@@ -22,6 +22,14 @@ func sourceMembershipClient(args []string) error {
 	if _, err := clusterbootstrap.DecodeMembershipObservationRequest(args[1]); err != nil {
 		return clusterbootstrap.MembershipFailure("membership_request")
 	}
+	return nativeReceiptClient(func(ctx context.Context, c *http.Client, token string) ([]byte, error) {
+		return readSourceMembershipReceipt(ctx, c, token, args[0], jobUID, podUID, args[1])
+	})
+}
+
+// Fixed socket, credential and termination-log target. The client selects
+// exactly one typed RPC, never a caller-supplied path or command.
+func nativeReceiptClient(send func(context.Context, *http.Client, string) ([]byte, error)) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	file, err := os.OpenFile(defaultSecretPath, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
@@ -43,7 +51,7 @@ func sourceMembershipClient(args []string) error {
 		return (&net.Dialer{}).DialContext(ctx, "unix", defaultSocketPath)
 	}, DisableKeepAlives: true}
 	defer transport.CloseIdleConnections()
-	receipt, err := readSourceMembershipReceipt(ctx, &http.Client{Transport: transport}, strings.TrimSpace(string(raw)), args[0], jobUID, podUID, args[1])
+	receipt, err := send(ctx, &http.Client{Transport: transport}, strings.TrimSpace(string(raw)))
 	if err != nil {
 		return err
 	}
