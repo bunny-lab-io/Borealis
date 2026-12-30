@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 // Test-only restart medium. No new production journal, grant or schema.
@@ -18,6 +20,11 @@ type restartImage struct {
 }
 
 var lostReply = errors.New("fixture lost acknowledgement")
+
+func initialSignalFixture(kube string) initialSignalProfile {
+	return initialSignalProfile{testSeed().MachineID, kube, clusterbootstrap.K3sPins().ServerExecutable.SHA256,
+		"26.04", "13d7355b453c80356176c451d0654fa75b6f2dba2e653af339f1f9a42362acbf"}
+}
 
 func (i *restartImage) UnderOwnership(_ context.Context, actor initialActor, decide func(initialRead) bootstrapAction) error {
 	r := &i.read
@@ -33,6 +40,7 @@ func (i *restartImage) UnderOwnership(_ context.Context, actor initialActor, dec
 		r.Server = observationPresent
 		r.ServerVerified = true
 		o.KubeSystemUID = "kube"
+		r.Signal = initialSignalFixture(o.KubeSystemUID)
 	case initialBindServer:
 		o.Receipt.KubeSystemUID = o.KubeSystemUID
 	case initialDependencies:
@@ -133,6 +141,33 @@ func TestInitialHandoffRestartAtEveryBoundary(t *testing.T) {
 	for _, want := range []bootstrapAction{initialJournal, initialServer, initialBindServer, initialDependencies, bootstrapCreateDB, bootstrapRecordDB,
 		initialBindStorage, initialSchema, bootstrapSeedSQL, bootstrapCreateCR, bootstrapRecordCR, initialController, initialBindController} {
 		run(controller, bootstrapHold)
+		if want == initialBindServer || want == initialDependencies || want == bootstrapCreateDB {
+			proof := image.read.Signal
+			for _, change := range []func(*initialSignalProfile){
+				func(p *initialSignalProfile) { *p = initialSignalProfile{} },
+				func(p *initialSignalProfile) { p.MachineID = "other" },
+				func(p *initialSignalProfile) { p.KubeSystemUID = "old" },
+				func(p *initialSignalProfile) { p.ServerSHA256 = clusterbootstrap.K3sPins().Binary.SHA256 },
+				func(p *initialSignalProfile) { p.Profile = "ubuntu-24.04" },
+				func(p *initialSignalProfile) { p.Ubuntu = "24.04" },
+				func(p *initialSignalProfile) {
+					p.Profile = "a8658e1b5c10afe9dd19b274f5513891ee6477680ecac30eb218017d159c80ca"
+				},
+			} {
+				change(&image.read.Signal)
+				run(installer, bootstrapHold)
+				image.read.Signal = proof
+			}
+			other := proof
+			other.Profile = "c630a70d68d83a36637fa6f307cd064d458086d9a9dc13f5eadf433f73dcafbf"
+			if !other.matches(image.read.Bootstrap) {
+				t.Fatal("reviewed packaged profile refused")
+			}
+			other.Ubuntu, other.Profile = "24.04", "ubuntu-24.04"
+			if !other.matches(image.read.Bootstrap) {
+				t.Fatal("verified unaffected host refused")
+			}
+		}
 		run(installer, want)
 		if want == initialSchema {
 			run(installer, bootstrapHold) // cannot submit a second Job with no SQL receipt

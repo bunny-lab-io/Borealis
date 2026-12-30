@@ -101,11 +101,14 @@ type initialCustody struct {
 	Intent    initialIntent
 	Clock     func() time.Time
 	Read      func(context.Context, initialActor) (initialRead, initialIdentity, error)
+	Signal    func(context.Context) (initialSignalProfile, error)
 	Authorize func(context.Context, initialActor, initialRead) error
 	Resolve   func(context.Context, bootstrapAction, initialRead) (observedResource, error)
 	Apply     func(context.Context, bootstrapAction, initialRead, func(context.Context) error) error
 	Workload  func(context.Context, clusterbootstrap.InitialWorkload, func(context.Context) error) error
 }
+
+var errInitialSignalProfile = errors.New("unverified K3s containerd signal policy (#543)")
 
 func (c *initialCustody) locked(ctx context.Context, create bool, fn func(*clusterbootstrap.InitialJournal, initialReceipt) error) error {
 	if c == nil || !c.Intent.valid() {
@@ -248,6 +251,15 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 		if err := p.attach(&r); err != nil {
 			return err
 		}
+		if actor == installer && r.Server == observationPresent && r.ServerVerified && p.Binding.DatabaseUID == "" {
+			if c.Signal == nil {
+				return errInitialSignalProfile
+			}
+			r.Signal, err = c.Signal(ctx)
+			if err != nil || !r.Signal.matches(r.Bootstrap) {
+				return errInitialSignalProfile
+			}
+		}
 		step := decide(r)
 		if step == bootstrapHold || step == initialUnlock {
 			return nil
@@ -310,6 +322,24 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 		}
 		if c.Apply == nil || check(ctx) != nil {
 			return clusterbootstrap.ErrSessionAuthority
+		}
+		if step == initialDependencies || step == bootstrapCreateDB {
+			// Resolve and journal publication may have taken time. Recheck only
+			// at the actual host effect, including a retry after process loss.
+			authorize := check
+			check = func(request context.Context) error {
+				if ctx.Err() != nil || j.Check(request) != nil {
+					return clusterbootstrap.ErrSessionAuthority
+				}
+				if c.Signal == nil {
+					return errInitialSignalProfile
+				}
+				current, err := c.Signal(request)
+				if err != nil || current != r.Signal {
+					return errInitialSignalProfile
+				}
+				return authorize(request)
+			}
 		}
 		if err := c.Apply(ctx, step, r, check); err != nil {
 			return errors.Join(clusterbootstrap.ErrMutationUnknown, err)

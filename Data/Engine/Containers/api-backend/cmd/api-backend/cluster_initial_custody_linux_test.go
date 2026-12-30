@@ -37,6 +37,9 @@ func custodyFixture(t *testing.T, root string) *initialCustody {
 		return observationPresent
 	}
 	c := &initialCustody{Path: path, Intent: intent, Clock: time.Now}
+	c.Signal = func(ctx context.Context) (initialSignalProfile, error) {
+		return initialSignalFixture("40000000-0000-4000-8000-000000000000"), ctx.Err()
+	}
 	c.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
 		absent := bootstrapObject{Read: observationAbsent}
 		o := bootstrapObservation{OriginalHostVerified: true, Database: absent, Projection: absent, SQL: read(bootstrapSeedSQL)}
@@ -395,6 +398,42 @@ func TestInitialCustodyDelayedInstaller(t *testing.T) {
 	}
 	if _, _, _, err := c.controllerOwnership(ctx, "70000000-0000-4000-8000-000000000000"); !errors.Is(err, clusterbootstrap.ErrMutationJournal) {
 		t.Fatal("accepted conflicting seal", err)
+	}
+}
+
+func TestInitialCustodySignalProfile(t *testing.T) {
+	ctx, dir := context.Background(), t.TempDir()
+	run := func(c *initialCustody) error { return reconcileInitial(ctx, installer, c, time.Now) }
+	for _, step := range []bootstrapAction{initialJournal, initialServer, initialBindServer, initialDependencies, bootstrapCreateDB} {
+		c := custodyFixture(t, dir)
+		if step == initialBindServer {
+			c.Signal = nil
+			if err := run(c); !errors.Is(err, errInitialSignalProfile) {
+				t.Fatal("omitted observer", err)
+			}
+		}
+		if step == initialDependencies || step == bootstrapCreateDB {
+			observations, observe := 0, c.Signal
+			c.Signal = func(ctx context.Context) (initialSignalProfile, error) {
+				observations++
+				current, err := observe(ctx)
+				if observations > 1 {
+					current.KubeSystemUID = "changed before effect"
+				}
+				return current, err
+			}
+			if err := run(c); !errors.Is(err, errInitialSignalProfile) || !errors.Is(err, clusterbootstrap.ErrMutationUnknown) || observations != 2 {
+				t.Fatal(step, "missing pre-dispatch guard", observations, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, strings.ReplaceAll(string(step), "/", "_"))); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("unverified effect", step, err)
+			}
+		}
+		// Reopen the protected journal, re-observe the current proof and
+		// reconcile the pending effect before any retry.
+		if err := run(custodyFixture(t, dir)); err != nil {
+			t.Fatal(step, err)
+		}
 	}
 }
 

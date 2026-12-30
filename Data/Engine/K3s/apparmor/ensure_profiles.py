@@ -150,6 +150,56 @@ def reconcile(name, target, source, original, addition, baseline_hash, corrected
     print(f"Verified enforcing {name}. Original and diff in {evidence}", flush=True)
 
 
+def verify_initial_signal_profile():
+    """Read-only first-server observation, after independent K3s process and binary verification.
+
+    ASSETS must contain the reviewed original for this runtime. Neither the
+    release template nor containerd's rendering without rootlesskit authorizes
+    changing the other. The ordinary installer remains the sole policy writer.
+    """
+    distro = platform.freedesktop_os_release()
+    host = distro.get("ID"), distro.get("VERSION_ID")
+    if host == ("ubuntu", "24.04"):
+        return "ubuntu-24.04"
+    if host != ("ubuntu", "26.04") or Path("/sys/module/apparmor/parameters/enabled").read_text().strip() != "Y":
+        raise RuntimeError("Unverified host or AppArmor enforcement under #543")
+    k3s = "/usr/local/bin/k3s"
+
+    def output(*args):
+        return subprocess.check_output(list(args), text=True, timeout=15).strip()
+
+    if (output("dpkg-query", "-W", "-f=${Version}", "apparmor") != "5.0.2-0ubuntu1~26.04.1"
+            or output(k3s, "--version").split()[:3] != ["k3s", "version", "v1.36.3+k3s1"]):
+        raise RuntimeError("Unreviewed AppArmor or K3s version under #543")
+    server = output(k3s, "ctr", "version").partition("\nServer:")[2]
+    if [line.split() for line in server.splitlines() if line.strip().startswith("Version:")] != [
+            ["Version:", "v2.3.2-k3s2"]]:
+        raise RuntimeError("Unverified K3s containerd server under #543")
+
+    original = (ASSETS / "cri-containerd.original").read_bytes()
+    expected = {
+        "6d6407babc1ab7d78416c1a912459d36231db6b1dcad4b925a493bd8d2f4a941":
+            "c630a70d68d83a36637fa6f307cd064d458086d9a9dc13f5eadf433f73dcafbf",
+        "41f03e5d43dedc75ed13c25c29a25b3e4bc922bc82c02879bd9a2d5299b13381":
+            "13d7355b453c80356176c451d0654fa75b6f2dba2e653af339f1f9a42362acbf",
+    }.get(hashlib.sha256(original).hexdigest())
+    if not expected or original.count(SIGNAL) != 1 or PEER in original:
+        raise RuntimeError("Unreviewed containerd signal profile under #543")
+    target = POLICY / CRI
+    if POLICY.is_symlink():
+        raise RuntimeError("Unexpected AppArmor policy directory")
+    with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        st = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid or st.st_mode & 0o022 or st.st_nlink != 1
+                or stream.read(len(original) + len(PEER) + 1) != original.replace(SIGNAL, SIGNAL + PEER)):
+            raise RuntimeError("Missing or disputed containerd signal policy under #543")
+        verify_kernel(CRI, checked(compiled(target), expected), 0)
+        current = target.lstat()
+        if not os.path.samestat(st, current) or current.st_ctime_ns != st.st_ctime_ns:
+            raise RuntimeError("Containerd signal policy changed during verification")
+    return expected
+
+
 def main(root, k3s_binary):
     distro = platform.freedesktop_os_release()
     if (distro.get("ID"), distro.get("VERSION_ID")) != ("ubuntu", "26.04"):

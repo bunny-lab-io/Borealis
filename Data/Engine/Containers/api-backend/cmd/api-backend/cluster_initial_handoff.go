@@ -35,6 +35,7 @@ const (
 type initialRead struct {
 	Bootstrap                               bootstrapObservation
 	Actor                                   initialActor
+	Signal                                  initialSignalProfile
 	Intent, Server, Dependencies, SchemaJob observedResource
 	// Verified against the protected installation intent, actual server and
 	// local voting identity, dependency inventories and migration receipt.
@@ -56,6 +57,30 @@ type initialRead struct {
 	// verified by the reader. Missing map entries are unknown, never absent.
 	Roles map[string]initialRole
 }
+
+// Current native observation only. The host adapter binds verify_initial_signal_profile()
+// to the same machine and running K3s server as the voter. A historical installer
+// receipt or a Ready Node cannot prove that containerd's policy is still enforced.
+type initialSignalProfile struct {
+	MachineID, KubeSystemUID, ServerSHA256, Ubuntu, Profile string
+}
+
+func (p initialSignalProfile) matches(o bootstrapObservation) bool {
+	if p.MachineID == "" || p.MachineID != o.Receipt.Seed.MachineID || p.KubeSystemUID == "" ||
+		p.KubeSystemUID != o.KubeSystemUID || p.ServerSHA256 == "" || p.ServerSHA256 != clusterbootstrap.K3sPins().ServerExecutable.SHA256 {
+		return false
+	}
+	switch p.Ubuntu {
+	case "24.04":
+		return p.Profile == "ubuntu-24.04"
+	case "26.04":
+		return p.Profile == "c630a70d68d83a36637fa6f307cd064d458086d9a9dc13f5eadf433f73dcafbf" ||
+			p.Profile == "13d7355b453c80356176c451d0654fa75b6f2dba2e653af339f1f9a42362acbf"
+	default:
+		return false
+	}
+}
+
 type initialRole struct {
 	Read         observedResource
 	UID          string
@@ -88,6 +113,9 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 			return initialJournal
 		}
 		if r.Intent != observationPresent || s != o.Origin.Intent {
+			return bootstrapHold
+		}
+		if r.Server == observationPresent && b.DatabaseUID == "" && !r.Signal.matches(o) {
 			return bootstrapHold
 		}
 		if b.KubeSystemUID == "" {
