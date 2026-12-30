@@ -1,35 +1,54 @@
 """Offline D1 consumers. Nothing here downloads, publishes, installs or grants trust."""
+from dataclasses import dataclass
+import gzip
 import hashlib
 import re
 import tarfile
 from pathlib import Path
 
 import resolve_node_external_images as oci
-from engine_input_plan import (Content, SUITES, decode, digest, k3s, packages,
+from engine_input_plan import (Content, INITIAL_IMAGES, Root, SUITES, bootstrap, decode, digest, images, k3s, packages,
                                regular_reader, require, source_bytes)
 
 
 def resolve_operand(reference, actual, platform, config, read):
     """Reuse the production pin resolver with independently retained OCI documents."""
-    if not re.fullmatch(r"ghcr\.io/cloudnative-pg/postgresql:[\w.-]+", reference):
+    if not re.fullmatch(r"ghcr\.io/cloudnative-pg/postgresql:[1-9][0-9]*\.[0-9]+-system-[a-z]+", reference):
         raise ValueError("unexpected PostgreSQL repository")
+    if actual.split("@")[0] != reference.split(":")[0]:
+        raise ValueError("foreign operand")
+    return _verify_image(reference, actual, platform, config, read)
+
+
+def _verify_image(tag, actual, platform, config, read):
+    # Read only by digest. Even the index must never be looked up by tag.
+    if "@" not in actual or not oci.DIGEST.fullmatch(actual.split("@", 1)[1]):
+        raise ValueError("missing immutable index")
     documents = {}
 
     def capture(ref):
         documents[ref] = read(ref)
         return documents[ref]
 
-    pin = oci.resolve_reference(reference, capture)
-    repo = reference.split(":")[0]
-    require("operand index", repo + "@" + pin["index_digest"], actual)
+    pin = oci.inspect_documents(actual, capture)
+    repo = actual.split("@")[0]
     require("operand platform", pin["manifest_digest"], platform)
     require("operand config", pin["config_digest"], config)
     raw = read(repo + "@" + config)
     require("operand config content", digest(raw), Content(config[7:], pin["config_bytes"]))
     model = decode(raw)
     require("operand architecture", (model["os"], model["architecture"]), ("linux", "amd64"))
+    # CNPG selects upgrade behavior from the tag. Check the authenticated
+    # version label too, before allowing a tag and digest to travel together.
+    if repo == "ghcr.io/cloudnative-pg/postgresql":
+        require("operand version", model["config"]["Labels"]["org.opencontainers.image.version"],
+                tag.split(":")[1].split("-")[0])
+    elif [v for v in model["config"]["Env"] if v.startswith("NODE_VERSION=")] != ["NODE_VERSION=22.24.0"]:
+        raise ValueError("WebUI runtime revision differs from reviewed input")
     layers = decode(documents[repo + "@" + platform])["layers"]
     require("rootfs coverage", len(model["rootfs"]["diff_ids"]), len(layers))
+    if any(not isinstance(i, str) or not oci.DIGEST.fullmatch(i) for i in model["rootfs"]["diff_ids"]):
+        raise ValueError("invalid rootfs binding")
     # Descriptors alone cannot substitute for the consumer's archive proof.
     return tuple(Content(item["digest"][7:], item["size"]) for item in layers)
 
@@ -53,14 +72,26 @@ def verified_node_base(directory, expected):
     if (not oci.descriptor(config, oci.CONFIG_TYPES, oci.MAX_DOCUMENT) or not 1 <= len(layers) <= 128
             or any(not oci.descriptor(item, oci.LAYER_TYPES, 2**31 - 1) for item in layers)):
         raise ValueError("invalid WebUI base descriptor")
-    for item in (config, *layers):
+    expanded = 0
+    for index, item in enumerate((config, *layers)):
         with regular_reader(blobs / item["digest"][7:], item["size"]) as stream:
             require("base blob", "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest(), item["digest"])
             if item is config:
                 stream.seek(0)
                 model = decode(stream.read(item["size"]))
-    require("WebUI platform", (model["os"], model["architecture"]), ("linux", "amd64"))
-    require("base layer count", len(model["rootfs"]["diff_ids"]), len(layers))
+                require("WebUI platform", (model["os"], model["architecture"]), ("linux", "amd64"))
+                require("base layer count", len(model["rootfs"]["diff_ids"]), len(layers))
+            else:
+                stream.seek(0)
+                data = stream if item["mediaType"].endswith(".tar") else gzip.GzipFile(fileobj=stream)
+                with data:
+                    sha = hashlib.sha256()
+                    while chunk := data.read(1 << 20):
+                        expanded += len(chunk)
+                        if expanded > 32 << 30:
+                            raise ValueError("WebUI base exceeds expansion budget")
+                        sha.update(chunk)
+                require("WebUI layer DiffID", "sha256:" + sha.hexdigest(), model["rootfs"]["diff_ids"][index-1])
     return tuple(model["rootfs"]["diff_ids"])
 
 
@@ -137,3 +168,115 @@ def changed_families(previous, current):
         "dependencies": changed(previous.dependencies, current.dependencies),
         "source": changed(previous.source_inputs, current.source_inputs),
     }
+
+
+# Isolated common producer. No published or development workflow selects it.
+WEB = "Data/Engine/Containers/webui-frontend"
+
+
+@dataclass(frozen=True)
+class ProducerInputs:
+    root: Root
+    operand: str  # CNPG requires tag+index
+    acquisition: str  # native digest-only transport
+    operand_layers: tuple[Content, ...]
+    web_manifest: str
+    dockerfile: bytes
+    npm_lock: Content
+    context_tree: str
+
+
+def producer_inputs(source, root, read):
+    """Use immutable documents only. Caller supplies authenticated root and local OCI reader."""
+    root.check(source)
+    pins = decode(source_bytes(source, root, INITIAL_IMAGES))
+    require("producer image set", set(pins), {"postgres", "webui"})
+    verified = {}
+    for role in ("postgres", "webui"):
+        item = pins[role]
+        require("producer pin fields", set(item), {"image", "amd64", "config"})
+        tag, _, index = item["image"].partition("@")
+        if ((role == "webui" and tag != "docker.io/library/node:22-alpine")
+                or any(not oci.DIGEST.fullmatch(k) or k.endswith("0"*64)
+                       for k in (index, item["amd64"], item["config"]))):
+            raise ValueError("invalid producer pin")
+        ref = tag.split(":")[0] + "@" + index
+        verify = resolve_operand if role == "postgres" else _verify_image
+        verified[role] = ref, verify(tag, ref, item["amd64"], item["config"], read)
+
+    # Build both channels from one effective production recipe. A local named
+    # context overrides the first stage. Even without the override it is pinned.
+    web = pins["webui"]
+    raw = source_bytes(source, root, WEB + "/Dockerfile")
+    stages = [line.split() for line in raw.decode().splitlines() if re.match(r"(?i)^\s*FROM\s+", line)]
+    expected = [("scratch", "borealis-npm-seed"), ("node:22-alpine", "deps"), ("deps", "source"),
+                ("source", "dev"), ("node:22-alpine", "build"), ("node:22-alpine", "prod")]
+    require("WebUI stage graph", stages, [["FROM", base, "AS", alias] for base, alias in expected])
+    # Cross-stage copies and cache mounts can also pull undeclared images.
+    references = re.findall(rb"(?i)(?:--|,)from=([^,\s]+)", raw)
+    require("WebUI cross-stage inputs", references, [b"borealis-npm-seed", b"deps", b"build"])
+    if raw.count(b"FROM node:22-alpine AS ") != 3:
+        raise ValueError("WebUI stage drift")
+    pinned = "docker.io/library/node:22-alpine@" + web["amd64"]
+    recipe = (f"FROM {pinned} AS borealis-node-base\n".encode() +
+              raw.replace(b"FROM node:22-alpine AS ", b"FROM borealis-node-base AS "))
+    lock = source_bytes(source, root, WEB + "/data/web-interface/package-lock.json")
+    tree = bootstrap.git(source, "rev-parse", root.revision + ":" + WEB)
+    acquisition, layers = verified["postgres"]
+    return ProducerInputs(root, pins["postgres"]["image"], acquisition, layers,
+                          web["amd64"], recipe, digest(lock), tree)
+
+
+def webui_command(source, root, read, node, npm, output, *, release_builder=None):
+    """Prepare a recipe in isolated scratch. Do not invoke a builder or import an image."""
+    inputs = producer_inputs(source, root, read)
+    require("checked-out revision", bootstrap.git(source, "rev-parse", "HEAD"), root.revision)
+    require("clean WebUI context", bootstrap.git(source, "status", "--porcelain", "--ignored",
+                                                "--untracked-files=all", "--", WEB), "")
+    item = decode(source_bytes(source, root, "Data/Engine/Containers/build-manifest.json"))["services"]["webui-frontend"]
+    require("production WebUI", (item["dockerfile"], item["context"], item["targets"]["prod"]),
+            (WEB + "/Dockerfile", WEB, "prod"))
+    context = images.source_path(source, WEB, directory=True)
+    if (node.resolve() != node or npm.resolve() != npm or npm.name != inputs.npm_lock.sha256
+            or not (npm / "_cacache").is_dir() or (npm / "_cacache").is_symlink()):
+        raise ValueError("verified local layout and lock-specific npm cache required")
+    for path in (node / "oci-layout", node / "index.json"):
+        size = path.lstat().st_size
+        if not 0 < size <= oci.MAX_DOCUMENT:
+            raise ValueError("unbounded layout document")
+        with regular_reader(path, size) as data:
+            doc = decode(data.read(size))
+        if path.name == "oci-layout":
+            require("OCI layout", doc["imageLayoutVersion"], "1.0.0")
+        else:
+            entries = doc["manifests"]
+            if (doc["schemaVersion"] != 2 or len(entries) != 1
+                    or not oci.descriptor(entries[0], oci.MANIFEST_TYPES, oci.MAX_DOCUMENT)
+                    or entries[0]["digest"] != inputs.web_manifest
+                    or entries[0]["size"] != (node / "blobs/sha256" / inputs.web_manifest[7:]).lstat().st_size):
+                raise ValueError("wrong local WebUI image")
+    verified_node_base(node, inputs.web_manifest)
+    if output.resolve() != output or output.is_relative_to(context):
+        raise ValueError("isolated recipe scratch required")
+    private = root.channel == "development"
+    if private != (release_builder is None) or (not private and not release_builder):
+        raise ValueError("producer channel mismatch")
+    output.mkdir(mode=0o700, exist_ok=False)
+    dockerfile = output / "Dockerfile"
+    dockerfile.write_bytes(inputs.dockerfile)
+    reference = "docker.io/borealis-engine/webui-frontend:release-" + root.revision
+    labels = ["org.opencontainers.image.revision=" + root.revision,
+              "org.opencontainers.image.source=https://github.com/" + root.repository,
+              "io.borealis.service=webui-frontend"]
+    args = context, dockerfile, item, reference, output / "webui-frontend.oci.tar", labels
+    if private:
+        cmd = images.buildkit_image_command(["buildctl", "--addr", "unix://" + str(images.DEV_BUILDKIT)], *args)
+        cmd += ["--oci-layout", f"node={node}", "--opt",
+                f"context:borealis-node-base=oci-layout://node@{inputs.web_manifest}",
+                "--local", f"npm-seed={npm}", "--opt", "context:borealis-npm-seed=local:npm-seed",
+                "--opt", "build-arg:NPM_CONFIG_OFFLINE=true"]
+        return inputs, cmd
+    cmd = images.release_image_command("docker", release_builder, *args)
+    cmd[-1:-1] = ["--build-context", f"borealis-node-base=oci-layout://{node}@{inputs.web_manifest}",
+                  "--build-context", f"borealis-npm-seed={npm}", "--build-arg", "NPM_CONFIG_OFFLINE=true"]
+    return inputs, cmd

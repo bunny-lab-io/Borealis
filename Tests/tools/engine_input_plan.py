@@ -15,6 +15,7 @@ import build_engine_development as dev
 from build_engine_development import bootstrap, external, images, k3s, packages
 from node_artifact_cache import DIGEST, regular_reader
 
+INITIAL_IMAGES = "Data/Engine/K3s/cluster/initial-images.json"
 INSTALL = "borealis-engine-install-manifest.json"
 SCRIPTS = {"bootstrap": "Install-Engine.sh", "engine": "Engine.sh"}
 SUITES = (("noble", packages.LOCK, packages.INVENTORY, packages.ARCHIVE),
@@ -250,6 +251,9 @@ def inspect_inputs(repo, root, directory, published=None):
              "Data/Engine/Containers/api-backend/go.sum",
              "Data/Engine/Containers/webui-frontend/data/web-interface/package-lock.json")
     recipes = [(webfile, digest(web_raw)), ("Data/Engine/release-manifest.json", digest(manifest_data))]
+    # Preserve comparisons with immutable media produced before the common pins.
+    if bootstrap.git(repo, "ls-tree", root.revision, "--", INITIAL_IMAGES):
+        recipes.append((INITIAL_IMAGES, digest(source(INITIAL_IMAGES))))
     for path in paths:
         bound = objects[path] if path in SCRIPTS.values() and path in objects else digest(source(path))
         recipes.append((path, bound))

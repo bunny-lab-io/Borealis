@@ -4,13 +4,15 @@ No credentials, transport negotiation, public distribution or installation.
 A full digest alone permits verified whole-object reuse only. Part digests
 must come from the trusted plan, never from a partial file or a response.
 """
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import fcntl
 import hashlib
+import json
 import os
 import stat
+import time
 
-from engine_input_plan import Content, Root, digest, regular_reader
+from engine_input_plan import Content, Root, decode, digest, regular_reader
 
 PART = 8 << 20
 
@@ -27,8 +29,9 @@ class Transfer:
     parts: tuple[Content, ...] = ()
 
     def __post_init__(self):
-        if (not self.target or not self.fingerprint or not self.operation
-                or self.generation < 1 or self.attempt < 1):
+        if (any(not isinstance(s, str) or not s.strip() or len(s) > 256
+                for s in (self.target, self.fingerprint, self.operation))
+                or any(type(i) is not int or i < 1 for i in (self.generation, self.attempt))):
             raise ValueError("incomplete transfer scope")
         if self.parts and (sum(p.size for p in self.parts) != self.content.size
                            or any(p.size > PART for p in self.parts)):
@@ -68,11 +71,11 @@ def complete(plan, stream):
 def bind_parts(whole, source):
     """First Engine only. Derive extents while verifying the approved object.
 
-    No on-wire trust format. The receiver must independently obtain the
-    resulting descriptor under the existing operation authority.
+    The resulting extents alone confer no authority. Bind their commitment
+    to the authenticated operation separately with delivery_descriptor.
     """
-    if whole.parts:
-        raise ValueError("expected whole object only")
+    if whole.parts or whole.content.size > 256 * PART:
+        raise ValueError("expected bounded whole object only")
     sha = hashlib.sha256()
     parts = []
     with regular_reader(source, whole.content.size) as reader:
@@ -88,6 +91,86 @@ def bind_parts(whole, source):
         if reader.read(1) or sha.hexdigest() != whole.content.sha256:
             raise ValueError("untrusted source")
     return replace(whole, parts=tuple(parts))
+
+
+@dataclass(frozen=True)
+class Delivery:
+    """Existing authenticated preparation scope. Staging only, never activation."""
+    asset: str
+    whole: Transfer
+    valid_from: int
+    expires: int
+
+    def validate(self, repo, release):
+        # release comes from inspect_inputs under caller-verified publication or
+        # private authority. An extent descriptor cannot name its own source.
+        release.root.check(repo)
+        if (self.whole.parts or self.whole.root != release.root
+                or not isinstance(self.asset, str) or not self.asset or len(self.asset) > 256
+                or type(self.expires) is not int or type(self.valid_from) is not int
+                or not 0 < self.valid_from < self.expires
+                or [obj for name, obj in release.objects if name == self.asset] != [self.whole.content]):
+            raise ValueError("unbound staging input")
+
+    def check(self, current, clock):
+        live = current()
+        # Recheck *after* obtaining authority, including after an I/O stall.
+        if live != self or not self.valid_from <= clock() < self.expires:
+            raise PermissionError("inactive delivery scope")
+
+    def encode(self, parts):
+        # Fixed offsets and widths. Bind the complete scope to the map digest.
+        doc = {"kind": "borealis-stage-parts-1", "scope": asdict(self),
+               "width": PART, "hashes": [part.sha256 for part in parts]}
+        return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode()
+
+
+def delivery_descriptor(repo, release, scope, source, current, *, clock=time.time):
+    """First Engine. Only the small commitment goes over the trusted session."""
+    scope.validate(repo, release)
+    scope.check(current, clock)
+    data = scope.encode(bind_parts(scope.whole, source).parts)
+    if len(data) > 64 << 10:
+        raise ValueError("unbounded part map")
+    commitment = digest(data)
+    scope.check(current, clock)
+    return data, commitment
+
+
+def receive_delivery(repo, release, scope, descriptor, authenticated, folder, read_range,
+                     capacity, *, retries=0, clock=time.time):
+    """Untrusted descriptor and ranges, independent trusted session reader.
+
+    authenticated() returns (current Delivery, first Engine commitment) from
+    the operation's protected control channel, or None on any authority gap.
+    Neither value can be learned from a response, receiver cache or partial file.
+    """
+    scope.validate(repo, release)
+    size = scope.whole.content.size
+    count = (size + PART - 1) // PART
+    if (not isinstance(descriptor, bytes) or not 0 < len(descriptor) <= 64 << 10
+            or count > 256):
+        raise ValueError("unbounded part map")
+    commitment = digest(descriptor)
+
+    def live():
+        proof = authenticated()
+        return proof[0] if isinstance(proof, tuple) and len(proof) == 2 and proof[1] == commitment else None
+
+    scope.check(live, clock)
+    hashes = decode(descriptor).get("hashes")
+    if not isinstance(hashes, list) or len(hashes) != count or not all(isinstance(h, str) for h in hashes):
+        raise ValueError("extent coverage")
+    parts = tuple(Content(h, min(PART, size - i * PART)) for i, h in enumerate(hashes))
+    if scope.encode(parts) != descriptor:
+        raise ValueError("descriptor differs from approved delivery")
+    plan = replace(scope.whole, parts=parts)
+
+    def current():
+        scope.check(live, clock)
+        return plan
+
+    return receive(plan, folder, current, read_range, capacity, retries=retries)
 
 
 def resume(plan, stream, current, read_range, capacity, *, retries=0):
@@ -108,7 +191,7 @@ def resume(plan, stream, current, read_range, capacity, *, retries=0):
     missing = missing_parts(plan, stream)
     if missing and not plan.parts:
         raise ValueError("whole-object acquisition required")
-    if capacity < sum(p.size for _, p in missing):
+    if type(capacity) is not int or capacity < sum(p.size for _, p in missing):
         raise ValueError("insufficient reserved capacity")
     sent = 0
     for offset, part in missing:

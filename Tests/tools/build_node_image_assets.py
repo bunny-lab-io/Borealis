@@ -129,7 +129,20 @@ def development_builder():
     return ["buildctl", "--addr", "unix://" + str(DEV_BUILDKIT)]
 
 
-def development_image_command(builder, context, dockerfile, item, reference, exported, labels):
+def release_image_command(docker, builder, context, dockerfile, item, reference, exported, labels):
+    args = [docker, "buildx", "build", "--builder", builder, "--platform", "linux/amd64",
+            "--provenance=false", "--sbom=false", "--tag", reference,
+            "--output", f"type=oci,oci-mediatypes=true,compression=gzip,dest={exported}",
+            "--file", str(dockerfile)]
+    for label in labels:
+        args.extend(["--label", label])
+    if "targets" in item:
+        args += ["--target", item["targets"]["prod"]]
+    args += [str(context)]
+    return args
+
+
+def buildkit_image_command(builder, context, dockerfile, item, reference, exported, labels):
     args = [*builder, "build", "--frontend", "dockerfile.v0",
             "--local", f"context={context}", "--local", f"dockerfile={dockerfile.parent}",
             "--opt", f"filename={dockerfile.name}", "--opt", "platform=linux/amd64",
@@ -138,6 +151,11 @@ def development_image_command(builder, context, dockerfile, item, reference, exp
         args.extend(["--opt", "label:" + label])
     if "targets" in item:
         args.extend(["--opt", "target=" + item["targets"]["prod"]])
+    return args
+
+
+def development_image_command(builder, context, dockerfile, item, reference, exported, labels):
+    args = buildkit_image_command(builder, context, dockerfile, item, reference, exported, labels)
     if (item.get("dockerfile") == "Data/Engine/Containers/webui-frontend/Dockerfile"
             and os.environ.get("BOREALIS_BUILD_INPUTS_OFFLINE") == "1"):
         node = WEBUI_BUILD_INPUTS / WEBUI_NODE_SHA256
@@ -240,15 +258,8 @@ def build_assets(*, source: Path, release: str, source_sha: str, repository: str
                     elif dev_builder:
                         args = development_image_command(dev_builder, context, dockerfile, item, reference, exported, labels)
                     else:
-                        args = [docker, "buildx", "build", "--builder", builder, "--platform", "linux/amd64",
-                                "--provenance=false", "--sbom=false", "--tag", reference,
-                                "--output", f"type=oci,oci-mediatypes=true,compression=gzip,dest={exported}",
-                                "--file", str(dockerfile)]
-                        for label in labels:
-                            args.extend(["--label", label])
-                        if "targets" in item:
-                            args += ["--target", item["targets"]["prod"]]
-                        args += [str(context)]
+                        args = release_image_command(docker, builder, context, dockerfile, item,
+                                                     reference, exported, labels)
                     if role not in layers:
                         run(args)
                     normalize_index(exported, archive, reference)

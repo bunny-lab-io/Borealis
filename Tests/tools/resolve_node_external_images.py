@@ -61,6 +61,11 @@ def descriptor(value, types: set, limit: int) -> bool:
 def resolve_reference(reference: str, read) -> dict:
     if not (inputs.REFERENCE.fullmatch(reference) or inputs.DIGEST_REFERENCE.fullmatch(reference)):
         raise ValueError("unsupported external image reference")
+    return inspect_documents(reference, read)
+
+
+def inspect_documents(reference: str, read) -> dict:
+    """Check the OCI chain after the caller establishes the allowed source."""
     repository = reference.split("@", 1)[0].split(":", 1)[0]
     raw = read(reference)
     index = document(raw, INDEX_TYPES)
