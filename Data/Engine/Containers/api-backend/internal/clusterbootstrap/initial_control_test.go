@@ -60,6 +60,22 @@ func TestInitialAuthorityAudience(t *testing.T) {
 	if _, err := ParseInitialAnswer(reply, q, who); err != nil {
 		t.Fatal(err)
 	}
+	wait := a
+	wait.AwaitingUnlock = true
+	wait.Setup = map[string]string{"api-backend": "10000000-0000-4000-8000-000000000006"}
+	if wait.valid(q, who) {
+		t.Fatal("claim carried a setup wait")
+	}
+	complete := q
+	complete.Action = CompleteInitial
+	wait.Challenge = complete.Challenge()
+	if !wait.valid(complete, who) {
+		t.Fatal("restricted API unavailable during wait")
+	}
+	wait.Setup["job-scheduler"] = "10000000-0000-4000-8000-000000000007"
+	if wait.valid(complete, who) {
+		t.Fatal("protected work during setup wait")
+	}
 	for _, edit := range []func(*InitialRequest){
 		func(r *InitialRequest) { r.Container = strings.Repeat("e", 64) },
 		func(r *InitialRequest) { r.Action = CompleteInitial },

@@ -37,6 +37,9 @@ type InitialAnswer struct {
 	// Current placement observed under the host lock during restricted setup.
 	// This is a veto only. Readers still check current SQL authority and Pod.
 	Setup map[string]string
+	// True only after native reconciliation confirmed healthy restricted setup.
+	// This can suppress redundant requests. It never authorizes an action.
+	AwaitingUnlock bool `json:",omitempty"`
 	// Nonempty only for a read-only observation of the enabled singleton.
 	VoterBoot string `json:",omitempty"`
 }
@@ -86,6 +89,9 @@ func (q InitialRequest) caller(w InitialCaller) bool {
 func (a InitialAnswer) valid(q InitialRequest, who InitialCaller) bool {
 	if a.Caller != who || a.Challenge != q.Challenge() || !q.caller(who) || !strings.HasPrefix(a.Receipt, "sha256:") ||
 		!digestPattern.MatchString(a.Receipt[7:]) {
+		return false
+	}
+	if a.AwaitingUnlock && (q.Action != CompleteInitial || a.Stage != ClaimedInitial || len(a.Setup) != 1 || !nonzeroPreparationUUID(a.Setup["api-backend"])) {
 		return false
 	}
 	if a.VoterBoot != "" && (q.Action != ObserveInitial || a.Stage != ReadyInitial || !nonzeroPreparationUUID(a.VoterBoot)) {

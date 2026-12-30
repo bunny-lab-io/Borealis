@@ -199,6 +199,7 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 		}
 		step := initialStep(r, h.custody.Clock())
 		if claimed && r.SetupInputs.available(r.NodeName) && h.custody.Clock().Before(r.LeaseUntil) {
+			answer.AwaitingUnlock = step == initialUnlock && answer.Stage == clusterbootstrap.ClaimedInitial
 			answer.Setup = map[string]string{}
 			for _, role := range []string{"api-backend", "borealis-operator", "job-scheduler"} {
 				b := r.Roles[role]
