@@ -780,7 +780,7 @@ func exerciseVoterRefresh(t *testing.T, ctx context.Context, b *coldRuntime, fac
 		t.Fatal("lost reply accepted")
 	}
 	sample("transport restored", 1, 1)
-	for _, mode := range []string{"delayed", "expired", "competing"} {
+	for _, mode := range []string{"delayed", "expired", "competing", "advanced", "retargeted"} {
 		t.Run(mode, func(t *testing.T) {
 			tx, err := b.db.BeginTx(ctx, nil)
 			if err != nil {
@@ -811,13 +811,35 @@ func exerciseVoterRefresh(t *testing.T, ctx context.Context, b *coldRuntime, fac
 			if mode == "competing" {
 				change(b.holder + "-other")
 			}
+			snapshot := e
+			update := mode == "advanced" || mode == "retargeted"
+			if update {
+				op := clusterControllerOperation{ID: newClusterUUID(), Kind: "engine_update", State: "running", Attempt: 1, CurrentStep: "node:" + a.Member.NodeID + ":inspect_health", TargetRelease: "dev-" + strings.Repeat("c", 64), TargetSHA: strings.Repeat("c", 40)}
+				if _, err = tx.ExecContext(ctx, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,attempt,target_release,target_sha,requested_by,payload_json,created_at,updated_at)
+ VALUES($1,'engine_update','running',$2,1,$3,$4,'isolated','{}',1,1)`, op.ID, op.CurrentStep, op.TargetRelease, op.TargetSHA); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE id=1`, op.ID); err != nil {
+					t.Fatal(err)
+				}
+				snapshot.Operation = op
+			}
 			calls := requests
-			err = b.refreshVoter(ctx, &e, completion, tx, func(ctx context.Context, q clusterbootstrap.VoterRequest) (clusterbootstrap.VoterObservation, error) {
+			err = b.refreshVoter(ctx, &snapshot, completion, tx, func(ctx context.Context, q clusterbootstrap.VoterRequest) (clusterbootstrap.VoterObservation, error) {
 				if q.Acquisition != (mode == "expired") {
 					t.Fatal("incorrect authority")
 				}
 				if mode == "delayed" {
 					change(b.holder)
+				}
+				if update {
+					field, value := "current_step", "verify_cluster"
+					if mode == "retargeted" {
+						field, value = "target_sha", strings.Repeat("e", 40)
+					}
+					if _, err := tx.ExecContext(ctx, "UPDATE engine.cluster_operations SET "+field+"=$1 WHERE id=$2", value, snapshot.Operation.ID); err != nil {
+						t.Fatal(err)
+					}
 				}
 				return observe(ctx, q)
 			})
@@ -826,7 +848,7 @@ func exerciseVoterRefresh(t *testing.T, ctx context.Context, b *coldRuntime, fac
 				if err != nil || v == nil || !v.acquisition || v.applies(v.owner, time.Now().Add(time.Second), time.Now()) || b.sampled.Load() != nil {
 					t.Fatal("acquisition scope", err)
 				}
-			} else if err == nil || b.voter.Load() != nil || mode == "competing" && calls != requests {
+			} else if err == nil || b.voter.Load() != nil || mode == "competing" && calls != requests || update && calls+1 != requests {
 				t.Fatal("invalid tenure admitted")
 			}
 		})
