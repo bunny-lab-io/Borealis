@@ -249,7 +249,7 @@ func (o *borealisOperator) handleReady(w http.ResponseWriter, r *http.Request) {
 	if o.protected != nil {
 		if _, err := o.protected.observedGrant(true); err != nil {
 			p, e := readProtectedLaunch(r.Context(), "borealis-operator")
-			if e != nil || !p.Setup || p.Origin != o.protected.origin {
+			if e != nil || (!p.Setup && !p.Resume && p.Maintenance == nil) || p.Origin != o.protected.origin {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}

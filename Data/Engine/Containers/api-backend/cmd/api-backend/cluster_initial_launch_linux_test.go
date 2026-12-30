@@ -54,6 +54,14 @@ func TestInitialLaunchBoundaries(t *testing.T) {
 	if _, err := read(ctx); err != nil {
 		t.Fatal(err)
 	}
+	live.Setup, live.Pending, live.Resume = false, nil, true
+	if p, err := read(ctx); err != nil || !p.Resume {
+		t.Fatal("enabled member lost restricted unlock", err)
+	}
+	live = proof
+	if _, err := read(ctx); err == nil {
+		t.Fatal("re-entered initial setup from restricted recovery")
+	}
 	live.Setup, live.Pending = false, nil
 	if _, err := read(ctx); err == nil {
 		t.Fatal("pending setup still active")

@@ -113,6 +113,9 @@ func (c *protectedConn) BeginTx(ctx context.Context, opts driver.TxOptions) (dri
 			return nil, errBootstrapPassive
 		}
 		pending = &p
+		if p.Resume {
+			options.ReadOnly = true
+		}
 	} else {
 		grant, err = c.writer.observedGrant(settlementOnly(ctx))
 		if admitted, ok := ctx.Value(protectedRequestGrantKey{}).(expansionGrant); ok && !grant.coversGrant(admitted, time.Now()) {

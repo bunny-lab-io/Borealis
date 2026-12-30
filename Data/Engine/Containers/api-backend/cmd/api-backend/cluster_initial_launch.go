@@ -13,7 +13,13 @@ type protectedLaunchTarget struct{ PodName, PodUID, Node string }
 
 // No authentication material or mutable journal is disclosed to consumers.
 // An observed setup process cannot turn this response into a runtime grant.
+type maintenanceProof struct {
+	Operation, Predecessor, SourceSHA, Target, Backup string
+	Attempt                                           int64
+}
 type protectedLaunchProof struct {
+	Resume                                                               bool
+	Maintenance                                                          *maintenanceProof
 	Pending                                                              *pendingInstallation
 	Role, Holder, Revision, NodeID, PodUID, DeploymentUID, ControllerUID string
 	Origin                                                               expansionFence
@@ -31,7 +37,16 @@ func (p protectedLaunchProof) matches(role string, target protectedLaunchTarget,
 		!clusterSSHStorageName(target.PodName) || len(validateClusterNodeName("node", target.Node)) != 0 {
 		return false
 	}
+	if p.Resume && (p.Setup || p.Pending != nil) {
+		return false
+	}
 	ids := map[string]bool{}
+	if m := p.Maintenance; m != nil {
+		if p.Setup || p.Pending != nil || !vipScopeUUID(m.Operation) || m.Attempt < 1 || !clusterSnapshotReleaseRE.MatchString(m.Predecessor) || !clusterControllerSHARegex.MatchString(m.SourceSHA) || m.SourceSHA == p.Revision || !clusterSnapshotReleaseRE.MatchString(m.Target) || m.Predecessor == m.Target || !clusterBootstrapDigestPattern.MatchString(m.Backup) {
+			return false
+		}
+		ids[m.Operation] = true
+	}
 	for _, id := range []string{p.Origin.Installation, p.Origin.Database, p.Origin.Projection, p.Origin.Operation,
 		p.NodeID, p.PodUID, p.DeploymentUID, p.ControllerUID, p.WireGuard.UID} {
 		if !vipScopeUUID(id) || ids[id] {
@@ -68,6 +83,9 @@ type pendingInstallation struct {
 type pendingSetupProof func(context.Context) (protectedLaunchProof, error)
 
 func (p protectedLaunchProof) pendingValid() bool {
+	if p.Resume {
+		return !p.Setup && p.Pending == nil && p.Role == "api-backend" && p.Generation > 0 && p.Holder != "" && time.Now().Before(p.Until) && p.Origin.Epoch == 1 && !p.Origin.Closed && p.WireGuard.bound()
+	}
 	if !p.Setup || p.Role != "api-backend" || p.Pending == nil || !time.Now().Before(p.Until) || p.Holder == "" || p.Origin.Closed || p.Origin.Epoch != 1 {
 		return false
 	}
@@ -81,6 +99,9 @@ func (p protectedLaunchProof) pendingValid() bool {
 // and lease rows through commit. A local API proof cannot follow an enabled
 // database, a lease transfer, a foreign RW route or a withdrawn drain.
 func (p protectedLaunchProof) checkPending(ctx context.Context, tx *sql.Tx) error {
+	if p.Resume {
+		return p.checkResume(ctx, tx)
+	}
 	if !p.pendingValid() || tx == nil || !initialRWMatches(ctx, tx, p.Origin.System) {
 		return errBootstrapPassive
 	}
@@ -98,4 +119,11 @@ func (p protectedLaunchProof) checkPending(ctx context.Context, tx *sql.Tx) erro
 		return errors.Join(errBootstrapPassive, err)
 	}
 	return ctx.Err()
+}
+
+// A renewal for a different operation, process, backup or source cannot
+// keep a stale candidate alive. Even a valid renewal conveys no runtime
+// authority. Handoff requires an independently adopted normal grant.
+func (p protectedLaunchProof) sameProcess(q protectedLaunchProof) bool {
+	return q.Origin == p.Origin && q.PodUID == p.PodUID && q.DeploymentUID == p.DeploymentUID && q.NodeID == p.NodeID && q.Role == p.Role && q.Revision == p.Revision && q.WireGuard == p.WireGuard
 }

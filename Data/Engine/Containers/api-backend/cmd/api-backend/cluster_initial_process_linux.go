@@ -4,9 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
@@ -21,7 +23,7 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 	}
 	role := processRoleValue()
 	if role == initialControllerRole {
-		if cfg.bootstrap == nil || !clusterControllerMode() {
+		if !clusterControllerMode() {
 			return errBootstrapPassive
 		}
 		kube, err := newInClusterKubernetesAPIClient()
@@ -64,15 +66,42 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 	defer stop()
 	cfg.protected = w
 	var previous *goAegisService
-	if role == "api-backend" && launch.Setup {
+	if role == "api-backend" && (launch.Setup || launch.Resume) {
 		previous, err = runClaimedAPI(ctx, cfg, launch)
 		if err != nil || apiDBHealthcheckMode() {
 			return err
 		}
 		defer previous.clearActiveKey()
+		defer observeAPIKey(cfg, previous)()
 	}
 	done := make(chan error, 1)
-	go func() { done <- w.followProtectedController(ctx, role) }()
+	var last atomic.Pointer[protectedLaunchProof]
+	if launch.Maintenance != nil {
+		last.Store(&launch)
+	}
+	go func() { done <- w.followProtectedController(ctx, launch, &last) }()
+	var ready chan struct{}
+	var drain <-chan error
+	if role == "api-backend" && launch.Maintenance != nil && !launch.Resume {
+		if apiDBHealthcheckMode() {
+			// Never open the ordinary connection pool while dispatch is closed.
+			db := sql.OpenDB(&postgresControlConnector{dsn: normalizePostgresDriverURL(cfg)})
+			defer db.Close()
+			tx, err := db.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if !initialRWMatches(ctx, tx, launch.Origin.System) || !time.Now().Before(launch.Until) {
+				return errBootstrapPassive
+			}
+			return nil
+		}
+		ready = make(chan struct{})
+		exit := make(chan error, 1)
+		drain = exit
+		go func() { exit <- serveMaintenance(ctx, cfg, &last, ready) }()
+	}
 
 	if role == "borealis-operator" {
 		// During setup only readiness is available. Each later command is
@@ -88,12 +117,28 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 		if _, err := w.observedGrant(true); err == nil {
 			break
 		}
+		// Never wait for API readiness with the only listener closed.
+		// A revoked/expired handoff must restart in restricted mode.
+		if previous != nil {
+			return errBootstrapPassive
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case err := <-drain:
+			return errors.Join(errBootstrapPassive, err)
 		case err := <-done:
 			return errors.Join(errBootstrapPassive, err)
 		case <-tick.C:
+		}
+	}
+	if ready != nil {
+		close(ready)
+		if err := <-drain; err != nil {
+			return err
+		}
+		if _, err := w.observedGrant(true); err != nil {
+			return err
 		}
 	}
 	switch {
@@ -113,6 +158,7 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 func setupObserver(initial protectedLaunchProof, read func(context.Context, string) (protectedLaunchProof, error)) (pendingSetupProof, <-chan struct{}) {
 	var mu sync.Mutex
 	last := initial
+	resumed := initial.Resume
 	normal := make(chan struct{})
 	readPending := func(ctx context.Context) (protectedLaunchProof, error) {
 		mu.Lock()
@@ -122,7 +168,7 @@ func setupObserver(initial protectedLaunchProof, read func(context.Context, stri
 			return protectedLaunchProof{}, errBootstrapPassive
 		default:
 		}
-		if ctx.Err() != nil || read == nil || initial.Pending == nil {
+		if ctx.Err() != nil || read == nil || (initial.Pending == nil && !initial.Resume) {
 			return protectedLaunchProof{}, errBootstrapPassive
 		}
 		if last.pendingValid() && time.Until(last.Until) > clusterControllerLeaseRenewInterval/2 {
@@ -130,15 +176,27 @@ func setupObserver(initial protectedLaunchProof, read func(context.Context, stri
 		}
 		p, err := read(ctx, "api-backend")
 		last = protectedLaunchProof{}
-		if err != nil || ctx.Err() != nil || p.Origin != initial.Origin || p.PodUID != initial.PodUID || p.DeploymentUID != initial.DeploymentUID ||
-			p.NodeID != initial.NodeID || p.Role != initial.Role || p.Revision != initial.Revision || p.WireGuard != initial.WireGuard || !time.Now().Before(p.Until) {
+		if err != nil || ctx.Err() != nil || !initial.sameProcess(p) || !time.Now().Before(p.Until) {
+			return last, errBootstrapPassive
+		}
+		if p.Resume {
+			if p.pendingValid() && sameMaintenance(initial.Maintenance, p.Maintenance) {
+				// Enabling membership is irreversible. Unlock can still
+				// be required after the SQL transition or controller restart.
+				resumed = true
+				last = p
+				return last, nil
+			}
+			return last, errBootstrapPassive
+		}
+		if p.Maintenance != nil {
 			return last, errBootstrapPassive
 		}
 		if !p.Setup {
 			close(normal)
 			return last, errBootstrapPassive
 		}
-		if !p.pendingValid() || *p.Pending != *initial.Pending || p.ControllerUID != initial.ControllerUID {
+		if resumed || !p.pendingValid() || *p.Pending != *initial.Pending || p.ControllerUID != initial.ControllerUID {
 			return last, errBootstrapPassive
 		}
 		last = p
@@ -155,7 +213,23 @@ func runClaimedAPI(ctx context.Context, cfg gatewayConfig, launch protectedLaunc
 	if err != nil {
 		return nil, err
 	}
-	observe, normal := setupObserver(launch, readProtectedLaunch)
+	client, err := newClusterSSHSourceBrokerClientWithTimeout(clusterControllerLeaseRenewInterval)
+	if err != nil {
+		return nil, err
+	}
+	observe, normal := setupObserver(launch, func(ctx context.Context, role string) (protectedLaunchProof, error) {
+		o, err := client.protectedObservation(ctx, role)
+		p := o.Launch
+		if err == nil && !p.Setup && !p.Resume && p.Maintenance == nil {
+			// Retain the authenticated sample before letting go of the
+			// listener. The controller may need its readiness to renew.
+			if !launch.sameProcess(p) || o.Settlement || ctx.Err() != nil {
+				return protectedLaunchProof{}, errBootstrapPassive
+			}
+			err = o.adopt(cfg.protected, nil, time.Now())
+		}
+		return p, err
+	})
 	current := func(ctx context.Context) bool { _, err := observe(ctx); return err == nil }
 	inner := sql.OpenDB(&postgresControlConnector{dsn: normalizePostgresDriverURL(cfg)})
 	inner.SetMaxIdleConns(0)
@@ -164,6 +238,9 @@ func runClaimedAPI(ctx context.Context, cfg gatewayConfig, launch protectedLaunc
 	pool.SetMaxOpenConns(cfg.DBMaxOpenConns)
 	store := &postgresOperatorStore{db: pool}
 	a := newGoAegisService(pool, []byte(secret))
+	if !apiDBHealthcheckMode() {
+		defer observeAPIKey(cfg, a)()
+	}
 	auth := &authService{initialWireGuard: launch.WireGuard, verifier: &tokenVerifier{secret: []byte(secret), maxAge: cfg.AuthTokenTTL, now: time.Now}, store: store,
 		bootstrapGate: &goBootstrapGate{store: store, aegis: a}, aegis: a, timeout: cfg.AuthTimeout}
 	if apiDBHealthcheckMode() {
@@ -186,7 +263,24 @@ func runClaimedAPI(ctx context.Context, cfg gatewayConfig, launch protectedLaunc
 			}
 		}
 	}()
-	if err := serveClaimedSetup(ctx, cfg, auth, initialSetupGateway(auth, current), current, normal); err != nil {
+	setup := initialSetupGateway(auth, func(ctx context.Context) bool {
+		p, err := observe(ctx)
+		return err == nil && p.Setup && !p.Resume
+	})
+	resume := resumeGateway(auth, a, observe)
+	gateway := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p, err := observe(r.Context())
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if p.Resume {
+			resume.ServeHTTP(w, r)
+			return
+		}
+		setup.ServeHTTP(w, r)
+	})
+	if err := serveClaimedSetup(ctx, cfg, auth, gateway, current, normal); err != nil {
 		a.clearActiveKey()
 		return nil, err
 	}

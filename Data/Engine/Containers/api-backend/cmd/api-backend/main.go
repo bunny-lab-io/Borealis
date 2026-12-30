@@ -156,6 +156,10 @@ func serveApplicationAfterSetup(rootCtx context.Context, cfg gatewayConfig, setu
 		log.Fatalf("failed to initialise Go auth service: %v", err)
 	}
 	defer closeAuth()
+	if cfg.protected != nil {
+		a, _ := auth.aegis.(*goAegisService)
+		defer observeAPIKey(cfg, a)()
+	}
 	if setup != nil && resumeSetupKey(rootCtx, auth, setup) != nil {
 		log.Fatal(errBootstrapPassive)
 	}

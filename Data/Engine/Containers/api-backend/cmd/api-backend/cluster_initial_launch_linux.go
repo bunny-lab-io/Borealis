@@ -44,14 +44,17 @@ func (p initialControllerPlan) launchPlacement(get initialGet, role, revision st
 }
 
 type initialLaunchState struct {
-	receipt atomic.Pointer[initialReceipt]
-	live    atomic.Pointer[initialLaunchPlacement]
+	completed atomic.Pointer[initialWireGuardBinding]
+	pins      atomic.Pointer[privateImagePins]
+	receipt   atomic.Pointer[initialReceipt]
+	live      atomic.Pointer[initialLaunchPlacement]
 }
 
 type initialLaunchPlacement struct {
 	sample   *expansionSample
 	members  []topologyMember
 	revision string
+	release  string
 }
 
 func (h protectedFirstBootHost) rememberReady(ctx context.Context) error {
@@ -85,7 +88,7 @@ func (l *initialLaunchState) remember(w *expansionWriter, e topologyEvidence) er
 	if len(members) == 0 {
 		return errBootstrapPassive
 	}
-	l.live.Store(&initialLaunchPlacement{current, members, e.ServingSHA})
+	l.live.Store(&initialLaunchPlacement{current, members, e.ServingSHA, e.ServingRelease})
 	return nil
 }
 
@@ -100,7 +103,9 @@ func (h protectedFirstBootHost) launch(ctx context.Context, c *clusterController
 	proof := protectedLaunchProof{Role: role, Holder: c.holder, ControllerUID: p.deploymentUID, Revision: h.custody.Intent.Seed.SourceSHA, PodUID: target.PodUID, Origin: p.origin}
 	var expected string
 	var err error
-	if ready := h.launchState.receipt.Load(); ready != nil {
+	if bound := h.launchState.completed.Load(); bound != nil {
+		proof.WireGuard = *bound
+	} else if ready := h.launchState.receipt.Load(); ready != nil {
 		proof.WireGuard = ready.Identity.WireGuard
 	} else {
 		err = h.custody.locked(ctx, false, func(j *clusterbootstrap.InitialJournal, receipt initialReceipt) error {
@@ -140,7 +145,10 @@ func (h protectedFirstBootHost) launch(ctx context.Context, c *clusterController
 	if !proof.Setup {
 		w := runner.protected
 		grant, err := w.observedGrant(true)
-		if err != nil || grant.owner.Holder != c.holder {
+		if err != nil {
+			return h.maintenanceLaunch(ctx, c, runner, proof, target)
+		}
+		if grant.owner.Holder != c.holder {
 			return none, errBootstrapPassive
 		}
 		live := h.launchState.live.Load()
@@ -151,6 +159,12 @@ func (h protectedFirstBootHost) launch(ctx context.Context, c *clusterController
 		for _, m := range live.members {
 			if m.Name == target.Node {
 				p.member = m
+			}
+		}
+		if live.revision != proof.Revision {
+			p.images, err = h.launchState.images(ctx, live.release, live.revision)
+			if err != nil {
+				return none, err
 			}
 		}
 		proof.Generation, proof.Until, proof.Revision = grant.owner.Generation, grant.until, live.revision
