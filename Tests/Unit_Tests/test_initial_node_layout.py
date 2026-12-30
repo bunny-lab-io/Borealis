@@ -138,6 +138,30 @@ class InitialLayoutTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 direct.check()
 
+    def test_private_voter_isolation(self):
+        result = layout.initial_node_layout(self.templates, "first", REV, self.images, b"local", **HOST)
+        for role, manifest in result.items():
+            pod = manifest["spec"]["template"]["spec"]
+            volumes = [v for v in pod.get("volumes", []) if v.get("name") == "native-voter"]
+            mounts = [v for v in pod["containers"][0].get("volumeMounts", []) if v.get("name") == "native-voter"]
+            self.assertEqual(volumes, [layout.VOTER_VOLUME] if role == CONTROLLER else [])
+            self.assertEqual(mounts, [layout.VOTER_MOUNT] if role == CONTROLLER else [])
+        active = result[CONTROLLER]["spec"]["template"]["spec"]
+        for change in (
+                lambda p: p["volumes"][-1]["hostPath"].update(path="/etc/borealis"),
+                lambda p: p["containers"][0]["volumeMounts"][-1].update(readOnly=False),
+                lambda p: p["containers"][0]["volumeMounts"][-1].update(subPath="observe.sock"),
+                lambda p: p.update(serviceAccountName="default"),
+                lambda p: p.update(initContainers=[{}]),
+                lambda p: p["volumes"].append({"name": "alias", "hostPath": {"path": "/etc/borealis/voter/"}})):
+            pod = copy.deepcopy(active)
+            change(pod)
+            with self.assertRaises(RuntimeError):
+                layout.voter_projection(pod, expected=True, enabled=True)
+        layout.voter_projection(active, expected=True, enabled=False)
+        self.assertNotIn(layout.VOTER_VOLUME, active["volumes"])
+        self.assertNotIn(layout.VOTER_MOUNT, active["containers"][0]["volumeMounts"])
+
     def test_direct_layout(self):
         inputs = copy.deepcopy(self.templates)
         with patch.object(layout, "kubectl", side_effect=AssertionError("unexpected cluster discovery")), \

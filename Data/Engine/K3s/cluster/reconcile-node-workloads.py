@@ -773,6 +773,37 @@ def clean_metadata(
     return {"name": name, "namespace": NAMESPACE, "labels": labels, "annotations": annotations}
 
 
+VOTER_DIR = "/etc/borealis/voter"
+VOTER_VOLUME = {"name": "native-voter", "hostPath": {"path": VOTER_DIR, "type": "Directory"}}
+VOTER_MOUNT = {"name": "native-voter", "mountPath": VOTER_DIR, "readOnly": True}
+
+
+def voter_projection(pod, *, expected, enabled):
+    """Only the active protected local controller may observe the native roster."""
+    container, = pod["containers"]
+    if (pod.get("initContainers") or pod.get("ephemeralContainers")
+            or pod.get("serviceAccountName") != "borealis-cluster-controller"):
+        raise RuntimeError("unexpected voter audience")
+    directory = pathlib.PurePosixPath(VOTER_DIR)
+    for items, exact, key in ((pod["volumes"], VOTER_VOLUME, "hostPath"),
+                              (container["volumeMounts"], VOTER_MOUNT, "mountPath")):
+        found = []
+        for item in items:
+            raw = item.get(key)
+            raw = raw.get("path") if isinstance(raw, dict) else raw
+            path = pathlib.PurePosixPath(raw) if raw else None
+            if item.get("name") == exact["name"] or path and (
+                    ".." in path.parts or path.is_relative_to(directory) or directory.is_relative_to(path)):
+                found.append(item)
+        if found != ([exact] if expected else []):
+            raise RuntimeError("disputed native voter projection")
+        if enabled != expected:
+            if enabled:
+                items.append(copy.deepcopy(exact))
+            else:
+                items.remove(exact)
+
+
 class DirectRollout:
     """Corroborate the private manager's observation from named live objects.
 
@@ -847,6 +878,8 @@ class DirectRollout:
                 or labels[CANDIDATE_LABEL] != str(candidate).lower() or labels["borealis.io/node-workload"] != "true"):
             raise RuntimeError(f"disputed permanent workload {name}")
         if role in {"api-backend", "borealis-cluster-controller", "job-scheduler", "borealis-operator"}:
+            if role == "borealis-cluster-controller":
+                voter_projection(obj["spec"]["template"]["spec"], expected=not candidate, enabled=not candidate)
             container, = obj["spec"]["template"]["spec"]["containers"]
             expected = {"BOREALIS_INSTALLATION_ID": self.installation, "BOREALIS_PROCESS_ROLE": role,
                         "BOREALIS_ENGINE_SOURCE_SHA": meta["annotations"]["borealis.io/revision"]}
@@ -892,6 +925,8 @@ def reconcile_one(
                                     vip="" if direct else None)
     spec = manifest["spec"]
     if direct and base in {"api-backend", "job-scheduler", "borealis-operator", "borealis-cluster-controller"}:
+        if base == "borealis-cluster-controller":
+            voter_projection(spec["template"]["spec"], expected=True, enabled=False)
         container = spec["template"]["spec"]["containers"][0]
         set_container_environment(container, "BOREALIS_ENGINE_SOURCE_SHA", revision)
         if base == "borealis-operator":
@@ -1110,6 +1145,8 @@ def initial_node_layout(templates, node, revision, images, network, *, installat
         layout[base] = render_node_manifest(base, service, node, revision, images, False, source,
                                             name, None, None, network, None, None, "", None,
                                             vip="", catalog=False)
+        if base == "borealis-cluster-controller":
+            voter_projection(layout[base]["spec"]["template"]["spec"], expected=False, enabled=True)
         if base == "api-backend":
             api = layout[base]["spec"]["template"]["spec"]["containers"][0]
             sources = [v.get("value") for v in api.get("env", []) if v.get("name") == "BOREALIS_ENGINE_SOURCE_SHA"]
@@ -1379,6 +1416,8 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
         containers = ((template.get("spec") or {}).get("containers") or [])
         if not containers:
             raise RuntimeError(f"candidate deployment {candidate_name} has no cluster controller container")
+        if direct:
+            voter_projection(template["spec"], expected=False, enabled=True)
         set_container_environment(containers[0], "BOREALIS_CLUSTER_CONTROLLER_ELIGIBLE", "true")
     if base == "traefik-edge":
         # Candidate and active Traefik cannot bind same host ports. Stop active,
