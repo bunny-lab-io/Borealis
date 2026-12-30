@@ -59,49 +59,31 @@ func protectedInitialController(host initialCustody, plan initialControllerPlan,
 // No runtime controller, store or application pool is constructed on the host.
 func (plan initialControllerPlan) pending(host initialCustody, kube *kubernetesAPIClient, db *sql.DB, holder string, claimed bool) *initialCustody {
 	m, seed := plan.member, host.Intent.Seed
-	// Copy per tick. A previous claim observation never overwrites the
-	// journal, and reconcile checks it again inside the exclusive lock.
-	bound := host
-	bound.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
-		if actor != controller {
-			return initialRead{}, initialIdentity{}, errBootstrapPassive
-		}
-		r, id, err := host.Read(ctx, actor)
-		if err != nil || id.NodeUID != m.UID || id.VoterID != m.VoterID || r.NodeName != m.Name ||
-			r.Controller.UID != plan.deploymentUID || !r.Controller.InitialFieldsMatch ||
-			!r.Bootstrap.Database.InitialFieldsMatch || !r.Bootstrap.Projection.InitialFieldsMatch ||
-			r.Owner.Holder != "" && r.Owner.Holder != holder || r.Owner.ID != seed.OperationID || r.Owner.Generation != seed.Generation {
-			return initialRead{}, initialIdentity{}, errors.Join(errBootstrapPassive, err)
-		}
-		if err = plan.placement(ctx, kube, &r, seed.SourceSHA, claimed); err != nil {
-			return initialRead{}, initialIdentity{}, err
-		}
+	bound := plan.pendingPlacement(host, kube, holder, claimed, func(ctx context.Context, r *initialRead) error {
+		var err error
 		if claimed && r.WorkerInventory && r.Unlocked && r.Keys && r.Scheduler && r.Hosting && r.Edge {
 			r.Sites, err = readClusterSSHWorkerCensus(ctx, db, plan.workerWindow)
 			if err == nil {
 				r.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, db)
 			}
 			if err != nil {
-				return initialRead{}, initialIdentity{}, err
+				return err
 			}
 		} else {
 			r.WorkerInventory = false
 		}
-		// Requested holder only. The sealed journal and live authority
-		// must match before acquiring or renewing on the verified route.
-		r.Owner.Holder, r.LeaseUntil = holder, time.Time{}
-		return r, id, nil
-	}
-	bound.PendingLease = func(ctx context.Context, r initialRead) (time.Time, error) {
-		if !initialLeaseEligible(r, claimed, plan.deploymentUID) {
+		return nil
+	})
+	bound.PendingLease = func(ctx context.Context, r *initialRead) (time.Time, error) {
+		if !initialLeaseEligible(*r, claimed, plan.deploymentUID) {
 			return time.Time{}, errBootstrapPassive
 		}
-		origin, err := initialExpansionOrigin(r)
+		origin, err := initialExpansionOrigin(*r)
 		if err != nil || origin != plan.origin {
 			return time.Time{}, errBootstrapPassive
 		}
 		owner := (initialNativePlan{clusterDigest: plan.clusterDigest}).owner(host.Intent, r.Bootstrap.KubeSystemUID)
-		if err := verifyInitialClosure(ctx, kube, db, r, owner); err != nil {
+		if err := verifyInitialClosure(ctx, kube, db, *r, owner); err != nil {
 			return time.Time{}, err
 		}
 		return initialMemberLease(ctx, db, seed, host.Intent.Release, m, holder, r.Bootstrap.First.SystemID, true)
@@ -156,4 +138,35 @@ func initialLeaseEligible(r initialRead, claimed bool, deploymentUID string) boo
 	}
 	step := nextBootstrapStep(o).Action
 	return claimed && step == bootstrapController || !claimed && step == bootstrapAwaitClaim
+}
+
+func (plan initialControllerPlan) pendingPlacement(host initialCustody, kube *kubernetesAPIClient, holder string, claimed bool, census func(context.Context, *initialRead) error) initialCustody {
+	m, seed := plan.member, host.Intent.Seed
+	// Copy per tick. A previous claim observation never overwrites the
+	// journal, and reconcile checks it again inside the exclusive lock.
+	bound := host
+	bound.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+		if actor != controller {
+			return initialRead{}, initialIdentity{}, errBootstrapPassive
+		}
+		r, id, err := host.Read(ctx, actor)
+		if err != nil || id.NodeUID != m.UID || id.VoterID != m.VoterID || r.NodeName != m.Name ||
+			r.Controller.UID != plan.deploymentUID || !r.Controller.InitialFieldsMatch ||
+			!r.Bootstrap.Database.InitialFieldsMatch || !r.Bootstrap.Projection.InitialFieldsMatch ||
+			r.Owner.Holder != "" && r.Owner.Holder != holder || r.Owner.ID != seed.OperationID || r.Owner.Generation != seed.Generation {
+			return initialRead{}, initialIdentity{}, errors.Join(errBootstrapPassive, err)
+		}
+		if err = plan.placement(ctx, kube, &r, seed.SourceSHA, claimed); err != nil {
+			return initialRead{}, initialIdentity{}, err
+		}
+		r.Sites, r.Routes, r.census = nil, nil, ""
+		if census != nil {
+			if err := census(ctx, &r); err != nil {
+				return initialRead{}, initialIdentity{}, err
+			}
+		}
+		r.Owner.Holder, r.LeaseUntil = holder, time.Time{}
+		return r, id, nil
+	}
+	return bound
 }

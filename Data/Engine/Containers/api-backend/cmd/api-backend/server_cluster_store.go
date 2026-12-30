@@ -784,7 +784,7 @@ func currentReleaseAdmissionBatchSize(activeSize, desiredSize int64, status stri
 }
 
 func clusterProbeSetHealthy(probes map[string]any) bool {
-	for _, key := range []string{"startup", "readiness", "liveness", "direct_endpoint", "service", "database", "scheduler", "agent_path", "wireguard"} {
+	for _, key := range initialMemberProbes {
 		if !textInSet(strings.ToLower(cleanText(probes[key])), "passed", "healthy") {
 			return false
 		}

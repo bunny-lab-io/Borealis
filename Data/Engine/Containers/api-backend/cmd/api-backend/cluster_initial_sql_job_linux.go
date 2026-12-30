@@ -118,16 +118,20 @@ func (l initialSQLLauncher) pods(ctx context.Context, name string) (clusterSSHJo
 // There is no delete/recreate recovery and no retry of a submitted write.
 func (l initialSQLLauncher) run(ctx context.Context, req initialSQLRequest, check func(context.Context) error) (initialSQLReply, error) {
 	var none initialSQLReply
+	if l.kube == nil || check == nil || check(ctx) != nil || ctx.Err() != nil {
+		return none, errInitialNative
+	}
+	route, err := l.route(ctx, req.Storage, req.Member)
+	if err != nil || req.Primary != "" && route.address != req.Primary {
+		return none, fmt.Errorf("initializer RW route: %w", errInitialNative)
+	}
+	req.Primary = route.address
 	name, want, err := l.job(req)
 	if err != nil || l.kube == nil || check == nil || check(ctx) != nil || ctx.Err() != nil {
 		return none, errInitialNative
 	}
 	ctx, cancel := context.WithDeadline(ctx, time.Unix(req.Expires, 0))
 	defer cancel()
-	route, err := l.route(ctx, req.Storage, req.Member)
-	if err != nil || route.address != req.Primary {
-		return none, fmt.Errorf("initializer RW route: %w", errInitialNative)
-	}
 	obj, err := l.lookup(ctx, name)
 	if err != nil {
 		return none, fmt.Errorf("initializer Job observation: %w", errInitialNative)

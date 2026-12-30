@@ -50,8 +50,8 @@ func TestInitialControllerEntry(t *testing.T) {
 		s := &initialControllerStartup{boundary: custodyFixture(t, dir), deploymentUID: "70000000-0000-4000-8000-000000000000"}
 		s.pending = func(c *clusterController, claimed bool) (initialBoundary, error) {
 			h := *s.boundary.(*initialCustody)
-			h.PendingLease = func(ctx context.Context, r initialRead) (time.Time, error) {
-				if !initialLeaseEligible(r, claimed, s.deploymentUID) {
+			h.PendingLease = func(ctx context.Context, r *initialRead) (time.Time, error) {
+				if !initialLeaseEligible(*r, claimed, s.deploymentUID) {
 					return time.Time{}, errBootstrapPassive
 				}
 				if owned, err := writeControllerLease(ctx, lease, c.holder, c.now().Unix()); !owned || err != nil {

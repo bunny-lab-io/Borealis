@@ -233,10 +233,15 @@ func TestInitialSQLJob(t *testing.T) {
 				}
 				return nil
 			}
+			// The caller may require a pre-observed primary or let the
+			// authenticated service and its target select the actual IP.
+			if fault == "lost response" {
+				q.Primary = ""
+			}
 			got, err := l.run(ctx, q, check)
 			switch fault {
 			case "success", "lost response":
-				if err != nil || got.Request != initialDigest(q) || f.writes != 1 || f.observations != 1 || f.dry != 1 {
+				if err != nil || got.Request != initialDigest(f.req) || f.writes != 1 || f.observations != 1 || f.dry != 1 {
 					t.Fatalf("readback %v %d %d %d", err, f.writes, f.observations, f.dry)
 				}
 				again, e := l.run(ctx, q, current)

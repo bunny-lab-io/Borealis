@@ -18,11 +18,6 @@ type initialSQLRoute struct {
 	service, pod, address string
 }
 
-func (l initialSQLLauncher) primary(ctx context.Context, storage firstDatabase, m topologyMember) (string, error) {
-	route, err := l.route(ctx, storage, m)
-	return route.address, err
-}
-
 // Check both ends of the Service binding. The helper separately checks
 // inet_server_addr(), role, database, system identity and RW authority in SQL.
 // Unrelated resourceVersion or EndpointSlice repartitioning is immaterial.

@@ -88,6 +88,15 @@ func TestInitialSQLPostgres(t *testing.T) {
 	wrong.Expires = time.Now().Unix()
 	run(wrong, false)
 	run(q, true)
+	// A short-lived inability to open the route must not be a vacancy
+	// proof. The next request must freshly establish its identity.
+	cancelled, stop := context.WithCancel(ctx)
+	stop()
+	if _, e := runTestInitializer(cancelled, q); e == nil {
+		t.Fatal("cancelled initializer")
+	}
+	q.Nonce = newClusterUUID()
+	run(q, true)
 	q.Action = initialSQLMember
 	if run(q, true).Member != observationAbsent {
 		t.Fatal("prior seed")

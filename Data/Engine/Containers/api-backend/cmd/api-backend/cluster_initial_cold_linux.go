@@ -115,7 +115,35 @@ func (b *coldInitialController) stage(ctx context.Context) (controllerStage, err
 	return controllerStage{sealed: r.reply.Stage != clusterbootstrap.BoundInitial, claimed: r.reply.Stage == clusterbootstrap.ClaimedInitial || r.reply.Stage == clusterbootstrap.ReadyInitial}, ctx.Err()
 }
 
-// At most one Job per pending control tick. Healthy restricted setup
+func (a initialAuthority) pendingProjection(ctx context.Context, k *kubernetesAPIClient) error {
+	var r initialRead
+	r.Bootstrap.Receipt = bootstrapDecision{Seed: a.Seed, DatabaseUID: a.Origin.Database, ProjectionUID: a.Origin.Projection, KubeSystemUID: a.Namespace}
+	r.Bootstrap.First = a.Storage
+	owner := (initialNativePlan{clusterDigest: a.ClusterDigest}).owner(a.initialIntent, a.Namespace)
+	return verifyInitialProjection(ctx, k, r, owner)
+}
+
+// Keep the pending origin, SQL drain and lease in the same locked
+// observation. A check before opening the lease transaction would leave
+// a gap for provenance or closure replacement at restricted launch.
+func (a initialAuthority) pendingTenure(ctx context.Context, db *sql.DB, holder string, acquire bool) (time.Time, error) {
+	if !a.valid() {
+		return time.Time{}, errBootstrapPassive
+	}
+	return checkedInitialLease(ctx, db, a.Seed, a.Release, a.Member, holder, a.Origin.System, acquire, func(ctx context.Context, tx *sql.Tx) error {
+		var ok bool
+		q := initialSQLRequest{Intent: a.initialIntent, Member: a.Member, Storage: a.Storage}
+		err := tx.QueryRowContext(ctx, `SELECT config_json::jsonb->>'initial_seed'=$2 AND config_json::jsonb->>'initial_origin'=$3
+ AND config_json::jsonb->>'expansion_drain'=$4 AND NOT(config_json::jsonb ? 'initial_completion')
+ FROM engine.cluster_state WHERE id=1 AND enabled=0 AND cluster_id=$1`, a.Seed.ClusterID, q.seedDigest(), expansionWire(a), expansionWire(a.Origin)).Scan(&ok)
+		if err != nil || !ok {
+			return errors.Join(errBootstrapPassive, err)
+		}
+		return ctx.Err()
+	})
+}
+
+// At most one native controller Job per pending control tick. Healthy restricted setup
 // can wait without another native action or any extension of authority.
 // A pending action may have committed without a usable Job reply. First
 // reconcile the durable completion, then the current journal stage.
@@ -167,6 +195,20 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 		b.setupWaiting(ctx, s, previous) {
 		return ctx.Err()
 	}
+	if action != clusterbootstrap.ObserveInitial {
+		// The original controller renews on its own SQL route only after an
+		// authenticated seal observation from this same running container.
+		if previous.container != container {
+			return hold(errBootstrapPassive)
+		}
+		if err := a.pendingProjection(ctx, s.kube); err != nil {
+			return hold(err)
+		}
+		until, e := a.pendingTenure(ctx, s.pendingDB, b.holder, true)
+		if e != nil || !time.Now().Before(until) {
+			return hold(e)
+		}
+	}
 	deadline, _ := ctx.Deadline()
 	q := clusterbootstrap.InitialRequest{Action: action, Nonce: newClusterUUID(), Binding: initialDigest(a), Node: a.Member.Name, Deployment: a.Deployment,
 		Container: container, ControllerPod: p.podUID, Holder: c.holder, Expires: deadline.UnixMilli()}
@@ -210,7 +252,7 @@ func (b *coldInitialController) setupWaiting(ctx context.Context, s *initialCont
 	if ready, err := p.setupRoutes(get, pods); err != nil || !ready {
 		return false
 	}
-	exp, err := initialMemberLease(ctx, s.pendingDB, a.Seed, a.Release, a.Member, b.holder, a.Origin.System, false)
+	exp, err := a.pendingTenure(ctx, s.pendingDB, b.holder, false)
 	return err == nil && time.Until(exp) > clusterControllerLeaseRenewInterval && time.Until(previous.until) > clusterControllerLeaseRenewInterval && previous == b.last.Load()
 }
 
@@ -232,7 +274,10 @@ func (b *coldInitialController) launch(ctx context.Context, c *clusterController
 	if err != nil || deployment != report.reply.Setup[role] {
 		return zero, errBootstrapPassive
 	}
-	exp, err := initialMemberLease(ctx, c.startup.pendingDB, b.a.Seed, b.a.Release, b.a.Member, c.holder, b.a.Origin.System, false)
+	if err := b.a.pendingProjection(ctx, c.startup.kube); err != nil {
+		return zero, err
+	}
+	exp, err := b.a.pendingTenure(ctx, c.startup.pendingDB, c.holder, false)
 	if err != nil || report != b.last.Load() || c.startup.completed() {
 		return zero, errBootstrapPassive
 	}

@@ -44,6 +44,8 @@ type initialSQLRequest struct {
 	Controller             *clusterbootstrap.InitialRequest `json:",omitempty"`
 	Ready                  string                           `json:",omitempty"`
 	Lease                  int64                            `json:",omitempty"`
+	Window                 int64                            `json:",omitempty"`
+	Serving                *map[string]int64                `json:",omitempty"`
 	Probes                 map[string]string                `json:",omitempty"`
 }
 
@@ -53,6 +55,7 @@ type initialSQLReply struct {
 	Request    string
 	Member     observedResource `json:",omitempty"`
 	Enabled    bool             `json:",omitempty"`
+	Census     bool             `json:",omitempty"`
 	Completion string           `json:",omitempty"`
 	Lease      int64            `json:",omitempty"`
 }
@@ -83,6 +86,18 @@ func (q initialSQLRequest) valid(now time.Time) bool {
 		q.Action != initialSQLTenure && q.Action != initialSQLComplete && q.Controller != nil {
 		return false
 	}
+	if q.Serving != nil {
+		if q.Action != initialSQLTenure && q.Action != initialSQLComplete || q.Window < 60 || q.Window > 3600 || *q.Serving == nil || len(*q.Serving) > clusterSSHSiteWorkerLimit {
+			return false
+		}
+		for uid, gen := range *q.Serving {
+			if !vipScopeUUID(uid) || gen <= 0 {
+				return false
+			}
+		}
+	} else if q.Window != 0 || q.Action == initialSQLComplete {
+		return false
+	}
 	a := q.Authority
 	switch q.Action {
 	case initialSQLInspect, initialSQLMember:
@@ -105,7 +120,7 @@ func (q initialSQLRequest) valid(now time.Time) bool {
 		return true
 	}
 	c := q.Controller
-	if c == nil || !c.Valid(now) || c.Expires < q.Expires*1000 || c.Binding != initialDigest(*a) || c.Node != m.Name || c.Deployment != a.Deployment || c.Revision != "" {
+	if c == nil || c.Nonce == q.Nonce || !c.Valid(now) || c.Expires < q.Expires*1000 || c.Binding != initialDigest(*a) || c.Node != m.Name || c.Deployment != a.Deployment || c.Revision != "" {
 		return false
 	}
 	if q.Action == initialSQLTenure {
@@ -158,6 +173,7 @@ func decodeInitialSQLReply(raw []byte, q initialSQLRequest) (initialSQLReply, er
 			return initialSQLReply{}, errBootstrapPassive
 		}
 		expected.Lease = r.Lease
+		expected.Census = q.Serving != nil && r.Census
 	case initialSQLComplete:
 		expected.Enabled = true
 		expected.Completion = q.Ready
@@ -266,6 +282,22 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 		a := q.Authority
 		if a == nil || origin.String != expansionWire(*a) || drain.String != expansionWire(a.Origin) {
 			return bad()
+		}
+		if q.Serving != nil {
+			inventory := initialRead{WorkerInventory: true, NodeName: q.Member.Name, Serving: *q.Serving}
+			inventory.Sites, err = readClusterSSHWorkerCensus(ctx, tx, q.Window)
+			if err != nil {
+				return bad()
+			}
+			inventory.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, tx)
+			matched := err == nil && inventory.servingSites()
+			if q.Action == initialSQLTenure {
+				// A late Worker holds readiness only. Do not withhold the
+				// restricted broker observations needed for its convergence.
+				r.Census = matched
+			} else if !matched {
+				return bad()
+			}
 		}
 		switch q.Action {
 		case initialSQLReadback:

@@ -115,7 +115,7 @@ func (p initialReceipt) observed(r initialRead, id initialIdentity) bool {
 // It may not detach work or leave a child capable of writing after return.
 type initialCustody struct {
 	verifyClaim func(initialReceipt) bool
-	publish     func(context.Context, initialReceipt, func(context.Context) error) error
+	origin      func(context.Context, initialReceipt, bool, func(context.Context) error) error
 	Path        string
 	Intent      initialIntent
 	Clock       func() time.Time
@@ -127,7 +127,7 @@ type initialCustody struct {
 	// interrupted transition the controller must re-establish the same
 	// authority and live readiness before resuming the conditional update.
 	Complete     func(context.Context, initialRead, func(context.Context) error) error
-	PendingLease func(context.Context, initialRead) (time.Time, error)
+	PendingLease func(context.Context, *initialRead) (time.Time, error)
 	Authorize    func(context.Context, initialActor, initialRead) error
 	Resolve      func(context.Context, bootstrapAction, initialRead) (observedResource, error)
 	Apply        func(context.Context, bootstrapAction, initialRead, func(context.Context) error) error
@@ -292,9 +292,14 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			if err := j.Check(ctx); err != nil {
 				return err
 			}
-			r.LeaseUntil, err = c.PendingLease(ctx, r)
-			if err != nil || r.LeaseUntil.IsZero() {
+			r.LeaseUntil, err = c.PendingLease(ctx, &r)
+			if err != nil {
 				return err
+			}
+			if r.LeaseUntil.IsZero() {
+				// Another holder or a passive setup observation. No decision,
+				// dispatch or journal advance without an actual pending lease.
+				return j.Check(ctx)
 			}
 		}
 		step := decide(r)
@@ -357,8 +362,14 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			if err != nil {
 				return clusterbootstrap.ErrMutationJournal
 			}
-			if step == initialBindController && c.publish != nil {
-				if err := c.publish(ctx, next, check); err != nil {
+			if (step == initialBindController || step == bootstrapSeal) && c.origin != nil {
+				// Re-observe the exact previously published receipt before
+				// irrevocable seal. A missing origin is never written here.
+				at := next
+				if step == bootstrapSeal {
+					at = p
+				}
+				if err := c.origin(ctx, at, step == bootstrapSeal, check); err != nil {
 					return err
 				}
 			}

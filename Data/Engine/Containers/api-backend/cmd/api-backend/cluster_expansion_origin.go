@@ -25,12 +25,12 @@ func initialExpansionOrigin(r initialRead) (expansionFence, error) {
 // Called before the first controller exists, under the original verified host
 // lock. The inactive, claimed-by-no-one SQL seed goes first. It cannot grant
 // execution. On interruption compare both records before attempting any CAS.
-func prepareInitialClosure(ctx context.Context, kube *kubernetesAPIClient, db *sql.DB, r initialRead, owner string, check func(context.Context) error) error {
+func prepareInitialClosure(ctx context.Context, kube *kubernetesAPIClient, persist func(context.Context, expansionFence, bool) error, r initialRead, owner string, check func(context.Context) error) error {
 	f, err := initialExpansionOrigin(r)
-	if err != nil || r.Actor != installer || initialStep(r, time.Now()) != initialController || kube == nil || db == nil || owner == "" || check == nil {
+	if err != nil || r.Actor != installer || initialStep(r, time.Now()) != initialController || kube == nil || persist == nil || owner == "" || check == nil {
 		return errExpansionHeld
 	}
-	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	read := func() (clusterSSHStorageIdentity, bool, error) {
 		var obj clusterNativeObservationObject
@@ -43,18 +43,7 @@ func prepareInitialClosure(ctx context.Context, kube *kubernetesAPIClient, db *s
 	if err != nil || check(ctx) != nil {
 		return errors.Join(errExpansionHeld, err)
 	}
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if !initialRWMatches(ctx, tx, f.System) {
-		return errExpansionHeld
-	}
-	if err := seedExpansionReceipt(ctx, tx, f, r.Bootstrap.Receipt.Seed, exists); err != nil {
-		return err
-	}
-	if err := commitExpansion(tx); err != nil {
+	if err := persist(ctx, f, exists); err != nil {
 		return err
 	}
 	if exists {
@@ -119,9 +108,9 @@ func seedExpansionReceipt(ctx context.Context, tx *sql.Tx, f expansionFence, see
 
 // Read-only check for the sealed handoff. A lost field here is never seeded
 // again. Controller leases may already exist during claim recovery.
-func verifyInitialClosure(ctx context.Context, kube *kubernetesAPIClient, db *sql.DB, r initialRead, owner string) error {
+func verifyInitialProjection(ctx context.Context, kube *kubernetesAPIClient, r initialRead, owner string) error {
 	f, err := initialExpansionOrigin(r)
-	if err != nil || kube == nil || db == nil {
+	if err != nil || kube == nil {
 		return errExpansionHeld
 	}
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
@@ -133,6 +122,19 @@ func verifyInitialClosure(ctx context.Context, kube *kubernetesAPIClient, db *sq
 	_, ok, err := initialExpansionProjection(obj, f, r.Bootstrap.Receipt.Seed.SourceSHA, owner)
 	if err != nil || !ok {
 		return errExpansionHeld
+	}
+	return ctx.Err()
+}
+
+func verifyInitialClosure(ctx context.Context, kube *kubernetesAPIClient, db *sql.DB, r initialRead, owner string) error {
+	f, err := initialExpansionOrigin(r)
+	if err != nil || kube == nil || db == nil {
+		return errExpansionHeld
+	}
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
+	defer cancel()
+	if err := verifyInitialProjection(ctx, kube, r, owner); err != nil {
+		return err
 	}
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {

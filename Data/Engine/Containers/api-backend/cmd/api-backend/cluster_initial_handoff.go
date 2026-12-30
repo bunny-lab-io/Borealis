@@ -34,7 +34,7 @@ const (
 )
 
 type initialRead struct {
-	readyDigest                             string
+	readyDigest, census                     string
 	Bootstrap                               bootstrapObservation
 	Actor                                   initialActor
 	Signal                                  initialSignalProfile
@@ -216,6 +216,13 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 	if step != bootstrapController {
 		return bootstrapHold
 	}
+	return initialRoleStep(r)
+}
+
+// Role observation alone can defer privileged work. Never dispatch from
+// this result without initialStep's independent ownership checks.
+func initialRoleStep(r initialRead) bootstrapAction {
+	d := r.Controller
 	if len(r.Roles) != len(permanentRoles) {
 		return bootstrapHold
 	}
@@ -267,6 +274,12 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 // Reuse the validated SQL demand and route census. Counts alone can
 // conceal an orphan Site, a stale generation or the same Worker twice.
 func (r initialRead) servingSites() bool {
+	// The credential-isolated helper compares the full SQL inventory. Only
+	// the commitment to the same observed serving set leaves its container.
+	if r.census != "" {
+		return r.WorkerInventory && r.NodeName != "" && r.Serving != nil && r.census == initialDigest([]any{r.NodeName, r.Serving})
+	}
+
 	if !r.WorkerInventory || r.NodeName == "" || !clusterSSHWorkerCensusValid(r.Sites) || r.Routes == nil || r.Serving == nil ||
 		len(r.Sites) != len(r.Routes) || len(r.Serving) != len(r.Sites) {
 		return false

@@ -1,6 +1,7 @@
 {
   "protected_processes": [
     "TestInitialColdControllerPostgres",
+    "TestInitialSQLPostgres",
     "TestProtectedWorkerAPIProcess"
   ],
   "shards": [

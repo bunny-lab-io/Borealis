@@ -38,7 +38,7 @@ type clusterSSHCurrentWorkerRouteRow struct {
 // never jsonb extraction, which would erase duplicate-key evidence. Historical
 // terminal-only pairs are not current custody; stale stopped_at/retired_at fields
 // are not status because the producer does not clear them on reactivation.
-func readClusterSSHCurrentWorkerRoutes(ctx context.Context, db *sql.DB) ([]clusterSSHCurrentWorkerRoute, error) {
+func readClusterSSHCurrentWorkerRoutes(ctx context.Context, db clusterAutomaticRecoveryReader) ([]clusterSSHCurrentWorkerRoute, error) {
 	fail := func() ([]clusterSSHCurrentWorkerRoute, error) { return nil, clusterbootstrap.ErrPreparationConfig }
 	if db == nil || ctx.Err() != nil {
 		return fail()
@@ -346,7 +346,7 @@ type clusterSSHWorkerCensusRead func(context.Context, int64) ([]int64, error)
 // One bounded statement sees queued/running recovery work, active worker rows
 // and the scheduler's online-device demand. Time is only a query cutoff; never
 // include heartbeat/clock churn in the frozen projection. No payload is read.
-func readClusterSSHWorkerCensus(ctx context.Context, db *sql.DB, window int64) ([]int64, error) {
+func readClusterSSHWorkerCensus(ctx context.Context, db clusterAutomaticRecoveryReader, window int64) ([]int64, error) {
 	if db == nil || window < 60 || window > 3600 || ctx.Err() != nil {
 		return nil, clusterbootstrap.ErrPreparationConfig
 	}

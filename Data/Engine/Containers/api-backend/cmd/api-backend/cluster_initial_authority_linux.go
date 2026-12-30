@@ -167,6 +167,13 @@ func (a initialAuthority) completed(ctx context.Context, k *kubernetesAPIClient,
 	if err != nil || !clusterBootstrapDigestPattern.MatchString(digest) {
 		return errors.Join(errBootstrapPassive, err)
 	}
+	return a.completedProjection(ctx, k, digest)
+}
+
+func (a initialAuthority) completedProjection(ctx context.Context, k *kubernetesAPIClient, digest string) error {
+	if !clusterBootstrapDigestPattern.MatchString(digest) {
+		return errBootstrapPassive
+	}
 	ann, _, err := a.projection(ctx, k)
 	if err != nil || ann[initialCompletionKey] != initialDigest([]any{a, digest}) {
 		return errors.Join(errBootstrapPassive, err)

@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,7 +30,7 @@ type initialNativePlan struct {
 	// Keep initial-images.json's version-bearing operand independent from
 	// the digest-only Reference proven by the staged PostgreSQL archive.
 	operand, postgresIndex string
-	rw                     *sql.DB
+	initializer            func(context.Context, initialSQLRequest, func(context.Context) error) (initialSQLReply, error)
 	osVersion              string
 }
 
@@ -187,7 +186,7 @@ func protectedInitialInstaller(host initialCustody, p initialNativePlan) (*initi
 			path = strings.TrimSuffix(clusterSSHStoragePostgresPath, "/borealis-postgres")
 			obj = recipe
 		case bootstrapSeedSQL:
-			return p.seed(ctx, member, host.Intent, r, host.Clock(), check)
+			return p.seed(ctx, member, host.Intent, r, check)
 		default:
 			return host.Apply(ctx, a, r, check)
 		}

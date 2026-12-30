@@ -84,16 +84,97 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			}
 			return v, id, err
 		}
+		// The test runner owns the disposable fixture. Neither SQL handles
+		// nor URLs are arguments of the native manager.
+		facility := &coldControlFixture{t: t, objects: objects}
+		calls := map[string]int{}
+		var countMu sync.Mutex
+		counts := func() map[string]int { countMu.Lock(); defer countMu.Unlock(); return maps.Clone(calls) }
+		helper := func(call context.Context, q initialSQLRequest, check func(context.Context) error) (initialSQLReply, error) {
+			if check(call) != nil {
+				return initialSQLReply{}, errBootstrapPassive
+			}
+			countMu.Lock()
+			calls[q.Action]++
+			countMu.Unlock()
+			q.Primary = "127.0.0.1"
+			execute := func(req initialSQLRequest) (initialSQLReply, error) {
+				if os.Getenv("BOREALIS_TEST_INITIAL_DB") == "isolated" {
+					return runTestInitializer(call, req)
+				}
+				return req.run(call, db)
+			}
+			if q.Action == initialSQLComplete && os.Getenv("BOREALIS_TEST_INITIAL_DB") == "isolated" {
+				stale := q
+				stale.Nonce = newClusterUUID()
+				c := *q.Controller
+				c.Holder = "borealis-cluster-controller-former"
+				stale.Controller = &c
+				if !stale.valid(time.Now()) {
+					return initialSQLReply{}, errors.New("stale tenure control malformed")
+				}
+				if _, e := execute(stale); e == nil {
+					return initialSQLReply{}, errors.New("wrong lease holder completed")
+				}
+				foreign := map[string]int64{newClusterUUID(): 1}
+				stale = q
+				stale.Nonce, stale.Serving = newClusterUUID(), &foreign
+				waiting := stale
+				waiting.Action, waiting.Probes, waiting.Lease, waiting.Ready = initialSQLTenure, nil, 0, ""
+				waiting.Nonce = newClusterUUID()
+				if reply, e := execute(waiting); e != nil || reply.Lease != q.Lease || reply.Census {
+					return initialSQLReply{}, errors.New("late Worker suppressed tenure or passed census")
+				}
+				if !stale.valid(time.Now()) {
+					return initialSQLReply{}, errors.New("orphan control malformed")
+				}
+				if _, e := execute(stale); e == nil {
+					return initialSQLReply{}, errors.New("orphaned Worker accepted")
+				}
+				if _, e := execute(q); e != nil {
+					return initialSQLReply{}, e
+				}
+				// Drop the commit reply and read back from a fresh process
+				// without the old Job, lease or completion command.
+				read := newInitialSQL(initialSQLReadback, q.Intent, q.Member, q.Storage)
+				read.Authority, read.Primary = q.Authority, q.Primary
+				got, e := execute(read)
+				if e != nil || !got.Enabled || got.Completion != q.Ready {
+					return initialSQLReply{}, errors.Join(errBootstrapPassive, e)
+				}
+				facility.mu.Lock()
+				facility.lostCompletion = true
+				facility.mu.Unlock()
+				return initialSQLReply{}, clusterbootstrap.ErrMutationUnknown
+			}
+			return execute(q)
+		}
 		var a initialAuthority
-		host.publish = func(ctx context.Context, x initialReceipt, check func(context.Context) error) error {
+		host.origin = func(ctx context.Context, x initialReceipt, readOnly bool, check func(context.Context) error) error {
+			if readOnly {
+				if !a.matches(x) {
+					return errBootstrapPassive
+				}
+				q := newInitialSQL(initialSQLReadback, a.initialIntent, a.Member, a.Storage)
+				q.Authority = &a
+				result, e := helper(ctx, q, check)
+				if e != nil || result.Enabled {
+					return errors.Join(errBootstrapPassive, e)
+				}
+				return nil
+			}
 			a = initialAuthority{initialIntent: host.Intent, Member: p.member, Storage: x.Storage, VoterName: p.member.Name + "-abc12345", APIServiceUID: p.apiServiceUID, WebServiceUID: p.webServiceUID, Origin: f, Deployment: p.deploymentUID, WireGuard: x.Identity.WireGuard, Namespace: x.Binding.KubeSystemUID, ClusterDigest: p.clusterDigest, Images: p.images, Bound: initialDigest(x)}
 			if !a.matches(x) {
 				return errors.New("invalid origin")
 			}
-			if err := saveInitialAuthority(ctx, db, a, check); err != nil {
+			q := newInitialSQL(initialSQLPublish, a.initialIntent, a.Member, a.Storage)
+			q.Authority = &a
+			if _, err := helper(ctx, q, check); err != nil {
 				return err
 			}
-			return saveInitialAuthority(ctx, db, a, check) // lost SQL publication reply
+			q.Action, q.Nonce = initialSQLReadback, newClusterUUID()
+			_, err := helper(ctx, q, check) // lost SQL publication reply
+			return err
 		}
 		for _, step := range initialOrder {
 			if step == bootstrapSeal {
@@ -101,12 +182,14 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			}
 			if step == bootstrapSeedSQL {
 				custodySignal(t, root, "migration")
-				tx, err := db.BeginTx(ctx, nil)
+				q := newInitialSQL(initialSQLSeed, host.Intent, p.member, firstDatabase{f.Database, s.OriginalNodeID, claim, pv, "handle", volume, system})
+				seedReq := testSQLSeed(q, "40000000-0000-4000-8000-000000000000")
+				seedReq.Primary = "127.0.0.1"
+				_, err := helper(ctx, seedReq, func(c context.Context) error { return c.Err() })
 				must(err)
-				defer tx.Rollback()
-				must(seedInitialMember(ctx, tx, unseededFixture(s), p.member, host.Intent.Release, "amd64", "Ubuntu 24.04", time.Now()))
-				must(seedExpansionReceipt(ctx, tx, f, s, false))
-				must(tx.Commit())
+				q.Action, q.Projection, q.Nonce = initialSQLClosure, f.Projection, newClusterUUID()
+				_, err = helper(ctx, q, func(c context.Context) error { return c.Err() })
+				must(err)
 			}
 			if err := reconcileInitial(ctx, installer, host, host.Clock); err != nil {
 				t.Fatal(step, err)
@@ -120,7 +203,6 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		}
 		h := protectedFirstBootHost{custody: *host, controller: p, create: host.Workload, clusterDigest: p.clusterDigest}
 		h.custody.Workload = nil
-		facility := &coldControlFixture{t: t, objects: objects}
 		holder, uid := facility.controller()
 		ann := map[string]any{expansionClosureKey: expansionWire(f), initialOwnerAnnotation: (initialNativePlan{clusterDigest: a.ClusterDigest}).owner(host.Intent, a.Namespace)}
 		objects[expansionProjection] = map[string]any{"kind": "BorealisCluster", "apiVersion": "engine.borealis.io/v1alpha1", "metadata": map[string]any{"uid": f.Projection, "name": "borealis", "namespace": "borealis", "resourceVersion": "11", "annotations": ann}, "spec": map[string]any{"baselineSHA": s.SourceSHA, "activeSize": 1, "desiredSize": 1, "accessMode": "Direct"}}
@@ -128,7 +210,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		defer server.Close()
 		k := &kubernetesAPIClient{baseURL: server.URL, httpClient: server.Client()}
 		media := initialHostMedia{intent: host.Intent, images: p.images}
-		native := initialNativePlan{kube: k, rw: db, clusterDigest: a.ClusterDigest, manifestDigest: a.ManifestDigest}
+		native := initialNativePlan{kube: k, initializer: helper, clusterDigest: a.ClusterDigest, manifestDigest: a.ManifestDigest}
 		member := a.Member
 		boot := newClusterUUID()
 		ns := sshStorageObject("v1", "Namespace", "", "kube-system")
@@ -165,6 +247,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		run := func(mode string) {
 			t.Helper()
 			facility.takeCost()
+			beforeHelper := counts()[initialSQLTenure]
 			exe, err := os.Executable()
 			must(err)
 			cmd := exec.CommandContext(ctx, exe, "-test.run=^TestInitialColdControllerPostgres$")
@@ -174,7 +257,10 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 				t.Fatalf("%s: %v; %s", mode, err, out)
 			}
 			cost := facility.takeCost()
-			t.Logf("fresh controller %s %+v", mode, cost)
+			t.Logf("fresh controller %s %+v tenure helpers=%d", mode, cost, counts()[initialSQLTenure]-beforeHelper)
+			if mode == "await-unlock" && beforeHelper != counts()[initialSQLTenure] {
+				t.Fatal("idle setup created database Job")
+			}
 			if strings.HasPrefix(mode, "await-") {
 				// Observe, then confirm the native wait. A missing role or a new
 				// key report must trigger reconciliation on the very next tick.
@@ -194,7 +280,51 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			t.Fatal("preseal lease")
 		}
 		custodySignal(t, root, "started")
+		// No seal on missing readback, and no second publication after
+		// restoring connectivity. A new manager binds only from the journal.
+		previousOrigin := host.origin
+		host.origin = func(context.Context, initialReceipt, bool, func(context.Context) error) error {
+			return errBootstrapPassive
+		}
+		if err := reconcileInitial(ctx, installer, host, host.Clock); !errors.Is(err, errBootstrapPassive) {
+			t.Fatal("unverified seal", err)
+		}
+		host.origin = previousOrigin
 		must(reconcileInitial(ctx, installer, host, host.Clock))
+		if counts()[initialSQLPublish] != 1 {
+			t.Fatal("republished origin")
+		}
+		if _, e := h.initialManager(ctx, media, native); e != nil {
+			t.Fatal("sealed restart", e)
+		}
+		for _, field := range []string{"initial_origin", "initial_seed", "expansion_drain"} {
+			// Restore the previous value after checking lease acquisition. This test owns the entire disposable database.
+			var prior string
+			must(db.QueryRowContext(ctx, `SELECT config_json FROM engine.cluster_state WHERE id=1`).Scan(&prior))
+			_, e := db.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=(config_json::jsonb - $1::text)::text WHERE id=1`, field)
+			must(e)
+			if _, e := a.pendingTenure(ctx, db, holder, true); e == nil {
+				t.Fatal("acquired without", field)
+			}
+			must(db.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM engine.cluster_application_leases)").Scan(&leased))
+			if leased {
+				t.Fatal("lease written during provenance mismatch", field)
+			}
+			_, e = db.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=$1 WHERE id=1`, prior)
+			must(e)
+		}
+		facility.mu.Lock()
+		ann[expansionClosureKey] = initialDigest("stale")
+		facility.mu.Unlock()
+		if a.pendingProjection(ctx, k) == nil {
+			t.Fatal("substituted projection")
+		}
+		facility.mu.Lock()
+		ann[expansionClosureKey] = expansionWire(f)
+		facility.mu.Unlock()
+		if err := a.pendingProjection(ctx, k); err != nil {
+			t.Fatal(err)
+		}
 		run("lost-claim")
 		if err := reconcileInitial(ctx, installer, host, host.Clock); err == nil {
 			t.Fatal("stale installer")
@@ -215,9 +345,20 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		if !pending {
 			t.Fatal("completion without independent Kubernetes readback")
 		}
-		run("finish")
+		if os.Getenv("BOREALIS_TEST_INITIAL_DB") == "isolated" {
+			run("lost-completion")
+		} else {
+			run("finish")
+		}
+		if counts()[initialSQLComplete] != 1 {
+			t.Fatal("duplicate completion")
+		}
+		if _, e := h.initialManager(ctx, media, native); e != nil {
+			t.Fatal("completion restart", e)
+		}
 		must(a.completed(ctx, k, db))
 		exerciseColdReadback(t, ctx, db, a)
+		beforeSQL := counts()[initialSQLTenure] + counts()[initialSQLReadback]
 		run("voter")
 		h.controller.podUID = uid
 		b := coldInitialController{a: a, host: h, holder: holder, runtime: &coldRuntime{a: a, db: db, k: k, holder: holder, revision: s.SourceSHA}}
@@ -249,6 +390,10 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		sample("changed operation attempt", 1, 1)
 		// Retain immutable origin while changing the selected deployment and current
 		// member. Removing access to the fixture journal is independent of SQL.
+		if counts()[initialSQLTenure]+counts()[initialSQLReadback] != beforeSQL {
+			t.Fatal("voter refresh crossed SQL helper boundary")
+		}
+		t.Logf("helper operation counts %v", counts())
 		must(os.Rename(host.Path, host.Path+".retained"))
 		currentName = "survivor"
 		_, err = db.ExecContext(ctx, "UPDATE engine.cluster_nodes SET id=$1,node_name=$2,management_ip='10.10.0.2' WHERE id=$3", newClusterUUID(), currentName, a.Member.NodeID)
@@ -287,7 +432,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		run("mismatch")
 		facility.mu.Lock()
 		defer facility.mu.Unlock()
-		if facility.calls != before || !facility.lostClaim || !facility.lostPatch || !facility.lostRead || !facility.handledRead {
+		if (os.Getenv("BOREALIS_TEST_INITIAL_DB") == "isolated") != facility.lostCompletion || facility.calls != before || !facility.lostClaim || !facility.lostPatch || !facility.lostRead || !facility.handledRead {
 			t.Fatal("reused founder or missed uncertainty controls")
 		}
 	})
@@ -340,7 +485,7 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 			// Stop at the handoff. No ordinary controller duties are authorized.
 			err = s.syncInitial(ctx, c)
 		}
-		if (mode == "lost-claim" || mode == "lost-readback") && i == 1 {
+		if (mode == "lost-claim" || mode == "lost-readback" || mode == "lost-completion") && i == 1 {
 			if !errors.Is(err, clusterbootstrap.ErrMutationUnknown) {
 				t.Fatal("claim reply", err)
 			}
@@ -396,16 +541,16 @@ func (f *coldControlFixture) takeCost() observationCost {
 }
 
 type coldControlFixture struct {
-	omitSetupEdge                               bool
-	cost                                        observationCost
-	mu                                          sync.Mutex
-	t                                           *testing.T
-	objects                                     map[string]map[string]any
-	job, pod                                    map[string]any
-	client                                      *http.Client
-	token                                       string
-	calls                                       int
-	lostClaim, lostPatch, lostRead, handledRead bool
+	omitSetupEdge                                               bool
+	cost                                                        observationCost
+	mu                                                          sync.Mutex
+	t                                                           *testing.T
+	objects                                                     map[string]map[string]any
+	job, pod                                                    map[string]any
+	client                                                      *http.Client
+	token                                                       string
+	calls                                                       int
+	lostClaim, lostPatch, lostRead, handledRead, lostCompletion bool
 }
 
 func (f *coldControlFixture) controller() (string, string) {
@@ -457,7 +602,8 @@ func (f *coldControlFixture) connect(t *testing.T, m *clusterbootstrap.InitialMa
 		answer, err := m.Accept(r.Context(), raw)
 		if err != nil {
 			f.mu.Lock()
-			if !f.lostRead || f.handledRead {
+			// Accept masks internal failures at the authenticated boundary.
+			if !f.lostRead || f.handledRead && (!f.lostCompletion || !errors.Is(err, clusterbootstrap.ErrSessionAuthority)) {
 				t.Error("native control", err)
 			}
 			f.mu.Unlock()
@@ -512,7 +658,7 @@ func (f *coldControlFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		raw, err := clusterbootstrap.RequestInitial(r.Context(), f.client, f.token, q, who)
 		f.mu.Lock()
 		if err != nil {
-			if f.lostRead && !f.handledRead && q.Action == clusterbootstrap.CompleteInitial {
+			if f.lostRead && q.Action == clusterbootstrap.CompleteInitial {
 				f.handledRead = true
 			} else {
 				f.t.Error(q.Action, err)

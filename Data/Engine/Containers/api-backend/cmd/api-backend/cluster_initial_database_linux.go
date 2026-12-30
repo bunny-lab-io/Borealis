@@ -10,8 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 // Authenticate the exact input once. Compare live operator-owned defaults and
@@ -96,17 +94,18 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 		o.Live = databaseObservation{}
 		return nil
 	}
-	storage, err := p.firstStorage(ctx, obj, m)
-	if err != nil || p.rw == nil {
+	storage, ip, err := p.firstPlacement(ctx, obj, m)
+	if err != nil || ip == "" {
 		return errInitialNative
 	}
-	tx, err := p.rw.BeginTx(ctx, nil)
+	q := newInitialSQL(initialSQLInspect, intent, m, storage)
+	q.Primary = ip
+	if r.SchemaCommitted && o.Live.SchemaVerified {
+		q.Action = initialSQLMember
+	}
+	reply, err := p.initialize(ctx, q, func(ctx context.Context) error { return ctx.Err() })
 	if err != nil {
-		return errInitialNative
-	}
-	defer tx.Rollback()
-	if !initialRWMatches(ctx, tx, storage.SystemID) {
-		return errInitialNative
+		return err
 	}
 	// The authoritative schema runner supplies independent migration and
 	// vacancy evidence. A missing schema never establishes vacancy.
@@ -122,8 +121,8 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 		PVHandle: storage.VolumeHandle, AttachedNodeID: storage.NodeID, SolePrimary: true, Retain: true, StrictLocal: true,
 		Ready: true, RoleVerified: true, Exclusive: previous.Exclusive, SchemaVerified: previous.SchemaVerified, PositiveVacancy: previous.PositiveVacancy}
 	if r.SchemaCommitted && previous.SchemaVerified {
-		observed, err := observeInitialMember(ctx, tx, intent.Seed, m, intent.Release)
-		if err != nil || (o.SQL == observationPresent && (observed != observationPresent || o.SQLSeed != intent.Seed || o.SQLDatabaseUID != id.UID)) ||
+		observed := reply.Member
+		if (o.SQL == observationPresent && (observed != observationPresent || o.SQLSeed != intent.Seed || o.SQLDatabaseUID != id.UID)) ||
 			(o.SQL != observationPresent && (o.SQLSeed != (installationSeed{}) || o.SQLDatabaseUID != "")) {
 			return errInitialNative
 		}
@@ -133,7 +132,7 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 			o.Live.PositiveVacancy = false
 		}
 	}
-	return tx.Rollback()
+	return ctx.Err()
 }
 
 func (p initialNativePlan) firstStorage(ctx context.Context, obj map[string]any, m topologyMember) (firstDatabase, error) {
@@ -196,22 +195,29 @@ func (p initialNativePlan) firstPlacement(ctx context.Context, obj map[string]an
 	return firstDatabase{ClusterUID: runtime.Owner.UID, NodeID: m.NodeID, ClaimUID: v.ClaimUID, PVUID: v.PVUID, VolumeHandle: v.PV, VolumeUID: v.VolumeUID, SystemID: number}, ip, nil
 }
 
-func (p initialNativePlan) seed(ctx context.Context, m topologyMember, intent initialIntent, r initialRead, now time.Time, check func(context.Context) error) error {
-	if p.rw == nil || check(ctx) != nil {
-		return errInitialNative
+func newInitialSQL(action string, intent initialIntent, m topologyMember, d firstDatabase) initialSQLRequest {
+	return initialSQLRequest{Action: action, Intent: intent, Member: m, Storage: d, Nonce: newClusterUUID(), Attempt: 1, Expires: time.Now().Add(25 * time.Second).Unix()}
+}
+
+func (p initialNativePlan) initialize(ctx context.Context, q initialSQLRequest, check func(context.Context) error) (initialSQLReply, error) {
+	if p.initializer == nil || check == nil || check(ctx) != nil || ctx.Err() != nil {
+		return initialSQLReply{}, errInitialNative
 	}
-	tx, err := p.rw.BeginTx(ctx, nil)
-	if err != nil {
-		return errInitialNative
+	if until, ok := ctx.Deadline(); ok {
+		q.Expires = min(q.Expires, until.Unix())
 	}
-	defer tx.Rollback()
-	if !initialRWMatches(ctx, tx, r.Bootstrap.First.SystemID) ||
-		seedInitialMember(ctx, tx, r.Bootstrap, m, intent.Release, "amd64", p.osVersion, now) != nil ||
-		check(ctx) != nil || ctx.Err() != nil {
-		return errInitialNative
+	if q.Controller != nil {
+		q.Expires = min(q.Expires, q.Controller.Expires/1000)
 	}
-	if tx.Commit() != nil {
-		return clusterbootstrap.ErrMutationUnknown
+	if q.Lease != 0 {
+		q.Expires = min(q.Expires, q.Lease)
 	}
-	return nil
+	return p.initializer(ctx, q, check)
+}
+
+func (p initialNativePlan) seed(ctx context.Context, m topologyMember, intent initialIntent, r initialRead, check func(context.Context) error) error {
+	q := newInitialSQL(initialSQLSeed, intent, m, r.Bootstrap.First)
+	q.Before, q.OS = &r.Bootstrap, p.osVersion
+	_, err := p.initialize(ctx, q, check)
+	return err
 }

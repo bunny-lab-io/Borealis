@@ -80,6 +80,21 @@ func reconcileProtectedFirstBoot(ctx context.Context, host initialCustody, media
 	return reconcileInitial(ctx, installer, boundary, host.Clock)
 }
 
+// The trusted catalog selects the private initializer. It is not a
+// permanent role, and a controller request cannot substitute another image.
+func (p *initialNativePlan) bindInitializer(ctx context.Context, m initialHostMedia) error {
+	if p.initializer != nil {
+		return nil
+	}
+	catalog, err := privateRevisionImages(ctx, m.intent.Release, m.intent.Seed.SourceSHA)
+	image := catalog["site-worker"]
+	if err != nil || !(clusterbootstrap.InitialWorkload{Role: "site-worker"}).ValidImage(image) {
+		return errInitialNative
+	}
+	p.initializer = initialSQLLauncher{kube: p.kube, image: image}.run
+	return nil
+}
+
 // Exactly one bounded installer action. On interruption the journal and live
 // effect determine the next step. Reapplication after seal cannot even open
 // the archive. A successful import response is not a consumption receipt.
@@ -88,6 +103,15 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 		host.Apply == nil || !m.archive.Valid() || m.archive.Reference != plan.postgresIndex ||
 		!validClusterBaselineRelease(m.intent.Release, m.intent.Seed.SourceSHA) {
 		return nil, errInitialNative
+	}
+	if plan.initializer == nil {
+		plan.initializer = func(ctx context.Context, q initialSQLRequest, check func(context.Context) error) (initialSQLReply, error) {
+			local := initialNativePlan{kube: plan.kube}
+			if err := local.bindInitializer(ctx, m); err != nil {
+				return initialSQLReply{}, err
+			}
+			return local.initializer(ctx, q, check)
+		}
 	}
 	original := host.Apply
 	host.Apply = func(ctx context.Context, step bootstrapAction, r initialRead, check func(context.Context) error) error {
@@ -105,7 +129,18 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 			return plan.createInitialProjection(ctx, m.intent, r, check)
 		case initialController:
 			owner := plan.owner(m.intent, r.Bootstrap.KubeSystemUID)
-			if err := prepareInitialClosure(ctx, plan.kube, plan.rw, r, owner, check); err != nil {
+			persist := func(ctx context.Context, f expansionFence, exists bool) error {
+				var id initialIdentity
+				member, err := plan.identity(ctx, m.intent, &r, &id, nil, nil)
+				if err != nil {
+					return err
+				}
+				q := newInitialSQL(initialSQLClosure, m.intent, member, r.Bootstrap.First)
+				q.Projection, q.Published = f.Projection, exists
+				_, err = plan.initialize(ctx, q, check)
+				return err
+			}
+			if err := prepareInitialClosure(ctx, plan.kube, persist, r, owner, check); err != nil {
 				return err
 			}
 		case initialSchema:
@@ -122,7 +157,7 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 		return nil, err
 	}
 	m.images = maps.Clone(m.images)
-	boundary.publish = func(ctx context.Context, p initialReceipt, check func(context.Context) error) error {
+	boundary.origin = func(ctx context.Context, p initialReceipt, readOnly bool, check func(context.Context) error) error {
 		var r initialRead
 		if err := p.attach(&r); err != nil {
 			return err
@@ -159,7 +194,16 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 		if r.Bootstrap.KubeSystemUID != a.Namespace || !a.matches(p) {
 			return errBootstrapPassive
 		}
-		return saveInitialAuthority(ctx, plan.rw, a, check)
+		q := newInitialSQL(initialSQLPublish, m.intent, member, p.Storage)
+		q.Authority = &a
+		if readOnly {
+			q.Action = initialSQLReadback
+		}
+		reply, err := plan.initialize(ctx, q, check)
+		if err != nil || reply.Enabled {
+			return errors.Join(errBootstrapPassive, err)
+		}
+		return check(ctx)
 	}
 	authorize := boundary.Authorize
 	boundary.Authorize = func(ctx context.Context, actor initialActor, r initialRead) error {
@@ -174,7 +218,7 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 			if err != nil || !profile.matches(r.Bootstrap) {
 				return errInitialSignalProfile
 			}
-			return verifyInitialClosure(ctx, plan.kube, plan.rw, r, plan.owner(m.intent, r.Bootstrap.KubeSystemUID))
+			return verifyInitialProjection(ctx, plan.kube, r, plan.owner(m.intent, r.Bootstrap.KubeSystemUID))
 		}
 		return ctx.Err()
 	}

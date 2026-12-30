@@ -133,6 +133,10 @@ func stageInitialRestore(files map[string]engineBackupFile) ([]engineBackupStage
 // transaction must still hold. Never derive execution authority from historical
 // provenance. Verify expiry on the database clock as well as the dispatch clock.
 func initialMemberLease(ctx context.Context, db *sql.DB, seed installationSeed, release string, member topologyMember, holder string, system uint64, acquire bool) (time.Time, error) {
+	return checkedInitialLease(ctx, db, seed, release, member, holder, system, acquire, nil)
+}
+
+func checkedInitialLease(ctx context.Context, db *sql.DB, seed installationSeed, release string, member topologyMember, holder string, system uint64, acquire bool, verify func(context.Context, *sql.Tx) error) (time.Time, error) {
 	if ctx.Err() != nil || db == nil || holder == "" {
 		return time.Time{}, errBootstrapPassive
 	}
@@ -150,6 +154,11 @@ func initialMemberLease(ctx context.Context, db *sql.DB, seed installationSeed, 
 	// A single short SQL transaction covers identity, claim and readback.
 	if err := lockInitialMembership(ctx, tx); err != nil {
 		return time.Time{}, err
+	}
+	if verify != nil {
+		if err := verify(ctx, tx); err != nil {
+			return time.Time{}, err
+		}
 	}
 	expires, err := pendingMemberLease(ctx, tx, seed, release, member, holder, acquire)
 	if err != nil || expires.IsZero() {
@@ -223,6 +232,8 @@ func enableInitialMember(ctx context.Context, db *sql.DB, r initialRead, release
 	return commitExpansion(tx)
 }
 
+var initialMemberProbes = []string{"startup", "readiness", "liveness", "direct_endpoint", "service", "database", "scheduler", "agent_path", "wireguard"}
+
 func finishInitialMembership(ctx context.Context, tx *sql.Tx, seed installationSeed, release string, member topologyMember, holder string, lease time.Time, f expansionFence, probes map[string]any) error {
 	if !clusterProbeSetHealthy(probes) || f.Closed || f.Epoch != 1 || f.Installation != seed.ClusterID || f.Operation != seed.OperationID {
 		return errBootstrapPassive
@@ -237,7 +248,7 @@ func finishInitialMembership(ctx context.Context, tx *sql.Tx, seed installationS
 	// Preserve only the actual nine Engine observations. Transport timing
 	// and additional diagnostic fields are neither persisted nor a veto.
 	observed := make(map[string]any, 9)
-	for _, k := range []string{"startup", "readiness", "liveness", "direct_endpoint", "service", "database", "scheduler", "agent_path", "wireguard"} {
+	for _, k := range initialMemberProbes {
 		observed[k] = cleanText(probes[k])
 	}
 	var updated string
