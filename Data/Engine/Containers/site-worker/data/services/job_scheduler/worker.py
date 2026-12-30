@@ -370,20 +370,19 @@ def _lanes_with_agent_sockets(lanes: list[str], connected_device_count: int, onl
     return current
 
 
-def main() -> None:
-    _run_worker(None)
-
-
 def run_protected_worker(guard: WorkerExpansionGuard) -> None:
     """Private composition only. No CLI, environment switch or default verifier."""
-    if not isinstance(guard, WorkerExpansionGuard):
+    if guard is None:
         raise AdmissionError("worker_authority_unavailable")
-    _run_worker(guard)
+    main(expansion=guard)
 
 
-def _run_worker(expansion: WorkerExpansionGuard | None) -> None:
+def main(*, expansion: WorkerExpansionGuard | None = None) -> None:
     global _identity_consumer_fd
-    if expansion is not None and os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") != "1":
+    if expansion is not None and (
+        not isinstance(expansion, WorkerExpansionGuard)
+        or os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") != "1"
+    ):
         raise AdmissionError("worker_authority_unavailable")
     secret_path = os.path.expanduser(os.environ.get("BOREALIS_ENGINE_SECRET_PATH") or str(ENGINE_SECRET_PATH))
     identity_root = os.path.dirname(os.path.abspath(secret_path))

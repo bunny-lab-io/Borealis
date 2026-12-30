@@ -3217,6 +3217,46 @@ def test_protected_grant_reply_progress_and_exact_terminal(tmp_path, monkeypatch
     agent.disconnect()
 
 
+@pytest.mark.parametrize("protected", [False, True])
+def test_worker_startup_holds_identity_through_configuration(tmp_path, monkeypatch, protected):
+    import fcntl
+    import os
+    from Data.Engine.services.job_scheduler import worker
+
+    monkeypatch.setenv("BOREALIS_ENGINE_SECRET_PATH", str(tmp_path / "secret"))
+    monkeypatch.setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+    monkeypatch.setattr(worker, "_identity_consumer_fd", None)
+    recovery = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    observed = []
+
+    def check_locked(step):
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(recovery, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        observed.append(step)
+
+    def stop_before_database(*, load_session_key):
+        assert load_session_key is False
+        check_locked("configuration")
+        raise RuntimeError("fixture reached configuration")
+
+    monkeypatch.setattr(worker, "require_worker_signing_masks", lambda root: check_locked("masks"))
+    monkeypatch.setattr(worker, "read_worker_internal_token", lambda root: check_locked("token"))
+    monkeypatch.setattr(worker, "load_runtime_config", stop_before_database)
+    try:
+        with pytest.raises(RuntimeError, match="fixture reached configuration"):
+            if protected:
+                guard = worker.WorkerExpansionGuard("dd96042a-89a5-47f8-a182-199f438d6c48", lambda *args: False)
+                worker.run_protected_worker(guard)
+            else:
+                worker.main()
+        check_locked("after interruption")
+        assert observed == ["masks", "token", "configuration", "after interruption"]
+    finally:
+        if worker._identity_consumer_fd is not None:
+            os.close(worker._identity_consumer_fd)
+        os.close(recovery)
+
+
 def test_protected_worker_heartbeat_rolls_back_on_expiry(tmp_path, monkeypatch):
     from Data.Engine.services.job_scheduler import worker
     with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
