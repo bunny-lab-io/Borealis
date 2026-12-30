@@ -136,13 +136,19 @@ func (v *ImageInventory) MatchesArchive(proof ImageArchiveProof) error {
 	return ErrImageArchive
 }
 
+// PinnedImage is the runtime identity. Image remains the authenticated
+// import reference, which can name an earlier build in a v2 inventory.
+func (p ImageArchiveProof) PinnedImage() string {
+	repository, _, _ := strings.Cut(p.Image, ":")
+	return repository + "@" + p.ManifestDigest
+}
+
 // PinnedImages uses manifest digests exclusively, even when an import
 // carried an immutable build tag for matching a containerd inventory.
 func (v *ImageInventory) PinnedImages() map[string]string {
 	images := map[string]string{}
 	for _, item := range v.Images() {
-		repository, _, _ := strings.Cut(item.Image, ":")
-		images[item.Role] = repository + "@" + item.ManifestDigest
+		images[item.Role] = item.PinnedImage()
 	}
 	return images
 }

@@ -306,3 +306,26 @@ func TestVoterExistingCatalogProjection(t *testing.T) {
 		bad.field[bad.name] = initial
 	}
 }
+
+func TestVoterReusedImageAlias(t *testing.T) {
+	h, q := voterIdentityFixture(bootstrapHostFilesFixture())
+	// The manifest selects an exact digest rebuilt at a prior revision.
+	h.Import = clusterbootstrap.ImageReference("api-backend", strings.Repeat("1", 40))
+	pod := voterPodFixture(h, q)
+	status := pod["status"].(map[string]any)["containerStatuses"].([]map[string]any)[0]
+	for _, trial := range []struct {
+		reported, id string
+		accept       bool
+	}{
+		{h.Import, h.Image, true},
+		{h.Import, h.Image + "0", false},
+		{clusterbootstrap.ImageReference("api-backend", q.Revision), h.Image, false},
+		{h.Image, h.Image, true},
+	} {
+		status["image"], status["imageID"] = trial.reported, trial.id
+		raw, err := json.Marshal(pod)
+		if err != nil || h.controller(raw, q) != trial.accept {
+			t.Fatal("observed image did not match authenticated inventory", trial)
+		}
+	}
+}

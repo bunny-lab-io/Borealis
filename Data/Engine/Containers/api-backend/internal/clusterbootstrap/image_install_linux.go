@@ -202,8 +202,7 @@ func (s *ImageSet) imageInstallReady(j *MutationJournal) bool {
 }
 
 func imagePinnedArchive(proof ImageArchiveProof) string {
-	repository, _, _ := strings.Cut(proof.Image, ":")
-	h := sha256.Sum256([]byte(repository + "@" + proof.ManifestDigest))
+	h := sha256.Sum256([]byte(proof.PinnedImage()))
 	return "borealis-" + proof.Role + "-" + hex.EncodeToString(h[:])[:16] + ".tar"
 }
 

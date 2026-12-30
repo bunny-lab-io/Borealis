@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"strings"
 )
 
 const imageTransferMagic = "BOREALIS-NODE-IMAGES-1\n"
@@ -115,8 +114,7 @@ func (s *ImageSet) runtimeManifest() ([]byte, error) { return s.inventory.runtim
 func (v *ImageInventory) runtimeManifest() ([]byte, error) {
 	services := map[string]any{}
 	for _, image := range v.Images() {
-		repository, _, _ := strings.Cut(image.Image, ":")
-		services[image.Role] = map[string]any{"image": repository + "@" + image.ManifestDigest, "archive_reference": image.Image, "hash": image.ManifestDigest[len("sha256:"):], "mode": "prod", "manifest_digest": image.ManifestDigest, "config_digest": image.ConfigDigest}
+		services[image.Role] = map[string]any{"image": image.PinnedImage(), "archive_reference": image.Image, "hash": image.ManifestDigest[len("sha256:"):], "mode": "prod", "manifest_digest": image.ManifestDigest, "config_digest": image.ConfigDigest}
 	}
 	h := sha256.Sum256(v.raw)
 	manifest := map[string]any{"schema_version": 1, "project": "borealis-engine", "mode": "prod", "source_sha": v.wire.SourceSHA,

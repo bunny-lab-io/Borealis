@@ -19,8 +19,8 @@ const (
 )
 
 type voterHostIdentity struct {
-	Installation, Namespace, NodeUID, Node, MachineID, Deployment, Revision, Release, Image, Binding, Completion string
-	VoterID                                                                                                      uint64
+	Installation, Namespace, NodeUID, Node, MachineID, Deployment, Revision, Release, Image, Import, Binding, Completion string
+	VoterID                                                                                                              uint64
 }
 
 func (h voterHostIdentity) matches(q clusterbootstrap.VoterRequest) bool {
@@ -104,7 +104,7 @@ func (h voterHostIdentity) controller(raw []byte, q clusterbootstrap.VoterReques
 		sc.Privileged || !sc.ReadOnlyRootFilesystem || !sc.RunAsNonRoot || len(sc.Capabilities.Add) != 0 || len(sc.Capabilities.Drop) != 1 || sc.Capabilities.Drop[0] != "ALL" {
 		return false
 	}
-	if c.Name != "controller" || c.Image != h.Image || len(c.Args) != 0 || len(c.Command) != 1 || c.Command[0] != "/usr/local/bin/borealis-cluster-controller" ||
+	if c.Name != "controller" || strings.TrimPrefix(c.Image, "docker.io/") != strings.TrimPrefix(h.Image, "docker.io/") || len(c.Args) != 0 || len(c.Command) != 1 || c.Command[0] != "/usr/local/bin/borealis-cluster-controller" ||
 		status.Name != c.Name || status.ContainerID != "containerd://"+q.Container || len(status.State) != 1 {
 		return false
 	}
@@ -112,9 +112,9 @@ func (h voterHostIdentity) controller(raw []byte, q clusterbootstrap.VoterReques
 		return false
 	}
 	image := strings.TrimPrefix(h.Image, "docker.io/")
-	repo, _, _ := strings.Cut(image, "@")
+	imported := strings.TrimPrefix(h.Import, "docker.io/")
 	reported := strings.TrimPrefix(status.Image, "docker.io/")
-	if strings.TrimPrefix(status.ImageID, "docker.io/") != image || reported != image && reported != repo+":release-"+q.Revision {
+	if strings.TrimPrefix(status.ImageID, "docker.io/") != image || reported == "" || reported != image && reported != imported {
 		return false
 	}
 	// Only the private managed update renderer may supply this second

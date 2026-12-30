@@ -28,7 +28,7 @@ type installedInitialHost struct {
 	// Cache only content already verified against this immutable intent.
 	// Never cache the current journal, voting eligibility or a grant.
 	pinned voterPin
-	image  string
+	image  clusterbootstrap.ImageArchiveProof
 }
 
 // The original installer must establish the private custody directory
@@ -59,19 +59,20 @@ func (m *manager) voterHost(ctx context.Context, request clusterbootstrap.VoterR
 	if err != nil {
 		return voterHostIdentity{}, err
 	}
-	q.Image, q.Release, q.Revision = image, request.Release, request.Revision
+	q.Image, q.Import, q.Release, q.Revision = image.PinnedImage(), image.Image, request.Release, request.Revision
 	return q, ctx.Err()
 }
 
-func (m *manager) installedReceipt(ctx context.Context, q clusterbootstrap.VoterRequest) (clusterbootstrap.InitialReceipt, string, error) {
+func (m *manager) installedReceipt(ctx context.Context, q clusterbootstrap.VoterRequest) (clusterbootstrap.InitialReceipt, clusterbootstrap.ImageArchiveProof, error) {
 	var none clusterbootstrap.InitialReceipt
+	var empty clusterbootstrap.ImageArchiveProof
 	h := m.installed
 	if !clusterbootstrap.PrivateInitialization || h == nil || os.Geteuid() != 0 || bootstrapSourceSafeDirectory(initialJournalPath) != nil {
-		return none, "", clusterbootstrap.ErrSessionAuthority
+		return none, empty, clusterbootstrap.ErrSessionAuthority
 	}
 	p, err := clusterbootstrap.InspectInitialReceipt(ctx, initialJournalPath)
 	if err != nil {
-		return none, "", err
+		return none, empty, err
 	}
 	intent := p.Identity.Intent
 	h.mu.Lock()
@@ -82,23 +83,23 @@ func (m *manager) installedReceipt(ctx context.Context, q clusterbootstrap.Voter
 	revision := strings.TrimSpace(string(marker))
 	if err != nil || !shaPattern.MatchString(revision) || procErr != nil || fileErr != nil || !installed.Mode().IsRegular() ||
 		!os.SameFile(process, installed) || ctx.Err() != nil {
-		return none, "", clusterbootstrap.ErrSessionAuthority
+		return none, empty, clusterbootstrap.ErrSessionAuthority
 	}
 	if q.Release == "" {
 		// Startup only. A different revision needs a verified serving
 		// controller and its selected generation before reporting a voter.
 		q.Release, q.Revision = intent.Release, intent.Seed.SourceSHA
 	} else if !q.Valid(time.Now()) || !p.Reached(clusterbootstrap.InitialReady) {
-		return none, "", clusterbootstrap.ErrSessionAuthority
+		return none, empty, clusterbootstrap.ErrSessionAuthority
 	}
 	pin, raw, err := m.voterGeneration(intent, q, revision, filepath.Dir(defaultRevisionPath))
 	if err != nil {
-		return none, "", err
+		return none, empty, err
 	}
 	if h.pinned != pin {
 		image, err := m.verifyVoterGeneration(ctx, pin, raw)
 		if err != nil {
-			return none, "", err
+			return none, empty, err
 		}
 		h.pinned, h.image = pin, image
 	}
@@ -221,45 +222,47 @@ func (m *manager) voterGeneration(intent clusterbootstrap.InitialIntent, q clust
 	return pin, raw, nil
 }
 
-func (m *manager) verifyVoterGeneration(ctx context.Context, pin voterPin, active []byte) (string, error) {
+func (m *manager) verifyVoterGeneration(ctx context.Context, pin voterPin, active []byte) (clusterbootstrap.ImageArchiveProof, error) {
+	var none clusterbootstrap.ImageArchiveProof
 	parent := os.Getenv("BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES")
 	repository := envDefault("BOREALIS_ENGINE_GITHUB_REPOSITORY", "bunny-lab-io/Borealis")
 	catalog, raw, err := clusterbootstrap.ReadDevelopmentCatalog(parent, pin.release, pin.revision, repository)
 	if err != nil {
-		return "", clusterbootstrap.ErrPreparationConfig
+		return none, clusterbootstrap.ErrPreparationConfig
 	}
 	manifest, err := readBootstrapManifest(parent, catalog)
 	if err != nil || verifyServingDevelopmentHelper("/proc/self/exe", preparedManagerBinary, defaultRevisionPath, manifest.ManagerSHA256(), pin.revision) != nil {
-		return "", clusterbootstrap.ErrPreparationConfig
+		return none, clusterbootstrap.ErrPreparationConfig
 	}
 	inventory, err := catalog.ReadImageInventory(parent)
 	if err != nil {
-		return "", err
+		return none, err
 	}
 	intent := pin.intent
 	if pin.revision != intent.Seed.SourceSHA {
 		upgrade, ok := catalog.Upgrade()
 		if !ok || upgrade.BaseSHA != intent.Seed.SourceSHA || !inventory.MatchesRuntimeManifest(active) ||
 			m.verifyDevelopmentLineage(ctx, catalog, upgrade) != nil {
-			return "", clusterbootstrap.ErrPreparationConfig
+			return none, clusterbootstrap.ErrPreparationConfig
 		}
 		if pin.oldController {
 			catalog, raw, err = clusterbootstrap.ReadDevelopmentCatalog(parent, intent.Release, intent.Seed.SourceSHA, repository)
 			if err != nil {
-				return "", err
+				return none, err
 			}
 			inventory, err = catalog.ReadImageInventory(parent)
 			if err != nil {
-				return "", err
+				return none, err
 			}
 		}
 	}
 	if (pin.revision == intent.Seed.SourceSHA || pin.oldController) && intent.ManifestDigest != fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) {
-		return "", clusterbootstrap.ErrPreparationConfig
+		return none, clusterbootstrap.ErrPreparationConfig
 	}
-	image := inventory.PinnedImages()["api-backend"]
-	if !(clusterbootstrap.InitialWorkload{Role: "api-backend"}).ValidImage(image) {
-		return "", clusterbootstrap.ErrImageArchive
+	for _, image := range inventory.Images() {
+		if image.Role == "api-backend" && (clusterbootstrap.InitialWorkload{Role: image.Role}).ValidImage(image.PinnedImage()) {
+			return image, ctx.Err()
+		}
 	}
-	return image, ctx.Err()
+	return none, clusterbootstrap.ErrImageArchive
 }
