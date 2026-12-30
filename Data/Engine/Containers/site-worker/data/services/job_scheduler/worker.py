@@ -46,7 +46,8 @@ from typing import Any, Dict, Mapping, Optional
 
 import psycopg
 import requests
-from sqlalchemy.exc import OperationalError as PoolOperationalError
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError, OperationalError as PoolOperationalError
 
 from Data.Engine.config import ENGINE_SECRET_PATH, initialise_engine_logger, load_runtime_config
 from Data.Engine.identity_consumer import acquire_identity_consumer, require_worker_signing_masks
@@ -105,10 +106,22 @@ def _now_ts() -> int:
     return int(time.time())
 
 
-def _db_factory(database_url: str):
+def _db_factory(database_url: str, *, protected: bool = False, sslmode: str = "prefer"):
+    if protected:
+        # The CNPG uri has no SSL query argument. Carry the explicit mode
+        # through the compatibility adapter to the actual driver.
+        try:
+            url = make_url(database_url)
+        except (ArgumentError, ValueError):
+            raise AdmissionError("worker_database_projection_invalid") from None
+        if (sslmode not in {"require", "verify-ca", "verify-full"} or url.drivername != "postgresql"
+                or url.host != "borealis-postgres-rw.borealis" or url.port != 5432 or url.query
+                or url.database != "borealis" or url.username != "borealis" or not url.password):
+            raise AdmissionError("worker_database_projection_invalid")
+
     def _factory():
         try:
-            return sqlite3.connect(database_url, timeout=30)
+            return sqlite3.connect(database_url, timeout=30, sslmode=sslmode)
         except (psycopg.OperationalError, PoolOperationalError) as exc:
             # Checkout precedes the DB adapter's query error mapping. Preserve
             # the cause for heartbeat classification and never retry work here.
@@ -398,7 +411,8 @@ def main(*, expansion: WorkerExpansionGuard | None = None) -> None:
     token = read_worker_internal_token(identity_root)
     settings = load_runtime_config(load_session_key=False)
     logger = initialise_engine_logger(settings, name="borealis.site_worker")
-    db_factory = _db_factory(settings.database_url)
+    db_factory = _db_factory(settings.database_url, protected=expansion is not None,
+                             sslmode=settings.db_sslmode if expansion is not None else "prefer")
     worker_guid = str(os.environ.get("BOREALIS_SITE_WORKER_GUID") or "").strip()
     site_id = int(str(os.environ.get("BOREALIS_SITE_WORKER_SITE_ID") or "0").strip() or "0")
     container_name = str(os.environ.get("BOREALIS_SITE_WORKER_CONTAINER_NAME") or f"site-worker-{worker_guid}").strip()

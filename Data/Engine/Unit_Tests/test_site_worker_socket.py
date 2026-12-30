@@ -51,6 +51,39 @@ def _service_log(_service: str, _message: str, scope=None, *, level: str = "INFO
     return None
 
 
+def test_worker_database_projection(monkeypatch):
+    from sqlalchemy import event
+    from sqlalchemy.engine import Engine
+    from Data.Engine.db import core
+    from Data.Engine.services.job_scheduler import worker
+
+    # Intercept the real SQLAlchemy driver arguments before network I/O.
+    url = "postgresql://borealis:fixture@borealis-postgres-rw.borealis:5432/borealis"
+    monkeypatch.setattr(core, "_MANAGERS", {})
+    observed = []
+
+    def capture(dialect, record, args, params):
+        observed.append((params["sslmode"], params["host"], params["dbname"], params["user"]))
+        raise RuntimeError("intercepted")
+
+    event.listen(Engine, "do_connect", capture)
+    try:
+        for protected, mode in ((True, "require"), (False, "prefer")):
+            with pytest.raises(RuntimeError, match="intercepted"):
+                worker._db_factory(url, protected=protected, sslmode=mode)()
+            assert observed[-1] == (mode, "borealis-postgres-rw.borealis", "borealis", "borealis")
+        for bad, mode in ((url, "prefer"), (url, "disable"), (url + "?sslmode=disable", "require"),
+                          (url.replace("-rw", "-ro"), "require"), ("sqlite:///fixture", "require"),
+                          (url.replace("borealis:fixture", "postgres:fixture"), "require"), ("bad", "require")):
+            with pytest.raises(AdmissionError, match="worker_database_projection_invalid"):
+                worker._db_factory(bad, protected=True, sslmode=mode)
+        assert len(observed) == 2
+    finally:
+        event.remove(Engine, "do_connect", capture)
+        for manager in core._MANAGERS.values():
+            manager.engine.dispose()
+
+
 @pytest.mark.parametrize(
     ("worker_guid", "cluster_routes", "query", "expected"),
     [
