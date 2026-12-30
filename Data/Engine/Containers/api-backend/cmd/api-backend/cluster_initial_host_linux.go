@@ -18,6 +18,8 @@ import (
 // The authenticated archive descriptor and expected recipe come from the
 // release authority, never from inspecting the candidate archive.
 type initialHostMedia struct {
+	// The fixed child cannot repeat the parent's K3s or archive stages.
+	staged   bool
 	images   map[string]string
 	intent   initialIntent
 	archive  clusterbootstrap.InitialPostgresArchive
@@ -99,7 +101,9 @@ func (p *initialNativePlan) bindInitializer(ctx context.Context, m initialHostMe
 // effect determine the next step. Reapplication after seal cannot even open
 // the archive. A successful import response is not a consumption receipt.
 func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan) (*initialCustody, error) {
-	if m.intent != host.Intent || m.start == nil || m.prepare == nil || m.open == nil || m.consumed == nil || m.scratch == "" ||
+	if m.intent != host.Intent || m.consumed == nil ||
+		m.staged && (!protectedBuild || host.prerequisites == nil) ||
+		!m.staged && (m.start == nil || m.prepare == nil || m.open == nil || m.scratch == "") ||
 		host.Apply == nil || !m.archive.Valid() || m.archive.Reference != plan.postgresIndex ||
 		!validClusterBaselineRelease(m.intent.Release, m.intent.Seed.SourceSHA) {
 		return nil, errInitialNative
@@ -115,6 +119,9 @@ func (m initialHostMedia) installer(host initialCustody, plan initialNativePlan)
 	}
 	original := host.Apply
 	host.Apply = func(ctx context.Context, step bootstrapAction, r initialRead, check func(context.Context) error) error {
+		if m.staged && (step == initialServer || step == initialDependencies) {
+			return clusterbootstrap.ErrSessionAuthority
+		}
 		switch step {
 		case initialServer:
 			if check(ctx) != nil {

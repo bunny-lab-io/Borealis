@@ -41,13 +41,16 @@ func (p initialReceipt) observed(r initialRead, id initialIdentity) bool {
 // Apply is synchronous and must check immediately before the fixed effect.
 // It may not detach work or leave a child capable of writing after return.
 type initialCustody struct {
-	verifyClaim func(initialReceipt) bool
-	origin      func(context.Context, initialReceipt, bool, func(context.Context) error) error
-	Path        string
-	Intent      initialIntent
-	Clock       func() time.Time
-	Read        func(context.Context, initialActor) (initialRead, initialIdentity, error)
-	Signal      func(context.Context) (initialSignalProfile, error)
+	// Present only in the installed pre-seal child. Reconcile the manager's
+	// pending dependency slot under the same journal lock as the next action.
+	prerequisites func(context.Context, initialReceipt, func(context.Context) error) error
+	verifyClaim   func(initialReceipt) bool
+	origin        func(context.Context, initialReceipt, bool, func(context.Context) error) error
+	Path          string
+	Intent        initialIntent
+	Clock         func() time.Time
+	Read          func(context.Context, initialActor) (initialRead, initialIdentity, error)
+	Signal        func(context.Context) (initialSignalProfile, error)
 	// Protected pending startup only. Recheck the request against the
 	// durable seal and observed identity before acquiring the SQL lease.
 	// Completion is recorded before SQL can leave Initializing. On an
@@ -156,6 +159,14 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 		}
 		if p.reached(initialReady) && c.Complete == nil {
 			return nil
+		}
+		if c.prerequisites != nil {
+			if actor != installer || sealed || !p.reached(initialDependencies) {
+				return clusterbootstrap.ErrSessionAuthority
+			}
+			if err := c.prerequisites(ctx, p, j.Check); err != nil {
+				return err
+			}
 		}
 		r, id, err := c.Read(ctx, actor)
 		if err != nil {
