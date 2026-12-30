@@ -99,6 +99,7 @@ func runtimeFixtureFor(s *expansionTrial, size, ready int) runtimeFixture {
 		g.replicas[i] = r
 	}
 	if size == 3 {
+		row.admission = s.p.operation.ID
 		g.canary = g.lineup()
 		s.published["status"] = map[string]any{"primary": g.primary.member, "method": "any", "standbyNumber": 1, "standbyNames": []any{members[1].member, members[2].member}}
 		row.policy = `ANY 1 ("borealis-postgres-2","borealis-postgres-3")`
@@ -390,6 +391,13 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 		f := runtimeFixtureFor(s, 3, ready)
 		if _, ok := f.sample(w); !ok {
 			t.Fatal("healthy runtime held", ready)
+		}
+		for _, changed := range []string{"", newClusterUUID()} {
+			moved := f
+			moved.sql.admission = changed
+			if _, ok := moved.sample(w); ok {
+				t.Fatal("unbound SQL admission authorized runtime", ready)
+			}
 		}
 		if view := projectTopology(f.e, f.sql.now); view.Eligible != (ready == 3) || !view.RuntimeCandidate {
 			t.Fatal(view)

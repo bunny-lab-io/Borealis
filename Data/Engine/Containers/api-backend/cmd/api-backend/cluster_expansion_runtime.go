@@ -58,7 +58,10 @@ func (x *expansionSample) verifiedGrant(origin expansionFence, terminal bool) (e
 
 func (s expansionSample) matches(row expansionSQL) bool {
 	g := s.grant
+	// A warm cohort is not authority if SQL has moved on to another
+	// admission, even when all three Pod addresses remain unchanged.
 	return row.idle && row.active == s.size && row.desired == s.size && row.address == s.address && row.policy == s.policy &&
+		(s.size != 3 || row.admission != "" && row.admission == g.fence.Operation) &&
 		row.receipt == expansionWire(g.fence) && row.updated == s.renewal && row.expires == s.expiry && row.expires >= g.until.Unix() &&
 		row.now.Before(g.until) && row.now.Before(s.until)
 }

@@ -109,10 +109,10 @@ func (w expansionWriter) lockInstallation(ctx context.Context, db *sql.DB, drain
 // The controller and application adapters share one SQL authority read.
 // Renewal cannot race an admitted transaction holding these row locks.
 type expansionSQL struct {
-	now                               time.Time
-	receipt, policy, address          string
-	updated, expires, active, desired int64
-	idle                              bool
+	now                                 time.Time
+	receipt, policy, address, admission string
+	updated, expires, active, desired   int64
+	idle                                bool
 }
 
 func readExpansionSQL(ctx context.Context, tx *sql.Tx, origin expansionFence, primary expansionPrimary, holder string) (expansionSQL, error) {
@@ -145,7 +145,8 @@ func readExpansionSQLOptions(ctx context.Context, tx *sql.Tx, origin expansionFe
 	}
 	err := tx.QueryRowContext(ctx, `SELECT s.config_json::jsonb->>'expansion_drain',clock_timestamp(),
  l.updated_at,l.expires_at,s.active_size,s.desired_size,s.active_operation_id IS NULL,
- current_setting('synchronous_standby_names'),COALESCE(host(inet_server_addr()),'')
+ current_setting('synchronous_standby_names'),COALESCE(host(inet_server_addr()),''),
+ CASE WHEN s.active_size=3 THEN COALESCE(s.config_json::jsonb->>'current_admission_operation_id','') ELSE '' END
  FROM engine.cluster_state s CROSS JOIN engine.cluster_application_leases l
  WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND s.hmr_state='inactive'
  AND l.name=$2 AND l.holder=$3 AND l.expires_at>extract(epoch FROM clock_timestamp())
@@ -153,7 +154,7 @@ func readExpansionSQLOptions(ctx context.Context, tx *sql.Tx, origin expansionFe
  AND current_setting('transaction_read_only')::boolean=$6 AND current_setting('transaction_isolation')=$7
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$4
  AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$5`+lock, origin.Installation, clusterControllerLeaseName, holder, strconv.FormatUint(origin.System, 10), fmt.Sprintf("%08X", primary.timeline), opts.ReadOnly, isolation).
-		Scan(&row.receipt, &row.now, &row.updated, &row.expires, &row.active, &row.desired, &row.idle, &row.policy, &row.address)
+		Scan(&row.receipt, &row.now, &row.updated, &row.expires, &row.active, &row.desired, &row.idle, &row.policy, &row.address, &row.admission)
 	if err != nil || ctx.Err() != nil {
 		return expansionSQL{}, errors.Join(errExpansionHeld, err, ctx.Err())
 	}

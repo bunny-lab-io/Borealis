@@ -71,12 +71,15 @@ type topologyEvidence struct {
 	ProjectedGeneration                                      int64
 	// Absence alone proves nothing. CleanHost requires a complete preflight
 	// under the installation lock, including all local and external residues.
-	CleanHost                   bool
-	Fresh                       freshInstallProof
-	Handoff                     bootstrapDecision
-	Enrolled                    []topologyMember
-	Nodes                       []clusterSSHSourceMember
-	Voters                      []clusterbootstrap.K3sEtcdMember
+	CleanHost bool
+	Fresh     freshInstallProof
+	Handoff   bootstrapDecision
+	Enrolled  []topologyMember
+	Nodes     []clusterSSHSourceMember
+	Voters    []clusterbootstrap.K3sEtcdMember
+	// Independent historical source of an admitted pair. Seeded from
+	// verified origin or retained survivor evidence, never current polling.
+	SourceVoter                 clusterbootstrap.K3sEtcdMember
 	Quorum                      bool
 	Database                    databaseAuthority
 	DatabaseSystemID            uint64 // retained identity from the initialized control store
@@ -121,7 +124,7 @@ func (e topologyEvidence) cleanPreflight() bool {
 		s.ClusterID == "" && s.ActiveSize == 0 && s.DesiredSize == 0 && !s.Enabled && s.ActiveOperation == "" &&
 		s.EdgeVIP == "" && s.ControlPlaneVIP == "" && s.BaselineSHA == "" && s.BaselineRelease == "" &&
 		e.Operation.ID == "" && e.ExpectedOwner == (operationOwner{}) && e.CurrentOwner == (operationOwner{}) &&
-		len(e.Nodes)+len(e.Voters)+len(e.Enrolled) == 0 && db.ClusterUID == "" && db.PrimaryNodeID == "" &&
+		e.SourceVoter == (clusterbootstrap.K3sEtcdMember{}) && len(e.Nodes)+len(e.Voters)+len(e.Enrolled) == 0 && db.ClusterUID == "" && db.PrimaryNodeID == "" &&
 		db.SystemID == 0 && db.Timeline == 0 && e.DatabaseSystemID == 0 && len(db.ReadyNodes) == 0 && !e.Quorum && !e.Failed
 }
 

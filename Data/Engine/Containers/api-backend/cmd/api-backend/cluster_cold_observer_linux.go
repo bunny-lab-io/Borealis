@@ -283,6 +283,8 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 		return fail(errExpansionHeld)
 	}
 	e.SQL = observationPresent
+	// SQL independently matched the immutable initial_origin above.
+	e.SourceVoter = clusterbootstrap.K3sEtcdMember{ID: a.Member.VoterID, Name: a.VoterName, Address: a.Member.Address}
 	op.ID = s.ActiveOperation
 	op.Payload = parseClusterJSON(raw)
 	e.Operation = op

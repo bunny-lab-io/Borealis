@@ -244,3 +244,44 @@ func TestProtectedPairProjection(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedPairSourceBinding(t *testing.T) {
+	now := time.Now()
+	e := topologyFixture(3, now)
+	e.KubeSystemUID = newClusterUUID()
+	if pairRoster(e) != nil {
+		t.Fatal("unbound source")
+	}
+	e.SourceVoter = e.Voters[0]
+	initial := pairRoster(e)
+	if len(initial) != 3 || !initial[e.Seed.OriginalNodeID].Source {
+		t.Fatal("missing source")
+	}
+	e.Voters[0].ID++
+	e.Enrolled[0].VoterID++
+	if pairRoster(e) != nil {
+		t.Fatal("source voter reissued")
+	}
+	e.Voters[0] = e.SourceVoter
+	e.Enrolled[0].VoterID = e.SourceVoter.ID
+	e.Voters[0].Name = e.Enrolled[0].Name + "-0000aaaa"
+	if pairRoster(e) != nil {
+		t.Fatal("source etcd name changed")
+	}
+	// Preserve the founding provenance. A distinct, verified retained source
+	// can anchor a later pair without the founding machine or its journal.
+	next := topologyFixture(4, now)
+	e.Enrolled, e.Voters = next.Enrolled[1:], next.Voters[1:]
+	e.SourceVoter = e.Voters[0]
+	if pairRoster(e) != nil {
+		t.Fatal("survivor without retirement evidence")
+	}
+	e.Retirement = &founderRetirement{Seed: e.Seed, Previous: next.Enrolled[0], Survivor: e.Enrolled[0], OperationID: newClusterUUID(), Settled: true, PermanentlyFenced: true}
+	if roster := pairRoster(e); len(roster) != 3 || !roster[e.Enrolled[0].NodeID].Source {
+		t.Fatal("retained source refused")
+	}
+	e.Retirement.PermanentlyFenced = false
+	if pairRoster(e) != nil {
+		t.Fatal("uncertain retirement")
+	}
+}

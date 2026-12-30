@@ -112,7 +112,7 @@ func admittedPairMatches(e topologyEvidence, f expansionFence, id string, attemp
 			return false
 		}
 		if r.TargetID == "" {
-			if source.NodeID != m.NodeID || source.NodeUID != m.UID || source.Name != m.Name || source.Address != m.Address || source.MachineID != m.MachineID {
+			if !m.Source || source.NodeID != m.NodeID || source.NodeUID != m.UID || source.Name != m.Name || source.Address != m.Address || source.MachineID != m.MachineID {
 				return false
 			}
 			continue
@@ -138,19 +138,37 @@ func admittedPairMatches(e topologyEvidence, f expansionFence, id string, attemp
 type admittedVoter struct {
 	topologyMember
 	VoterName, NamespaceUID string
+	Source                  bool
 }
 
 func pairRoster(e topologyEvidence) map[string]admittedVoter {
 	if len(e.Enrolled) != 3 || len(e.Voters) != 3 || !vipScopeUUID(e.KubeSystemUID) {
 		return nil
 	}
+	// Source rows in the admission receipt have no etcd member name or ID.
+	// Bind the current voter to the independent pre-expansion identity.
+	// After a supported reduction the source may be a retained survivor.
+	source := e.Seed.OriginalNodeID
+	if r := e.Retirement; r != nil {
+		if !r.Settled || !r.PermanentlyFenced || r.Seed != e.Seed || r.Previous.NodeID != source || r.Survivor.NodeID == source {
+			return nil
+		}
+		source = r.Survivor.NodeID
+	}
 	roster := make(map[string]admittedVoter, 3)
 	for _, m := range e.Enrolled {
 		for _, v := range e.Voters {
 			if m.VoterID != 0 && m.VoterID == v.ID && !v.Learner && v.Address == m.Address && clusterbootstrap.ValidK3sMemberName(v.Name, m.Name) {
-				roster[m.NodeID] = admittedVoter{m, v.Name, e.KubeSystemUID}
+				isSource := m.NodeID == source
+				if isSource && (v != e.SourceVoter || e.Retirement != nil && e.Retirement.Survivor != m) {
+					return nil
+				}
+				roster[m.NodeID] = admittedVoter{m, v.Name, e.KubeSystemUID, isSource}
 			}
 		}
+	}
+	if len(roster) != 3 || !roster[source].Source {
+		return nil
 	}
 	return roster
 }

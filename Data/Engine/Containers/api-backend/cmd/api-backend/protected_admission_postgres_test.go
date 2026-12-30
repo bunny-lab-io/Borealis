@@ -417,6 +417,8 @@ func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot 
 		if x.TargetID == "" {
 			source := admitted.proof.Source.Members[0]
 			member.Address, member.MachineID = source.Address, source.MachineID
+			e.SourceVoter = e.Voters[i]
+			e.SourceVoter.Address = source.Address
 		} else {
 			for _, target := range admitted.receipt.Targets {
 				if target.TargetID == x.TargetID {
@@ -434,6 +436,8 @@ func exerciseProtectedBoot(t *testing.T, f sshPreparationAuthorityFixture, boot 
 	}
 	for _, alter := range []func(*topologyEvidence){
 		func(x *topologyEvidence) { x.Enrolled[0].UID = newClusterUUID() },
+		func(x *topologyEvidence) { x.Enrolled[0].VoterID++; x.Voters[0].ID++ },
+		func(x *topologyEvidence) { x.Voters[0].Name = x.Enrolled[0].Name + "-ff00aa11" },
 		func(x *topologyEvidence) { x.Enrolled[1].MachineID += "0" },
 		func(x *topologyEvidence) { x.Enrolled[2].VoterID++; x.Voters[2].ID++ },
 		func(x *topologyEvidence) { x.KubeSystemUID = newClusterUUID() },
