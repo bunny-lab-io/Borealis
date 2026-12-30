@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,10 +40,10 @@ type coldPrimary struct {
 // or previous holder cannot issue a runtime grant. Read the latest tenure
 // before checking the holder, never search for an older matching event.
 func readTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expansionFence) (operationOwner, time.Time, error) {
-	return currentTenure(ctx, q, f, nil)
+	return currentTenure(ctx, q, f, nil, nil)
 }
 
-func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expansionFence, primary *coldPrimary) (operationOwner, time.Time, error) {
+func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expansionFence, primary *coldPrimary, update *clusterControllerOperation) (operationOwner, time.Time, error) {
 	var o operationOwner
 	var expires int64
 	query := `SELECT l.holder,t.id,l.expires_at,coalesce(s.active_operation_id,''),coalesce(op.attempt,0)
@@ -54,7 +55,11 @@ func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expa
  AND l.updated_at>0 AND l.updated_at<l.expires_at AND l.holder<>'' AND t.proof->>'holder'=l.holder
  AND t.proof->>'database'=$3 AND t.proof->>'projection'=$4`
 	args := []any{f.Installation, clusterControllerLeaseName, f.Database, f.Projection}
-	if primary != nil {
+	if update != nil && update.ID != "" {
+		query += ` AND op.kind='engine_update' AND op.finished_at IS NULL AND op.state=$5 AND op.current_step=$6
+ AND op.target_release=$7 AND op.target_sha=$8`
+		args = append(args, update.State, update.CurrentStep, update.TargetRelease, update.TargetSHA)
+	} else if primary != nil {
 		// Only the locked singleton caller can consume a control sample.
 		// Recheck the route and WAL on this connection. Hold the actual
 		// lease while consuming its event generation, even across a retry
@@ -81,7 +86,7 @@ func (b *coldRuntime) locked(ctx context.Context, tx *sql.Tx) (expansionGate, er
 	if tx == nil || g == nil || !time.Now().Before(g.until) || g.owner.Holder != b.holder {
 		return expansionGate{}, errExpansionHeld
 	}
-	o, exp, err := currentTenure(ctx, tx, b.a.Origin, g)
+	o, exp, err := currentTenure(ctx, tx, b.a.Origin, g, nil)
 	if err != nil || o != g.owner || exp.Before(g.until) || !time.Now().Before(g.until) || b.sampled.Load() != g {
 		return expansionGate{}, errors.Join(errExpansionHeld, err)
 	}
@@ -364,15 +369,24 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 // and operation. The live Node UID, boot, kube-system and closure epoch
 // are rechecked by singleton. An expired lease can reach acquisition only.
 type coldVoter struct {
-	acquisition         bool
-	completion, release string
-	owner               operationOwner
-	boot                string
-	until               time.Time
+	acquisition             bool
+	completion, release     string
+	step, target, targetSHA string
+	owner                   operationOwner
+	boot                    string
+	until                   time.Time
 }
 
 func (v coldVoter) applies(o operationOwner, exp, now time.Time) bool {
 	return v.owner == o && v.acquisition == !now.Before(exp) && vipScopeUUID(v.boot) && !exp.IsZero() && now.Before(v.until)
+}
+
+// Only the selected node's candidate window permits a staged manager
+// manifest. After promotion the active manifest must corroborate the build.
+func stagedVoterTarget(op clusterControllerOperation, node string) bool {
+	step, ok := strings.CutPrefix(op.CurrentStep, "node:"+node+":")
+	return ok && op.ID != "" && op.Kind == "engine_update" && op.State == "running" &&
+		textInSet(step, "redeploy_revision", "inspect_candidate_health", "minimum_candidate_soak", "promote_candidate")
 }
 
 // Serialize refreshes from renewal and admission. A sample taken without a
@@ -385,7 +399,8 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if reader == nil || b.k == nil || observe == nil || p.member != a.Member || p.deploymentUID != a.Deployment || !clusterControllerSHARegex.MatchString(b.revision) {
 		return errBootstrapPassive
 	}
-	owner, exp, err := readTenure(ctx, reader, a.Origin)
+	op := &e.Operation
+	owner, exp, err := currentTenure(ctx, reader, a.Origin, nil, op)
 	now := time.Now()
 	if err != nil || owner.ID != e.Operation.ID || owner.Attempt != e.Operation.Attempt || owner.Holder != b.holder && now.Before(exp) {
 		b.voter.Store(nil)
@@ -394,7 +409,8 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if now.Before(exp) && exp.Before(e.ValidUntil) {
 		e.ValidUntil = exp
 	}
-	if v := b.voter.Load(); v != nil && !v.acquisition && v.completion == completion && v.release == e.ServingRelease && v.applies(owner, exp, now) && v.until.Sub(now) > clusterControllerLeaseRenewInterval {
+	if v := b.voter.Load(); v != nil && !v.acquisition && v.completion == completion && v.release == e.ServingRelease &&
+		v.step == op.CurrentStep && v.target == op.TargetRelease && v.targetSHA == op.TargetSHA && v.applies(owner, exp, now) && v.until.Sub(now) > clusterControllerLeaseRenewInterval {
 		e.CurrentOwner, e.LeaseUntil = owner, exp
 		return ctx.Err()
 	}
@@ -411,6 +427,17 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 		Installation:   a.Seed.ClusterID, Namespace: a.Namespace, NodeUID: p.member.UID, ReplicaSet: rs, Completion: completion, Release: e.ServingRelease, Address: p.member.Address,
 		Operation: owner.ID, Owner: owner.Holder, Attempt: owner.Attempt, Generation: owner.Generation, LeaseUntil: exp.UnixMilli(), Acquisition: !now.Before(exp),
 	}
+	if stagedVoterTarget(*op, a.Member.NodeID) {
+		if b.db == nil {
+			return errBootstrapPassive
+		}
+		u := privateUpdate{writer: expansionWriter{origin: a.Origin}, startup: &initialControllerStartup{pendingDB: b.db}}
+		if _, err := u.read(ctx); err != nil || u.node != a.Member.NodeID || !u.matches(*op) || u.state != op.State ||
+			u.source.SHA != e.State.BaselineSHA || u.source.Release != e.State.BaselineRelease {
+			return errors.Join(errBootstrapPassive, err)
+		}
+		q.TargetRelease, q.TargetSHA = u.release, u.sha
+	}
 	if !q.Valid(time.Now()) {
 		return errBootstrapPassive
 	}
@@ -422,7 +449,7 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	}
 	// A delayed reply cannot cross a takeover, renewal from expiry or change
 	// of operation. An ordinary same-tenure renewal never extends the sample.
-	current, lease, err := readTenure(ctx, reader, a.Origin)
+	current, lease, err := currentTenure(ctx, reader, a.Origin, nil, op)
 	if err != nil || ctx.Err() != nil || owner != current || lease.Before(exp) || q.Acquisition && !lease.Equal(exp) || !q.Valid(time.Now()) {
 		return errors.Join(errBootstrapPassive, err)
 	}
@@ -430,7 +457,7 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if q.Acquisition {
 		until = deadline
 	}
-	b.voter.Store(&coldVoter{acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, owner: owner, boot: ans.Boot, until: until})
+	b.voter.Store(&coldVoter{acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, step: op.CurrentStep, target: op.TargetRelease, targetSHA: op.TargetSHA, owner: owner, boot: ans.Boot, until: until})
 	e.CurrentOwner, e.LeaseUntil = current, lease
 	return nil
 }

@@ -228,3 +228,27 @@ func TestProtectedColdVoterRejectsChangedBoot(t *testing.T) {
 		t.Fatal("cached voter survived a changed boot")
 	}
 }
+
+func TestProtectedStagedVoterTarget(t *testing.T) {
+	node := newClusterUUID()
+	op := clusterControllerOperation{ID: newClusterUUID(), Kind: "engine_update", State: "running"}
+	for _, step := range []string{"redeploy_revision", "inspect_candidate_health", "minimum_candidate_soak", "promote_candidate"} {
+		op.CurrentStep = "node:" + node + ":" + step
+		if !stagedVoterTarget(op, node) || stagedVoterTarget(op, newClusterUUID()) {
+			t.Fatal(step)
+		}
+	}
+	for _, change := range []func(*clusterControllerOperation){
+		func(o *clusterControllerOperation) { o.CurrentStep = "node:" + node + ":inspect_health" },
+		func(o *clusterControllerOperation) { o.CurrentStep = "verify_cluster" },
+		func(o *clusterControllerOperation) { o.ID = "" },
+		func(o *clusterControllerOperation) { o.State = "queued" },
+		func(o *clusterControllerOperation) { o.Kind = "admission" },
+	} {
+		bad := op
+		change(&bad)
+		if stagedVoterTarget(bad, node) {
+			t.Fatal("accepted outside managed candidate window")
+		}
+	}
+}
