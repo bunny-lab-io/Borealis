@@ -43,6 +43,9 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		coldProcess(t, db, mode)
 		return
 	}
+	if os.Getenv("BOREALIS_TEST_INITIAL_DB") != "isolated" {
+		t.Fatal("real offline initializer required")
+	}
 	exercisePlacementObjects(t, []string{"all"}, func(t *testing.T, _ string, p initialControllerPlan, r initialRead, objects map[string]map[string]any, _ map[string]protectedLaunchTarget) {
 		budget := 40 * time.Second
 		if os.Getenv("BOREALIS_TEST_VOTER_RENEWALS") == "measure" {
@@ -56,7 +59,9 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		must((&postgresOperatorStore{db: db}).ensureClusterSchema(ctx))
+		// Dedicated empty fixture. Neither the test process nor the controller
+		// prepares or repairs schema before the real packaged helper runs.
+		db.SetMaxIdleConns(0)
 		var system uint64
 		must(db.QueryRowContext(ctx, "SELECT system_identifier::text FROM pg_catalog.pg_control_system()").Scan(&system))
 		root := t.TempDir()
@@ -65,14 +70,18 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		p.member.MachineID = seed.MachineID
 		release, _, _ := prepareTestDevelopmentCatalog(t, true, seed.SourceSHA)
 		host := custodyFixtureForSeed(t, root, release, seed)
+		host.Intent.SchemaDigest = clusterbootstrap.InitialSchemaDigest()
 		p.manifestDigest = host.Intent.ManifestDigest
 		p.clusterDigest = host.Intent.ProfileDigest
 		s := host.Intent.Seed
 		f := expansionFence{Installation: s.ClusterID, Operation: s.OperationID, Epoch: 1, System: system, Database: "50000000-0000-4000-8000-000000000000", Projection: "60000000-0000-4000-8000-000000000000"}
 		claim, pv, volume := newClusterUUID(), newClusterUUID(), newClusterUUID()
+		var plan initialNativePlan
+		var migration string
 		read := host.Read
 		host.Read = func(ctx context.Context, actor initialActor) (initialRead, initialIdentity, error) {
 			v, id, err := read(ctx, actor)
+			id.Intent = host.Intent
 			if id.NodeUID != "" {
 				id.NodeUID, id.VoterID = p.member.UID, p.member.VoterID
 			}
@@ -83,6 +92,16 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 				d := &v.Bootstrap.Live
 				d.Identity.SystemID, d.RWSystemID = system, system
 				d.Identity.ClaimUID, d.BoundClaimUID, d.Identity.PVUID, d.Identity.VolumeUID = claim, claim, pv, volume
+				if actor == installer {
+					inspect := newInitialSQL(initialSQLInspect, host.Intent, p.member, d.Identity)
+					reply, e := plan.initialize(ctx, inspect, func(c context.Context) error { return c.Err() })
+					if e != nil || reply.Member != v.Bootstrap.SQL {
+						return v, id, errors.Join(errBootstrapPassive, e)
+					}
+					migration = reply.Migration
+				}
+				id.MigrationDigest = migration
+				v.SchemaCommitted, d.SchemaVerified = migration != "", migration != ""
 			}
 			if actor == controller {
 				v.NodeName, v.SetupInputs, v.Roles, v.Owner.Holder = r.NodeName, r.SetupInputs, maps.Clone(r.Roles), ""
@@ -104,12 +123,9 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			countMu.Unlock()
 			q.Primary = "127.0.0.1"
 			execute := func(req initialSQLRequest) (initialSQLReply, error) {
-				if os.Getenv("BOREALIS_TEST_INITIAL_DB") == "isolated" {
-					return runTestInitializer(call, req)
-				}
-				return req.run(call, db)
+				return runTestInitializer(call, req)
 			}
-			if q.Action == initialSQLComplete && os.Getenv("BOREALIS_TEST_INITIAL_DB") == "isolated" {
+			if q.Action == initialSQLComplete {
 				stale := q
 				stale.Nonce = newClusterUUID()
 				c := *q.Controller
@@ -181,25 +197,39 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			_, err := helper(ctx, q, check) // lost SQL publication reply
 			return err
 		}
+		plan = initialNativePlan{initializer: helper, osVersion: "Ubuntu 24.04"}
+		apply := host.Apply
+		host.Apply = func(call context.Context, step bootstrapAction, r initialRead, check func(context.Context) error) error {
+			switch step {
+			case initialSchema:
+				if err := plan.installInitialSchema(call, p.member, host.Intent, r, check); err != nil {
+					return err
+				}
+			case bootstrapSeedSQL:
+				if err := plan.seed(call, p.member, host.Intent, r, check); err != nil {
+					return err
+				}
+			case initialController:
+				q := newInitialSQL(initialSQLClosure, host.Intent, p.member, r.Bootstrap.First)
+				q.Projection = f.Projection
+				if _, err := plan.initialize(call, q, check); err != nil {
+					return err
+				}
+			}
+			return apply(call, step, r, check)
+		}
 		for _, step := range initialOrder {
 			if step == bootstrapSeal {
 				break
-			}
-			if step == bootstrapSeedSQL {
-				custodySignal(t, root, "migration")
-				q := newInitialSQL(initialSQLSeed, host.Intent, p.member, firstDatabase{ClusterUID: f.Database, NodeID: s.OriginalNodeID, ClaimUID: claim, PVUID: pv, VolumeHandle: "handle", VolumeUID: volume, SystemID: system})
-				seedReq := testSQLSeed(q, "40000000-0000-4000-8000-000000000000")
-				seedReq.Primary = "127.0.0.1"
-				_, err := helper(ctx, seedReq, func(c context.Context) error { return c.Err() })
-				must(err)
-				q.Action, q.Projection, q.Nonce = initialSQLClosure, f.Projection, newClusterUUID()
-				_, err = helper(ctx, q, func(c context.Context) error { return c.Err() })
-				must(err)
 			}
 			if err := reconcileInitial(ctx, installer, host, host.Clock); err != nil {
 				t.Fatal(step, err)
 			}
 		}
+		if counts()[initialSQLSchema] != 1 || counts()[initialSQLSeed] != 1 || migration == "" {
+			t.Fatal("fresh schema and seed were not proven exactly once")
+		}
+		db.SetMaxIdleConns(2)
 		if !a.valid() {
 			t.Fatal("unbound controller")
 		}
@@ -350,11 +380,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		if !pending {
 			t.Fatal("completion without independent Kubernetes readback")
 		}
-		if os.Getenv("BOREALIS_TEST_INITIAL_DB") == "isolated" {
-			run("lost-completion")
-		} else {
-			run("finish")
-		}
+		run("lost-completion")
 		if counts()[initialSQLComplete] != 1 {
 			t.Fatal("duplicate completion")
 		}
@@ -412,7 +438,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		run("mismatch")
 		facility.mu.Lock()
 		defer facility.mu.Unlock()
-		if (os.Getenv("BOREALIS_TEST_INITIAL_DB") == "isolated") != facility.lostCompletion || facility.calls != before || !facility.lostClaim || !facility.lostPatch || !facility.lostRead || !facility.handledRead {
+		if !facility.lostCompletion || facility.calls != before || !facility.lostClaim || !facility.lostPatch || !facility.lostRead || !facility.handledRead {
 			t.Fatal("reused founder or missed uncertainty controls")
 		}
 	})
