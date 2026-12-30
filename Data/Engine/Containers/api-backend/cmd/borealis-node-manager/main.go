@@ -552,6 +552,9 @@ func serve() {
 	}
 	rootCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if m.installed != nil {
+		m.observeInitialStartup(rootCtx)
+	}
 	m.removalArmed = make(chan struct{}, 1)
 	if marker, err := loadRemovalMarker(memberFencePath, m.nodeName); err == nil && marker.Disabled {
 		m.removalArmed <- struct{}{}
@@ -559,7 +562,7 @@ func serve() {
 	go m.monitorRemoval(rootCtx)
 	go m.reportEtcdLeadership(rootCtx)
 	exited := make(chan error, 2)
-	if clusterbootstrap.PrivateInitialization {
+	if m.installed != nil {
 		observations, closeObservations, err := voterListener()
 		if err != nil {
 			fatalf("voter observation directory or socket unavailable")
@@ -646,8 +649,12 @@ func loadManager(requireSecret bool) *manager {
 		fatalf("node-manager secret missing or too short: %s", secretPath)
 	}
 	m := &manager{repoRoot: repoRoot, nodeName: nodeName, secret: []byte(strings.TrimSpace(string(secret)))}
-	if clusterbootstrap.PrivateInitialization && requireSecret && !clusterbootstrap.IsPairExecutor() {
-		m.installed = &installedInitialHost{}
+	if clusterbootstrap.PrivateInitialization && requireSecret && !clusterbootstrap.IsPairExecutor() && os.Geteuid() == 0 {
+		root, err := os.OpenRoot("/")
+		if err == nil {
+			m.installed = installedFirstHost(root)
+			root.Close()
+		}
 	}
 	return m
 }

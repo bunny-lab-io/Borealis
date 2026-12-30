@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
 )
@@ -21,44 +24,112 @@ const initialJournalPath = "/etc/borealis/initial-bootstrap"
 
 type installedInitialHost struct {
 	mu sync.Mutex
-	// Immutable content only. Never cache current custody or voter authority.
-	completion, image string
+	// Cache only content already verified against this immutable intent.
+	// Never cache the current journal, voting eligibility or a grant.
+	pinned clusterbootstrap.InitialIntent
+	image  string
+}
+
+// The original installer must establish the private custody directory
+// before starting this manager. A joining member has an exact two-file
+// configuration inventory. Do not create a socket directory on that path.
+// Opening an observation channel does not prove a complete installation.
+func installedFirstHost(root *os.Root) *installedInitialHost {
+	path := strings.TrimPrefix(initialJournalPath, "/")
+	missing, err := bootstrapSourcePath(root, path)
+	if err != nil || missing {
+		return nil
+	}
+	info, err := root.Lstat(path)
+	if err != nil || info.Mode() != os.ModeDir|0700 {
+		return nil
+	}
+	return &installedInitialHost{}
 }
 
 // Only the originating singleton may use this path. Replacement membership
 // and a different installed revision require independent current evidence.
 func (m *manager) voterHost(ctx context.Context) (voterHostIdentity, error) {
-	var none voterHostIdentity
-	h := m.installed
-	if !clusterbootstrap.PrivateInitialization || h == nil || os.Geteuid() != 0 || bootstrapSourceSafeDirectory(initialJournalPath) != nil {
-		return none, clusterbootstrap.ErrSessionAuthority
-	}
-	p, err := clusterbootstrap.InspectInitialReceipt(ctx, initialJournalPath)
-	if err != nil || !p.Reached(clusterbootstrap.InitialReady) {
-		return none, clusterbootstrap.ErrSessionAuthority
+	p, image, err := m.installedReceipt(ctx)
+	if err != nil {
+		return voterHostIdentity{}, err
 	}
 	q, err := initialVoterIdentity(p, m.nodeName)
 	if err != nil {
-		return none, err
+		return voterHostIdentity{}, err
 	}
+	q.Image = image
+	return q, ctx.Err()
+}
+
+func (m *manager) installedReceipt(ctx context.Context) (clusterbootstrap.InitialReceipt, string, error) {
+	var none clusterbootstrap.InitialReceipt
+	h := m.installed
+	if !clusterbootstrap.PrivateInitialization || h == nil || os.Geteuid() != 0 || bootstrapSourceSafeDirectory(initialJournalPath) != nil {
+		return none, "", clusterbootstrap.ErrSessionAuthority
+	}
+	p, err := clusterbootstrap.InspectInitialReceipt(ctx, initialJournalPath)
+	if err != nil {
+		return none, "", err
+	}
+	intent := p.Identity.Intent
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	marker, err := readBootstrapPublicFile(defaultRevisionPath, 128)
 	process, procErr := os.Stat("/proc/self/exe")
 	installed, fileErr := os.Lstat(preparedManagerBinary)
-	if err != nil || strings.TrimSpace(string(marker)) != q.Revision || procErr != nil || fileErr != nil || !installed.Mode().IsRegular() ||
+	if err != nil || strings.TrimSpace(string(marker)) != intent.Seed.SourceSHA || procErr != nil || fileErr != nil || !installed.Mode().IsRegular() ||
 		!os.SameFile(process, installed) || ctx.Err() != nil {
-		return none, clusterbootstrap.ErrSessionAuthority
+		return none, "", clusterbootstrap.ErrSessionAuthority
 	}
-	if h.completion != q.Completion {
-		image, err := initialControllerImage(p.Identity.Intent)
+	if h.pinned != intent {
+		image, err := initialControllerImage(intent)
 		if err != nil {
-			return none, err
+			return none, "", err
 		}
-		h.completion, h.image = q.Completion, image
+		h.pinned, h.image = intent, image
 	}
-	q.Image = h.image
-	return q, ctx.Err()
+	return p, h.image, ctx.Err()
+}
+
+// Recover the durable checkpoint and warm only immutable image pins on
+// startup. The manager cannot infer intent from a directory or repeat an
+// external action after its checkpoint. A failed observation keeps mutation
+// unavailable without turning a temporary dependency into a restart loop.
+func (m *manager) observeInitialStartup(parent context.Context) {
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
+	defer cancel()
+	p, _, err := m.installedReceipt(ctx)
+	if err != nil {
+		state := "unverified"
+		if errors.Is(err, clusterbootstrap.ErrMutationBusy) {
+			state = "busy"
+		}
+		log.Printf("initial custody %s node=%s elapsed=%s, bootstrap mutations unavailable", state, m.nodeName, time.Since(start))
+		return
+	}
+	outcome := initialStartupCheckpoint(ctx, p)
+	s := p.Binding.Seed
+	log.Printf("initial custody node=%s operation=%s generation=%d checkpoint=%d status=%s elapsed=%s", m.nodeName, s.OperationID, s.Generation, p.Sequence, outcome, time.Since(start))
+}
+
+func initialStartupCheckpoint(ctx context.Context, p clusterbootstrap.InitialReceipt) string {
+	if ctx.Err() != nil || !p.Valid(p.Identity.Intent) {
+		return "unverified"
+	}
+	if p.Reached(clusterbootstrap.InitialBindServer) && !p.Reached(clusterbootstrap.BootstrapRecordDB) {
+		if verifyInitialSignalProfile(ctx, p) != nil {
+			return "signal policy unverified, initialization held"
+		}
+	}
+	if step := p.PendingExternal(); step != clusterbootstrap.BootstrapHold {
+		return "outcome must be reconciled for " + string(step)
+	}
+	if stage := p.NativeStage(); stage != "" {
+		return "historical controller stage " + stage
+	}
+	return "installer continuation required"
 }
 
 func initialVoterIdentity(p clusterbootstrap.InitialReceipt, node string) (voterHostIdentity, error) {
