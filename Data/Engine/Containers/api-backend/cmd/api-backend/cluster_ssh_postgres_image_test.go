@@ -24,7 +24,8 @@ func TestClusterSSHStoragePostgresImage(t *testing.T) {
 		if err != nil || got.Requirements.PostgresImage != (clusterSSHPostgresImage{Configured: sshPostgresConfiguredFixture, Resolved: sshPostgresResolvedFixture, Bootstrap: sshPostgresBootstrapFixture()}) {
 			t.Fatal("actual database image missing", err)
 		}
-		// Explicitly pinned CNPG specs remain supported without tag lookup.
+		// Retain read-only observation of legacy evidence. New CNPG admission
+		// requires version@digest, even though acquisition is digest-only.
 		clusterSSHStorageMap(f.objects[clusterSSHStoragePostgresPath], "spec")["imageName"] = sshPostgresResolvedFixture
 		for i := range f.a.Source.Members {
 			sshPostgresContainer(f.pod(i), false)["image"] = sshPostgresResolvedFixture
@@ -192,5 +193,36 @@ func TestClusterSSHStoragePostgresBootstrap(t *testing.T) {
 				t.Fatalf("bootstrap evidence: %v", err)
 			}
 		})
+	}
+}
+
+func TestClusterSSHVersionedPostgresOperand(t *testing.T) {
+	f := newSSHStorageFixture(t, false)
+	spec := clusterSSHStorageMap(f.objects[clusterSSHStoragePostgresPath], "spec")
+	reference := sshPostgresConfiguredFixture + strings.TrimPrefix(sshPostgresResolvedFixture, clusterSSHPostgresRepository)
+	spec["imageName"] = reference
+	for i := range f.a.Source.Members {
+		sshPostgresContainer(f.pod(i), false)["image"] = reference
+		sshPostgresContainer(f.pod(i), true)["image"] = reference
+	}
+	for _, reported := range []string{reference, sshPostgresResolvedFixture} {
+		sshPostgresContainer(f.pod(0), true)["image"] = reported
+		got, err := observeClusterSSHStorage(context.Background(), f.a.Source, f.get)
+		if err != nil || got.Requirements.PostgresImage.Configured != reference || got.Requirements.PostgresImage.Resolved != sshPostgresResolvedFixture {
+			t.Fatal("pinned version and index binding lost", err)
+		}
+	}
+	for _, bad := range []string{
+		strings.Replace(reference, "18.4-system-trixie", "latest", 1),
+		strings.Replace(reference, "42708a", "62708a", 1),
+		reference + "@extra",
+	} {
+		if validClusterPostgresImageReferences(bad, sshPostgresResolvedFixture) {
+			t.Fatal("wrong tag or index", bad)
+		}
+	}
+	sshPostgresContainer(f.pod(0), true)["imageID"] = clusterSSHPostgresRepository + "@sha256:" + strings.Repeat("c", 64)
+	if _, ok := observeClusterSSHPostgresImage(spec, f.pod(0)); ok {
+		t.Fatal("unverified child substituted for pinned index")
 	}
 }

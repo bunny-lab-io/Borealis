@@ -12,6 +12,10 @@ const clusterSSHPostgresRepository = clusterbootstrap.PostgresImageRepository
 
 var clusterSSHPostgresTagRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 
+// CNPG requires a version-bearing tag for admission. The acquisition path
+// still receives the bare repository@digest verified from the running Pod.
+var clusterPostgresVersionTag = regexp.MustCompile(`^[1-9][0-9]*[.][0-9]+-system-[a-z]+$`)
+
 type clusterSSHPostgresImage struct {
 	Configured string                        `json:"configured"`
 	Resolved   string                        `json:"resolved"`
@@ -31,6 +35,9 @@ func validClusterPostgresImageReferences(configured, resolved string) bool {
 		return true
 	}
 	tag, ok := strings.CutPrefix(configured, clusterSSHPostgresRepository+":")
+	if version, pin, pinned := strings.Cut(tag, "@"); pinned {
+		return ok && clusterPostgresVersionTag.MatchString(version) && pin == "sha256:"+digest
+	}
 	return ok && clusterSSHPostgresTagRE.MatchString(tag)
 }
 
@@ -49,7 +56,7 @@ func observeClusterSSHPostgresImage(clusterSpec, pod map[string]any) (clusterSSH
 		return fail()
 	}
 	container, ok := containers[0].(map[string]any)
-	if !ok || container["name"] != "postgres" || container["image"] != clusterSpec["imageName"] {
+	if !ok || container["name"] != "postgres" || clusterSSHStorageText(container, "image") != clusterSSHStorageText(clusterSpec, "imageName") {
 		return fail()
 	}
 	statuses, ok := status["containerStatuses"].([]any)
@@ -57,7 +64,7 @@ func observeClusterSSHPostgresImage(clusterSpec, pod map[string]any) (clusterSSH
 		return fail()
 	}
 	runtime, ok := statuses[0].(map[string]any)
-	if !ok || runtime["name"] != "postgres" || runtime["image"] != container["image"] || runtime["ready"] != true || runtime["started"] != true {
+	if !ok || runtime["name"] != "postgres" || runtime["ready"] != true || runtime["started"] != true {
 		return fail()
 	}
 	state := clusterSSHStorageMap(runtime, "state")
@@ -69,6 +76,12 @@ func observeClusterSSHPostgresImage(clusterSpec, pod map[string]any) (clusterSSH
 		return fail()
 	}
 	image := clusterSSHPostgresImage{Bootstrap: bootstrap, Configured: clusterSSHStorageText(clusterSpec, "imageName"), Resolved: clusterSSHStorageText(runtime, "imageID")}
+	// The runtime may normalize tag@digest to repository@digest. Accept
+	// that representation only when the spec independently pins that digest.
+	if clusterSSHStorageText(runtime, "image") != image.Configured && !(clusterSSHStorageText(runtime, "image") == image.Resolved &&
+		strings.Contains(image.Configured, "@sha256:")) {
+		return fail()
+	}
 	if !image.valid() {
 		return fail()
 	}

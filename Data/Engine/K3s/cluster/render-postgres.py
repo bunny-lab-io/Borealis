@@ -106,8 +106,14 @@ def initial_cluster(cpu_limit, memory_limit, operand):
     Callers supply verified release inputs, including the resolved operand and
     formatted profile limits. No lookup of an operator default or mutable tag.
     """
-    if not re.fullmatch(r"ghcr\.io/cloudnative-pg/postgresql@sha256:[0-9a-f]{64}", operand):
-        raise ValueError("resolved PostgreSQL operand required")
+    # CNPG parses the tag for upgrade detection. The immutable index binds
+    # the AMD64 child verified by the release producer. Never substitute the
+    # manifest, config hash, an observed tag, or the operator default here.
+    pin = json.loads(pathlib.Path(__file__).with_name("initial-images.json").read_bytes())["postgres"]
+    if (not isinstance(operand, str) or operand != pin["image"]
+            or not re.fullmatch(r"ghcr\.io/cloudnative-pg/postgresql:[1-9][0-9]*\.[0-9]+-system-[a-z]+@sha256:[0-9a-f]{64}", operand)
+            or operand.endswith("0" * 64) or operand.split("@")[1] in (pin["amd64"], pin["config"])):
+        raise ValueError("verified PostgreSQL version tag and index digest required")
     resources = checked_resources({
         "requests": {"cpu": "100m", "memory": "256Mi"},
         "limits": {"cpu": cpu_limit, "memory": memory_limit},

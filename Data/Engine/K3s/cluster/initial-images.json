@@ -1,0 +1,12 @@
+{
+  "postgres": {
+    "image": "ghcr.io/cloudnative-pg/postgresql:19.0-system-trixie@sha256:f8aaa109a07c3bc960eaca31cb91155ef99b8b343c985021463f8417dc780e84",
+    "amd64": "sha256:126f2a58900347fd6f2450503d35a0fb783b56af13363ab2adf3dee32289d2ac",
+    "config": "sha256:bbf79d271d5c96f7c9af403c4457733dfc7f4fadfb931ed72896989a2a0553ea"
+  },
+  "webui": {
+    "image": "docker.io/library/node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc7375a104f4ce681f0e8cd496400",
+    "amd64": "sha256:b68355f52e69a1401b0dfa53f8655f4fe906cf92729e6a5a4b25966de109c975",
+    "config": "sha256:c96c11305a41cdebda62f4480db5a0603f737cb7eca27bd4646fd4d6496784b8"
+  }
+}

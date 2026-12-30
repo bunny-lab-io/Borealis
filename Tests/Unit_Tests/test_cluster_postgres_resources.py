@@ -80,7 +80,16 @@ render_k3s_postgres_statefulset_manifest postgres:fixture fixture 999 999 \
         for key in ("cluster-init", "secrets-encryption", "embedded-registry"):
             self.assertIs(config[key], True)
         self.assertFalse(set(config) & {"server", "tls-san", "datastore-endpoint", "token"})
-        image = "ghcr.io/cloudnative-pg/postgresql@sha256:" + "e" * 64
+        pin = json.loads((CLUSTER / "initial-images.json").read_bytes())["postgres"]
+        image = pin["image"]
+        tag, digest = image.split("@")
+        self.assertRegex(tag, r"^ghcr\.io/cloudnative-pg/postgresql:19\.0-system-trixie$")
+        self.assertRegex(digest, r"^sha256:[0-9a-f]{64}$")
+        for bad in (tag, "ghcr.io/cloudnative-pg/postgresql@" + digest, image.replace("19.0", "18.0"),
+                    tag + "@" + pin["amd64"], tag + "@" + pin["config"], tag + "@sha256:" + "e" * 64,
+                    image.replace("19.0-system-trixie", "latest"), image.replace("ghcr.io", "example.org")):
+            with self.subTest(image=bad), self.assertRaises(ValueError):
+                RENDERER.initial_cluster("1", "3Gi", bad)
         for profile in (self.source, self.engine_source(16, 44690, 2)):
             expected = profile["spec"]["template"]["spec"]["containers"][0]["resources"]
             limits = expected["limits"]
