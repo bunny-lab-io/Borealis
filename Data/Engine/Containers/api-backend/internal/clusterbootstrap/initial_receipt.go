@@ -194,3 +194,38 @@ func (p InitialReceipt) Valid(expected InitialIntent) bool {
 }
 
 func InitialOrder() []BootstrapAction { return slices.Clone(initialOrder) }
+
+// NativeStage records historical control transfer only. It never issues
+// a lease or permits a controller to begin a new operation.
+func (p InitialReceipt) NativeStage() string {
+	switch {
+	case p.Reached(InitialReady):
+		return ReadyInitial
+	case p.Reached(InitialClaim):
+		return ClaimedInitial
+	case p.Reached(BootstrapSeal):
+		return SealedInitial
+	case p.Reached(InitialBindController):
+		return BoundInitial
+	}
+	return ""
+}
+
+// External steps are recorded before submission. Their presence does not
+// imply a successful effect. The previous outcome must be reconciled.
+func (a BootstrapAction) External() bool {
+	switch a {
+	case InitialServer, InitialDependencies, InitialWireGuard, BootstrapCreateDB, InitialSchema, BootstrapSeedSQL, BootstrapCreateCR, InitialController:
+		return true
+	}
+	return false
+}
+
+func (p InitialReceipt) PendingExternal() BootstrapAction {
+	if p.Sequence > 0 && p.Sequence <= len(initialOrder) {
+		if a := initialOrder[p.Sequence-1]; a.External() {
+			return a
+		}
+	}
+	return BootstrapHold
+}

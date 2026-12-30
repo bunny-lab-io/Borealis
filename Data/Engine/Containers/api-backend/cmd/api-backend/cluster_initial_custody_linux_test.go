@@ -230,7 +230,7 @@ func TestInitialCustodyCrash(t *testing.T) {
 			count(i) // Job exists, transaction receipt is still missing.
 			custodySignal(t, dir, "migration")
 		}
-		if initialExternal(step) {
+		if step.External() {
 			crash("after create")
 		} else {
 			advance(installer)

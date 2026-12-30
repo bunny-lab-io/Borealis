@@ -91,14 +91,6 @@ func (c *initialCustody) controllerOwnership(ctx context.Context, deploymentUID 
 	return
 }
 
-func initialExternal(a bootstrapAction) bool {
-	switch a {
-	case initialServer, initialDependencies, initialWireGuard, bootstrapCreateDB, initialSchema, bootstrapSeedSQL, bootstrapCreateCR, initialController:
-		return true
-	}
-	return false
-}
-
 func (p initialReceipt) attach(r *initialRead) error {
 	o := &r.Bootstrap
 	// The journal alone owns these fields. Reject another attempted source.
@@ -214,8 +206,7 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			return err
 		}
 		replay := false
-		if p.Sequence > 0 && initialExternal(initialOrder[p.Sequence-1]) {
-			pending := initialOrder[p.Sequence-1]
+		if pending := clusterbootstrap.InitialReceipt(p).PendingExternal(); pending != bootstrapHold {
 			if c.Resolve == nil {
 				return clusterbootstrap.ErrMutationUnknown
 			}
@@ -282,7 +273,7 @@ func (c *initialCustody) UnderOwnership(ctx context.Context, actor initialActor,
 			r.readyDigest = initialDigest(p)
 			return c.Complete(ctx, r, check)
 		}
-		if !initialExternal(step) {
+		if !step.External() {
 			return nil
 		}
 		if c.Apply == nil || check(ctx) != nil {

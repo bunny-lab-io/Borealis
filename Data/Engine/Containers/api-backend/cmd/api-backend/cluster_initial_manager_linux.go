@@ -137,20 +137,6 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 	}}, nil
 }
 
-func initialNativeStage(p initialReceipt) string {
-	switch {
-	case p.reached(initialReady):
-		return clusterbootstrap.ReadyInitial
-	case p.reached(initialClaim):
-		return clusterbootstrap.ClaimedInitial
-	case p.reached(bootstrapSeal):
-		return clusterbootstrap.SealedInitial
-	case p.reached(initialBindController):
-		return clusterbootstrap.BoundInitial
-	}
-	return ""
-}
-
 func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernetesAPIClient, native initialNativePlan, plan initialControllerPlan,
 	a initialAuthority, q clusterbootstrap.InitialRequest, who clusterbootstrap.InitialCaller, verify func(context.Context) error) (clusterbootstrap.InitialAnswer, error) {
 	answer := clusterbootstrap.InitialAnswer{Caller: who, Challenge: q.Challenge()}
@@ -159,7 +145,7 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 			if !a.matches(p) || j.Check(ctx) != nil {
 				return errBootstrapPassive
 			}
-			answer.Stage, answer.Receipt = initialNativeStage(p), initialDigest(p)
+			answer.Stage, answer.Receipt = clusterbootstrap.InitialReceipt(p).NativeStage(), initialDigest(p)
 			return ctx.Err()
 		})
 	}
