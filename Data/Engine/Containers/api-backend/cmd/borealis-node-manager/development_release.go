@@ -172,13 +172,20 @@ func verifyServingDevelopmentHelper(processPath, installedPath, revisionPath, di
 	if err != nil || installedErr != nil || !running.Mode().IsRegular() || !os.SameFile(running, installed) {
 		return errors.New("development promotion requires the installed helper to be running")
 	}
-	h := sha256.New()
-	if _, err := io.Copy(h, process); err != nil || hex.EncodeToString(h.Sum(nil)) != digest {
-		return errors.New("running node-manager differs from the packaged development helper")
+	if err := verifyDevelopmentExecutable(process, digest); err != nil {
+		return err
 	}
 	marker, err := os.ReadFile(revisionPath)
 	if err != nil || strings.TrimSpace(string(marker)) != revision {
 		return errors.New("running node-manager revision differs from development candidate")
+	}
+	return nil
+}
+
+func verifyDevelopmentExecutable(process *os.File, digest string) error {
+	h := sha256.New()
+	if _, err := io.Copy(h, process); err != nil || hex.EncodeToString(h.Sum(nil)) != digest {
+		return errors.New("running node-manager differs from the packaged development helper")
 	}
 	return nil
 }

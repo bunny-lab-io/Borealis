@@ -100,3 +100,33 @@ func developmentCandidateProof(args []string) error {
 	}
 	return json.NewEncoder(os.Stdout).Encode(map[string]string{"candidate": *id, "source_sha": *sha, "channel": "development", "artifact_verification": "passed"})
 }
+
+// verify-first-boot is a private, offline preflight. Accept exact expected
+// identities independently of mutable files. Do not enter serve, open the
+// action socket, read host credentials or authorize a mutation.
+func verifyFirstBoot(ctx context.Context, args []string) error {
+	if !clusterbootstrap.PrivateInitialization || len(args) != 3 || clusterbootstrap.IsPairExecutor() {
+		return clusterbootstrap.ErrPreparationConfig
+	}
+	parent := os.Getenv("BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES")
+	c, _, err := clusterbootstrap.ReadDevelopmentCatalog(parent, args[0], args[1], envDefault("BOREALIS_ENGINE_GITHUB_REPOSITORY", "bunny-lab-io/Borealis"))
+	if err != nil {
+		return err
+	}
+	manifest, err := readBootstrapManifest(parent, c)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open("/proc/self/exe")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := verifyDevelopmentExecutable(f, manifest.ManagerSHA256()); err != nil {
+		return err
+	}
+	if err := c.VerifyFirstBoot(ctx, parent, args[2]); err != nil {
+		return err
+	}
+	return json.NewEncoder(os.Stdout).Encode(map[string]string{"candidate": args[0], "source_sha": args[1], "first_boot_plan_sha256": args[2], "verification": "passed"})
+}
