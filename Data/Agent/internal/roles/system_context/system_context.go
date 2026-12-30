@@ -149,6 +149,10 @@ func (r *Role) dispatchTrackedCurrentUser(ctx context.Context, payload map[strin
 	if err := emitter.Emit("quick_job_progress", map[string]any{"job_id": jobID, "status": "Running", "context": retained}); err != nil {
 		return nil, err
 	}
+	if !scripts.LaunchAllowed(ctx) {
+		emitTerminal(scripts.Result{ReturnCode: -1, Stderr: "Dispatch authority unavailable before launch."}, false)
+		return nil, nil
+	}
 	accepted, detail := dispatcher.DispatchCurrentUserQuickJobWithCompletion(ctx, payload, complete)
 	if !accepted {
 		if detail == "" {

@@ -174,6 +174,10 @@ class WorkerAdmission:
         self.pod_uid = pod_uid
         self.node_name = node_name
 
+    @property
+    def protected(self) -> bool:
+        return self._expansion is not None
+
     @staticmethod
     def _locking(conn) -> str:
         return "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR UPDATE"
@@ -418,26 +422,106 @@ class WorkerAdmission:
                 self._expansion.lock(conn)
             if not self._serving_member(conn, self.node_name):
                 raise AdmissionError("worker_engine_unavailable")
-            row = self._route(conn, self.worker_guid, lock=True)
-            placement = self._placement(row)
-            ref = admission_ledger(row[3])["operations"].get(ticket.token)
-            if not ref or ref["job_id"] != ticket.job_id or ref["kind"] != kind or any(
-                ref[key] != placement[key] for key in ("site_id", "node_name", "pod_uid", "route_generation")
-            ):
-                raise AdmissionError("worker_placement_changed")
-            # Both a grant and terminal settlement must first lock this same route.
-            _, activity = self._activity(conn, ticket.job_id)
-            current = _binding(activity)
-            if (current["token"] != ticket.token or current["worker_guid"] != self.worker_guid
-                    or (kind == "shell" and not current.get("grant_nonce"))
-                    or (kind == "desktop" and (current["agent_guid"] or "grant_nonce" in current))
-                    or "receipt_sha256" in current
-                    or any(current[key] != value for key, value in ref.items())):
-                raise AdmissionError("worker_shell_operation_unbound" if kind == "shell" else "worker_receipt_unbound")
+            current = self._locked_ticket(conn, ticket, kind)
+            if kind == "shell" and not current.get("grant_nonce"):
+                raise AdmissionError("worker_shell_operation_unbound")
+            if kind == "desktop" and (current["agent_guid"] or "grant_nonce" in current):
+                raise AdmissionError("worker_receipt_unbound")
             self._require_effect(conn, kind + "_input", current)
             yield conn
         finally:
             conn.close()
+
+    def _locked_ticket(self, conn, ticket: AdmissionTicket, kind: str) -> dict:
+        row = self._route(conn, self.worker_guid, lock=True)
+        placement = self._placement(row)
+        ref = admission_ledger(row[3])["operations"].get(ticket.token)
+        if not ref or ref["job_id"] != ticket.job_id or ref["kind"] != kind or any(
+            ref[key] != placement[key] for key in ("site_id", "node_name", "pod_uid", "route_generation")
+        ):
+            raise AdmissionError("worker_placement_changed")
+        # Both grant and settlement lock this same route before the activity.
+        _, activity = self._activity(conn, ticket.job_id)
+        current = _binding(activity)
+        if (current["token"] != ticket.token or current["worker_guid"] != self.worker_guid
+                or "receipt_sha256" in current or any(current[key] != value for key, value in ref.items())):
+            raise AdmissionError("worker_shell_operation_unbound" if kind == "shell" else "worker_receipt_unbound")
+        return current
+
+    def _lock_expansion(self, conn) -> None:
+        if self._expansion is None:
+            raise AdmissionError("worker_authority_unavailable")
+        self._expansion.lock(conn)
+        if not self._serving_member(conn, self.node_name):
+            raise AdmissionError("worker_engine_unavailable")
+
+    def require_dispatch(self, ticket: AdmissionTicket, kind: str, agent_guid: str, *,
+                         generation: int | None = None, nonce: str | None = None) -> None:
+        """Check the committed ticket again before emission. Release SQL before
+        waiting for a peer that needs this same route to preflight or settle.
+        """
+        with closing(self.db_factory()) as conn:
+            if getattr(conn, "_dialect", "") == "sqlite":
+                conn.execute("BEGIN IMMEDIATE").close()
+            self._lock_expansion(conn)
+            current = self._locked_ticket(conn, ticket, kind)
+            if (current["agent_guid"] != agent_guid or current.get("grant_nonce") != nonce
+                    or generation is not None and (not _integer(generation) or current["route_generation"] != generation)):
+                raise AdmissionError("worker_receipt_unbound")
+            self._require_effect(conn, "grant_reply" if nonce else "dispatch", current)
+
+    @contextmanager
+    def ansible_authority(self, ticket: AdmissionTicket, *, recap=False):
+        """Order the recap or actual local launch against SQL drainage.
+        Release before the subprocess wait, keeping its reservation charged.
+        """
+        with closing(self.db_factory()) as conn:
+            if getattr(conn, "_dialect", "") == "sqlite":
+                conn.execute("BEGIN IMMEDIATE").close()
+            self._lock_expansion(conn)
+            current = self._locked_ticket(conn, ticket, "ansible")
+            if current["agent_guid"] or "grant_nonce" in current:
+                raise AdmissionError("worker_receipt_unbound")
+            self._require_effect(conn, "progress" if recap else "dispatch", current)
+            yield conn
+            if recap:
+                self._require_effect(conn, "progress", current)
+                conn.commit()
+
+    def queue_generation(self, kind: str) -> int:
+        # An offline event creates no ticket. The eventual dispatch must
+        # still obtain a fresh reservation on this exact generation.
+        with closing(self.db_factory()) as conn:
+            if getattr(conn, "_dialect", "") == "sqlite":
+                conn.execute("BEGIN IMMEDIATE").close()
+            self._lock_expansion(conn)
+            placement = self._placement(self._route(conn, self.worker_guid, lock=True))
+            self._require_effect(conn, "queue", {"kind": kind, "route_generation": placement["route_generation"]})
+            return placement["route_generation"]
+
+    def begin_progress(self, conn) -> None:
+        # owns_registration performs the serving-member check in this transaction.
+        if getattr(conn, "_dialect", "") == "sqlite":
+            conn.execute("BEGIN IMMEDIATE").close()
+        self._expansion.lock(conn)
+
+    def require_progress(self, conn, job_id: int, metadata: Mapping[str, Any]) -> None:
+        # Called under the existing registration and activity locks. A caller
+        # supplied metadata object must never substitute for the server ledger.
+        binding = _binding(metadata)
+        if binding["job_id"] != job_id or binding["node_name"] != self.node_name or not binding.get("grant_nonce"):
+            raise AdmissionError("worker_receipt_unbound")
+        self._require_effect(conn, "progress", binding)
+
+    def confirm_heartbeat(self, conn, container_name: str) -> None:
+        # owns_heartbeat already locked this route in the same transaction.
+        placement = self._placement(self._route(conn, self.worker_guid, lock=True))
+        if placement["pod_name"] != container_name:
+            raise AdmissionError("worker_placement_changed")
+        self._require_effect(conn, "heartbeat", placement)
+
+    def cancel_before_dispatch(self, ticket: AdmissionTicket, kind: str) -> bool:
+        return self._cancel_ungranted(ticket, kind, "Execution authority unavailable before Worker dispatch.")
 
     def cancel_ungranted_shell(self, ticket: AdmissionTicket) -> None:
         """Cancel a failed connection only if the Agent has never received a grant."""
@@ -448,7 +532,7 @@ class WorkerAdmission:
         self._cancel_ungranted(ticket, "file_management_request",
                                "File request lost its response before execution was granted.")
 
-    def _cancel_ungranted(self, ticket: AdmissionTicket, kind: str, reason: str) -> None:
+    def _cancel_ungranted(self, ticket: AdmissionTicket, kind: str, reason: str) -> bool:
         # Preflight and settlement lock the same route and activity in this order.
         conn = self.db_factory()
         try:
@@ -457,7 +541,7 @@ class WorkerAdmission:
             ledger = admission_ledger(row[3])
             ref = ledger["operations"].get(ticket.token)
             if ref is None:
-                return
+                return False
             _, activity = self._activity(conn, ticket.job_id, lock=True)
             current = _binding(activity)
             if (current["job_id"] != ticket.job_id or current["kind"] != kind or current["token"] != ticket.token
@@ -466,17 +550,18 @@ class WorkerAdmission:
                     or any(current[key] != value for key, value in ref.items())):
                 raise AdmissionError("worker_receipt_unbound")
             if "grant_nonce" in current or "receipt_sha256" in current:
-                return
+                return False
             now = int(time.time())
             conn.execute("UPDATE activity_history SET status=?,stderr=?,finished_at=?,updated_at=? WHERE id=?",
                          (normalize_activity_status("Failed"), reason,
                           now, now, ticket.job_id)).close()
             self._release_charge(conn, self.worker_guid, row[3], ledger, ticket.token)
             conn.commit()
+            return True
         finally:
             conn.close()
 
-    def preflight(self, request: Mapping[str, Any], *, agent_guid: str) -> dict:
+    def preflight(self, request: Mapping[str, Any], *, agent_guid: str, generation: int | None = None) -> dict:
         if not isinstance(agent_guid, str) or not _AGENT_UUID.fullmatch(agent_guid):
             raise AdmissionError("worker_preflight_invalid")
         if not isinstance(request, dict) or set(request) != {"job_id", "status", "context", "worker_operation_preflight"} or not _integer(request.get("job_id")) or request.get("status") != "Running" or not isinstance(request.get("context"), dict) or set(request["context"]) != {"worker_operation"}:
@@ -486,6 +571,7 @@ class WorkerAdmission:
         if not isinstance(proof, dict) or set(proof) != {"version", "nonce"} or type(proof["version"]) is not int or proof["version"] != 1 or not isinstance(proof["nonce"], str) or not _TOKEN.fullmatch(proof["nonce"]):
             raise AdmissionError("worker_preflight_invalid")
         ack = {"job_id":request["job_id"], "worker_operation":operation, "worker_operation_preflight":dict(proof), "status":"deny"}
+        bound = None
         try:
             conn = self.db_factory()
             try:
@@ -495,6 +581,7 @@ class WorkerAdmission:
                 conn.close()
             if expected["job_id"] != request["job_id"] or expected["token"] != operation["token"] or expected["agent_guid"] != agent_guid or "receipt_sha256" in expected:
                 return ack
+            bound = AdmissionTicket(request["job_id"], operation["token"])
             conn = self.db_factory()
             try:
                 self._begin(conn, expected["node_name"])
@@ -535,9 +622,13 @@ class WorkerAdmission:
                                      (normalize_activity_status("Failed"), withdrawal, now, now, request["job_id"])).close()
                         self._release_charge(conn, expected["worker_guid"], row[3], ledger, operation["token"])
                         conn.commit()
+                    elif self.protected and issued == proof["nonce"]:
+                        raise AdmissionError("worker_placement_changed")
                     return ack
                 if issued is not None and issued != proof["nonce"]:
                     return ack
+                if self.protected and generation is not None and (not _integer(generation) or generation != expected["route_generation"]):
+                    raise AdmissionError("worker_placement_changed")
                 if issued is None:
                     expected["grant_nonce"] = proof["nonce"]
                     self._require_effect(conn, "grant", expected)
@@ -547,11 +638,20 @@ class WorkerAdmission:
                 # current authority. Withdrawal and receipt paths never issue it.
                 self._require_effect(conn, "grant", expected)
                 conn.commit()
-                ack["status"] = "execute"
             finally:
                 conn.close()
         except AdmissionError:
-            pass
+            # A transient veto can race a prior commit. The Agent discards
+            # intent on "deny". Only a locked cancellation proves no grant.
+            if self.protected and (bound is None or not self.cancel_before_dispatch(bound, expected["kind"])):
+                raise AdmissionError("worker_authority_unavailable") from None
+            return ack
+        if self.protected:
+            # A committed nonce is evidence of a possible grant. If the
+            # installation closes before the reply, leave the Agent intent
+            # and reservation unresolved. A definitive deny discards intent.
+            self.require_dispatch(bound, expected["kind"], agent_guid, generation=generation, nonce=proof["nonce"])
+        ack["status"] = "execute"
         return ack
 
     @staticmethod
@@ -591,7 +691,7 @@ class WorkerAdmission:
         if _local:
             if agent_guid or expected["kind"] not in {"ansible", "file_content", "file_stage", "desktop"} or "grant_nonce" in expected:
                 raise AdmissionError("worker_receipt_unbound")
-            if expected["kind"] == "desktop" and any(
+            if (self.protected or expected["kind"] == "desktop") and any(
                 expected[key] != getattr(self, key) for key in ("worker_guid", "site_id", "node_name", "pod_uid")
             ):
                 raise AdmissionError("worker_receipt_unbound")

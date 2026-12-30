@@ -199,13 +199,25 @@ def _check_expansion_dispatch(factory, owner, installation):
     pending = _admission_snapshot(factory)
     replies.extend([True, False])
     assert protected.preflight(request, agent_guid=AGENT_GUID)["status"] == "deny"
-    assert _admission_snapshot(factory) == pending
+    assert _admission_snapshot(factory) != pending
+    with factory() as conn:
+        activity = conn.execute("SELECT metadata_json,status FROM activity_history WHERE id=?", (ticket.job_id,)).fetchone()
+        assert "grant_nonce" not in json.loads(activity[0])["worker_operation"] and activity[1].lower() == "failed"
+        assert conn.execute("SELECT claimed_count FROM job_scheduler_workers WHERE worker_guid=?", (owner.worker_guid,)).fetchone()[0] == 0
+    assert protected.preflight(request, agent_guid=AGENT_GUID)["status"] == "deny"
     replies.extend([True, True])
+    ticket = protected.admit(**shell)
+    request = _preflight(ticket)
+    replies.extend([True, True, True])
     assert protected.preflight(request, agent_guid=AGENT_GUID)["status"] == "execute"
+    assert observations[-1][0] == "grant_reply"
     assert observations[-1][1]["grant_nonce"] == request["worker_operation_preflight"]["nonce"]
     granted = _admission_snapshot(factory)
     replies.append(False)
-    assert protected.preflight(request, agent_guid=AGENT_GUID)["status"] == "deny"
+    with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+        protected.preflight(request, agent_guid=AGENT_GUID)
+    with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+        protected.preflight(request, agent_guid=AGENT_GUID, generation=generation + 1)
     assert protected.preflight(_preflight(ticket), agent_guid=AGENT_GUID)["status"] == "deny"
     assert not replies and _admission_snapshot(factory) == granted
     replies.extend([True, True])

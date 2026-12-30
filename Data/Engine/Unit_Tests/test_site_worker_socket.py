@@ -194,7 +194,7 @@ def _seed_device(conn, *, guid: str, hostname: str, site_id: int, fingerprint: s
     conn.commit()
 
 
-def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active", signer=None) -> tuple[SiteWorkerSocketRuntime, str]:
+def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active", signer=None, expansion=None) -> tuple[SiteWorkerSocketRuntime, str]:
     db_path = tmp_path / "worker-socket.sqlite3"
     fingerprint = "fingerprint-1"
     conn = sqlite3.connect(str(db_path))
@@ -226,6 +226,7 @@ def _runtime(tmp_path: Path, *, site_id: int = 7, device_status: str = "active",
         service_log=_service_log,
         pod_uid=owner.pod_uid,
         node_name=owner.node_name,
+        expansion=expansion,
     )
     runtime.test_issuer = types.SimpleNamespace(issue_claims=lambda claims: jwt.encode(claims, signer, algorithm="EdDSA"))
     return runtime, token
@@ -3124,3 +3125,162 @@ def test_maintenance_rejects_mismatched_target_before_admission(tmp_path,monkeyp
         json={"hostname":AGENT_HOSTNAME,"service_mode":"system","event_name":event,"payload":payload})
     assert response.status_code == 503 and response.get_json()["error"] == "worker_operation_invalid"
     assert agent.get_received() == [] and _claim_count(runtime) == 0
+
+
+def _protected_runtime(tmp_path, monkeypatch, verify):
+    monkeypatch.setenv("BOREALIS_ENGINE_AUTH_TOKEN_ROOT", str(tmp_path / "tokens"))
+    monkeypatch.setenv("BOREALIS_SITE_WORKER_SOCKETIO_ASYNC_MODE", "threading")
+    monkeypatch.setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+    # Portable transaction fixture only. test_worker_admission also exercises
+    # the real advisory lock and SQL drain in PostgreSQL.
+    def local_lock(_guard, conn):
+        assert conn._raw_connection.in_transaction
+    monkeypatch.setattr(worker_socket.WorkerExpansionGuard, "lock", local_lock)
+    installation = "dd96042a-89a5-47f8-a182-199f438d6c48"
+    guard = worker_socket.WorkerExpansionGuard(installation, verify)
+    runtime, token = _runtime(tmp_path, expansion=guard)
+    node = runtime.admission.node_name
+    with runtime.db_conn_factory() as conn:
+        conn.execute("INSERT INTO cluster_state(id,cluster_id,enabled,status,active_size,desired_size,created_at,updated_at) VALUES(1,?,1,'Healthy',3,3,1,1)", (installation,)).close()
+        conn.execute('''INSERT INTO cluster_nodes(id,node_name,hostname,management_ip,architecture,os_version,membership_state,application_state,created_at,updated_at)
+            VALUES(?,?,?,'192.0.2.1','amd64','Ubuntu','Active','active',1,1)''', ("6cddc4ee-105a-4efb-8d2e-068392280cb2", node, node)).close()
+    return runtime, token
+
+
+def test_protected_dispatch_expiry_reconnect_and_uncertain_send(tmp_path, monkeypatch):
+    denied = {"dispatch", "queue"}
+    runtime, token = _protected_runtime(tmp_path, monkeypatch, lambda c, i, effect, b: effect not in denied)
+    agent = _registered_agent(runtime, token)
+    event = (AGENT_HOSTNAME, "system", "remote_shell_restart", {})
+    with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+        runtime.queue_host_service_event(*event)
+    with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+        runtime.emit_host_service_event(*event)
+    assert not agent.get_received() and _claim_count(runtime) == 0
+    denied.clear()
+    sid = runtime.registry.snapshot()[AGENT_ID]["sid"]
+    generation = runtime._registered_generations[sid]
+    runtime._registered_generations[sid] = generation + 1
+    with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+        runtime.emit_host_service_event(*event)
+    assert not agent.get_received() and _claim_count(runtime) == 0
+    runtime._registered_generations[sid] = generation
+    # The send reached its target, but its acknowledgement never arrived.
+    original = runtime.registry.emit_to_host
+    def lose_ack(*args, **kwargs):
+        assert kwargs["expected_sid"] == sid and original(*args, **kwargs)
+        return False
+    monkeypatch.setattr(runtime.registry, "emit_to_host", lose_ack)
+    with pytest.raises(AdmissionError, match="worker_dispatch_uncertain"):
+        runtime.emit_host_service_event(*event)
+    assert len(agent.get_received()) == 1
+    assert _claim_count(runtime) == 1 and not runtime._pending_host_events
+    agent.disconnect()
+
+
+def test_protected_grant_reply_progress_and_exact_terminal(tmp_path, monkeypatch):
+    seen = []
+    closed = {"grant_reply"}
+    def verify(conn, installation, effect, binding):
+        seen.append(effect)
+        if effect == "grant_reply":
+            data = conn.execute("SELECT metadata_json FROM activity_history WHERE id=?", (binding["job_id"],)).fetchone()
+            assert json.loads(data[0])["worker_operation"]["grant_nonce"] == binding["grant_nonce"]
+        return effect not in closed
+    runtime, token = _protected_runtime(tmp_path, monkeypatch, verify)
+    monkeypatch.setattr(worker_socket, "report_agent_result", lambda *a: None)
+    agent = _registered_agent(runtime, token)
+    assert runtime.emit_host_service_event(AGENT_HOSTNAME, "system", "remote_shell_restart", {})
+    packet = agent.get_received()[0]["args"][0]
+    job = packet["job_id"]
+    progress = {"job_id":job, "status":"Running", "context":packet["context"]}
+    request = dict(progress, worker_operation_preflight={"version":1, "nonce":"a"*32})
+    assert agent.emit("quick_job_progress", request, callback=True) == {"error":"worker_preflight_unavailable"}
+    assert seen[-1] == "grant_reply" and _claim_count(runtime) == 1
+    with runtime.db_conn_factory() as conn:
+        stored = conn.execute("SELECT metadata_json FROM activity_history WHERE id=?", (job,)).fetchone()
+        assert json.loads(stored[0])["worker_operation"]["grant_nonce"] == "a"*32
+    closed.clear()
+    assert agent.emit("quick_job_progress", request, callback=True)["status"] == "execute"
+    agent.emit("quick_job_progress", dict(progress, stdout="first"), callback=True)
+    assert seen[-2:] == ["progress", "progress"]
+    closed.add("progress")
+    assert agent.emit("quick_job_progress", dict(progress, stdout="second"), callback=True) == {"error":"worker_authority_unavailable"}
+    with runtime.db_conn_factory() as conn:
+        assert conn.execute("SELECT stdout FROM activity_history WHERE id=?", (job,)).fetchone()[0] == "first"
+    before = list(seen)
+    receipt = dict(progress, status="Completed", stdout="done", stderr="")
+    assert agent.emit("quick_job_result", dict(receipt, context={}), callback=True) == {"error":"worker_receipt_required"}
+    ack = agent.emit("quick_job_result", receipt, callback=True)
+    assert ack["status"] == "committed" and _claim_count(runtime) == 0
+    assert agent.emit("quick_job_result", receipt, callback=True) == ack and seen == before
+    agent.disconnect()
+
+
+def test_protected_worker_heartbeat_rolls_back_on_expiry(tmp_path, monkeypatch):
+    from Data.Engine.services.job_scheduler import worker
+    with pytest.raises(AdmissionError, match="worker_authority_unavailable"):
+        worker.run_protected_worker(None)
+    allowed = [True, False, True, True]
+    runtime, _ = _protected_runtime(tmp_path, monkeypatch, lambda *args: allowed.pop(0))
+    def beat(conn):
+        return worker._commit_worker_heartbeat(runtime.logger, conn, worker_guid=runtime.worker_guid,
+            native_owner=runtime.admission, container_name="site-" + runtime.worker_guid,
+            status="idle", lanes=["agent_sockets"], task_links=[], idle_since=None, claimed_count=None)
+    with runtime.db_conn_factory() as conn:
+        before = tuple(conn.execute("SELECT * FROM job_scheduler_workers").fetchone())
+        assert not beat(conn)
+        assert tuple(conn.execute("SELECT * FROM job_scheduler_workers").fetchone()) == before
+        assert beat(conn) and not allowed
+
+
+@pytest.mark.parametrize("deny", ["progress", "dispatch", None])
+def test_protected_queued_ansible_guards_recap_and_launch(tmp_path, monkeypatch, deny):
+    from Data.Engine.services.ansible.runner import EngineAnsibleRunner
+    observed, launches = [], []
+    def verify(conn, installation, effect, binding):
+        observed.append(effect)
+        return effect != deny
+    runtime, _ = _protected_runtime(tmp_path, monkeypatch, verify)
+    with runtime.db_conn_factory() as conn:
+        conn.execute('''CREATE TABLE IF NOT EXISTS ansible_play_recaps(
+             run_id TEXT UNIQUE,hostname TEXT,agent_id TEXT,playbook_path TEXT,playbook_name TEXT,
+             scheduled_job_id INTEGER,scheduled_run_id INTEGER,activity_job_id INTEGER,status TEXT,
+             recap_text TEXT,recap_json TEXT,started_ts INTEGER,finished_ts INTEGER,created_at INTEGER,updated_at INTEGER)''').close()
+    runner = EngineAnsibleRunner(socketio=runtime.socketio, db_conn_factory=runtime.db_conn_factory)
+    ticket = runtime.admission.admit(kind="ansible", hostname=AGENT_HOSTNAME)
+    workspace = tmp_path / "fixture"
+    workspace.mkdir()
+    monkeypatch.setattr(runner, "_prepare_workspace", lambda **kw: {k:str(workspace) for k in (
+        "root", "cfg_path", "project_dir", "inventory_path", "limit_name", "playbook_path")})
+    monkeypatch.setattr(runner, "_collections_root", lambda: workspace)
+    monkeypatch.setattr(runner, "_ansible_playbook_command", lambda: ["fixture"])
+    def launch(*args, **kwargs):
+        launches.append(True)
+        return types.SimpleNamespace(returncode=0, poll=lambda:0, communicate=lambda timeout:("fixture ok", ""))
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    runner._run_playbook_with_slot(worker_admission=(runtime.admission,ticket),activity_id=ticket.job_id,
+        run_id="fixture",hostname=AGENT_HOSTNAME,playbook_abs_path="",playbook_content="",playbook_rel_path="",
+        playbook_name="",credential_id=None,variable_values={},payload_files=[],target_specifications=[],
+        runtime_files=[],source="test",scheduled_job_id=None,scheduled_run_id=None,scheduled_job_run_row_id=None,connection="local")
+    assert observed[-1] == (deny or "dispatch")
+    assert launches == ([True] if deny is None else []) and _claim_count(runtime) == 0
+    with runtime.db_conn_factory() as conn:
+        recap = conn.execute("SELECT status FROM ansible_play_recaps").fetchone()
+        assert (recap[0] if recap else None) == {"progress":None, "dispatch":"Failed", None:"Success"}[deny]
+
+
+@pytest.mark.parametrize("direction", ["upload", "download"])
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_protected_transfer_releases_only_before_send(tmp_path, monkeypatch, direction, uncertain):
+    runtime, token = _protected_runtime(tmp_path, monkeypatch, lambda c,i,e,b: uncertain or e != "dispatch")
+    agent = _registered_agent(runtime, token, file_version=1)
+    if uncertain:
+        def lose_ack(*args, **kwargs):
+            raise TimeoutError("ack lost")
+        monkeypatch.setattr(runtime.socketio, "emit", lose_ack)
+    response = _start_file_transfer(runtime, direction)
+    assert response.status_code == 503 and not agent.get_received()
+    assert _claim_count(runtime) == int(uncertain)
+    assert len(runtime._file_transfer_store._sessions) == len(runtime._file_custody_ids) == len(runtime._file_custody) == int(uncertain)
+    agent.disconnect()

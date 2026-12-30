@@ -393,6 +393,11 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 	var routeVerified atomic.Bool
 	routeVerified.Store(!route.RequireWorkerRouteAck)
 	defer routeVerified.Store(false)
+	if protectedWorkerMode {
+		operations.currentRoute = func() bool {
+			return route.RequireWorkerRouteAck && routeVerified.Load() && socketCtx.Err() == nil
+		}
+	}
 	onWorkerEvent := func(event string, handler transport.Handler) {
 		socket.On(event, func(ctx context.Context, packet any) (any, error) {
 			if !routeVerified.Load() || socketCtx.Err() != nil {
@@ -432,12 +437,16 @@ func (a *Agent) connectSocket(ctx context.Context) error {
 		onWorkerEvent("vpn_tunnel_activity", a.wireguard.HandleActivity)
 	}
 	if a.remoteShell != nil {
-		defer a.remoteShell.SetOperationBinder(func(ctx context.Context, packet map[string]any) (func(error), error) {
+		var check func(context.Context, map[string]any) bool
+		if protectedWorkerMode {
+			check = operations.checkShellInput
+		}
+		defer a.remoteShell.SetCheckedOperationBinder(func(ctx context.Context, packet map[string]any) (func(error), error) {
 			if !routeVerified.Load() || socketCtx.Err() != nil {
 				return nil, fmt.Errorf("worker_route_unverified")
 			}
 			return operations.bindShell(ctx, packet)
-		})()
+		}, check)()
 		onWorkerEvent("remote_shell_restart", operations.async("remote_shell_restart", a.handleRemoteShellRestartWithCompletion))
 	}
 	if a.vnc != nil {

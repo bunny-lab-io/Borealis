@@ -32,7 +32,7 @@ from Data.Engine.auth.guid_utils import normalize_guid
 from Data.Engine.config import WIREGUARD_ENGINE_VIRTUAL_IP, WIREGUARD_PEER_NETWORK
 from Data.Engine.db import dbapi as sqlite3
 from .worker_result import connect_approved_shell, report_agent_result
-from .worker_admission import AdmissionError, AdmissionTicket, WorkerAdmission, wire_operation, _object
+from .worker_admission import AdmissionError, AdmissionTicket, WorkerAdmission, WorkerExpansionGuard, wire_operation, _object
 from Data.Engine.services.remote_files.transfers import (
     FILE_TRANSFER_SESSION_TTL_SECONDS,
     FileTransferStore,
@@ -93,6 +93,7 @@ def _worker_error_code(error: Exception) -> str:
         "upload_manifest_mismatch",
         "worker_activity_missing",
         "worker_admission_invalid",
+        "worker_authority_unavailable",
         "worker_admission_storage_bound",
         "worker_admission_unaccounted",
         "worker_capacity_exhausted",
@@ -372,6 +373,7 @@ class SiteWorkerSocketRuntime:
         shell_port: int,
         pod_uid: Optional[str] = None,
         node_name: Optional[str] = None,
+        expansion: WorkerExpansionGuard | None = None,
     ) -> None:
         self.worker_guid = str(worker_guid or "")
         self.site_id = int(site_id or 0)
@@ -389,7 +391,11 @@ class SiteWorkerSocketRuntime:
             db_conn_factory, worker_guid=self.worker_guid, site_id=self.site_id,
             pod_uid=pod_uid if pod_uid is not None else str(os.environ.get("BOREALIS_SITE_WORKER_POD_UID") or ""),
             node_name=node_name if node_name is not None else str(os.environ.get("BOREALIS_SITE_WORKER_NODE_NAME") or ""),
+            expansion=expansion,
         )
+        if expansion is not None and (not self.admission.pod_uid or not self.admission.node_name
+                                      or os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") != "1"):
+            raise AdmissionError("worker_authority_unavailable")
         self.native_worker = pod_uid is not None or node_name is not None or any(key in os.environ for key in (
             "BOREALIS_SITE_WORKER_POD_UID", "BOREALIS_SITE_WORKER_NODE_NAME", "KUBERNETES_SERVICE_HOST",
         ))
@@ -832,10 +838,21 @@ class SiteWorkerSocketRuntime:
             state["record"], state["transfer_id"] = record, transfer_id
             self._file_custody_ids[transfer_id] = state["ticket"].token
 
-    def _emit_file_transfer(self, state: Mapping[str, Any], payload: Mapping[str, Any]) -> None:
+    def _emit_file_transfer(self, state: Dict[str, Any], payload: Mapping[str, Any]) -> None:
         agent = self.registry.snapshot().get(state["agent_id"])
-        if not agent or agent.get("sid") != state["sid"] or self._file_operation_versions.get(state["sid"]) != 1:
-            raise AdmissionError("worker_dispatch_uncertain")
+        try:
+            if not agent or agent.get("sid") != state["sid"] or self._file_operation_versions.get(state["sid"]) != 1:
+                raise AdmissionError("worker_dispatch_uncertain")
+            if self.admission.protected:
+                self._check_agent_dispatch(agent, state["ticket"], "file_transfer_" + state["direction"])
+        except AdmissionError:
+            if self.admission.protected:
+                # Mark only the pre-send failure. Keep custody through the
+                # response close and never take this branch after emit.
+                with self._file_custody_lock:
+                    state["sealed"] = state["unsent"] = True
+                raise AdmissionError("worker_authority_unavailable") from None
+            raise
         packet = {**payload,"job_id":state["ticket"].job_id,"context":{"worker_operation":state["ticket"].wire()}}
         try:
             self.socketio.emit("file_management_request", packet, to=state["sid"])
@@ -898,15 +915,35 @@ class SiteWorkerSocketRuntime:
         def finish():
             nonlocal closed
             with self._file_custody_lock:
-                if not closed:
-                    closed = True
-                    state["active"] -= 1
+                if closed:
+                    return
+                closed = True
+                state["active"] -= 1
+                release = not state["active"] and state.get("unsent")
+            if release:
+                self._release_unsent_transfer(state)
         @after_this_request
         def retain_until_response_close(response):
             # send_file uses direct_passthrough: wrap its actual iterable so
             # WSGI closure, including abort, releases request custody.
             response.response = ClosingIterator(response.response, [finish])
             return response
+
+    def _release_unsent_transfer(self, state) -> None:
+        # The last stream closed after sealing without emitting. Acquire SQL
+        # before custody, as the terminal guard also runs under a route lock.
+        ticket, key = state["ticket"], state["transfer_id"]
+        try:
+            if not self.admission.cancel_before_dispatch(ticket, "file_transfer_" + state["direction"]):
+                return
+            with self._file_custody_lock, self._file_transfer_store._lock:
+                if (self._file_custody.get(ticket.token) is state and self._file_custody_ids.get(key) == ticket.token
+                        and not state["active"] and self._file_record_matches(state)):
+                    self._file_transfer_store.delete_session(key)
+                    self._file_custody.pop(ticket.token)
+                    self._file_custody_ids.pop(key)
+        except Exception:
+            self.logger.warning("unsent transfer release uncertain", exc_info=True)
 
     def _begin_file_content(self, transfer_id: str, hostname: str):
         with self._file_custody_lock:
@@ -2047,7 +2084,7 @@ class SiteWorkerSocketRuntime:
                 break
             attempts += 1
             try:
-                if os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1":
+                if self.admission.protected or os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1":
                     tcp = connect_approved_shell(ticket, self.admission.pod_uid, approval, min(7.0, remaining))
                 else:
                     tcp = socket.create_connection((peer.address, int(port)), timeout=min(_CONNECT_TIMEOUT_SECONDS, max(0.5, remaining)))
@@ -2088,6 +2125,13 @@ class SiteWorkerSocketRuntime:
                 if self._lookup_shell_peer(agent_id) != peer:
                     session.close_with_reason("shell_peer_changed")
                     return None
+                if self.admission.protected:
+                    try:
+                        agent = self.registry.snapshot().get(agent_id)
+                        self._check_agent_dispatch(agent, ticket, "shell")
+                    except Exception:
+                        session.close_with_reason("worker_authority_unavailable")
+                        raise AdmissionError("worker_authority_unavailable") from None
                 if session.bind_operation(job_id=ticket.job_id, operation=ticket.wire(), timeout=min(2.0, max(0.5, deadline-time.monotonic()))):
                     return session
                 # Bind may have reached Agent. Do not retry uncertain effects;
@@ -2117,7 +2161,19 @@ class SiteWorkerSocketRuntime:
                 return
             if "worker_operation_preflight" in data:
                 try:
-                    return self.admission.preflight(data, agent_guid=self._receipt_agent_guid())
+                    guid = self._receipt_agent_guid()
+                    if not self.admission.protected:
+                        return self.admission.preflight(data, agent_guid=guid)
+                    with self._registration_lock:
+                        generation = self._registered_generations.get(request.sid)
+                    if generation is None:
+                        raise AdmissionError("worker_placement_changed")
+                    ack = self.admission.preflight(data, agent_guid=guid, generation=generation)
+                    if ack["status"] == "execute":
+                        with self._registration_lock:
+                            if self._registered_generations.get(request.sid) != generation or self._receipt_agent_guid() != guid:
+                                raise AdmissionError("worker_placement_changed")
+                    return ack
                 except Exception:
                     return {"error": "worker_preflight_unavailable"}
             try:
@@ -2131,6 +2187,8 @@ class SiteWorkerSocketRuntime:
             conn: Optional[sqlite3.Connection] = None
             try:
                 conn = self.db_conn_factory()
+                if self.admission.protected:
+                    self.admission.begin_progress(conn)
                 merged_metadata = self._locked_activity_metadata(conn, activity_id, context_info, progress=True)
                 reserved = merged_metadata.get("worker_operation")
                 if reserved is not None:
@@ -2138,9 +2196,11 @@ class SiteWorkerSocketRuntime:
                         return {"status": "committed"}
                     if normalized_status not in {"Running", "Queued"}:
                         return {"error": "worker_receipt_required"}
+                if self.admission.protected:
+                    self.admission.require_progress(conn, activity_id, merged_metadata)
                 if metadata:
                     merged_metadata.update({key: value for key, value in metadata.items()
-                                            if not key.startswith(("scheduler_", "scheduled_"))})
+                                            if not key.startswith(("scheduler_", "scheduled_")) and not (self.admission.protected and key == "worker_operation")})
                 if isinstance(context_info, dict):
                     for key in ("assembly_source", "assembly_guid"):
                         if key in context_info and context_info.get(key) not in (None, ""):
@@ -2169,6 +2229,8 @@ class SiteWorkerSocketRuntime:
                 if status_is_terminal(normalized_status):
                     update_kwargs["finished_at"] = ts_now
                 update_activity_history_row(conn, activity_id, **update_kwargs)
+                if self.admission.protected:
+                    self.admission.require_progress(conn, activity_id, merged_metadata)
                 conn.commit()
             except AdmissionError as exc:
                 return {"error": _worker_error_code(exc)}
@@ -2190,7 +2252,7 @@ class SiteWorkerSocketRuntime:
             if isinstance(context, dict) and "worker_operation" in context:
                 try:
                     agent_guid = self._receipt_agent_guid()
-                    cluster_receipt = os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1" or os.path.isdir("/var/run/borealis/worker-vip-identity")
+                    cluster_receipt = self.admission.protected or os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") == "1" or os.path.isdir("/var/run/borealis/worker-vip-identity")
                     if cluster_receipt:
                         with self._registration_lock:
                             generation = self._registered_generations.get(request.sid)
@@ -2206,6 +2268,9 @@ class SiteWorkerSocketRuntime:
                     self.logger.warning("tracked worker receipt rejected", exc_info=True)
                     return {"error": "worker_receipt_uncommitted"}
                 return ack
+            if self.admission.protected:
+                # Only exact terminal receipts may bypass an expansion veto.
+                return {"error": "worker_receipt_required"}
             try:
                 activity_id = int(data.get("job_id"))
             except (TypeError, ValueError):
@@ -2277,10 +2342,10 @@ class SiteWorkerSocketRuntime:
             raise
 
     def emit_host_service_event(self, hostname: str, service_mode: str, event_name: str, payload: Any) -> bool:
-        with self._host_operation(hostname, service_mode, event_name, payload) as prepared:
+        with self._host_operation(hostname, service_mode, event_name, payload) as (prepared, target):
             if prepared is None:
                 return False
-            emitted = self.registry.emit_to_host(hostname, service_mode, event_name, prepared)
+            emitted = self.registry.emit_to_host(hostname, service_mode, event_name, prepared, **target)
         if not emitted and event_name not in _PASSIVE_HOST_EVENTS:
             raise AdmissionError("worker_dispatch_uncertain")
         return emitted
@@ -2313,7 +2378,9 @@ class SiteWorkerSocketRuntime:
             "queued_at": now,
             "expires_at": expires_at,
         }
-        if self.native_worker:
+        if self.admission.protected:
+            entry["route_generation"] = self.admission.queue_generation(normalized_event)
+        elif self.native_worker:
             entry["route_generation"] = self.admission.current_generation()
         key = (host_key, mode_key)
         with self._pending_host_event_lock:
@@ -2389,10 +2456,10 @@ class SiteWorkerSocketRuntime:
         *,
         timeout: float = 30.0,
     ) -> Any:
-        with self._host_operation(hostname, service_mode, event_name, payload) as prepared:
+        with self._host_operation(hostname, service_mode, event_name, payload) as (prepared, target):
             if prepared is None:
                 return None
-            response = self.registry.call_to_host(hostname, service_mode, event_name, prepared, timeout=timeout)
+            response = self.registry.call_to_host(hostname, service_mode, event_name, prepared, timeout=timeout, **target)
             if response is None and event_name == "file_management_request":
                 # A missing reply cannot establish non-execution. Only withdraw a
                 # still-ungranted ticket. Granted work keeps its receipt obligation.
@@ -2415,26 +2482,26 @@ class SiteWorkerSocketRuntime:
     def _host_operation(self, hostname: str, service_mode: str, event: str, payload: Any):
         if event in _PASSIVE_HOST_EVENTS:
             if not self.native_worker:
-                yield payload
+                yield payload, {}
                 return
             agent_id = self.registry.get_agent_id_for_host_mode(hostname, service_mode)
             agent = self.registry.snapshot().get(agent_id)
             if not agent:
-                yield None
+                yield None, {}
                 return
             with self._registration_lock:
                 generation = self._registered_generations.get(agent["sid"])
             with self.admission.tunnel_control(generation):
-                yield payload
+                yield payload, {"expected_sid": agent["sid"]} if self.admission.protected else {}
             return
         yield self._prepare_host_operation(hostname, service_mode, event, payload)
 
-    def _prepare_host_operation(self, hostname: str, service_mode: str, event: str, payload: Any) -> Optional[dict]:
+    def _prepare_host_operation(self, hostname: str, service_mode: str, event: str, payload: Any) -> tuple[Optional[dict], dict]:
         self._validate_host_operation(event, payload)
         agent_id = self.registry.get_agent_id_for_host_mode(hostname, service_mode)
         agent = self.registry.snapshot().get(agent_id)
         if not agent:
-            return None
+            return None, {}
         if self._operation_versions.get(str(agent.get("sid") or "")) != 1:
             raise AdmissionError("worker_operation_capability_required")
         if event in _VNC_EVENTS and (agent["sid"] not in self._desktop_sids or payload.get("agent_id") != agent_id):
@@ -2455,7 +2522,26 @@ class SiteWorkerSocketRuntime:
         ticket = self.admission.admit(kind=event, hostname=hostname, agent_guid=str(agent.get("guid") or "").upper(), job_id=prepared.get("job_id"))
         prepared["job_id"] = ticket.job_id
         prepared["context"] = {**context, "worker_operation": ticket.wire()}
-        return prepared
+        if not self.admission.protected:
+            return prepared, {}
+        try:
+            self._check_agent_dispatch(agent, ticket, event)
+        except AdmissionError:
+            # Nothing has reached the registry yet. Never use this path for
+            # a lost response, or release an already granted operation.
+            self.admission.cancel_before_dispatch(ticket, event)
+            raise AdmissionError("worker_authority_unavailable") from None
+        return prepared, {"expected_sid": agent["sid"]}
+
+    def _check_agent_dispatch(self, agent, ticket: AdmissionTicket, event: str) -> None:
+        sid = agent.get("sid") if agent else None
+        with self._registration_lock:
+            generation = self._registered_generations.get(sid)
+        if not sid or generation is None or self._operation_versions.get(sid) != 1:
+            raise AdmissionError("worker_placement_changed")
+        self.admission.require_dispatch(ticket, event, str(agent.get("guid") or "").upper(), generation=generation)
+        if not self.registry.owns_connection(agent["agent_id"], sid, agent["guid"], agent["hostname"]):
+            raise AdmissionError("worker_placement_changed")
 
     def _receipt_agent_guid(self) -> str:
         for agent in self.registry.snapshot().values():

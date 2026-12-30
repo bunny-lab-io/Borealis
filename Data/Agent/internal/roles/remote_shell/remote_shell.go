@@ -62,6 +62,7 @@ type Manager struct {
 	cancel              context.CancelFunc
 	session             *shellSession
 	operationBinder     OperationBinder
+	inputCheck          func(context.Context, map[string]any) bool
 	operationGeneration uint64
 	requireOperation    bool
 }
@@ -103,6 +104,8 @@ type shellSession struct {
 	closed           chan struct{}
 	requireOperation bool
 	bindOperation    OperationBinder
+	inputCheck       func(context.Context, map[string]any) bool
+	binding          map[string]any
 	bound            bool
 	complete         func(error)
 	terminalOnce     sync.Once
@@ -435,7 +438,14 @@ func (m *Manager) serve(run *shellGeneration) {
 // cannot erase a newer Socket.IO connection's binder. A nil binder still fences
 // active sessions while passive readiness remains available.
 func (m *Manager) SetOperationBinder(binder OperationBinder) func() {
+	return m.SetCheckedOperationBinder(binder, nil)
+}
+
+// SetCheckedOperationBinder binds an optional per-input proof to the same
+// connection generation. The proof receives the original binding only.
+func (m *Manager) SetCheckedOperationBinder(binder OperationBinder, check func(context.Context, map[string]any) bool) func() {
 	m.mu.Lock()
+	m.inputCheck = check
 	m.requireOperation = true
 	m.operationGeneration++
 	generation := m.operationGeneration
@@ -450,6 +460,7 @@ func (m *Manager) SetOperationBinder(binder OperationBinder) func() {
 			m.mu.Unlock()
 			return
 		}
+		m.inputCheck = nil
 		previous := m.replaceOperationBinderLocked(nil)
 		m.mu.Unlock()
 		for _, session := range previous {
@@ -493,6 +504,7 @@ func (m *Manager) startSession(run *shellGeneration, session *shellSession) {
 	session.generation = run
 	session.requireOperation = m.requireOperation
 	session.bindOperation = m.operationBinder
+	session.inputCheck = m.inputCheck
 	run.sessions[session] = struct{}{}
 	run.work.Add(1)
 	m.mu.Unlock()
@@ -824,6 +836,9 @@ func (s *shellSession) handleOperationBind(msg map[string]any) {
 	}
 	s.procMu.Lock()
 	s.bound, s.complete = true, complete
+	if s.inputCheck != nil {
+		s.binding = msg
+	}
 	closed := s.isClosed()
 	s.procMu.Unlock()
 	if closed {
@@ -849,11 +864,31 @@ func (s *shellSession) completeTerminal(err error) {
 	}
 }
 
+func (s *shellSession) inputPermitted() bool {
+	if s.inputCheck == nil {
+		return true
+	}
+	s.procMu.Lock()
+	binding := s.binding
+	s.procMu.Unlock()
+	if binding != nil && s.inputCheck(s.ctx, binding) && !s.isClosed() {
+		return true
+	}
+	s.procMu.Lock()
+	s.terminalErr = fmt.Errorf("shell input authority unavailable")
+	s.procMu.Unlock()
+	s.close()
+	return false
+}
+
 func (s *shellSession) handleStdin(msg map[string]any) {
 	payload := strings.TrimSpace(fmt.Sprint(msg["data"]))
 	decoded, err := base64.StdEncoding.DecodeString(payload)
 	if err != nil {
 		s.logf("Shell stdin decode failed session_id=%s", s.sessionID())
+		return
+	}
+	if !s.inputPermitted() {
 		return
 	}
 	if err := s.ensureProcessStarted(); err != nil {

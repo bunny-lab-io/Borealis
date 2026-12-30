@@ -209,9 +209,9 @@ class AgentSocketRegistry:
             self.logger.debug("Failed to call %s for agent_id=%s", event, agent_id, exc_info=True)
             return None
 
-    def emit_to_host(self, hostname: str, service_mode: str, event: str, payload: Any) -> bool:
+    def emit_to_host(self, hostname: str, service_mode: str, event: str, payload: Any, *, expected_sid: str | None = None) -> bool:
         sid = self._resolve_sid_for_host_mode(hostname, service_mode)
-        if not sid:
+        if not sid or (expected_sid is not None and sid != expected_sid):
             return False
         try:
             self.socketio.emit(event, payload, to=sid)
@@ -226,9 +226,10 @@ class AgentSocketRegistry:
             )
             return False
 
-    def call_to_host(self, hostname: str, service_mode: str, event: str, payload: Any, *, timeout: float = 30.0) -> Any:
+    def call_to_host(self, hostname: str, service_mode: str, event: str, payload: Any, *, timeout: float = 30.0,
+                     expected_sid: str | None = None) -> Any:
         sid = self._resolve_sid_for_host_mode(hostname, service_mode)
-        if not sid or not hasattr(self.socketio, "call"):
+        if not sid or (expected_sid is not None and sid != expected_sid) or not hasattr(self.socketio, "call"):
             return None
         try:
             return self.socketio.call(event, payload, to=sid, timeout=timeout)

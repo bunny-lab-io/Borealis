@@ -115,3 +115,13 @@ func TestRunBash(t *testing.T) {
 		t.Fatalf("expected stdout")
 	}
 }
+
+func TestProtectedScriptChecksAuthorityAfterQueueing(t *testing.T) {
+	checked := false
+	route := WithExecutionGrant(context.Background(), context.Background())
+	route = WithLaunchCheck(route, func(context.Context) bool { checked = true; return false })
+	result := runCommand(route, 1, nil, "/never-launched")
+	if !checked || result.ReturnCode != -1 || !strings.Contains(result.Stderr, "authority") {
+		t.Fatal(result)
+	}
+}

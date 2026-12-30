@@ -104,7 +104,7 @@ func workerOperationTestConnection(t *testing.T, path string, emitter workerOper
 	if err := journal.PruneCommitted(); err != nil {
 		t.Fatal(err)
 	}
-	return &workerOperationConnection{journal: journal, emitter: emitter, outbox: outbox, active: map[string]agentconfig.WorkerOperationKey{}}
+	return &workerOperationConnection{journal: journal, emitter: emitter, outbox: outbox, active: map[string]activeWorkerOperation{}}
 }
 func workerOperationTestPayload() map[string]any {
 	return map[string]any{"job_id": 17, "action": "roots", "context": map[string]any{"worker_operation": workerOperationCorrelation(strings.Repeat("a", 32))}}
@@ -866,5 +866,116 @@ func TestTrackedMaintenanceAfterAckRebindsOnlyVerifiedOutcome(t *testing.T) {
 	workerOperationTestPending(t, next, 0)
 	if len(server.committed) != 1 || starts != 1 || !strings.Contains(server.committed[strings.Repeat("a", 32)], "Completed") {
 		t.Fatal("did not settle original operation exactly once")
+	}
+}
+
+func TestProtectedWorkerDelayedReservationAndSettlement(t *testing.T) {
+	for _, test := range []string{"current", "withdrawn", "expired_route", "lost_reply", "close_before_grant", "disconnect", "lost_terminal"} {
+		t.Run(test, func(t *testing.T) {
+			c, s, path := workerOperationTestFixture(t)
+			current := true
+			c.currentRoute = func() bool { return current }
+			var original string
+			s.changeProof = func(ack map[string]any) {
+				nonce := ack["worker_operation_preflight"].(map[string]any)["nonce"].(string)
+				if s.preflights == 1 {
+					original = nonce
+					if test == "close_before_grant" {
+						c.close()
+					}
+					return
+				}
+				if nonce != original || workerOperationTestRecord(t, path)["state"] != "granted" {
+					t.Fatal("proof did not bind the original durable grant")
+				}
+				switch test {
+				case "withdrawn":
+					ack["status"] = "deny"
+				case "expired_route":
+					current = false
+				case "lost_reply":
+					s.preflightError = errors.New("lost")
+				case "disconnect":
+					c.close()
+				case "lost_terminal":
+					s.dropTerminal = true
+				}
+			}
+			calls := 0
+			handler := c.synchronous("process_management_request", func(context.Context, any) (any, error) {
+				calls++
+				return map[string]any{"ok": true}, nil
+			}, nil)
+			_, _ = handler(context.Background(), map[string]any{"job_id": 17})
+			if calls != 0 || s.preflights != 0 {
+				t.Fatal("untracked fallback")
+			}
+			_, _ = handler(context.Background(), workerOperationTestPayload())
+			want := 0
+			if test == "current" || test == "lost_terminal" {
+				want = 1
+			}
+			proofs := 2
+			if test == "close_before_grant" {
+				proofs = 1
+			}
+			if calls != want || s.preflights != proofs || len(s.receipts) != 1 {
+				t.Fatalf("calls=%d preflights=%d receipts=%d", calls, s.preflights, len(s.receipts))
+			}
+			if strings.Contains(s.receipts[0], `"status":"Failed"`) != (want == 0) {
+				t.Fatal("incorrect terminal")
+			}
+			if test == "lost_terminal" {
+				s.dropTerminal = false
+				replacement := workerOperationTestConnection(t, path, s, c.outbox)
+				replacement.currentRoute = func() bool { return true }
+				replacement.replay(context.Background())
+				if len(s.receipts) != 2 || s.receipts[0] != s.receipts[1] {
+					t.Fatal("terminal not replayed exactly")
+				}
+			}
+			// The journal prunes acknowledged receipts. A still-connected
+			// Agent must get a definitive server denial for the new nonce.
+			prior := len(s.receipts)
+			s.preflightError = nil
+			s.changeProof = func(reply map[string]any) {
+				if reply["status"] != "deny" || reply["worker_operation_preflight"].(map[string]any)["nonce"] == original {
+					t.Fatal("replayed grant")
+				}
+			}
+			_, _ = handler(context.Background(), workerOperationTestPayload())
+			expected := 3
+			if test == "disconnect" || test == "close_before_grant" || test == "expired_route" {
+				expected = proofs
+			}
+			if calls != want || s.preflights != expected || len(s.receipts) != prior {
+				t.Fatal("settled operation reached handler twice")
+			}
+		})
+	}
+}
+
+func TestProtectedShellReproofUsesBoundConnection(t *testing.T) {
+	c, s, path := workerOperationTestFixture(t)
+	c.currentRoute = func() bool { return true }
+	packet := workerOperationTestPayload()
+	delete(packet, "action")
+	packet["type"], packet["session_id"] = "worker_operation_bind", "session-1"
+	finish, err := c.bindShell(context.Background(), packet)
+	if err != nil || !c.checkShellInput(context.Background(), packet) {
+		t.Fatal("bound input unavailable", err)
+	}
+	successor := workerOperationTestConnection(t, path, s, c.outbox)
+	successor.currentRoute = c.currentRoute
+	if successor.checkShellInput(context.Background(), packet) {
+		t.Fatal("replacement revived old grant")
+	}
+	s.changeProof = func(ack map[string]any) { ack["status"] = "deny" }
+	if c.checkShellInput(context.Background(), packet) {
+		t.Fatal("vetoed input accepted")
+	}
+	finish(errors.New("closed"))
+	if len(s.receipts) != 1 || c.checkShellInput(context.Background(), packet) {
+		t.Fatal("settled shell retained authority")
 	}
 }

@@ -63,7 +63,7 @@ from .queue import (
     stop_worker,
 )
 from .security import INTERNAL_TOKEN_HEADER, read_worker_internal_token
-from .worker_admission import WorkerAdmission
+from .worker_admission import AdmissionError, WorkerAdmission, WorkerExpansionGuard
 from .worker_socket import SiteWorkerSocketRuntime
 
 LANE_AGENT_SOCKETS = "agent_sockets"
@@ -212,6 +212,7 @@ def _commit_worker_heartbeat(
 ) -> bool:
     attempt = 1
     while True:
+        committing = False
         try:
             accepted = heartbeat_worker(
                 conn,
@@ -224,10 +225,15 @@ def _commit_worker_heartbeat(
                 container_name=container_name,
                 native_owner=native_owner,
             )
+            if accepted and native_owner is not None and native_owner.protected:
+                native_owner.confirm_heartbeat(conn, container_name)
+                committing = True
             conn.commit()
             return accepted
         except Exception as exc:
             _rollback_quietly(conn)
+            if native_owner is not None and native_owner.protected and (committing or isinstance(exc, AdmissionError)):
+                return False
             if not _is_transient_heartbeat_db_error(exc):
                 raise
             if attempt >= max_attempts:
@@ -365,7 +371,20 @@ def _lanes_with_agent_sockets(lanes: list[str], connected_device_count: int, onl
 
 
 def main() -> None:
+    _run_worker(None)
+
+
+def run_protected_worker(guard: WorkerExpansionGuard) -> None:
+    """Private composition only. No CLI, environment switch or default verifier."""
+    if not isinstance(guard, WorkerExpansionGuard):
+        raise AdmissionError("worker_authority_unavailable")
+    _run_worker(guard)
+
+
+def _run_worker(expansion: WorkerExpansionGuard | None) -> None:
     global _identity_consumer_fd
+    if expansion is not None and os.environ.get("BOREALIS_CLUSTER_SITE_WORKER_ROUTES") != "1":
+        raise AdmissionError("worker_authority_unavailable")
     secret_path = os.path.expanduser(os.environ.get("BOREALIS_ENGINE_SECRET_PATH") or str(ENGINE_SECRET_PATH))
     identity_root = os.path.dirname(os.path.abspath(secret_path))
     _identity_consumer_fd = acquire_identity_consumer(identity_root)
@@ -410,6 +429,7 @@ def main() -> None:
         db_conn_factory=db_factory,
         logger=logger.getChild("remote_ops"),
         service_log=_service_log(logger),
+        expansion=expansion,
     )
     _attach_ansible_runner(socket_runtime, logger, db_factory)
     socket_runtime.start()

@@ -549,3 +549,30 @@ func TestBoundShellCloseStillRequiresWait(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedShellClosureStopsInputBeforeProcessStart(t *testing.T) {
+	agent, peer := net.Pipe()
+	defer peer.Close()
+	s := newShellSession(agent, "10.255.0.1:12345", "bash", "/missing-shell", nil, nil, nil)
+	checked := false
+	s.inputCheck = func(_ context.Context, binding map[string]any) bool {
+		checked = binding["session_id"] == "original"
+		return false
+	}
+	done := make(chan error, 1)
+	s.binding = map[string]any{"session_id": "original"}
+	s.bound = true
+	s.complete = func(err error) { done <- err }
+	s.handleStdin(map[string]any{"data": "YQ==", "session_id": "forged"})
+	if !checked || s.proc != nil || !s.isClosed() {
+		t.Fatal("closed input crossed its binding")
+	}
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "authority") {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatal("missing terminal receipt")
+	}
+}

@@ -36,7 +36,7 @@ func currentUserSignedPayload(t *testing.T) map[string]any {
 }
 
 func TestTrackedCurrentUserRequiresActualCompletion(t *testing.T) {
-	for _, mode := range []string{"joined", "joined_failed", "unknown", "prelaunch", "legacy_only", "bad_signature"} {
+	for _, mode := range []string{"joined", "joined_failed", "unknown", "prelaunch", "legacy_only", "bad_signature", "closed"} {
 		t.Run(mode, func(t *testing.T) {
 			emitter := &fakeEmitter{}
 			dispatcher := &completionDispatcher{}
@@ -64,7 +64,11 @@ func TestTrackedCurrentUserRequiresActualCompletion(t *testing.T) {
 			if mode == "bad_signature" {
 				payload["script_content"] = base64.StdEncoding.EncodeToString([]byte("changed"))
 			}
-			if _, err := role.HandleQuickJob(context.Background(), payload); err != nil {
+			ctx := context.Background()
+			if mode == "closed" {
+				ctx = scripts.WithLaunchCheck(ctx, func(context.Context) bool { return false })
+			}
+			if _, err := role.HandleQuickJob(ctx, payload); err != nil {
 				t.Fatal(err)
 			}
 			terminals := 0
@@ -91,7 +95,7 @@ func TestTrackedCurrentUserRequiresActualCompletion(t *testing.T) {
 			if refresh.called != (mode == "joined" || mode == "joined_failed") {
 				t.Fatal("prelaunch or unknown result triggered software refresh")
 			}
-			if (mode == "legacy_only" || mode == "bad_signature") && calls != 0 {
+			if (mode == "legacy_only" || mode == "bad_signature" || mode == "closed") && calls != 0 {
 				t.Fatal("prework guard reached native dispatch")
 			}
 		})

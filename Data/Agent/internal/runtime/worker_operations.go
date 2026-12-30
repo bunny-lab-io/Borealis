@@ -45,13 +45,19 @@ type workerOperationOutbox struct {
 	logger   *log.Logger
 }
 
+type activeWorkerOperation struct {
+	agentconfig.WorkerOperationKey
+	nonce string
+}
+
 type workerOperationConnection struct {
 	configPath, buildID string
 	journal             *agentconfig.WorkerOperations
 	emitter             workerOperationEmitter
 	outbox              *workerOperationOutbox
 	mu                  sync.Mutex
-	active              map[string]agentconfig.WorkerOperationKey
+	active              map[string]activeWorkerOperation
+	currentRoute        func() bool
 	closed              bool
 	stopReplay          func()
 }
@@ -67,7 +73,7 @@ func (a *Agent) workerOperationConnection(emitter workerOperationEmitter) *worke
 	}
 	outbox := a.workerOutbox
 	a.workerMu.Unlock()
-	connection := &workerOperationConnection{emitter: emitter, outbox: outbox, active: map[string]agentconfig.WorkerOperationKey{}}
+	connection := &workerOperationConnection{emitter: emitter, outbox: outbox, active: map[string]activeWorkerOperation{}}
 	cfg := a.authClient.Config()
 	journal, err := agentconfig.OpenWorkerOperations(a.configPath, a.authClient.AgentID(), cfg.ServerURL)
 	if err == nil {
@@ -177,8 +183,64 @@ func workerOperationProof(ack []any, key agentconfig.WorkerOperationKey, nonce s
 	return status, nil
 }
 
+// Confirm the original reservation using the same nonce. This may neither
+// create a second intent nor adopt a replacement connection. Only an exact
+// response on the still verified route can reach the local effect.
+func (c *workerOperationConnection) preflight(ctx context.Context, key agentconfig.WorkerOperationKey, nonce string) (string, error) {
+	const budget = 10 * time.Second
+	if c.currentRoute != nil {
+		if !c.currentRoute() {
+			return "", errWorkerOperation
+		}
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
+	}
+	ack, err := c.emitter.EmitWithAck(ctx, "quick_job_progress", map[string]any{
+		"job_id": key.JobID, "status": "Running", "context": map[string]any{"worker_operation": workerOperationCorrelation(key.Token)},
+		"worker_operation_preflight": map[string]any{"version": 1, "nonce": nonce},
+	}, budget)
+	if err != nil {
+		return "", err
+	}
+	if c.currentRoute != nil && (ctx.Err() != nil || !c.currentRoute()) {
+		return "", errWorkerOperation
+	}
+	return workerOperationProof(ack, key, nonce)
+}
+
+func (c *workerOperationConnection) verifyActive(ctx context.Context, key agentconfig.WorkerOperationKey) bool {
+	c.mu.Lock()
+	op, open := c.active[key.Token], !c.closed
+	c.mu.Unlock()
+	if c.currentRoute == nil || !open || op.WorkerOperationKey != key || op.nonce == "" || ctx.Err() != nil {
+		return false
+	}
+	decision, err := c.preflight(ctx, key, op.nonce)
+	if err != nil || decision != "execute" {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed && c.active[key.Token] == op && c.currentRoute() && ctx.Err() == nil
+}
+
+func (c *workerOperationConnection) checkShellInput(ctx context.Context, binding map[string]any) bool {
+	_, token, job, tracked, err := workerOperationBinding(binding)
+	if !tracked || err != nil {
+		return false
+	}
+	c.mu.Lock()
+	op := c.active[token]
+	c.mu.Unlock()
+	return op.Event == "vpn_shell_open" && op.JobID == job && c.verifyActive(ctx, op.WorkerOperationKey)
+}
+
 func (c *workerOperationConnection) begin(ctx context.Context, event string, payload any) (any, agentconfig.WorkerOperationKey, bool, bool, error) {
 	body, token, job, tracked, err := workerOperationBinding(payload)
+	if c.currentRoute != nil && (!tracked || !c.currentRoute() || ctx.Err() != nil) {
+		return nil, agentconfig.WorkerOperationKey{}, true, false, errWorkerOperation
+	}
 	if err != nil || !tracked {
 		return payload, agentconfig.WorkerOperationKey{}, tracked, false, err
 	}
@@ -210,14 +272,7 @@ func (c *workerOperationConnection) begin(ctx context.Context, event string, pay
 	// Only the process that durably created this intent may obtain a fresh grant.
 	// Every non-successful transport/proof path leaves uncertainty fenced.
 	defer c.journal.AbandonPreflight(key)
-	ack, err := c.emitter.EmitWithAck(ctx, "quick_job_progress", map[string]any{
-		"job_id": job, "status": "Running", "context": map[string]any{"worker_operation": workerOperationCorrelation(token)},
-		"worker_operation_preflight": map[string]any{"version": 1, "nonce": record.PreflightNonce},
-	}, 10*time.Second)
-	if err != nil {
-		return owned, key, true, false, err
-	}
-	decision, err := workerOperationProof(ack, key, record.PreflightNonce)
+	decision, err := c.preflight(ctx, key, record.PreflightNonce)
 	if err != nil {
 		return owned, key, true, false, err
 	}
@@ -231,12 +286,21 @@ func (c *workerOperationConnection) begin(ctx context.Context, event string, pay
 		return owned, key, true, false, err
 	}
 	c.mu.Lock()
-	if c.closed {
+	// In protected mode even a disconnected grant must reach the pre-launch
+	// settlement below. It is safe to report that no handler was started.
+	if c.closed && c.currentRoute == nil {
 		c.mu.Unlock()
 		return owned, key, true, false, errWorkerOperation
 	}
-	c.active[token] = key
+	c.active[token] = activeWorkerOperation{key, record.PreflightNonce}
 	c.mu.Unlock()
+	// The first reply may have been delayed across closure or the durable
+	// journal write. No handler has been invoked on rejection, so a failed
+	// terminal is conclusive even when the verification response was lost.
+	if c.currentRoute != nil && !c.verifyActive(ctx, key) {
+		c.complete(key, owned, "Failed", "", "Dispatch authority unavailable before execution.", nil)
+		return owned, key, true, false, errWorkerOperation
+	}
 	return owned, key, true, true, nil
 }
 
@@ -325,6 +389,9 @@ func (c *workerOperationConnection) scripts(service context.Context, handler tra
 		if !strings.EqualFold(strings.TrimSpace(mode), "currentuser") {
 			ctx = scripts.WithExecutionGrant(ctx, service)
 		}
+		if c.currentRoute != nil {
+			ctx = scripts.WithLaunchCheck(ctx, func(route context.Context) bool { return c.verifyActive(route, key) })
+		}
 		// Role emits actual terminal evidence; missing evidence stays unresolved.
 		return handler(ctx, owned)
 	}
@@ -343,7 +410,8 @@ func (c *workerOperationConnection) Emit(event string, payload any) error {
 		return c.emitter.Emit(event, payload)
 	}
 	c.mu.Lock()
-	key, exists := c.active[token]
+	op, exists := c.active[token]
+	key := op.WorkerOperationKey
 	c.mu.Unlock()
 	if !exists || key.JobID != job {
 		return errWorkerOperation
@@ -401,7 +469,7 @@ func (c *workerOperationConnection) complete(key agentconfig.WorkerOperationKey,
 	c.outbox.delivery.Lock()
 	defer c.outbox.delivery.Unlock()
 	c.mu.Lock()
-	if active, ok := c.active[key.Token]; !ok || active != key {
+	if active, ok := c.active[key.Token]; !ok || active.WorkerOperationKey != key {
 		c.mu.Unlock()
 		return errWorkerOperation
 	}

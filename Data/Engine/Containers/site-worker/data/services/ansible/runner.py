@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
@@ -203,6 +204,10 @@ class EngineAnsibleRunner:
     def _run_playbook_with_slot(self, **kwargs: Any) -> None:
         admission = kwargs.pop("worker_admission", None)
         with self._run_slots:
+            if admission is not None and admission[0].protected:
+                if kwargs.get("activity_id") != admission[1].job_id:
+                    raise ValueError("worker_receipt_unbound")
+                kwargs["protected"] = admission
             terminal = self._run_playbook(**kwargs)
             if admission is not None and terminal is not None:
                 owner, ticket = admission
@@ -671,8 +676,9 @@ class EngineAnsibleRunner:
         scheduled_run_id: Optional[int],
         activity_id: Optional[int],
         started_ts: int,
+        guarded_conn=None,
     ) -> None:
-        conn = self._conn()
+        conn = self._conn() if guarded_conn is None else guarded_conn
         try:
             cur = conn.cursor()
             cur.execute(
@@ -713,9 +719,11 @@ class EngineAnsibleRunner:
                     int(started_ts),
                 ),
             )
-            conn.commit()
+            if guarded_conn is None:
+                conn.commit()
         finally:
-            conn.close()
+            if guarded_conn is None:
+                conn.close()
 
     def _finalize_run(
         self,
@@ -784,19 +792,30 @@ class EngineAnsibleRunner:
         scheduled_run_id: Optional[int],
         scheduled_job_run_row_id: Optional[int],
         connection: str,
+        protected: Optional[tuple] = None,
     ) -> Optional[str]:
         start_ts = _now_ts()
         effective_run_row_id = scheduled_job_run_row_id if scheduled_job_run_row_id is not None else scheduled_run_id
-        self._record_recap_start(
-            run_id=run_id,
-            hostname=hostname,
-            playbook_rel_path=playbook_rel_path,
-            playbook_name=playbook_name,
-            scheduled_job_id=scheduled_job_id,
-            scheduled_run_id=effective_run_row_id,
-            activity_id=activity_id,
-            started_ts=start_ts,
-        )
+        try:
+            with (protected[0].ansible_authority(protected[1], recap=True) if protected else nullcontext()) as conn:
+                self._record_recap_start(
+                    run_id=run_id,
+                    hostname=hostname,
+                    playbook_rel_path=playbook_rel_path,
+                    playbook_name=playbook_name,
+                    scheduled_job_id=scheduled_job_id,
+                    scheduled_run_id=effective_run_row_id,
+                    activity_id=activity_id,
+                    started_ts=start_ts,
+                    guarded_conn=conn,
+                )
+        except Exception:
+            if not protected:
+                raise
+            # No process was attempted. The existing ticket can settle even
+            # if the recap commit acknowledgement itself was lost.
+            self._logger.warning("Worker recap unavailable before launch", exc_info=True)
+            return RUN_STATUS_FAILED
         self._log(
             (
                 f"queue start run_id={run_id} host={hostname} source={source} "
@@ -868,16 +887,17 @@ class EngineAnsibleRunner:
                 ),
                 host=hostname,
             )
-            process = subprocess.Popen(
-                command,
-                cwd=str(workspace["project_dir"]),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                errors="replace",
-                start_new_session=True,
-            )
+            with (protected[0].ansible_authority(protected[1]) if protected else nullcontext()):
+                process = subprocess.Popen(
+                    command,
+                    cwd=str(workspace["project_dir"]),
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    errors="replace",
+                    start_new_session=True,
+                )
             stdout_raw, stderr_raw = process.communicate(timeout=run_timeout_seconds)
             stdout_text = (stdout_raw or "").strip()
             stderr_text = (stderr_raw or "").strip()
@@ -943,16 +963,17 @@ class EngineAnsibleRunner:
                 )
         finally:
             finished_ts = _now_ts()
-            self._finalize_run(
-                run_id=run_id,
-                hostname=hostname,
-                activity_id=activity_id,
-                status=status,
-                stdout_text=stdout_text,
-                stderr_text=stderr_text,
-                finished_ts=finished_ts,
-                recap_payload=recap_payload,
-            )
+            if not protected or process is None or process.poll() is not None:
+                self._finalize_run(
+                    run_id=run_id,
+                    hostname=hostname,
+                    activity_id=activity_id,
+                    status=status,
+                    stdout_text=stdout_text,
+                    stderr_text=stderr_text,
+                    finished_ts=finished_ts,
+                    recap_payload=recap_payload,
+                )
             if workspace and workspace.get("root"):
                 try:
                     shutil.rmtree(str(workspace["root"]), ignore_errors=True)
