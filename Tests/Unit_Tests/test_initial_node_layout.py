@@ -205,6 +205,27 @@ class InitialLayoutTests(unittest.TestCase):
         self.assertNotIn(layout.VOTER_VOLUME, active["volumes"])
         self.assertNotIn(layout.VOTER_MOUNT, active["containers"][0]["volumeMounts"])
 
+    def test_private_layout_checks_existing_opt_in_once(self):
+        def render(enabled):
+            return layout.initial_node_layout(self.templates, "first", REV, self.images, b"local",
+                                              private_catalog=enabled, **HOST)
+
+        with patch.object(layout, "development_catalog_enabled", return_value=False):
+            for mode in (True, "true", 1, None):
+                with self.assertRaises(ValueError):
+                    render(mode)
+        with patch.object(layout, "development_catalog_enabled", return_value=True) as verify:
+            roles = render(True)
+            verify.assert_called_once_with()
+        for role, manifest in roles.items():
+            pod = manifest["spec"]["template"]["spec"]
+            container = pod["containers"][0]
+            expected = int(role in ("api-backend", CONTROLLER))
+            self.assertEqual(pod.get("volumes", []).count(layout.CATALOG_VOLUME), expected)
+            self.assertEqual(container.get("volumeMounts", []).count(layout.CATALOG_MOUNT), expected)
+            self.assertEqual(container.get("env", []).count(
+                {"name": layout.CATALOG_VARIABLE, "value": layout.DEVELOPMENT_CATALOG}), expected)
+
     def test_direct_layout(self):
         inputs = copy.deepcopy(self.templates)
         with patch.object(layout, "kubectl", side_effect=AssertionError("unexpected cluster discovery")), \

@@ -1117,12 +1117,16 @@ def render_node_manifest(base, service, node, revision, images, candidate, sourc
     return manifest
 
 
-def initial_node_layout(templates, node, revision, images, network, *, installation, direct_ip):
-    """In-memory release templates only. No discovery, generic replica defaults or apply.
+def initial_node_layout(templates, node, revision, images, network, *, installation, direct_ip, private_catalog=False):
+    """Render release templates without generic replica defaults or apply.
 
     The installer may create only the final controller. All remaining objects
     belong to the claimed controller, subject to the setup and unlock gates.
+    Private releases require the existing local catalog opt-in. Check it once
+    before rendering either consumer, never in the initializer.
     """
+    if type(private_catalog) is not bool or (private_catalog and not development_catalog_enabled()):
+        raise ValueError("private release requires a verified local catalog")
     if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", installation):
         raise ValueError("invalid installation identity")
     address = ipaddress.IPv4Address(direct_ip)
@@ -1179,7 +1183,7 @@ def initial_node_layout(templates, node, revision, images, network, *, installat
         name = deployment_name(base, node)
         layout[base] = render_node_manifest(base, service, node, revision, images, False, source,
                                             name, None, None, network, None, None, "", None,
-                                            vip="", catalog=False)
+                                            vip="", catalog=private_catalog)
         private_database_projection(layout[base]["spec"]["template"]["spec"], base, initialize=True)
         if base == "borealis-cluster-controller":
             voter_projection(layout[base]["spec"]["template"]["spec"], expected=False, enabled=True)
