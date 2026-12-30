@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"database/sql"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"testing"
 	"time"
@@ -116,6 +118,15 @@ func TestBootstrapInitialMemberPostgres(t *testing.T) {
 	if got, err := observeInitialMember(ctx, tx, s, m, "fixture"); err != nil || got != observationPresent {
 		t.Fatal("lost commit", got, err)
 	}
+	// The real SQL readiness probe must work while the first member is
+	// still pending and no administrative API is available.
+	api := initialSetupGateway(&authService{store: &postgresOperatorStore{db: db}}, func(context.Context) bool { return true })
+	probe := httptest.NewRecorder()
+	api.ServeHTTP(probe, httptest.NewRequest(http.MethodGet, "/ready", nil))
+	if probe.Code != http.StatusOK {
+		t.Fatalf("pending setup unavailable %d", probe.Code)
+	}
+	exerciseInitialSetupSelfFanout(t, db)
 	bad := m
 	bad.Address = "10.0.0.77"
 	if got, err := observeInitialMember(ctx, tx, s, bad, "fixture"); err == nil || got != observationUnknown {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"errors"
 	"time"
@@ -45,6 +46,7 @@ type initialRead struct {
 	LeaseUntil                                                         time.Time
 	Exclusive, Current, NoConflicts                                    bool
 	Setup, Unlocked, Keys, WorkerInventory, Scheduler, Hosting, Edge   bool
+	SetupInputs                                                        initialSetupInputs
 	NodeName                                                           string
 	Sites                                                              []int64
 	Routes                                                             []clusterSSHCurrentWorkerRoute
@@ -60,7 +62,7 @@ type initialRole struct {
 	Owned, Ready bool
 }
 
-var permanentRoles = [...]string{"api-backend", "borealis-operator", "job-scheduler", "remote-desktop-guacd", "traefik-edge", "webui-frontend", "wireguard-tunnel"}
+var permanentRoles = clusterbootstrap.PermanentRoles()
 
 // The host only creates. After sealing it has no dispatch path, including
 // when SQL is down. The Deployment must already be durable before sealing.
@@ -194,9 +196,21 @@ func initialStep(r initialRead, now time.Time) bootstrapAction {
 		seen[v.UID] = true
 		ready = ready && v.Ready
 	}
-	// Only API, WebUI and edge may serve restricted setup prior to unlock.
-	if !r.Setup {
+	// Missing setup roles must recover even while waiting for the unlock
+	// they serve. An unavailable existing role belongs to its Deployment.
+	if !r.SetupInputs.available(r.NodeName) {
+		return bootstrapHold
+	}
+	if nextInitialRole(r, initialSetup) != "" {
 		return initialSetup
+	}
+	for _, role := range setupRoles {
+		if !r.Roles[role].Ready {
+			return bootstrapHold
+		}
+	}
+	if !r.Setup {
+		return bootstrapHold
 	}
 	if !r.Unlocked {
 		return initialUnlock

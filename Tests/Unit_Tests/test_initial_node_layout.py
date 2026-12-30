@@ -39,7 +39,7 @@ kubectl() { exit 9; }
 k3s() { exit 9; }
 render_borealis_operator_manifest op fixture rev api worker rev
 echo ---
-render_k3s_api_backend_bridge_manifest api rev 64646 64646 5000 1Gi 1 k3s fixture sha true fixture
+render_k3s_api_backend_bridge_manifest api rev 64646 64646 5000 1Gi 1 k3s fixture "$TEST_SOURCE" true fixture
 echo ---
 render_k3s_job_scheduler_manifest job worker rev 64646 64646 1Gi 1 http://api-backend
 echo ---
@@ -52,17 +52,19 @@ echo ---
 render_k3s_traefik_edge_manifest edge rev 64646 8090 1Gi 1
 """
     result = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, text=True,
-                            env={"PATH": os.environ["PATH"], "BOREALIS_ENGINE_LIBRARY_MODE": "1"})
+                            env={"PATH": os.environ["PATH"], "BOREALIS_ENGINE_LIBRARY_MODE": "1", "TEST_SOURCE": REV})
     if result.returncode:
         raise RuntimeError(result.stderr)
-    docs = yaml.safe_load_all(result.stdout + "\n---\n" + (CLUSTER / "controller.yaml").read_text())
-    return {d["metadata"]["name"]: d for d in docs if d and d["kind"] == "Deployment"}
+    inputs = [result.stdout] + [(CLUSTER / name).read_text() for name in
+                                ("controller.yaml", "aegis-mtls.yaml", "application-availability.yaml")]
+    return {(d["kind"], d["metadata"]["name"]): d for d in yaml.safe_load_all("\n---\n".join(inputs)) if d}
 
 
 class InitialLayoutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.templates = sources()
+        cls.resources = sources()
+        cls.templates = {name: obj for (kind, name), obj in cls.resources.items() if kind == "Deployment"}
         cls.images = {s: "borealis-engine/" + s + "@sha256:" + "e" * 64
                       for s in {*layout.DEPLOYMENT_SERVICES.values(), "site-worker"}}
 
@@ -91,11 +93,101 @@ class InitialLayoutTests(unittest.TestCase):
             if base in ("api-backend", "wireguard-tunnel"):
                 self.assertEqual(env["BOREALIS_CLUSTER_EDGE_VIP"], "")
                 self.assertIn(layout.WIREGUARD_KEYS_SECRET, [v.get("secret", {}).get("secretName") for v in pod["volumes"]])
+            if base == "api-backend":
+                self.assertEqual(env["BOREALIS_API_BACKGROUND_LOOPS"], "0")
+                self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/ready")
             if base == CONTROLLER:
                 self.assertEqual(pod["serviceAccountName"], CONTROLLER)
                 self.assertEqual(env["BOREALIS_CLUSTER_ACTION_IMAGE"], container["image"])
             if base == "job-scheduler":
                 self.assertEqual(env["BOREALIS_SITE_WORKER_IMAGE"], self.images["site-worker"])
+
+    def test_restricted_setup_on_pending_member(self):
+        # Pending SQL membership is not application traffic eligibility. Only
+        # the controller and restricted setup roles may run at this checkpoint.
+        labels = {"kubernetes.io/hostname": "first", "borealis.io/engine-node": "true",
+                  "borealis.io/application-state": "active", "borealis.io/edge-eligible": "true"}
+        roles = layout.initial_node_layout(self.templates, "first", REV, self.images, b"local")
+        setup = (CONTROLLER, "api-backend", "webui-frontend", "traefik-edge")
+        pods = {r: roles[r]["spec"]["template"] for r in setup}
+        for role, template in pods.items():
+            with self.subTest(role=role):
+                meta, pod = template["metadata"], template["spec"]
+                self.assertEqual(roles[role]["metadata"]["namespace"], "borealis")
+                self.assertEqual(meta["annotations"]["borealis.io/revision"], REV)
+                self.assertEqual(meta["labels"]["borealis.io/engine-node"], "first")
+                self.assertEqual(meta["labels"]["borealis.io/update-candidate"], "false")
+                self.assertLessEqual(roles[role]["spec"]["selector"]["matchLabels"].items(), meta["labels"].items())
+                self.assertEqual(pod["automountServiceAccountToken"], role == CONTROLLER)
+                self.assertLessEqual(pod.get("nodeSelector", {}).items(), labels.items())
+                required = pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+                term, = required["nodeSelectorTerms"]
+                for expr in term["matchExpressions"]:
+                    self.assertEqual(expr["operator"], "In")
+                    self.assertIn(labels[expr["key"]], expr["values"])
+                container = pod["containers"][0]
+                self.assertEqual({v["name"] for v in pod["volumes"]}, {m["name"] for m in container["volumeMounts"]})
+                for ref in container.get("envFrom", []):
+                    secret = self.resources["Secret", ref["secretRef"]["name"]]
+                    self.assertEqual(secret["metadata"]["namespace"], "borealis")
+                    self.assertTrue(secret["data"])
+
+        # Resolve selectors and named ports without an operator, scheduler,
+        # Site Worker, VIP, Agent publisher ConfigMap or unlocked application.
+        for name, role in (("api-backend", "api-backend"), ("api-backend-aegis", "api-backend"),
+                           ("webui-frontend", "webui-frontend"), ("borealis-cluster-source", CONTROLLER)):
+            svc = self.resources["Service", name]
+            self.assertEqual(svc["metadata"]["namespace"], "borealis")
+            selector = svc["spec"]["selector"].items()
+            self.assertEqual([k for k, p in pods.items() if selector <= p["metadata"]["labels"].items()], [role])
+            ports = pods[role]["spec"]["containers"][0]["ports"]
+            self.assertIn(svc["spec"]["ports"][0]["targetPort"], {p["name"] for p in ports})
+        edge = pods["traefik-edge"]["spec"]
+        self.assertTrue(edge["hostNetwork"])
+        self.assertIn(443, {p["containerPort"] for p in edge["containers"][0]["ports"]})
+
+        api = pods["api-backend"]["spec"]
+        container = api["containers"][0]
+        fields = {v["name"]: v["valueFrom"]["fieldRef"]["fieldPath"] for v in container["env"] if "valueFrom" in v}
+        self.assertEqual(fields["BOREALIS_ENGINE_NODE_NAME"], "spec.nodeName")
+        self.assertEqual(fields["BOREALIS_ENGINE_POD_UID"], "metadata.uid")
+        volumes = {v["name"]: v for v in api["volumes"]}
+        claim = volumes["agent-artifacts"]["persistentVolumeClaim"]["claimName"]
+        self.assertEqual(self.resources["PersistentVolumeClaim", claim]["spec"]["accessModes"], ["ReadWriteMany"])
+        self.assertTrue(volumes["agent-publisher"]["configMap"]["optional"])
+        self.assertEqual(volumes["wireguard-secrets"]["secret"]["secretName"], layout.WIREGUARD_KEYS_SECRET)
+        cert, trust = volumes["aegis-mtls"]["projected"]["sources"]
+        tls = self.resources["Certificate", "borealis-api-aegis-mtls"]["spec"]
+        self.assertEqual(cert["secret"]["name"], tls["secretName"])
+        self.assertEqual(trust["configMap"]["name"], layout.AEGIS_TRUST_CONFIGMAP)
+        for pod, volume, keys in ((api, "local-edge-public", {"ca.crt", "tls.crt"}),
+                                  (edge, "local-edge-serving", {"tls.crt", "tls.key"})):
+            secret = next(v["secret"] for v in pod["volumes"] if v["name"] == volume)
+            self.assertEqual(secret["secretName"], "borealis-local-edge-serving")
+            self.assertEqual({item["key"] for item in secret["items"]}, keys)
+            for mount in pod["containers"][0]["volumeMounts"]:
+                if mount["name"] in (volume, "wireguard-secrets", "aegis-mtls"):
+                    self.assertTrue(mount["readOnly"])
+
+    def test_reject_unschedulable_setup_or_stale_source(self):
+        hard = {"requiredDuringSchedulingIgnoredDuringExecution": [{"topologyKey": "kubernetes.io/hostname"}]}
+        for role, change in ((CONTROLLER, {"schedulerName": "other"}),
+                             ("api-backend", {"schedulingGates": [{"name": "await-unlock"}]}),
+                             ("webui-frontend", {"nodeSelector": {"borealis.io/engine-node": "false"}}),
+                             ("traefik-edge", {"topologySpreadConstraints": [{"whenUnsatisfiable": "DoNotSchedule"}]}),
+                             ("api-backend", {"affinity": {"podAffinity": hard}}),
+                             ("api-backend", {"affinity": {"podAntiAffinity": hard}})):
+            templates = copy.deepcopy(self.templates)
+            pod = templates[role]["spec"]["template"]["spec"]
+            for key, value in change.items():
+                if key == "affinity":
+                    pod[key].update(value)
+                else:
+                    pod[key] = value
+            with self.assertRaisesRegex(ValueError, "placement"):
+                layout.initial_node_layout(templates, "first", REV, self.images, b"local")
+        with self.assertRaisesRegex(ValueError, "API source"):
+            layout.initial_node_layout(self.templates, "first", "c" * 40, self.images, b"local")
 
     def test_no_fallback_or_live_adoption(self):
         for edit in (lambda t: t.pop(CONTROLLER), lambda t: t[CONTROLLER]["metadata"].update(uid="live"),

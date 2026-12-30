@@ -958,7 +958,17 @@ def initial_node_layout(templates, node, revision, images, network):
         if not re.fullmatch(r"(?:docker\.io/)?borealis-engine/" + re.escape(service)
                             + r"@sha256:[0-9a-f]{64}", images.get(service, "")):
             raise ValueError(f"{base}: missing verified image")
-        constraints = pod.get("affinity", {}).get("nodeAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
+        # Never delegate a bootstrap role whose template also requires an
+        # unavailable peer, custom scheduler, external gate or extra node label.
+        affinity = pod.get("affinity", {})
+        required = "requiredDuringSchedulingIgnoredDuringExecution"
+        selector = {"borealis.io/engine-node": "true"} if base == "wireguard-tunnel" else {}
+        if (pod.get("nodeSelector", {}) != selector or pod.get("schedulingGates")
+                or pod.get("schedulerName", "default-scheduler") != "default-scheduler"
+                or any(affinity.get(key, {}).get(required) for key in ("podAffinity", "podAntiAffinity"))
+                or any(c.get("whenUnsatisfiable") != "ScheduleAnyway" for c in pod.get("topologySpreadConstraints", []))):
+            raise ValueError(f"{base}: unexpected placement constraint")
+        constraints = affinity.get("nodeAffinity", {}).get(required)
         expected = {}
         if base in {"api-backend", "job-scheduler", "remote-desktop-guacd", "webui-frontend", "traefik-edge"}:
             expected["borealis.io/application-state"] = "active"
@@ -977,6 +987,12 @@ def initial_node_layout(templates, node, revision, images, network):
         layout[base] = render_node_manifest(base, service, node, revision, images, False, source,
                                             name, None, None, network, None, None, "", None,
                                             vip="", catalog=False)
+        if base == "api-backend":
+            api = layout[base]["spec"]["template"]["spec"]["containers"][0]
+            sources = [v.get("value") for v in api.get("env", []) if v.get("name") == "BOREALIS_ENGINE_SOURCE_SHA"]
+            if sources != [revision]:
+                raise ValueError("API source revision mismatch")
+            set_container_environment(api, "BOREALIS_API_BACKGROUND_LOOPS", "0")
         if predicates:
             affinity = layout[base]["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]
             term = affinity["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]

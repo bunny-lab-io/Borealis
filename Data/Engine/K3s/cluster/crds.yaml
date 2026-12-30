@@ -19,11 +19,18 @@ spec:
       schema:
         openAPIV3Schema:
           type: object
+          required: [spec]
           properties:
             spec:
               type: object
-              required: [activeSize, clusterVIP]
+              required: [activeSize]
+              x-kubernetes-validations:
+                - rule: "has(self.clusterVIP) ? !has(self.accessMode) : (has(self.accessMode) && self.accessMode == 'Direct' && self.activeSize == 1 && has(self.desiredSize) && self.desiredSize == 1)"
+                  message: Direct access requires exactly one member and no VIP
+                - rule: "!has(oldSelf.clusterVIP) || has(self.clusterVIP)"
+                  message: Preserve the cluster VIP across membership changes
               properties:
+                accessMode: {type: string, enum: [Direct]}
                 activeSize: {type: integer, enum: [1, 2, 3]}
                 desiredSize: {type: integer, enum: [1, 3]}
                 clusterVIP: {type: string, format: ipv4}

@@ -70,20 +70,23 @@ func (i *restartImage) UnderOwnership(_ context.Context, actor initialActor, dec
 	case initialClaim:
 		o.Claim = observationPresent
 		o.Claimed = o.Receipt
-	case initialSetup:
-		r.Setup = true
-	case initialRoles:
-		for name, v := range r.Roles {
-			if v.Read == observationAbsent {
-				r.Roles[name] = initialRole{observationPresent, name, true, true}
-			}
+	case initialSetup, initialRoles:
+		role := nextInitialRole(*r, i.step)
+		if role == "" {
+			return errors.New("no eligible role")
 		}
+		r.Roles[role] = initialRole{observationPresent, role, true, true}
 	case initialReady, initialUnlock, bootstrapHold:
 		return nil
 	default:
 		return errors.New("unhandled fixture transition")
 	}
 	return lostReply
+}
+
+func setupInputs(name string) initialSetupInputs {
+	return initialSetupInputs{Labels: map[string]string{"kubernetes.io/hostname": name, "borealis.io/engine-node": "true", "borealis.io/application-state": "active", "borealis.io/edge-eligible": "true"},
+		NodeReady: true, Schedulable: true, ServicesBound: true, RuntimeMounted: true, AgentStorageBound: true, EdgeTrust: true, AegisPeerTrust: true, WireGuardKeyBound: true}
 }
 
 func TestInitialHandoffRestartAtEveryBoundary(t *testing.T) {
@@ -175,12 +178,39 @@ func TestInitialHandoffRestartAtEveryBoundary(t *testing.T) {
 	}
 	image.read.Controller.InitialFieldsMatch = false
 	run(installer, bootstrapHold)
-	run(controller, initialSetup)
+	run(controller, bootstrapHold)
+	image.read.NodeName = "first"
+	image.read.SetupInputs = setupInputs("other")
+	run(controller, bootstrapHold)
+	for _, drop := range []func(*initialSetupInputs){
+		func(s *initialSetupInputs) { s.Schedulable = false }, func(s *initialSetupInputs) { s.AgentStorageBound = false },
+		func(s *initialSetupInputs) { s.AegisPeerTrust = false }, func(s *initialSetupInputs) { s.WireGuardKeyBound = false },
+		func(s *initialSetupInputs) { s.EdgeTrust = false }, func(s *initialSetupInputs) { delete(s.Labels, "borealis.io/edge-eligible") },
+	} {
+		image.read.SetupInputs = setupInputs("first")
+		drop(&image.read.SetupInputs)
+		run(controller, bootstrapHold)
+	}
+	image.read.SetupInputs = setupInputs("first")
+	for range setupRoles {
+		run(controller, initialSetup)
+	}
+	run(controller, bootstrapHold)
+	image.read.Setup = true
 	run(controller, initialUnlock)
+	for _, role := range setupRoles {
+		image.read.Roles[role] = initialRole{Read: observationPresent, UID: role, Owned: true}
+		run(controller, bootstrapHold)
+		image.read.Roles[role] = initialRole{Read: observationAbsent}
+		run(controller, initialSetup)
+		run(controller, initialUnlock)
+	}
 	image.read.Unlocked = true
 	run(controller, bootstrapHold)
 	image.read.Keys = true
-	run(controller, initialRoles)
+	for range len(permanentRoles) - len(setupRoles) {
+		run(controller, initialRoles)
+	}
 	image.read.Scheduler = true
 	image.read.Hosting = true
 	image.read.Edge = true

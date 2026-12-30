@@ -1,0 +1,99 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
+)
+
+var errBootstrapPassive = errors.New("unverified controller startup authority")
+
+type initialControllerBoundary interface {
+	initialBoundary
+	controllerOwnership(context.Context, string) (sealed, claimed, completed bool, err error)
+}
+
+// Supplied only by the protected startup adapter. A durable completion
+// receipt records past work. It cannot replace current runtime authority.
+type initialControllerStartup struct {
+	boundary      initialControllerBoundary
+	deploymentUID string
+	current       func(context.Context) bool
+}
+type controllerStage struct{ sealed, claimed, completed bool }
+
+func (s *initialControllerStartup) stage(ctx context.Context) (controllerStage, error) {
+	if s.boundary == nil || s.deploymentUID == "" || ctx.Err() != nil || clusterbootstrap.IsPairExecutor() {
+		return controllerStage{}, errBootstrapPassive
+	}
+	sealed, claim, done, err := s.boundary.controllerOwnership(ctx, s.deploymentUID)
+	if err != nil || (!sealed && claim) || (!claim && done) {
+		return controllerStage{}, errors.Join(errBootstrapPassive, err)
+	}
+	return controllerStage{sealed, claim, done}, nil
+}
+
+func (s *initialControllerStartup) serving(ctx context.Context) bool {
+	return s.current != nil && ctx.Err() == nil && s.current(ctx)
+}
+
+func (s *initialControllerStartup) openStore(cfg gatewayConfig) (operatorStore, func(), error) {
+	if s == nil {
+		return openPairControllerStore(cfg)
+	}
+	// Normal startup owns schema reconciliation. Passive startup has no
+	// such privilege, even before the first tick or a failed connection.
+	db, err := openPostgresPool(cfg, true)
+	if err != nil {
+		return nil, nil, err
+	}
+	return &postgresOperatorStore{db: db}, func() { _ = db.Close() }, nil
+}
+
+func (s *initialControllerStartup) reconcile(ctx context.Context, holder string, clock func() time.Time) error {
+	return s.boundary.UnderOwnership(ctx, controller, func(r initialRead) bootstrapAction {
+		if ctx.Err() != nil || r.Actor != controller || r.ControllerUID != s.deploymentUID || r.Owner.Holder != holder || holder == "" {
+			return bootstrapHold
+		}
+		return initialStep(r, clock())
+	})
+}
+
+func (s *initialControllerStartup) protect(next http.Handler) http.Handler {
+	if s == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		get := r.Method == http.MethodGet && r.URL.RawPath == ""
+		if get && (r.URL.Path == "/startup" || r.URL.Path == "/live") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		stage, err := s.stage(ctx)
+		// A claimed controller can become Ready during restricted setup.
+		// All administrative brokers still require completed initialization.
+		if err == nil && stage.claimed && ((get && r.URL.Path == "/ready") || (stage.completed && s.serving(ctx))) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ok": false, "reason": "controller_passive"})
+	})
+}
+
+func (c *clusterController) maintainSSH(ctx context.Context) {
+	if time.Now().Before(c.nextSSHCleanup) {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := c.store.cleanupClusterSSHCredentials(cleanupCtx); err != nil {
+		log.Printf("cluster SSH credential cleanup unavailable")
+	}
+	c.nextSSHCleanup = time.Now().Add(30 * time.Second)
+}

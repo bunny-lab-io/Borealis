@@ -136,6 +136,9 @@ type clusterControllerStepRunner interface {
 type clusterController struct {
 	sourceStage                *clusterSSHSourceStage
 	leaseTransport             leaseExecutor
+	startup                    *initialControllerStartup
+	nextSSHCleanup             time.Time
+	scratchReady               bool
 	leaseConfirmedAt           atomic.Pointer[time.Time]
 	store                      *postgresOperatorStore
 	runner                     clusterControllerStepRunner
@@ -304,7 +307,13 @@ func clusterControllerMode() bool {
 }
 
 func runClusterController(ctx context.Context, cfg gatewayConfig) error {
-	operatorStore, closeStore, err := openPairControllerStore(cfg)
+	return runClusterControllerWithStartup(ctx, cfg, nil)
+}
+
+// Only the existing controller selects nil. There is no environment flag to
+// promote a bootstrap controller, or to opt out of an unfinished handoff.
+func runClusterControllerWithStartup(ctx context.Context, cfg gatewayConfig, startup *initialControllerStartup) error {
+	operatorStore, closeStore, err := startup.openStore(cfg)
 	if err != nil {
 		return err
 	}
@@ -327,7 +336,7 @@ func runClusterController(ctx context.Context, cfg gatewayConfig) error {
 		actionImage:      strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_ACTION_IMAGE")),
 		soak:             envDurationSeconds("BOREALIS_CLUSTER_MIN_READY_SOAK_SECONDS", 30*time.Second),
 	}
-	controller := &clusterController{store: store, runner: runner, holder: holder, now: time.Now, maxIdleConnections: cfg.DBMaxIdleConns, leaseTransport: &postgresLeaseTransport{dsn: normalizePostgresDriverURL(cfg)}}
+	controller := &clusterController{startup: startup, store: store, runner: runner, holder: holder, now: time.Now, maxIdleConnections: cfg.DBMaxIdleConns, leaseTransport: &postgresLeaseTransport{dsn: normalizePostgresDriverURL(cfg)}}
 	defer controller.discardSourceStage()
 	runner.persistRemovalFence = controller.persistRemovalFence
 	runner.recordOperationSoak = controller.recordOperationSoak
@@ -355,22 +364,17 @@ func runClusterController(ctx context.Context, cfg gatewayConfig) error {
 			return err
 		}
 	}
-	if err := initializeSSHSourceScratch(); err != nil {
-		return err
+	if startup == nil {
+		if err := initializeSSHSourceScratch(); err != nil {
+			return err
+		}
 	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	log.Printf("borealis-cluster-controller started holder=%s", holder)
-	nextSSHCleanup := time.Time{}
 	for {
-		if !time.Now().Before(nextSSHCleanup) {
-			cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 5*time.Second)
-			cleanupErr := store.cleanupClusterSSHCredentials(cleanupCtx)
-			cleanupCancel()
-			if cleanupErr != nil {
-				log.Printf("cluster SSH credential cleanup unavailable")
-			}
-			nextSSHCleanup = time.Now().Add(30 * time.Second)
+		if startup == nil {
+			controller.maintainSSH(ctx)
 		}
 		if err := controller.runOnce(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			log.Printf("cluster controller reconcile failed: %v", err)
@@ -421,7 +425,7 @@ func (c *clusterController) healthServer() *http.Server {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
-	return &http.Server{Addr: net.JoinHostPort("0.0.0.0", envDefault("BOREALIS_CLUSTER_CONTROLLER_PORT", "8090")), Handler: mux,
+	return &http.Server{Addr: net.JoinHostPort("0.0.0.0", envDefault("BOREALIS_CLUSTER_CONTROLLER_PORT", "8090")), Handler: c.startup.protect(mux),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 40 * time.Second, IdleTimeout: 15 * time.Second, MaxHeaderBytes: 16 << 10}
 }
 
@@ -431,6 +435,12 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 			c.returnSoak = automaticReturnSoak{}
 		}
 	}()
+	if c.startup != nil {
+		stage, err := c.startup.stage(ctx)
+		if err != nil || !stage.sealed {
+			return err
+		}
+	}
 	owned, err := c.acquireLease(ctx)
 	if err != nil || !owned {
 		c.returnSoak = automaticReturnSoak{}
@@ -448,6 +458,25 @@ func (c *clusterController) runOnce(ctx context.Context) (result error) {
 	c.store.db.SetMaxIdleConns(c.maxIdleConnections)
 	defer leaseGuard.Close()
 	runCtx := leaseGuard.Context()
+	if c.startup != nil {
+		stage, err := c.startup.stage(runCtx)
+		if err != nil || !stage.sealed {
+			return err
+		}
+		if !stage.completed {
+			return c.startup.reconcile(runCtx, c.holder, c.now)
+		}
+		if !c.startup.serving(runCtx) {
+			return errBootstrapPassive
+		}
+		if !c.scratchReady {
+			if err := initializeSSHSourceScratch(); err != nil {
+				return err
+			}
+			c.scratchReady = true
+		}
+		c.maintainSSH(runCtx)
+	}
 	if clusterbootstrap.IsPairExecutor() {
 		return c.runReservedPair(runCtx)
 	}
@@ -4029,7 +4058,27 @@ func (r *kubernetesClusterStepRunner) reconcileNodeRuntime(ctx context.Context, 
 }
 
 func clusterResourceState(state clusterControllerState) (map[string]any, map[string]any, error) {
-	if !clusterUUIDRE.MatchString(state.ClusterID) || !state.Enabled {
+	return projectClusterResource(state, false)
+}
+
+// Only a verified first-member receipt can select direct access. An empty
+// address from a failed or partial ordinary observation never enables it.
+func initialClusterResource(state clusterControllerState, receipt bootstrapDecision) (map[string]any, map[string]any, error) {
+	seed := receipt.Seed
+	if !seed.valid() || receipt.DatabaseUID == "" || receipt.KubeSystemUID == "" ||
+		state.ClusterID != seed.ClusterID || state.BaselineSHA != seed.SourceSHA ||
+		state.HMRState != "inactive" || state.HMRNodeID != "" || state.ActiveOperation != "" ||
+		!validClusterBaselineRelease(state.BaselineRelease, state.BaselineSHA) ||
+		state.ActiveSize != 1 || state.DesiredSize != 1 ||
+		(!state.Enabled && state.Status != "Initializing") ||
+		(state.Enabled && (state.Status != "Healthy" || receipt.ProjectionUID == "")) {
+		return nil, nil, errors.New("unverified first member projection")
+	}
+	return projectClusterResource(state, true)
+}
+
+func projectClusterResource(state clusterControllerState, initial bool) (map[string]any, map[string]any, error) {
+	if !clusterUUIDRE.MatchString(state.ClusterID) || (!state.Enabled && !initial) {
 		return nil, nil, errors.New("cluster custom-resource identity is invalid")
 	}
 	supportedMembership := (state.ActiveSize == 1 && (state.DesiredSize == 1 || state.DesiredSize == 3)) || (state.ActiveSize == 3 && state.DesiredSize == 3)
@@ -4038,13 +4087,18 @@ func clusterResourceState(state clusterControllerState) (map[string]any, map[str
 		return nil, nil, errors.New("cluster custom-resource size is invalid")
 	}
 	clusterVIP := firstText(state.ControlPlaneVIP, state.EdgeVIP)
-	if len(validateClusterIP("cluster_vip", clusterVIP)) != 0 || (state.ControlPlaneVIP != "" && state.EdgeVIP != "" && state.ControlPlaneVIP != state.EdgeVIP) {
+	direct := initial && state.ControlPlaneVIP == "" && state.EdgeVIP == ""
+	if !direct && (len(validateClusterIP("cluster_vip", clusterVIP)) != 0 || (state.ControlPlaneVIP != "" && state.EdgeVIP != "" && state.ControlPlaneVIP != state.EdgeVIP)) {
 		return nil, nil, errors.New("cluster custom-resource Cluster Virtual IP is invalid")
 	}
 	spec := map[string]any{
 		"activeSize":  state.ActiveSize,
 		"desiredSize": state.DesiredSize,
-		"clusterVIP":  clusterVIP,
+	}
+	if direct {
+		spec["accessMode"] = "Direct"
+	} else {
+		spec["clusterVIP"] = clusterVIP
 	}
 	if clusterReleaseRE.MatchString(state.BaselineRelease) || validClusterBaselineRelease(state.BaselineRelease, state.BaselineSHA) {
 		spec["baselineRelease"] = state.BaselineRelease
