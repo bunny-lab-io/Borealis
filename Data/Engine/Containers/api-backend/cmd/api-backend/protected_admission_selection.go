@@ -20,6 +20,9 @@ func (p protectedExpansionEvidence) writer(k *kubernetesAPIClient, origin expans
 	if err != nil {
 		return expansionWriter{}, err
 	}
+	if p.proof != nil {
+		w.witness = p.witness
+	}
 	w.selectProof = func(ctx context.Context, id string, attempt int64) (expansionWriter, error) {
 		if p.proof == nil || p.witness == nil || !vipScopeUUID(id) || id == origin.Operation || attempt <= 0 || ctx.Err() != nil {
 			return expansionWriter{}, errExpansionHeld

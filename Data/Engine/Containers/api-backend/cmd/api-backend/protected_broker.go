@@ -4,15 +4,63 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 const protectedControllerPath = "/internal/cluster/protected-observation"
 
+// Local key availability can veto readiness. It cannot confer authority.
+// The receiver independently binds it to the deployed API, transport peer,
+// process, revision, installation and mounted public identity.
+type coldAPIStatus struct{ last atomic.Pointer[apiPresence] }
+
+// Replies can arrive out of order on independent connections. A delayed
+// positive report cannot replace a newer veto. Locked wins a timestamp tie.
+func (s *coldAPIStatus) record(q protectedObservationRequest, address string) {
+	// A liveness probe has no process key to report.
+	if !q.KeyReported {
+		return
+	}
+	next := &apiPresence{q, address}
+	for {
+		old := s.last.Load()
+		if old != nil && (old.q.Expires > q.Expires || old.q.Expires == q.Expires && !old.q.Wire.bound()) {
+			return
+		}
+		if s.last.CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+type apiPresence struct {
+	q       protectedObservationRequest
+	address string
+}
+type localAPIKey struct {
+	a    *goAegisService
+	wire initialWireGuardBinding
+}
+
+var protectedAPIKey atomic.Pointer[localAPIKey]
+
+func observeAPIKey(cfg gatewayConfig, a *goAegisService) func() {
+	if cfg.protected == nil || a == nil {
+		return func() {}
+	}
+	key := &localAPIKey{a, cfg.initialWireGuard}
+	protectedAPIKey.Store(key)
+	return func() { protectedAPIKey.CompareAndSwap(key, nil) }
+}
+
 type protectedObservationRequest struct {
+	KeyReported                             bool
+	Wire                                    initialWireGuardBinding
 	Role, Challenge, Revision, Installation string
 	Target                                  protectedLaunchTarget
 	Expires                                 int64
@@ -22,6 +70,7 @@ type protectedObservationRequest struct {
 // enforces the actual receipt, lease, transaction and installation lock.
 // No private process pointer, K8s credential or execution token crosses.
 type protectedObservation struct {
+	PairReady                                              bool
 	Settlement                                             bool
 	Request                                                protectedObservationRequest
 	Launch                                                 protectedLaunchProof
@@ -61,6 +110,11 @@ func (c *clusterController) sendProtectedObservation(w http.ResponseWriter, r *h
 	}
 	ctx, cancel := context.WithDeadline(context.WithValue(r.Context(), protectedLaunchTarget{}, q.Target), time.UnixMilli(q.Expires))
 	defer cancel()
+	if q.Role == "api-backend" && c != nil && c.startup != nil && c.startup.apiStatus != nil && q.Expires <= time.Now().Add(clusterControllerLeaseRenewInterval).UnixMilli() && vipScopeUUID(q.Challenge) {
+		if address, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && recoveryApplicationIP(address) && vipScopeUUID(q.Target.PodUID) {
+			c.startup.apiStatus.record(q, address)
+		}
+	}
 	p, err := c.protectedLaunch(ctx, q.Role)
 	if err != nil || !q.valid(p, time.Now()) {
 		return errBootstrapPassive
@@ -71,11 +125,12 @@ func (c *clusterController) sendProtectedObservation(w http.ResponseWriter, r *h
 		return errBootstrapPassive
 	}
 	writer := runner.protected
-	if !p.Setup && writer.runtime != nil {
+	if !p.Setup && !p.Resume && p.Maintenance == nil && writer.runtime != nil {
 		s := writer.runtime.latest.Load()
 		g, err := writer.observedGrant(true)
 		if err == nil && s != nil && s.grant == g && g.owner.Holder == p.Holder && g.owner.Generation == p.Generation && writer.origin == p.Origin && s.continuity != "" {
 			reply.bind(s)
+			reply.PairReady = !s.settlement && s.size == 1 && writer.selectProof != nil && writer.witness != nil
 		}
 	}
 	a, err := clusterSSHSourceBrokerCipher(secret, "response")
@@ -107,7 +162,7 @@ func (o *protectedObservation) bind(s *expansionSample) {
 
 func (o protectedObservation) adopt(w *expansionWriter, previous *expansionSample, now time.Time) error {
 	p, f := o.Launch, o.Fence
-	if w == nil || w.runtime == nil || p.Setup || p.Origin != w.origin || !o.Request.valid(p, now) || o.Owner.Holder != p.Holder || o.Owner.Generation != p.Generation ||
+	if w == nil || w.runtime == nil || p.Setup || p.Resume || p.Maintenance != nil || p.Origin != w.origin || !o.Request.valid(p, now) || o.Owner.Holder != p.Holder || o.Owner.Generation != p.Generation ||
 		f.Closed || f.Installation != p.Origin.Installation || f.Database != p.Origin.Database || f.System != p.Origin.System || f.Projection != p.Origin.Projection ||
 		(o.Size != 1 && o.Size != 3) || (o.Size == 1 && f != p.Origin) || (o.Size == 3 && (f.Epoch <= p.Origin.Epoch || !vipScopeUUID(f.Operation))) ||
 		o.Continuity == "" || o.Timeline == 0 || o.Primary == "" || o.Storage == "" || o.History == "" || o.Address == "" ||
@@ -123,7 +178,7 @@ func (o protectedObservation) adopt(w *expansionWriter, previous *expansionSampl
 		end = p.Until
 	}
 	s := expansionSample{grant: expansionGrant{owner: o.Owner, fence: f, until: end, lineup: l, scope: new(byte)}, observed: o.Observed, until: end,
-		address: o.Address, policy: o.Policy, size: o.Size, renewal: o.Renewal, expiry: o.Expiry, continuity: o.Continuity, settlement: o.Settlement}
+		address: o.Address, policy: o.Policy, size: o.Size, renewal: o.Renewal, expiry: o.Expiry, continuity: o.Continuity, settlement: o.Settlement, pairReady: o.PairReady && !o.Settlement && o.Size == 1}
 	if s.continues(previous, now) && previous.continuity == s.continuity {
 		s.grant.scope = previous.grant.scope
 	}
@@ -154,6 +209,17 @@ func (c *clusterSSHSourceBrokerClient) protectedObservation(ctx context.Context,
 	q := protectedObservationRequest{Role: role, Challenge: strings.ToLower(id), Expires: expires.UnixMilli(),
 		Revision: os.Getenv("BOREALIS_ENGINE_SOURCE_SHA"), Installation: os.Getenv("BOREALIS_INSTALLATION_ID"),
 		Target: protectedLaunchTarget{os.Getenv("BOREALIS_ENGINE_POD_NAME"), os.Getenv("BOREALIS_ENGINE_POD_UID"), os.Getenv("BOREALIS_ENGINE_NODE_NAME")}}
+	if role == "api-backend" {
+		if current := protectedAPIKey.Load(); current != nil && current.wire.bound() {
+			q.KeyReported = true
+			current.a.mu.RLock()
+			ready := len(current.a.key) == aegisKeyLength
+			current.a.mu.RUnlock()
+			if ready {
+				q.Wire = current.wire
+			}
+		}
+	}
 	wire, err := sealInternalObservation(c.requestCipher, protectedControllerPath, q)
 	if err != nil {
 		return none, errBootstrapPassive
@@ -203,7 +269,7 @@ func (c *clusterSSHSourceBrokerClient) protectedObservation(ctx context.Context,
 	return none, errBootstrapPassive
 }
 
-func (w *expansionWriter) followProtectedController(ctx context.Context, role string) error {
+func (w *expansionWriter) followProtectedController(ctx context.Context, launch protectedLaunchProof, last *atomic.Pointer[protectedLaunchProof]) error {
 	if w == nil || w.runtime == nil {
 		return errExpansionHeld
 	}
@@ -216,8 +282,14 @@ func (w *expansionWriter) followProtectedController(ctx context.Context, role st
 	defer t.Stop()
 	for ctx.Err() == nil {
 		previous := w.runtime.latest.Load()
-		o, err := c.protectedObservation(ctx, role)
-		if err != nil || ctx.Err() != nil || o.adopt(w, previous, time.Now()) != nil {
+		o, err := c.protectedObservation(ctx, launch.Role)
+		valid := err == nil && ctx.Err() == nil && launch.sameProcess(o.Launch)
+		if valid && launch.Maintenance != nil && o.Launch.Maintenance != nil && *launch.Maintenance == *o.Launch.Maintenance {
+			last.Store(&o.Launch)
+		} else {
+			last.Store(nil)
+		}
+		if !valid || o.adopt(w, previous, time.Now()) != nil {
 			w.runtime.latest.CompareAndSwap(previous, &expansionSample{until: time.Now()})
 		}
 		select {

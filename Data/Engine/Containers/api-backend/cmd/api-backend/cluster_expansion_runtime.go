@@ -21,7 +21,7 @@ type expansionSample struct {
 	grant                 expansionGrant
 	observed, until       time.Time
 	address, policy       string
-	settlement            bool
+	settlement, pairReady bool
 	continuity            string // Opaque continuity marker for process boundaries, never an authorization.
 	size, renewal, expiry int64
 }

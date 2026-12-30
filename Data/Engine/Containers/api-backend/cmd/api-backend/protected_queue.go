@@ -17,6 +17,11 @@ func (c protectedConnector) enqueuePair(ctx context.Context, actor string, sourc
 	if c.pool == nil || c.writer.runtime == nil || source.ActiveSize != 1 || source.DesiredSize != 1 || len(targets) != 2 {
 		return nil, errClusterConflict
 	}
+	// The cold singleton can serve without having a paired WAL witness.
+	// Do not durably queue work that its controller cannot reconcile.
+	if sample := c.writer.runtime.latest.Load(); sample == nil || !sample.pairReady {
+		return nil, errExpansionHeld
+	}
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
 	return queueSSHInspections(ctx, c.pool, &c.writer, actor, source, targets)
