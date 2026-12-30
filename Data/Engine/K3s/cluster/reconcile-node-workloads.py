@@ -778,6 +778,26 @@ def reconcile_one(
     source = load_json(f"deployment/{base}") or active
     if not source:
         raise RuntimeError(f"required deployment template {base} does not exist")
+    manifest = render_node_manifest(base, service, node, revision, images, candidate, source, name,
+                                    existing, active, network, incumbent, previous, legacy_login_image, withdrawn_uid)
+    spec = manifest["spec"]
+    kubectl(
+        "apply",
+        "--server-side",
+        "--force-conflicts",
+        "--field-manager=borealis-node-workloads",
+        "-f",
+        "-",
+        stdin=json.dumps(manifest),
+    )
+    if spec["replicas"] > 0:
+        kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{name}", "--timeout=10m")
+    return name
+
+
+def render_node_manifest(base, service, node, revision, images, candidate, source, name,
+                         existing, active, network, incumbent, previous, legacy_login_image, withdrawn_uid,
+                         *, vip=None, catalog=None):
     manifest = {
         "apiVersion": "apps/v1",
         "kind": "Deployment",
@@ -839,7 +859,7 @@ def reconcile_one(
         container["imagePullPolicy"] = "IfNotPresent"
     if base in {"api-backend", "borealis-cluster-controller"}:
         mount_cluster_scratch(pod_spec, containers[0])
-        mount_development_catalog(pod_spec, containers[0], development_catalog_enabled())
+        mount_development_catalog(pod_spec, containers[0], (development_catalog_enabled() if catalog is None else catalog))
     if base in ("api-backend", "traefik-edge"):
         if (network or edge_network_mode()) == b"local":
             mount_local_tls(pod_spec, base)
@@ -855,7 +875,7 @@ def reconcile_one(
         set_container_environment(containers[0], SITE_WORKER_IMAGE_ENV[base], worker_image_policy(base, images, incumbent))
     if base == "borealis-operator":
         set_container_environment(containers[0], "BOREALIS_LEGACY_WORKER_LOGIN_IMAGE", legacy_login_image)
-        set_container_environment(containers[0], "BOREALIS_CLUSTER_EDGE_VIP", cluster_virtual_ip())
+        set_container_environment(containers[0], "BOREALIS_CLUSTER_EDGE_VIP", (cluster_virtual_ip() if vip is None else vip))
     if base in ("api-backend", "borealis-operator", "job-scheduler"):
         set_container_environment(containers[0], "BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
     if base == "job-scheduler":
@@ -884,7 +904,7 @@ def reconcile_one(
         environment.extend({"name": name, "valueFrom": {"fieldRef": {"apiVersion": "v1", "fieldPath": field}}}
                            for name, field in identity_fields.items())
     if base in {"api-backend", "wireguard-tunnel"}:
-        cluster_vip = cluster_virtual_ip()
+        cluster_vip = (cluster_virtual_ip() if vip is None else vip)
         set_container_environment(containers[0], "BOREALIS_CLUSTER_EDGE_VIP", cluster_vip)
         mount_shared_wireguard_keys(base, pod_spec, containers[0])
     if base == "api-backend":
@@ -907,18 +927,61 @@ def reconcile_one(
     else:
         spec["minReadySeconds"] = max(15, int(spec.get("minReadySeconds") or 0))
         spec["strategy"] = {"type": "RollingUpdate", "rollingUpdate": {"maxUnavailable": 0, "maxSurge": 1}}
-    kubectl(
-        "apply",
-        "--server-side",
-        "--force-conflicts",
-        "--field-manager=borealis-node-workloads",
-        "-f",
-        "-",
-        stdin=json.dumps(manifest),
-    )
-    if spec["replicas"] > 0:
-        kubectl("-n", NAMESPACE, "rollout", "status", f"deployment/{name}", "--timeout=10m")
-    return name
+    return manifest
+
+
+def initial_node_layout(templates, node, revision, images, network):
+    """In-memory release templates only. No discovery, generic replica defaults or apply.
+
+    The installer may create only the final controller. All remaining objects
+    belong to the claimed controller, subject to the setup and unlock gates.
+    """
+    if (not NODE_RE.fullmatch(node) or not SHA_RE.fullmatch(revision) or network not in (b"local", b"public")
+            or set(templates) != set(DEPLOYMENT_SERVICES)):
+        raise ValueError("incomplete first member inputs")
+    if "@sha256:" not in staged_site_worker_image(images):
+        raise ValueError("Site Worker digest required")
+    layout = {}
+    for base, service in DEPLOYMENT_SERVICES.items():
+        source = templates[base]
+        meta, spec = source["metadata"], source["spec"]
+        pod = spec["template"]["spec"]
+        if (source.get("kind") != "Deployment" or source.get("apiVersion") != "apps/v1"
+                or meta.get("namespace") != NAMESPACE or meta.get("name") != base
+                or set(meta) - {"name", "namespace", "labels", "annotations"}
+                or "status" in source or spec["selector"].get("matchExpressions")
+                or spec["selector"]["matchLabels"].get("app.kubernetes.io/name") != base
+                or "nodeName" in pod
+                or len(pod["containers"]) != 1 or not pod["containers"][0].get("readinessProbe")
+                or pod.get("initContainers")):
+            raise ValueError(f"{base}: expected unbound release template")
+        if not re.fullmatch(r"(?:docker\.io/)?borealis-engine/" + re.escape(service)
+                            + r"@sha256:[0-9a-f]{64}", images.get(service, "")):
+            raise ValueError(f"{base}: missing verified image")
+        constraints = pod.get("affinity", {}).get("nodeAffinity", {}).get("requiredDuringSchedulingIgnoredDuringExecution")
+        expected = {}
+        if base in {"api-backend", "job-scheduler", "remote-desktop-guacd", "webui-frontend", "traefik-edge"}:
+            expected["borealis.io/application-state"] = "active"
+        if base == "job-scheduler":
+            expected["borealis.io/scheduler-eligible"] = "true"
+        if base == "traefik-edge":
+            expected["borealis.io/edge-eligible"] = "true"
+        terms = (constraints or {}).get("nodeSelectorTerms", [])
+        predicates = terms[0].get("matchExpressions", []) if terms else []
+        if (len(terms) != int(bool(expected)) or len(predicates) != len(expected)
+                or any(t.get("matchFields") for t in terms)
+                or {p["key"]: p["values"] for p in predicates if p["operator"] == "In"}
+                != {key: [value] for key, value in expected.items()}):
+            raise ValueError(f"{base}: unexpected placement constraint")
+        name = deployment_name(base, node)
+        layout[base] = render_node_manifest(base, service, node, revision, images, False, source,
+                                            name, None, None, network, None, None, "", None,
+                                            vip="", catalog=False)
+        if predicates:
+            affinity = layout[base]["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]
+            term = affinity["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]
+            term["matchExpressions"].extend(copy.deepcopy(predicates))
+    return layout
 
 
 def promotion_selector(
