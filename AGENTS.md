@@ -45,6 +45,8 @@ Codex does not automatically import arbitrary Markdown. **Open and read** every 
 
 **Observe once. Qualify once. Approve once. Execute the approved plan. Verify meaningful outcomes. Reconcile uncertain work. Self-heal when necessary.**
 
+Give each responsibility one authoritative owner. Resume from proven effects. Verify service readiness and execution authority separately. Measure operational cost.
+
 Use this approach in both the product and your own work. Reuse verified prerequisites and completed work while their dependencies remain valid. Check changing authority and immediate safety when needed. Monitor operational health separately. Establish actual effects before repeating uncertain actions. Never trade a safety property for fewer observations.
 
 Observe, diagnose, adapt, verify and discuss. Prefer the smallest coherent correction to the demonstrated cause. Preserve working behavior and supported operator paths. Use deterministic fixtures, then affected integration and live checks as warranted. Pursue direct blockers autonomously. Avoid unrelated expansion. Report meaningful progress and genuinely unresolved decisions.

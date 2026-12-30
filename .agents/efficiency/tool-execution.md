@@ -9,4 +9,6 @@ Use a small deterministic computation for deterministic work. Choose the runtime
 5. Preserve reproducible evidence outside tracked source. Record source, scope, time, command, return code, filters and protected evidence location. Retain necessary originals securely, encrypt sensitive evidence and disclose only allowlisted fields. Never print secret payloads, raw authentication responses or unbounded binary output.
 6. Keep unexpected warnings, errors, skipped or incomplete validation, uncertain effects, security findings and integrity risks visible. Inspect protected originals if summaries are incomplete or contradictory. Empty output cannot establish absence without successful coverage. Reuse verified results only while relevant inputs and validity conditions hold.
 
+Reuse observations while their identity, dependencies and freshness conditions hold. Record elapsed work and waiting separately, transferred and reused bytes, repeated reads, attempts, intervention and observed outcome where material. Compare equivalent workloads. Preserve relevant failures and uncertainty. Claim improvements only from measurements.
+
 For repeated transformations use existing tools first. A short one-off calculation need not become a repository utility.
