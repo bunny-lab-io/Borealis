@@ -67,7 +67,7 @@ func composeColdController(ctx context.Context, cfg gatewayConfig, db *sql.DB, k
 		return s, &expansionWriter{origin: a.Origin, runtime: new(expansionRuntime)}, err
 	}
 	var status coldAPIStatus
-	runtime := &coldRuntime{a: a, db: db, k: &local, api: &status, holder: pod, revision: rev}
+	runtime := &coldRuntime{a: a, controller: p, db: db, k: &local, api: &status, holder: pod, revision: rev}
 	w, err := (protectedExpansionEvidence{gate: runtime.locked}).writer(&local, a.Origin)
 	if err != nil {
 		return nil, nil, err
@@ -90,17 +90,6 @@ func composeColdController(ctx context.Context, cfg gatewayConfig, db *sql.DB, k
 	s.completed = func() bool { return h.launchState.completed.Load() != nil }
 	s.apiStatus = &status
 	h.bindRuntime(s, &w)
-	acquire := s.acquire
-	s.acquire = func(ctx context.Context) (controllerLeaseRoute, bool) {
-		// A long update may outlive its first native observation. Its
-		// renewal loop must refresh the evidence without replaying the step.
-		if v := runtime.voter.Load(); v == nil || time.Until(v.until) <= clusterControllerLeaseRenewInterval {
-			if cold.refreshVoter(ctx, s.holder) != nil {
-				return controllerLeaseRoute{}, false
-			}
-		}
-		return acquire(ctx)
-	}
 	if enabled {
 		h.launchState.completed.Store(&a.WireGuard)
 	}
@@ -155,12 +144,9 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
 	defer cancel()
 	if s.completed() {
-		// A successor can verify provenance without the founder. Only
-		// the unchanged singleton uses the original native voter check.
-		if b.host.controller.member.Name != b.a.Member.Name {
-			return nil
-		}
-		return b.refreshVoter(ctx, c.holder)
+		// The first lease route and subsequent renewals both sample the
+		// current roster alongside the SQL tenure, never through an action Job.
+		return nil
 	}
 	hold := func(err error) error { b.last.Store(nil); return errors.Join(errBootstrapPassive, err) }
 	a, enabled, err := readInitialAuthority(ctx, s.pendingDB, b.a.Seed.ClusterID)

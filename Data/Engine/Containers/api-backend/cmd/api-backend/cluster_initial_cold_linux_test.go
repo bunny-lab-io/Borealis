@@ -44,7 +44,11 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		return
 	}
 	exercisePlacementObjects(t, []string{"all"}, func(t *testing.T, _ string, p initialControllerPlan, r initialRead, objects map[string]map[string]any, _ map[string]protectedLaunchTarget) {
-		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+		budget := 40 * time.Second
+		if os.Getenv("BOREALIS_TEST_VOTER_RENEWALS") == "measure" {
+			budget += 40 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
 		must := func(err error) {
 			t.Helper()
@@ -361,33 +365,8 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		beforeSQL := counts()[initialSQLTenure] + counts()[initialSQLReadback]
 		run("voter")
 		h.controller.podUID = uid
-		b := coldInitialController{a: a, host: h, holder: holder, runtime: &coldRuntime{a: a, db: db, k: k, holder: holder, revision: s.SourceSHA}}
-		sample := func(name string, ticks int, want int) {
-			t.Helper()
-			facility.takeCost()
-			for range ticks {
-				call, end := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
-				err := b.refreshVoter(call, holder)
-				end()
-				must(err)
-			}
-			cost := facility.takeCost()
-			t.Logf("%s ticks=%d %+v", name, ticks, cost)
-			if cost.jobs != want || cost.voters != want {
-				t.Errorf("%s unexpected observation cost", name)
-			}
-		}
-		sample("fresh voter", 1, 1)
-		sample("healthy", 7, 0)
-		near := *b.runtime.voter.Load()
-		near.until = time.Now().Add(clusterControllerLeaseRenewInterval - time.Second)
-		b.runtime.voter.Store(&near)
-		sample("renewal", 1, 1)
-		sample("renewed", 1, 0)
-		prior := *b.runtime.voter.Load()
-		prior.owner.Attempt++
-		b.runtime.voter.Store(&prior)
-		sample("changed operation attempt", 1, 1)
+		b := &coldRuntime{a: a, db: db, k: k, controller: h.controller, holder: holder, revision: s.SourceSHA}
+		exerciseVoterRefresh(t, ctx, b, facility, boot)
 		// Retain immutable origin while changing the selected deployment and current
 		// member. Removing access to the fixture journal is independent of SQL.
 		if counts()[initialSQLTenure]+counts()[initialSQLReadback] != beforeSQL {
@@ -731,4 +710,157 @@ func (f *coldControlFixture) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	f.t.Errorf("unexpected fixture request %s %s", r.Method, path)
 	w.WriteHeader(400)
+}
+
+type voterQueries struct {
+	*sql.DB
+	count int
+}
+
+func (v *voterQueries) QueryRowContext(ctx context.Context, stmt string, args ...any) *sql.Row {
+	v.count++
+	return v.DB.QueryRowContext(ctx, stmt, args...)
+}
+
+// The tenure reads and renewal statement use PostgreSQL. Kubernetes and
+// the native roster are isolated fixtures. The socket has separate peer tests.
+func exerciseVoterRefresh(t *testing.T, ctx context.Context, b *coldRuntime, facility *coldControlFixture, boot string) {
+	t.Helper()
+	a := b.a
+	var completion string
+	if err := b.db.QueryRowContext(ctx, "SELECT config_json::jsonb->>'initial_completion' FROM engine.cluster_state WHERE id=1").Scan(&completion); err != nil {
+		t.Fatal(err)
+	}
+	count := &voterQueries{DB: b.db}
+	requests := 0
+	observe := func(ctx context.Context, q clusterbootstrap.VoterRequest) (clusterbootstrap.VoterObservation, error) {
+		requests++
+		if !q.Valid(time.Now()) || q.ControllerPod != b.controller.podUID || q.Deployment != a.Deployment || q.Holder != b.holder || q.Completion != completion || q.Binding != initialDigest(a.initialIntent) {
+			t.Fatal("invalid observation binding")
+		}
+		return clusterbootstrap.VoterObservation{Boot: boot, Roster: clusterbootstrap.K3sMembership{Voting: true, LocalID: a.Member.VoterID, Members: []clusterbootstrap.K3sEtcdMember{{ID: a.Member.VoterID, Name: a.VoterName, Address: a.Member.Address}}}}, ctx.Err()
+	}
+	var e topologyEvidence
+	sample := func(name string, ticks, want int) {
+		t.Helper()
+		facility.takeCost()
+		prior, reads := requests, count.count
+		start := time.Now()
+		for range ticks {
+			if err := b.refreshVoter(ctx, &e, completion, count, observe); err != nil {
+				t.Fatal(name, err)
+			}
+		}
+		cost := facility.takeCost()
+		t.Logf("%s ticks=%d %+v native=%d tenure reads=%d elapsed=%v", name, ticks, cost, requests-prior, count.count-reads, time.Since(start))
+		if cost.jobs != 0 || cost.voters != 0 || requests-prior != want || count.count-reads != ticks+want || cost.requests != 3*want {
+			t.Fatal("unexpected refresh cost")
+		}
+	}
+	sample("fresh voter", 1, 1)
+	sample("healthy", 7, 0)
+	near := *b.voter.Load()
+	near.until = time.Now().Add(clusterControllerLeaseRenewInterval - time.Second)
+	b.voter.Store(&near)
+	sample("renewal", 1, 1)
+	sample("renewed", 1, 0)
+	prior := *b.voter.Load()
+	prior.owner.Attempt++
+	b.voter.Store(&prior)
+	sample("changed operation attempt", 1, 1)
+	b.voter.Store(nil)
+	if err := b.refreshVoter(ctx, &e, completion, count, func(context.Context, clusterbootstrap.VoterRequest) (clusterbootstrap.VoterObservation, error) {
+		return clusterbootstrap.VoterObservation{}, context.DeadlineExceeded
+	}); err == nil || b.voter.Load() != nil {
+		t.Fatal("lost reply accepted")
+	}
+	sample("transport restored", 1, 1)
+	for _, mode := range []string{"delayed", "expired", "competing"} {
+		t.Run(mode, func(t *testing.T) {
+			tx, err := b.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			b.voter.Store(nil)
+			change := func(holder string) {
+				_, err := tx.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET holder=$1 WHERE name=$2", holder, clusterControllerLeaseName)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = tx.ExecContext(ctx, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+ SELECT cluster_id,event_type,state,message,jsonb_set(details_json::jsonb,'{holder}',to_jsonb($1::text))::text,created_at
+ FROM engine.cluster_operation_events WHERE event_type='controller_tenure' ORDER BY id DESC LIMIT 1`, holder)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "expired" {
+				if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operation_events SET created_at=1 WHERE event_type='controller_tenure'`); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = tx.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET updated_at=1,expires_at=2 WHERE name=$1", clusterControllerLeaseName); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "competing" {
+				change(b.holder + "-other")
+			}
+			calls := requests
+			err = b.refreshVoter(ctx, &e, completion, tx, func(ctx context.Context, q clusterbootstrap.VoterRequest) (clusterbootstrap.VoterObservation, error) {
+				if q.Acquisition != (mode == "expired") {
+					t.Fatal("incorrect authority")
+				}
+				if mode == "delayed" {
+					change(b.holder)
+				}
+				return observe(ctx, q)
+			})
+			if mode == "expired" {
+				v := b.voter.Load()
+				if err != nil || v == nil || !v.acquisition || v.applies(v.owner, time.Now().Add(time.Second), time.Now()) || b.sampled.Load() != nil {
+					t.Fatal("acquisition scope", err)
+				}
+			} else if err == nil || b.voter.Load() != nil || mode == "competing" && calls != requests {
+				t.Fatal("invalid tenure admitted")
+			}
+		})
+	}
+	if os.Getenv("BOREALIS_TEST_VOTER_RENEWALS") != "measure" {
+		return
+	}
+	b.voter.Store(nil)
+	start := time.Now()
+	facility.takeCost()
+	reads, n := count.count, requests
+	tick := time.NewTicker(clusterControllerLeaseRenewInterval)
+	defer tick.Stop()
+	for i := 0; i <= 7; i++ {
+		if i > 0 {
+			select {
+			case <-tick.C:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+		}
+		if err := b.refreshVoter(ctx, &e, completion, count, observe); err != nil {
+			t.Fatal("timed sample", err)
+		}
+		route := controllerLeaseRoute{origin: a.Origin, address: "127.0.0.1", timeline: 1, until: time.Now().Add(clusterControllerLeaseRenewInterval), predecessor: e.CurrentOwner, expires: e.LeaseUntil.Unix()}
+		if i == 0 {
+			stale := route
+			stale.predecessor.Generation++
+			if ok, err := stale.acquire(ctx, b.db, b.holder); ok || err != nil {
+				t.Fatal("changed generation", err)
+			}
+		}
+		if ok, err := route.acquire(ctx, b.db, b.holder); !ok || err != nil {
+			t.Fatal("renewal", err)
+		}
+	}
+	cost := facility.takeCost()
+	t.Logf("elapsed=%v renewals=8 %+v native=%d tenure reads=%d", time.Since(start), cost, requests-n, count.count-reads)
+	if cost.jobs != 0 || cost.voters != 0 || requests-n < 3 || requests-n > 4 || count.count-reads != 8+requests-n {
+		t.Fatal("unexpected timed renewal cost")
+	}
 }

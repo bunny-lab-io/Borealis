@@ -40,8 +40,6 @@ type InitialAnswer struct {
 	// True only after native reconciliation confirmed healthy restricted setup.
 	// This can suppress redundant requests. It never authorizes an action.
 	AwaitingUnlock bool `json:",omitempty"`
-	// Nonempty only for a read-only observation of the enabled singleton.
-	VoterBoot string `json:",omitempty"`
 }
 
 func (r InitialRequest) Challenge() string {
@@ -49,7 +47,7 @@ func (r InitialRequest) Challenge() string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
 }
 func (r InitialRequest) Valid(now time.Time) bool {
-	return (r.Revision == "" || (r.Action == ObserveInitial && shaPattern.MatchString(r.Revision))) && (r.Action == ObserveInitial || r.Action == ClaimInitial || r.Action == CompleteInitial) &&
+	return r.Revision == "" && (r.Action == ObserveInitial || r.Action == ClaimInitial || r.Action == CompleteInitial) &&
 		digestPattern.MatchString(r.Container) && nonzeroPreparationUUID(r.Nonce) && nonzeroPreparationUUID(r.ControllerPod) && nonzeroPreparationUUID(r.Deployment) &&
 		r.Deployment != r.ControllerPod && r.Nonce != r.ControllerPod && r.Nonce != r.Deployment &&
 		sessionHostname.MatchString(r.Node) && len(r.Holder) <= 253 && strings.HasPrefix(r.Holder, "borealis-cluster-controller-") &&
@@ -92,9 +90,6 @@ func (a InitialAnswer) valid(q InitialRequest, who InitialCaller) bool {
 		return false
 	}
 	if a.AwaitingUnlock && (q.Action != CompleteInitial || a.Stage != ClaimedInitial || len(a.Setup) != 1 || !nonzeroPreparationUUID(a.Setup["api-backend"])) {
-		return false
-	}
-	if a.VoterBoot != "" && (q.Action != ObserveInitial || a.Stage != ReadyInitial || !nonzeroPreparationUUID(a.VoterBoot)) {
 		return false
 	}
 	switch a.Stage {

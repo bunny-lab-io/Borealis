@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +23,8 @@ type coldRuntime struct {
 	api              *coldAPIStatus
 	sampled          atomic.Pointer[coldPrimary]
 	voter            atomic.Pointer[coldVoter]
+	controller       initialControllerPlan
+	refresh          sync.Mutex
 }
 
 // A primary's observed flush position is a lower bound on that same
@@ -171,7 +174,8 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 		return zero, err
 	}
 	f, ok := readExpansionClosure(projection, db, a.Origin)
-	if !ok || f != a.Origin {
+	ann, _, bindErr := a.projectionIdentity(projection)
+	if !ok || f != a.Origin || bindErr != nil || ann[initialCompletionKey] != initialDigest([]any{a, v.completion}) {
 		return zero, errExpansionHeld
 	}
 	e.Enrolled = []topologyMember{m}
@@ -242,7 +246,7 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 	e := topologyEvidence{Seed: a.Seed, ObservedAt: now, ValidUntil: now.Add(clusterControllerLeaseRenewInterval),
 		Handoff: bootstrapDecision{Seed: a.Seed, DatabaseUID: f.Database, ProjectionUID: f.Projection, KubeSystemUID: a.Namespace, Action: bootstrapController}}
 	s := &e.State
-	var address, history, raw, flush string
+	var address, history, raw, flush, completion string
 	var timeline uint64
 	var op clusterControllerOperation
 	var storageNode string
@@ -251,7 +255,7 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
  s.baseline_release,s.baseline_sha,s.hmr_state,coalesce(s.active_operation_id,''),n.id,
  coalesce(o.kind,''),coalesce(o.state,''),coalesce(o.current_step,''),coalesce(o.attempt,0),coalesce(o.target_release,''),coalesce(o.target_sha,''),
  CASE WHEN o.id IS NULL THEN '{}' WHEN octet_length(o.payload_json)<=262144 THEN o.payload_json END,
- host(inet_server_addr()),left(pg_catalog.pg_walfile_name(wal.point),8),wal.point::text
+ host(inet_server_addr()),left(pg_catalog.pg_walfile_name(wal.point),8),wal.point::text,s.config_json::jsonb->>'initial_completion'
  FROM wal CROSS JOIN engine.cluster_state s JOIN engine.cluster_nodes n ON n.membership_state='Active'
  LEFT JOIN engine.cluster_operations o ON o.id=s.active_operation_id
  WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND s.hmr_state='inactive' AND s.active_size=1 AND s.desired_size=1
@@ -267,7 +271,7 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$8
  AND current_database()='borealis' AND current_user='borealis'`, f.Installation, a.Member.NodeID, a.Member.Name, a.Member.Address, expansionWire(a), expansionWire(f), clusterbootstrap.K3sPins().Version, strconv.FormatUint(f.System, 10)).Scan(
 		&s.ClusterID, &s.Enabled, &s.Status, &s.ActiveSize, &s.DesiredSize, &s.ControlPlaneVIP, &s.EdgeVIP, &s.BaselineRelease, &s.BaselineSHA, &s.HMRState, &s.ActiveOperation, &storageNode,
-		&op.Kind, &op.State, &op.CurrentStep, &op.Attempt, &op.TargetRelease, &op.TargetSHA, &raw, &address, &history, &flush)
+		&op.Kind, &op.State, &op.CurrentStep, &op.Attempt, &op.TargetRelease, &op.TargetSHA, &raw, &address, &history, &flush, &completion)
 	if err != nil {
 		return fail(err)
 	}
@@ -300,8 +304,7 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 	}
 	// Activation already corroborated the sealed, immutable origin. Confirm
 	// current backing, actual node and UID-bound veto on every control sample.
-	e.CurrentOwner, e.LeaseUntil, err = readTenure(ctx, b.db, f)
-	if err != nil || e.CurrentOwner.ID != op.ID || e.CurrentOwner.Attempt != op.Attempt {
+	if err := b.refreshVoter(ctx, &e, completion, b.db, clusterbootstrap.ObserveVoters); err != nil {
 		return fail(err)
 	}
 	get := initialKubeReader(ctx, b.k)
@@ -359,53 +362,73 @@ func (b *coldRuntime) observe(parent context.Context) (topologyEvidence, []expan
 // and operation. The live Node UID, boot, kube-system and closure epoch
 // are rechecked by singleton. An expired lease can reach acquisition only.
 type coldVoter struct {
-	owner operationOwner
-	boot  string
-	until time.Time
+	acquisition bool
+	completion  string
+	owner       operationOwner
+	boot        string
+	until       time.Time
 }
 
 func (v coldVoter) applies(o operationOwner, exp, now time.Time) bool {
-	return v.owner == o && vipScopeUUID(v.boot) && !exp.IsZero() && now.Before(v.until)
-}
-func (a initialAuthority) voterReceipt(q clusterbootstrap.InitialRequest, boot string) string {
-	return initialDigest([]any{"singleton-voter", q.Challenge(), a.Namespace, a.Member, a.VoterName, boot})
+	return v.owner == o && v.acquisition == !now.Before(exp) && vipScopeUUID(v.boot) && !exp.IsZero() && now.Before(v.until)
 }
 
-func (b *coldInitialController) refreshVoter(ctx context.Context, holder string) error {
-	r, a, p := b.runtime, b.a, b.host.controller
-	if r == nil || holder != b.holder || r.holder != holder || r.db == nil || r.k == nil || p.member != a.Member || p.deploymentUID != a.Deployment || !clusterControllerSHARegex.MatchString(r.revision) {
+// Serialize refreshes from renewal and admission. A sample taken without a
+// current lease only supplies evidence for the conditional acquisition. A
+// successful acquisition changes the generation and requires a new sample.
+func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, completion string, reader clusterAutomaticRecoveryReader, observe func(context.Context, clusterbootstrap.VoterRequest) (clusterbootstrap.VoterObservation, error)) error {
+	b.refresh.Lock()
+	defer b.refresh.Unlock()
+	a, p := b.a, b.controller
+	if reader == nil || b.k == nil || observe == nil || p.member != a.Member || p.deploymentUID != a.Deployment || !clusterControllerSHARegex.MatchString(b.revision) {
 		return errBootstrapPassive
 	}
-	owner, exp, err := readTenure(ctx, r.db, a.Origin)
-	if err != nil {
+	owner, exp, err := readTenure(ctx, reader, a.Origin)
+	now := time.Now()
+	if err != nil || owner.ID != e.Operation.ID || owner.Attempt != e.Operation.Attempt || owner.Holder != b.holder && now.Before(exp) {
+		b.voter.Store(nil)
 		return errors.Join(errBootstrapPassive, err)
 	}
-	now := time.Now()
-	if owner.Holder != holder && now.Before(exp) {
-		return errBootstrapPassive
+	if now.Before(exp) && exp.Before(e.ValidUntil) {
+		e.ValidUntil = exp
 	}
-	if v := r.voter.Load(); v != nil && v.applies(owner, exp, now) && now.Before(exp) && time.Until(v.until) > clusterControllerLeaseRenewInterval {
-		// Extending SQL ownership must not refresh a native observation.
+	if v := b.voter.Load(); v != nil && !v.acquisition && v.completion == completion && v.applies(owner, exp, now) && v.until.Sub(now) > clusterControllerLeaseRenewInterval {
+		e.CurrentOwner, e.LeaseUntil = owner, exp
 		return ctx.Err()
 	}
-	r.voter.Store(nil)
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return errBootstrapPassive
-	}
-	container, err := p.callerContainer(ctx, r.k, holder, r.revision, true)
+	b.voter.Store(nil)
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewInterval)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	container, rs, err := p.callerIdentity(ctx, b.k, b.holder, b.revision, true)
 	if err != nil {
 		return err
 	}
-	q := clusterbootstrap.InitialRequest{Revision: r.revision, Action: clusterbootstrap.ObserveInitial, Nonce: newClusterUUID(), Binding: initialDigest(a), Node: p.member.Name, Deployment: p.deploymentUID, Container: container, ControllerPod: p.podUID, Holder: holder, Expires: deadline.UnixMilli()}
-	ans, err := a.dispatch(ctx, r.k, q, p.images["api-backend"])
-	if err != nil || ctx.Err() != nil || ans.Stage != clusterbootstrap.ReadyInitial || !vipScopeUUID(ans.VoterBoot) || ans.Receipt != a.voterReceipt(q, ans.VoterBoot) {
+	q := clusterbootstrap.VoterRequest{
+		InitialRequest: clusterbootstrap.InitialRequest{Revision: b.revision, Action: clusterbootstrap.ObserveInitial, Nonce: newClusterUUID(), Binding: initialDigest(a.initialIntent), Node: p.member.Name, Deployment: p.deploymentUID, Container: container, ControllerPod: p.podUID, Holder: b.holder, Expires: deadline.UnixMilli()},
+		Installation:   a.Seed.ClusterID, Namespace: a.Namespace, NodeUID: p.member.UID, ReplicaSet: rs, Completion: completion, Address: p.member.Address,
+		Operation: owner.ID, Owner: owner.Holder, Attempt: owner.Attempt, Generation: owner.Generation, LeaseUntil: exp.UnixMilli(), Acquisition: !now.Before(exp),
+	}
+	if !q.Valid(time.Now()) {
+		return errBootstrapPassive
+	}
+	ans, err := observe(ctx, q)
+	r := ans.Roster
+	if err != nil || !vipScopeUUID(ans.Boot) || !r.Voting || r.LocalID != a.Member.VoterID || len(r.Members) != 1 ||
+		r.Members[0] != (clusterbootstrap.K3sEtcdMember{ID: a.Member.VoterID, Name: a.VoterName, Address: p.member.Address}) {
+		return errors.Join(errBootstrapPassive, err)
+	}
+	// A delayed reply cannot cross a takeover, renewal from expiry or change
+	// of operation. An ordinary same-tenure renewal never extends the sample.
+	current, lease, err := readTenure(ctx, reader, a.Origin)
+	if err != nil || ctx.Err() != nil || owner != current || lease.Before(exp) || q.Acquisition && !lease.Equal(exp) || !q.Valid(time.Now()) {
 		return errors.Join(errBootstrapPassive, err)
 	}
 	until := now.Add(clusterControllerLeaseTTL)
-	if !time.Now().Before(exp) {
+	if q.Acquisition {
 		until = deadline
 	}
-	r.voter.Store(&coldVoter{owner, ans.VoterBoot, until})
-	return ctx.Err()
+	b.voter.Store(&coldVoter{acquisition: q.Acquisition, completion: completion, owner: owner, boot: ans.Boot, until: until})
+	e.CurrentOwner, e.LeaseUntil = current, lease
+	return nil
 }

@@ -32,13 +32,13 @@ func exerciseColdReadback(t *testing.T, ctx context.Context, db *sql.DB, a initi
 		// evidence must still hold the controller before it can serve.
 		requested := false
 		k := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
-			if req.Method != http.MethodGet || req.URL.Path != "/api/v1/namespaces/kube-system" {
+			if req.Method != http.MethodGet || req.URL.Path != maintenanceAPIOwnerPrefix+"deployments/"+nodeWorkloadDeploymentName(initialControllerRole, a.Member.Name) {
 				t.Fatal("unexpected control request")
 			}
 			requested = true
 			return nil, errBootstrapPassive
 		})}}
-		host := coldRuntime{a: a, db: db, k: k, revision: a.Seed.SourceSHA, holder: owner.Holder}
+		host := coldRuntime{a: a, db: db, k: k, revision: a.Seed.SourceSHA, holder: owner.Holder, controller: initialControllerPlan{member: a.Member, deploymentUID: a.Deployment, podUID: newClusterUUID()}}
 		if _, _, err := host.observe(call); err == nil || !requested || host.sampled.Load() != nil {
 			t.Fatalf("current membership boundary reached=%t err=%v", requested, err)
 		}
@@ -186,7 +186,7 @@ func TestProtectedColdTenure(t *testing.T) {
 func TestProtectedColdVoterObservationScope(t *testing.T) {
 	now := time.Now()
 	o := operationOwner{ID: newClusterUUID(), Holder: "first", Attempt: 1, Generation: 2}
-	v := coldVoter{o, newClusterUUID(), now.Add(clusterControllerLeaseTTL)}
+	v := coldVoter{owner: o, boot: newClusterUUID(), until: now.Add(clusterControllerLeaseTTL)}
 	renewed := v.until.Add(time.Minute)
 	if !v.applies(o, renewed, now) || v.applies(o, renewed, v.until) || v.applies(o, time.Time{}, now) {
 		t.Fatal("lease renewal changed the lifetime of native evidence")
@@ -212,7 +212,7 @@ func TestProtectedColdVoterRejectsChangedBoot(t *testing.T) {
 	node := sshStorageObject("v1", "Node", "", "engine-1")
 	node["status"] = map[string]any{"nodeInfo": map[string]any{"bootID": newClusterUUID()}}
 	host := coldRuntime{a: initialAuthority{Namespace: nestedMap(ns, "metadata")["uid"].(string)}}
-	host.voter.Store(&coldVoter{o, newClusterUUID(), exp})
+	host.voter.Store(&coldVoter{owner: o, boot: newClusterUUID(), until: exp})
 	get := func(path string) (map[string]any, error) {
 		switch path {
 		case "/api/v1/namespaces/kube-system":

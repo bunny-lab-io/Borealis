@@ -18,30 +18,39 @@ func (p initialControllerPlan) caller(ctx context.Context, k *kubernetesAPIClien
 	return err
 }
 
+func (p initialControllerPlan) callerContainer(ctx context.Context, k *kubernetesAPIClient, holder, revision string, passive bool) (string, error) {
+	id, _, err := p.callerIdentity(ctx, k, holder, revision, passive)
+	return id, err
+}
+
 // A controller can restart within one Pod. Reject delayed requests for its
 // previous container, even when the same Pod UID and lease holder survive.
-func (p initialControllerPlan) callerContainer(ctx context.Context, k *kubernetesAPIClient, holder, revision string, passive bool) (string, error) {
+func (p initialControllerPlan) callerIdentity(ctx context.Context, k *kubernetesAPIClient, holder, revision string, passive bool) (string, string, error) {
 	get := initialKubeReader(ctx, k)
 	name := nodeWorkloadDeploymentName(initialControllerRole, p.member.Name)
 	if !clusterSSHStorageName(holder) || !vipScopeUUID(p.podUID) || !vipScopeUUID(p.deploymentUID) {
-		return "", errBootstrapPassive
+		return "", "", errBootstrapPassive
 	}
 	dep, err := get(maintenanceAPIOwnerPrefix + "deployments/" + name)
 	d, ok := clusterSSHStorageMetadata(dep, "apps/v1", "Deployment", "borealis")
 	if err != nil || !ok || d.Name != name || d.UID != p.deploymentUID {
-		return "", errBootstrapPassive
+		return "", "", errBootstrapPassive
 	}
 	pod, err := get("/api/v1/namespaces/borealis/pods/" + holder)
 	id, ok := clusterSSHStorageMetadata(pod, "v1", "Pod", "borealis")
 	if err != nil || !ok || id.Name != holder || id.UID != p.podUID {
-		return "", errBootstrapPassive
+		return "", "", errBootstrapPassive
 	}
 	if active, err := p.rolePlacement(get, initialControllerRole, revision, dep, pod, false, passive); err != nil || !active {
-		return "", errBootstrapPassive
+		return "", "", errBootstrapPassive
 	}
 	statuses := anySlice(nestedMap(pod, "status")["containerStatuses"])
 	state, _ := statuses[0].(map[string]any)
-	return strings.TrimPrefix(clusterSSHStorageText(state, "containerID"), "containerd://"), ctx.Err()
+	rs, owned := maintenanceArtifactReplicaSetOwner(pod, name)
+	if !owned || !vipScopeUUID(rs.UID) {
+		return "", "", errBootstrapPassive
+	}
+	return strings.TrimPrefix(clusterSSHStorageText(state, "containerID"), "containerd://"), rs.UID, ctx.Err()
 }
 
 // The trusted host supplies its existing release-bound readers, constrained
@@ -104,34 +113,12 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 	h.custody.Workload = h.create
 	h.controller.images = pins
 	return &clusterbootstrap.InitialManager{Node: p.member.Name, Control: func(ctx context.Context, q clusterbootstrap.InitialRequest, who clusterbootstrap.InitialCaller, container string, peer func(context.Context) error) (clusterbootstrap.InitialAnswer, error) {
-		// This branch can only attest local voter identity. The controller
-		// verifies the current SQL release and eligibility independently.
-		voter := q.Revision != ""
-		if voter && q.Action != clusterbootstrap.ObserveInitial || !q.Valid(time.Now()) || q.Binding != binding ||
+		if !q.Valid(time.Now()) || q.Binding != binding ||
 			q.Node != p.member.Name || a.Deployment != q.Deployment || !validClusterSSHPreparationDigest(container) || peer == nil || peer(ctx) != nil {
 			return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
 		}
 		plan := h.controller
 		revision := a.Seed.SourceSHA
-		if voter && q.Revision != revision {
-			if !clusterControllerSHARegex.MatchString(q.Revision) {
-				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
-			}
-			var obj clusterNativeObservationObject
-			if k.clusterSSHPrivateJSON(ctx, "GET", expansionProjection, nil, &obj) != nil {
-				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
-			}
-			spec := nestedMap(obj, "spec")
-			release := cleanText(spec["baselineRelease"])
-			if cleanText(spec["baselineSHA"]) != q.Revision || !validClusterBaselineRelease(release, q.Revision) {
-				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
-			}
-			images, e := privateRevisionImages(ctx, release, q.Revision)
-			if e != nil {
-				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
-			}
-			revision, plan.images = q.Revision, images
-		}
 		plan.podUID, plan.origin, plan.clusterDigest = q.ControllerPod, a.Origin, a.ClusterDigest
 		verify := func(call context.Context, initial bool) error {
 			if ctx.Err() != nil || !q.Valid(time.Now()) || peer(call) != nil || a.peerJob(call, k, q, who, container, plan.images["api-backend"], initial) != nil {
@@ -145,26 +132,6 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 		}
 		if verify(ctx, true) != nil {
 			return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
-		}
-		if voter {
-			// The host cannot reclaim authority. For the same original
-			// controller only, attest current local membership and boot.
-			if h.custody.locked(ctx, false, func(j *clusterbootstrap.InitialJournal, r initialReceipt) error {
-				if !r.reached(initialReady) || !a.matches(r) || a.completedProjection(ctx, k, initialDigest(r)) != nil {
-					return errBootstrapPassive
-				}
-				return j.Check(ctx)
-			}) != nil {
-				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
-			}
-			var r initialRead
-			var id initialIdentity
-			var name, boot string
-			member, err := native.identity(ctx, a.initialIntent, &r, &id, &name, &boot)
-			if err != nil || member != a.Member || name != a.VoterName || r.Bootstrap.KubeSystemUID != a.Namespace || verify(ctx, false) != nil {
-				return clusterbootstrap.InitialAnswer{}, errors.Join(errBootstrapPassive, err)
-			}
-			return clusterbootstrap.InitialAnswer{Caller: who, Challenge: q.Challenge(), Stage: clusterbootstrap.ReadyInitial, VoterBoot: boot, Receipt: a.voterReceipt(q, boot)}, ctx.Err()
 		}
 		return h.initialExchange(ctx, k, native, plan, a, q, who, func(call context.Context) error { return verify(call, false) })
 	}}, nil

@@ -149,6 +149,10 @@ func (a initialAuthority) projection(ctx context.Context, k *kubernetesAPIClient
 	if k == nil || k.httpClient == nil || k.clusterSSHPrivateJSON(ctx, http.MethodGet, expansionProjection, nil, &obj) != nil {
 		return nil, clusterSSHStorageIdentity{}, errBootstrapPassive
 	}
+	return a.projectionIdentity(obj)
+}
+
+func (a initialAuthority) projectionIdentity(obj map[string]any) (map[string]any, clusterSSHStorageIdentity, error) {
 	id, ok := expansionTarget(obj, a.Origin, false)
 	annotations := nestedMap(nestedMap(obj, "metadata"), "annotations")
 	owner := (initialNativePlan{clusterDigest: a.ClusterDigest}).owner(a.initialIntent, a.Namespace)

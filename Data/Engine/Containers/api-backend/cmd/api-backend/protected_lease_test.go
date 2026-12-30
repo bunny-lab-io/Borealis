@@ -24,7 +24,14 @@ func TestProtectedControllerLeaseRoute(t *testing.T) {
 	if !ok || route.address != primary.address || route.timeline != 3 || route.origin != origin || !route.until.Equal(e.ValidUntil) {
 		t.Fatal(route, ok)
 	}
+	late := e
+	late.LeaseUntil = now.Add(-time.Millisecond)
+	if _, ok := controllerRoute(late, members, origin, now); ok {
+		t.Fatal("renewal proof crossed expiry")
+	}
 	for _, mutate := range []func(*topologyEvidence){
+		func(e *topologyEvidence) { e.CurrentOwner.Generation++ },
+		func(e *topologyEvidence) { e.LeaseUntil = time.Time{} },
 		func(e *topologyEvidence) { e.Database.Timeline = 0 },
 		func(e *topologyEvidence) { e.Database.Timeline = 1 << 32 },
 		func(e *topologyEvidence) { e.Database.SystemID++ },
@@ -54,7 +61,7 @@ type fixtureControllerLease struct {
 }
 
 func (f fixtureControllerLease) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
-	if len(args) != 12 || args[10] != "borealis" || args[11] != "borealis" {
+	if len(args) != 17 || args[10] != "borealis" || args[11] != "borealis" {
 		return nil, errBootstrapPassive
 	}
 	args[10], args[11] = f.database, f.role
@@ -103,6 +110,15 @@ func exerciseProtectedLease(t *testing.T, ctx context.Context, db *sql.DB, origi
 	wrong.role += "_other"
 	check(route, wrong, "wrong", false)
 	check(route, actual, "current", true)
+	check(route, actual, "current", false) // delayed first-acquisition reply
+	reread := func() {
+		t.Helper()
+		if err := tx.QueryRowContext(ctx, `SELECT l.holder,l.expires_at,(SELECT max(id) FROM engine.cluster_operation_events WHERE cluster_id=$1 AND event_type='controller_tenure'),coalesce(s.active_operation_id,''),coalesce(op.attempt,0)
+ FROM engine.cluster_application_leases l CROSS JOIN engine.cluster_state s LEFT JOIN engine.cluster_operations op ON op.id=s.active_operation_id WHERE s.id=1 AND l.name=$2`, origin.Installation, clusterControllerLeaseName).Scan(&route.predecessor.Holder, &route.expires, &route.predecessor.Generation, &route.predecessor.ID, &route.predecessor.Attempt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reread()
 	check(route, actual, "competitor", false)
 	bad := route
 	bad.timeline++
@@ -120,7 +136,10 @@ func exerciseProtectedLease(t *testing.T, ctx context.Context, db *sql.DB, origi
 		if _, err := tx.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET expires_at=1 WHERE name=$1", clusterControllerLeaseName); err != nil {
 			t.Fatal(err)
 		}
+		check(route, actual, holder, false)
+		reread()
 		check(route, actual, holder, true)
+		reread()
 		count(i + 2)
 	}
 }

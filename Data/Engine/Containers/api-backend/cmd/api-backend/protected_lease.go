@@ -11,10 +11,12 @@ import (
 // A lease may be needed to recover under a closed veto. Match the permanent
 // database identity, not an open epoch, a completed operation or a grant.
 type controllerLeaseRoute struct {
-	origin   expansionFence
-	address  string
-	timeline uint64
-	until    time.Time
+	origin      expansionFence
+	address     string
+	timeline    uint64
+	until       time.Time
+	predecessor operationOwner
+	expires     int64
 }
 
 func controllerRoute(e topologyEvidence, members []expansionMember, origin expansionFence, now time.Time) (controllerLeaseRoute, bool) {
@@ -25,7 +27,14 @@ func controllerRoute(e topologyEvidence, members []expansionMember, origin expan
 		(v.Phase != topologySettled && v.Phase != topologyDegraded && v.Phase != topologyTransition) {
 		return controllerLeaseRoute{}, false
 	}
-	target := controllerLeaseRoute{origin: origin, timeline: e.Database.Timeline, until: e.ValidUntil}
+	if e.CurrentOwner.Generation <= 0 || e.CurrentOwner.Holder == "" || e.LeaseUntil.IsZero() || e.CurrentOwner != e.ExpectedOwner {
+		return controllerLeaseRoute{}, false
+	}
+	target := controllerLeaseRoute{origin: origin, timeline: e.Database.Timeline, until: e.ValidUntil, predecessor: e.CurrentOwner, expires: e.LeaseUntil.Unix()}
+	// A renewal proof cannot be used as an acquisition proof after expiry.
+	if e.ObservedAt.Before(e.LeaseUntil) && e.LeaseUntil.Before(target.until) {
+		target.until = e.LeaseUntil
+	}
 	for _, m := range members {
 		if m.nodeID == e.Database.PrimaryNodeID {
 			if target.address != "" || !clusterSSHStorageInstanceRE.MatchString(m.member) || m.address == "" {
@@ -71,6 +80,9 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
  AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$8
  AND host(inet_server_addr())=$9 AND clock_timestamp()<$10
  AND current_database()=$11 AND current_user=$12
+ AND (($13::bigint=0 AND p.name IS NULL AND NOT EXISTS (SELECT FROM engine.cluster_operation_events WHERE cluster_id=$4 AND event_type='controller_tenure')) OR (p.holder=$14 AND p.expires_at=$15 AND coalesce(s.active_operation_id,'')=$16
+ AND coalesce((SELECT attempt FROM engine.cluster_operations WHERE id=s.active_operation_id),0)=$17
+ AND (SELECT id FROM engine.cluster_operation_events WHERE cluster_id=$4 AND event_type='controller_tenure' ORDER BY id DESC LIMIT 1)=$13))
  FOR SHARE OF s NOWAIT
  ON CONFLICT(name) DO UPDATE SET holder=EXCLUDED.holder,
  (updated_at,expires_at)=(SELECT stamp,stamp+$3::bigint FROM
@@ -88,7 +100,8 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
  SELECT 1 FROM acquired`,
 		clusterControllerLeaseName, holder, int64(clusterControllerLeaseTTL/time.Second),
 		t.origin.Installation, t.origin.Projection, t.origin.Database,
-		strconv.FormatUint(t.origin.System, 10), fmt.Sprintf("%08X", t.timeline), t.address, t.until, "borealis", "borealis")
+		strconv.FormatUint(t.origin.System, 10), fmt.Sprintf("%08X", t.timeline), t.address, t.until, "borealis", "borealis",
+		t.predecessor.Generation, t.predecessor.Holder, t.expires, t.predecessor.ID, t.predecessor.Attempt)
 	if err != nil {
 		return false, err
 	}
