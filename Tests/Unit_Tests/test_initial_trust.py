@@ -74,6 +74,34 @@ else:
 
 
 class InitialTrustTest(unittest.TestCase):
+    def test_interrupted_watch_only_retries_readback(self):
+        script = r"""
+set -euo pipefail
+source Data/Engine/K3s/cluster/protected/first-trust.sh
+sleep() { :; }
+k3s_kubectl() {
+  echo "$*" >>"$TMPDIR/calls"
+  if [[ $CASE == recovered && -e "$TMPDIR/lost" ]]; then return 0; fi
+  touch "$TMPDIR/lost"
+  echo "PRIVATE KEY $CASE connection reset by peer" >&2
+  return 1
+}
+first_host_wait 82 -n borealis wait --for=jsonpath='{.status.phase}'=Bound pvc/borealis-agent-artifacts
+"""
+        for case, code, count in (("recovered", 0, 2), ("lost", 82, 3), ("Forbidden", 1, 1),
+                                  ("x509:", 1, 1), ("timed out waiting for the condition", 82, 1)):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as temp:
+                p = subprocess.run(["bash", "-c", script], cwd=ROOT, capture_output=True, timeout=10,
+                                   env={"PATH": os.environ["PATH"], "CASE": case, "TMPDIR": temp})
+                self.assertEqual(p.returncode, code)
+                self.assertNotIn(b"PRIVATE KEY", p.stdout + p.stderr)
+                calls = (Path(temp) / "calls").read_text().splitlines()
+                self.assertEqual(len(calls), count)
+                for i, call in enumerate(calls):
+                    self.assertTrue(call.startswith("-n borealis wait "))
+                    if i:
+                        self.assertLess(int(call.split("--timeout=")[1][:-1]), 300)
+
     def test_initial_trust_and_readback(self):
         with tempfile.TemporaryDirectory() as base:
             root = Path(base)

@@ -236,7 +236,15 @@ func (h *firstHost) run(ctx context.Context, phase string, sample *cb.FirstHostS
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 75 {
+		// The trusted shell reserves these codes for exhausted read-only
+		// watches. Keep the checkpoint. Do not retry the surrounding apply.
+		if cmd.ProcessState != nil && (phase == "dependencies" || phase == "readback") {
+			steps := [...]string{"cert-manager webhook", "issuer certificates", "artifact claim", "CNPG operator", "Longhorn manager", "snapshot controller"}
+			if i := cmd.ProcessState.ExitCode() - 80; i >= 0 && i < len(steps) {
+				return fmt.Errorf("%w: %s awaiting %s after %s, reconcile the existing allocation", errFirstPending, phase, steps[i], time.Since(start))
+			}
+		}
+		if phase == "reconcile" && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 75 {
 			return errFirstWait
 		}
 		return fmt.Errorf("%s result uncertain after %s (%w)", phase, time.Since(start), err)

@@ -2,6 +2,27 @@
 # Sourced by the authenticated first-host child. No standalone entry point.
 # The installer may only create missing prerequisites during slot 4. After
 # that, including restart, it may only corroborate the original allocation.
+# Retry only a read-only watch lost to transient API transport. The
+# original five-minute budget is shared. Never replay the enclosing apply
+# or treat a failure of identity, authorization or rollout as progress.
+first_host_wait() {
+  local hold=$1 attempt message seconds deadline=$((SECONDS+300)) timeout=5m
+  shift
+  for attempt in 1 2 3; do
+    if message=$(k3s_kubectl "$@" --timeout="$timeout" 2>&1); then return 0; fi
+    case "$message" in
+      *Forbidden*|*Unauthorized*|*x509:*|*"exceeded its progress deadline"*) return 1 ;;
+      *"timed out waiting for the condition"*) first_watch_hold=$hold; return "$hold" ;;
+      *"connection refused"*|*"connection reset by peer"*|*"ServiceUnavailable"*|*"TLS handshake timeout"*) ;;
+      *) return 1 ;;
+    esac
+    seconds=$((deadline-SECONDS-attempt))
+    if ((attempt == 3 || seconds <= 0)); then first_watch_hold=$hold; return "$hold"; fi
+    sleep "$attempt"
+    timeout="${seconds}s"
+  done
+}
+
 prepare_first_trust() {
   local mode=verify class
   [[ -f "$journal/initial-04.json" && ! -e "$journal/initial-15.json" &&
@@ -12,7 +33,7 @@ prepare_first_trust() {
     return 1
   fi
   class="$(render_borealis_longhorn_storage_class_manifest borealis-longhorn 1)" || return 1
-  k3s_kubectl -n borealis wait --for=condition=Ready certificate/borealis-cluster-ca certificate/borealis-api-aegis-mtls --timeout=5m || return 1
+  first_host_wait 81 -n borealis wait --for=condition=Ready certificate/borealis-cluster-ca certificate/borealis-api-aegis-mtls || return $?
   python3 -IB - "$mode" "$assets" "$RUNTIME_ENV" "$class" "$BOREALIS_FIRST_HOST_ALLOCATION" <<'PY' || return 1
 import base64
 import json
@@ -121,5 +142,5 @@ try:
 except Exception:
     sys.exit("first-host trust or storage prerequisite unavailable or inconsistent")
 PY
-  k3s_kubectl -n borealis wait --for=jsonpath='{.status.phase}'=Bound pvc/borealis-agent-artifacts --timeout=5m
+  first_host_wait 82 -n borealis wait --for=jsonpath='{.status.phase}'=Bound pvc/borealis-agent-artifacts
 }

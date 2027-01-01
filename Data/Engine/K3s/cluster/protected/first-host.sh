@@ -165,10 +165,11 @@ prepare_dependencies() {
   ensure_longhorn_node_dependencies
   bash "$assets/apply-pinned-dependencies.sh"
   local object
+  source "$assets/protected/first-trust.sh"
+  first_host_wait 80 -n cert-manager rollout status deployment/cert-manager-webhook
   for object in crds snapshot-controller worker-identity-review worker-shell aegis-mtls; do
     k3s_kubectl apply --server-side --field-manager=borealis-cluster-bootstrap -f "$assets/$object.yaml"
   done
-  source "$assets/protected/first-trust.sh"
   prepare_first_trust
   # Initial admission must never create the legacy generic controller.
   python3 -I - "$assets/controller.yaml" <<'PY' | k3s_kubectl apply --server-side --field-manager=borealis-engine -f -
@@ -197,12 +198,15 @@ readback() {
   registration_matches
   source "$assets/protected/first-trust.sh"
   prepare_first_trust verify
-  k3s_kubectl -n cnpg-system rollout status deployment/cnpg-controller-manager --timeout=5m
-  k3s_kubectl -n longhorn-system rollout status daemonset/longhorn-manager --timeout=5m
-  k3s_kubectl -n kube-system rollout status deployment/snapshot-controller --timeout=5m
+  first_host_wait 83 -n cnpg-system rollout status deployment/cnpg-controller-manager
+  first_host_wait 84 -n longhorn-system rollout status daemonset/longhorn-manager
+  first_host_wait 85 -n kube-system rollout status deployment/snapshot-controller
   k3s_kubectl -n borealis auth can-i get failoverquorums.postgresql.cnpg.io/borealis-postgres --as=system:serviceaccount:borealis:borealis-cluster-controller --quiet
 }
 
+# A package tool or curl failure must never look like a pending watch.
+# Reserve the private status range for first_host_wait in this shell.
+trap 'rc=$?; if ((rc >= 80 && rc <= 85 && rc != ${first_watch_hold:-0})); then exit 1; fi' EXIT
 case "$1" in
   server) start_server ;;
   dependencies) prepare_dependencies ;;
