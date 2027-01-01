@@ -357,7 +357,7 @@ func sealedInitializerIdle(get initialGet) error {
 				return errInitialNative
 			}
 			status := nestedMap(obj, "status")
-			if q.kind == "Pod" && initialCompletedPod(obj) || q.kind == "Job" && validSourceConditions(status) && sourceCount(status["active"], 0) && sourceCount(status["terminating"], 0) && (sourceConditionTrue(status, "Complete") || sourceConditionTrue(status, "Failed")) {
+			if q.kind == "Pod" && initialCompletedPod(obj) || q.kind == "Job" && validSourceConditions(status) && sourceCount(status["active"], 0) && sourceCount(status["terminating"], 0) && (sourceConditionTrue(status, "Complete") != sourceConditionTrue(status, "Failed")) {
 				continue
 			}
 			return errInitialProvisioning

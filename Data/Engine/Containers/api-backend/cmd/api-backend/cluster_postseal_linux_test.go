@@ -206,3 +206,49 @@ func TestPostSealProofBoundary(t *testing.T) {
 		t.Fatal("claimed controller could not continue")
 	}
 }
+
+func TestPostSealInitializerQuiescence(t *testing.T) {
+	type obj = map[string]any
+	metadata := func(suffix string) obj {
+		return obj{"resourceVersion": "23", "uid": newClusterUUID(), "name": "borealis-initial-db-test" + suffix, "namespace": "borealis"}
+	}
+	complete := obj{"status": "True", "type": "Complete"}
+	js := obj{"conditions": []any{complete}}
+	term := obj{"terminated": obj{"exitCode": json.Number("0"), "finishedAt": "2026-01-01T00:00:00Z"}}
+	ps := obj{"phase": "Succeeded", "containerStatuses": []any{obj{"name": "db", "ready": false, "state": term}}}
+	jobs := obj{"kind": "JobList", "apiVersion": "batch/v1", "metadata": obj{}, "items": []any{obj{"metadata": metadata(""), "status": js}}}
+	pods := obj{"kind": "PodList", "apiVersion": "v1", "metadata": obj{}, "items": []any{obj{"metadata": metadata("-pod"), "spec": obj{"containers": []any{obj{"name": "db"}}}, "status": ps}}}
+	get := func(path string) (obj, error) {
+		switch path {
+		case initialJobPath + "?" + sealedInitializerQuery:
+			return jobs, nil
+		case "/api/v1/namespaces/borealis/pods?" + sealedInitializerQuery:
+			return pods, nil
+		default:
+			t.Fatalf("unexpected inventory request %q", path)
+			return nil, errInitialNative
+		}
+	}
+	if err := sealedInitializerIdle(get); err != nil {
+		t.Fatal("retained terminal history", err)
+	}
+	for _, tc := range []struct {
+		m obj
+		k string
+		v any
+	}{
+		{js, "active", 1}, {js, "terminating", 1}, {js, "conditions", []any{complete, obj{"type": "Failed", "status": "True"}}},
+		{ps, "phase", "Running"}, {ps, "containerStatuses", []any{}}, {pods, "metadata", obj{"continue": "more"}},
+	} {
+		saved, exists := tc.m[tc.k]
+		tc.m[tc.k] = tc.v
+		if err := sealedInitializerIdle(get); err == nil {
+			t.Fatalf("trusted unsettled %s", tc.k)
+		}
+		if exists {
+			tc.m[tc.k] = saved
+		} else {
+			delete(tc.m, tc.k)
+		}
+	}
+}
