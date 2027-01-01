@@ -13,6 +13,7 @@ import (
 type protectedProjectionRead struct {
 	id           clusterSSHStorageIdentity
 	grant        expansionGrant
+	effect       string
 	status, live map[string]any
 }
 
@@ -51,7 +52,14 @@ func (r *kubernetesClusterStepRunner) readProtectedProjection(ctx context.Contex
 	if g, err := w.currentRuntimeGrant(); err != nil || g != grant || ctx.Err() != nil {
 		return p, errExpansionHeld
 	}
-	return protectedProjectionRead{id: id, grant: grant, status: status, live: nestedMap(obj, "status")}, nil
+	// The last opening stamp is still required to restore a paired
+	// installation. A status-only CAS must leave it exactly as observed.
+	effect := expansionAnnotation(obj, expansionReceiptKey)
+	if !clusterNativeObservationFieldNames(nestedMap(nestedMap(obj, "metadata"), "annotations"), expansionReceiptKey, expansionClosureKey) ||
+		(grant.fence == w.origin) != (effect == "") {
+		return p, errExpansionHeld
+	}
+	return protectedProjectionRead{id: id, grant: grant, effect: effect, status: status, live: nestedMap(obj, "status")}, nil
 }
 
 func (r *kubernetesClusterStepRunner) reconcileProtectedProjection(ctx context.Context, state clusterControllerState, observedAt int64) error {
@@ -92,7 +100,9 @@ func (r *kubernetesClusterStepRunner) reconcileProtectedProjection(ctx context.C
 		return errors.Join(errExpansionCommit, err)
 	}
 	next, ok := expansionTarget(updated, w.origin, false)
-	if !ok || next.Revision == id.Revision || expansionAnnotation(updated, expansionClosureKey) != expansionWire(grant.fence) {
+	if !ok || next.Revision == id.Revision || expansionAnnotation(updated, expansionClosureKey) != expansionWire(grant.fence) ||
+		expansionAnnotation(updated, expansionReceiptKey) != p.effect {
+		w.runtime.revoke()
 		return errExpansionHeld
 	}
 	return nil

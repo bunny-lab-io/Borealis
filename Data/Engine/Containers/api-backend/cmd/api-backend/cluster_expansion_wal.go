@@ -150,6 +150,7 @@ func (w *expansionWriter) checkpointRead(ctx context.Context, tx *sql.Tx, g expa
 	}
 	// Verify backup and current primary observations independently of the
 	// committed marker. A caller-supplied LSN cannot select the horizon.
+	o.gate = g // The SQL drain and current closure were verified under this lock.
 	r, err := w.witness(ctx, tx, o)
 	if err != nil || r.primary != p.member || r.replay < a.Flush || r.version != id.Revision ||
 		r.system != p.system || r.timeline != p.timeline || r.owner != g.owner || r.uid != id.UID || !r.backup {
@@ -200,9 +201,29 @@ func (w expansionWriter) verifyWAL(ctx context.Context, tx *sql.Tx, o expansionO
 	if !readback {
 		return true
 	}
-	var confirmed bool
-	return tx != nil && tx.QueryRowContext(ctx, `SELECT count(*)=1 AND bool_and(details_json::jsonb->>'intent'=$3)
+	// After opening, the projection carries the new veto epoch. Its original
+	// checkpoint and the surviving CNPG policy stamp must still agree with
+	// both applied SQL receipts, in order. Never reconstruct either object
+	// from the SQL log or accept a policy whose checkpoint is missing.
+	if tx == nil {
+		return false
+	}
+	var raw string
+	err := tx.QueryRowContext(ctx, `WITH effects AS (
+ SELECT id, details_json::jsonb->>'target' AS target,details_json::jsonb->>'intent' AS intent
  FROM engine.cluster_operation_events WHERE cluster_id=$1 AND operation_id=$2 AND event_type='expansion_mutation'
- AND state='applied' AND details_json::jsonb->>'target'=$4
- AND pg_catalog.pg_current_wal_flush_lsn()>=$5::pg_lsn`, w.origin.Installation, m.Owner.ID, expansionWire(m), w.origin.Database, fmt.Sprintf("%X/%X", m.WAL.Flush>>32, uint32(m.WAL.Flush))).Scan(&confirmed) == nil && confirmed
+ AND state='applied' AND pg_catalog.pg_current_wal_flush_lsn()>=$5::pg_lsn
+ ), checkpoint AS (
+ SELECT id,intent FROM effects WHERE target=$6 AND (intent::jsonb->>'Action')=$7
+ )
+ SELECT (SELECT intent FROM checkpoint WHERE octet_length(intent)<=4096)
+ WHERE (SELECT count(*) FROM effects WHERE target=$4)=1
+ AND (SELECT count(*) FROM checkpoint)=1
+ AND EXISTS(SELECT FROM effects,checkpoint WHERE effects.target=$4 AND effects.intent=$3 AND effects.id>checkpoint.id)`,
+		w.origin.Installation, m.Owner.ID, expansionWire(m), w.origin.Database, fmt.Sprintf("%X/%X", m.WAL.Flush>>32, uint32(m.WAL.Flush)), w.origin.Projection, checkpointWAL).Scan(&raw)
+	var first expansionMutation
+	return err == nil && json.Unmarshal([]byte(raw), &first) == nil && raw == expansionWire(first) &&
+		first.Action == checkpointWAL && first.From == m.From && first.Target.Name == "borealis" && first.Target.UID == w.origin.Projection &&
+		first.Target.Revision != "" && first.Before != "" && first.Owner.ID == m.Owner.ID && first.Owner.Attempt == m.Owner.Attempt &&
+		first.Owner.Holder != "" && first.Owner.Generation > 0 && first.Owner.Generation <= m.Owner.Generation && first.WAL == m.WAL
 }

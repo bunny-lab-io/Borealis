@@ -76,7 +76,7 @@ func TestInitialProjectionAfterLostReply(t *testing.T) {
 }
 
 func TestInitialProtectedProjection(t *testing.T) {
-	for _, mode := range []string{"direct", "retained VIP", "withdraw VIP", "closed", "replaced", "denied", "expires", "wrong holder"} {
+	for _, mode := range []string{"direct", "retained VIP", "effect changed", "withdraw VIP", "closed", "replaced", "denied", "expires", "wrong holder"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newExpansionTrial()
 			state := topologyFixture(1, time.Now()).State
@@ -120,6 +120,9 @@ func TestInitialProtectedProjection(t *testing.T) {
 						t.Fatal("unsafe patch")
 					}
 					mergeTrialPatch(s.cr, patch)
+					if mode == "effect changed" {
+						clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations")[expansionReceiptKey] = "conflicting stamp"
+					}
 					clusterSSHStorageMap(s.cr, "metadata")["resourceVersion"] = "cr-3"
 					writes++
 				default:
@@ -136,6 +139,10 @@ func TestInitialProtectedProjection(t *testing.T) {
 				if err != nil || writes != 1 || r.reconcileClusterResource(context.Background(), state, 101) != nil || writes != 1 ||
 					expansionAnnotation(s.cr, expansionClosureKey) != expansionWire(s.origin) || state.Config["expansion_drain"] == nil {
 					t.Fatal("status", err, writes)
+				}
+			} else if mode == "effect changed" {
+				if _, grantErr := w.currentRuntimeGrant(); err == nil || writes != 1 || grantErr == nil {
+					t.Fatal("status reply changed custody without revoking the sample", err, writes, grantErr)
 				}
 			} else if err == nil || writes != 0 {
 				t.Fatal("stale projection", err, writes)

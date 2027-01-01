@@ -326,6 +326,21 @@ func exerciseProtectedPairAdmission(t *testing.T) {
 		if !w.verifyWAL(ctx, tx, o, true) {
 			t.Fatal("applied WAL readback")
 		}
+		// A later open uses the projection's effect slot. Preserve the
+		// original applied SQL checkpoint as well as the CNPG policy receipt.
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT checkpoint_loss"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operation_events SET state='invalidated'
+ WHERE operation_id=$1 AND event_type='expansion_mutation' AND state='applied' AND details_json::jsonb->>'intent'=$2`, m.Owner.ID, expansionWire(m)); err != nil {
+			t.Fatal(err)
+		}
+		if w.verifyWAL(ctx, tx, o, true) {
+			t.Fatal("policy alone replaced the original checkpoint")
+		}
+		if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT checkpoint_loss"); err != nil || !w.verifyWAL(ctx, tx, o, true) {
+			t.Fatal("missing restored checkpoint", err)
+		}
 		// Simulate the absence of the independent SQL outcome on a restored
 		// database via a snapshot from before the policy acknowledgement.
 		if w.verifyWAL(ctx, early, o, true) {
