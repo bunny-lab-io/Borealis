@@ -100,14 +100,24 @@ def expiry(cert):
     return datetime.datetime.fromisoformat(line.strip().split("=", 1)[1].replace("Z", "+00:00"))
 
 
-def sync_local(runtime, hosts, *, conversion):
+def sync_local(runtime, hosts, *, conversion, verify_only=False):
     raw = kubectl("get", "-n", "borealis", "secret/" + LOCAL_SECRET, "--ignore-not-found", "-o", "json")
     existing = json.loads(raw) if raw.strip() else None
+    if verify_only:
+        # A prepared target can corroborate the serving identity, never
+        # repair it, export an issuer key or change backup routing.
+        if not existing or existing.get("type") != "kubernetes.io/tls" or "ca.crt" not in existing.get("data", {}):
+            raise LocalTLSError("complete shared Local serving identity required")
+        anchors = [v.split(b"=", 1)[1] for v in runtime.read_bytes().splitlines()
+                   if v.startswith(b"BOREALIS_AGENT_ENGINE_CA_PEM_B64=")]
+        if len(anchors) != 1 or base64.b64decode(anchors[0], validate=True).strip() != base64.b64decode(
+                existing["data"]["ca.crt"], validate=True).strip():
+            raise LocalTLSError("shared Local serving identity has a different root")
     # Only the original conversion writes the root-owned cluster-init config.
     # Joined servers use their admission configuration instead.
-    founder = conversion or (CONVERSION_CONFIG.is_file()
+    founder = not verify_only and (conversion or (CONVERSION_CONFIG.is_file()
                              and CONVERSION_CONFIG.stat().st_uid == os.geteuid()
-                             and b"cluster-init: true" in read_local_file(CONVERSION_CONFIG).splitlines())
+                             and b"cluster-init: true" in read_local_file(CONVERSION_CONFIG).splitlines()))
     if not existing and not founder:
         raise LocalTLSError("shared Local certificate missing; seed it from the original Engine")
     if existing and existing.get("type") != "kubernetes.io/tls":
@@ -255,13 +265,13 @@ def configured_hosts(fields):
 
 
 def configure(runtime, action, node=None):
-    if action == "check-local":
+    if action in ("check-local", "verify-local-peer"):
         # Immutable candidate manifests can live apart from Engine/Deploy.
         # Names must come from the same runtime Secret the edge Pod consumes.
         env = json.loads(kubectl("get", "-n", "borealis", "secret/borealis-traefik-edge-runtime-env", "-o", "json"))["data"]
         fields = {name: base64.b64decode(env.get(name, ""), validate=True).decode()
                   for name in ("BOREALIS_PUBLIC_HOSTNAME", "BOREALIS_PUBLIC_HOSTNAME_ALIASES")}
-        if sync_local(runtime, configured_hosts(fields), conversion=False):
+        if sync_local(runtime, configured_hosts(fields), conversion=False, verify_only=action == "verify-local-peer"):
             # Only the original issuer can export the paired signing key.
             if not node or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,61}[a-z0-9]|[a-z0-9]", node):
                 raise LocalTLSError("original Engine name required for backup routing")
@@ -330,7 +340,7 @@ def configure(runtime, action, node=None):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) < 2 or len(sys.argv) != (4 if sys.argv[1] == "check-local" else 3) or sys.argv[1] not in ("seed-local", "check-local", "prepare", "configure", "staging", "verify"):
+        if len(sys.argv) < 2 or len(sys.argv) != (4 if sys.argv[1] in ("check-local", "verify-local-peer") else 3) or sys.argv[1] not in ("seed-local", "check-local", "verify-local-peer", "prepare", "configure", "staging", "verify"):
             raise ValueError("expected configure or staging and the Engine runtime environment path")
         configure(pathlib.Path(sys.argv[2]), sys.argv[1], *sys.argv[3:])
     except LocalTLSError as exc:

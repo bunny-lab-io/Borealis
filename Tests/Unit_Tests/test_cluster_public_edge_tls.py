@@ -85,6 +85,23 @@ class ClusterPublicEdgeTLS(unittest.TestCase):
         leaf.with_suffix(".key").write_bytes(self.key)
         return runtime, ca_path, leaf
 
+    def test_prepared_peer_cannot_repair_local_identity(self):
+        runtime, ca, leaf = self.local_fixture()
+        anchor = base64.b64encode(ca.read_bytes()).decode()
+        runtime.write_text(runtime.read_text() + f"BOREALIS_AGENT_ENGINE_CA_PEM_B64={anchor}\n")
+        env = json.dumps({"data": {"BOREALIS_PUBLIC_HOSTNAME": base64.b64encode(HOST.encode()).decode()}})
+        data = {"tls.crt": base64.b64encode(leaf.read_bytes()).decode(), "tls.key": base64.b64encode(self.key).decode()}
+        for root in (None, "YmFk", anchor):
+            secret = {"type": "kubernetes.io/tls", "data": {**data, **({"ca.crt": root} if root else {})}}
+            with patch.object(edge, "kubectl", side_effect=[env, json.dumps(secret)]) as kube, patch.object(edge, "apply") as apply:
+                if root == anchor:
+                    edge.configure(runtime, "verify-local-peer", "joined")
+                else:
+                    with self.assertRaises(edge.LocalTLSError):
+                        edge.configure(runtime, "verify-local-peer", "joined")
+                apply.assert_not_called()
+                self.assertEqual([call.args[0] for call in kube.call_args_list], ["get", "get"])
+
     def test_local_conversion_legacy_adoption_and_issuer_renewal(self):
         runtime, ca, leaf = self.local_fixture()
         founder = self.root / "30-borealis-cluster.yaml"
