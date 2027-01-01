@@ -295,7 +295,7 @@ func firstHostStep(ctx context.Context, s clusterbootstrap.FirstHostSample, p cl
 		// Only this pre-seal API child holds the original allocation and
 		// journal, with verified quiescence. Never mint on a later slot.
 		if p.PendingExternal() == initialDependencies || p.Reached(initialBindController) {
-			if err := engineidentity.FirstSessionSecret(s.Intent.ProfileDigest, p.PendingExternal() == initialDependencies, func() error { return fence(call) }); err != nil {
+			if err := engineidentity.FirstAPIIdentity(s.Intent.ProfileDigest, p.PendingExternal() == initialDependencies, func() error { return fence(call) }); err != nil {
 				return err
 			}
 		}
