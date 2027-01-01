@@ -431,6 +431,9 @@ func (h *firstHost) prepare(ctx context.Context, p cb.InitialReceipt) error {
 			if _, e := root.Lstat("var/lib/rancher/k3s/server"); !os.IsNotExist(e) {
 				return cb.ErrMutationUnknown
 			}
+			if err := h.preparePackages(ctx, check); err != nil {
+				return fmt.Errorf("offline first-server prerequisites: %w", err)
+			}
 			if err := os.MkdirAll("/var/lib/rancher/k3s/agent/images", 0755); err != nil {
 				return err
 			}
@@ -462,4 +465,83 @@ func (h *firstHost) prepare(ctx context.Context, p cb.InitialReceipt) error {
 func publishFirstUnit(root *os.Root, file bootstrapHostFile, operation string, check func() error) error {
 	file.pending = ".first-host-" + operation + "-" + rand.Text()
 	return publishBootstrapHostFile(root, file, check)
+}
+
+// Keep first-host prerequisites narrower than joining host preparation. Take
+// only absent firewall and NFS packages and their immediate pinned dependencies
+// on supported base images. APT must still establish the complete dependency
+// solution, with no removals, upgrades, external downloads or extra installs.
+func firstServerPackages(suite string, raw []byte) (*bootstrapHostPackagePlan, error) {
+	p, err := newBootstrapHostPackagePlan(suite, "/var/lib", bootstrapHostInstallBase, raw)
+	if err != nil {
+		return nil, err
+	}
+	installed := func(name string) bool {
+		return p.before[name+":amd64"].State == "install ok installed" || p.before[name+":all"].State == "install ok installed"
+	}
+	for _, name := range []string{"ca-certificates", "curl", "kmod", "open-iscsi", "python3"} {
+		if !installed(name) {
+			return nil, fmt.Errorf("missing base prerequisite %s: %w", name, cb.ErrPreparationConfig)
+		}
+	}
+	firewall, nfs := !installed("iptables"), !installed("nfs-common")
+	selected := p.selected[:0]
+	for _, pin := range p.selected {
+		switch pin.Name {
+		case "iptables", "libip4tc2", "libip6tc2", "libxtables12", "netbase", "libmnl0", "libnetfilter-conntrack3", "libnfnetlink0", "libnftnl11":
+			if firewall {
+				selected = append(selected, pin)
+			}
+		case "nfs-common", "keyutils", "libevent-core-2.1-7t64", "libnfsidmap1", "libtirpc3t64", "libwrap0", "rpcbind", "ucf":
+			if nfs {
+				selected = append(selected, pin)
+			}
+		}
+	}
+	p.initial, p.selected = true, selected
+	return p, nil
+}
+
+func (h *firstHost) preparePackages(ctx context.Context, check func(context.Context) error) (result error) {
+	suite, err := cb.HostPackageSuiteForVersion(h.origin.Ubuntu)
+	if err != nil {
+		return err
+	}
+	read := func(ctx context.Context) ([]byte, error) { return readBootstrapDockerProbe(ctx, "packages") }
+	raw, err := read(ctx)
+	if err != nil {
+		return err
+	}
+	p, err := firstServerPackages(suite, raw)
+	if err != nil || !p.needsInstall() {
+		return err
+	}
+	packages, err := h.inputs.StagePackages(ctx, suite, check)
+	if err != nil {
+		return err
+	}
+	defer func() { result = errors.Join(result, packages.Close()) }()
+	observe := bootstrapHostStepObserver(func(step bootstrapSourceStage, status string, elapsed time.Duration) {
+		log.Printf("first host operation=%s node=%s attempt=1 generation=1 pre-server suite=%s absent=%d stage=%s status=%s elapsed=%s", h.origin.Seed.OperationID, h.origin.Node, suite, len(p.selected), step, status, elapsed)
+	})
+	ctx = context.WithValue(ctx, bootstrapHostStepObserverKey{}, observe)
+	return packages.WithArchives(ctx, check, func(ctx context.Context, directory string, _ []cb.HostPackagePin) error {
+		p.directory = directory
+		return withBootstrapAPTCacheMetadata(ctx, directory, check, func(ctx context.Context, _ string) error {
+			if err := h.inputs.Reserve("/var/lib"); err != nil {
+				return err
+			}
+			return applyBootstrapPackagePlan(ctx, p, func() error { return check(ctx) }, read, func(ctx context.Context, spec bootstrapHostCommandSpec, simulate bool) ([]byte, error) {
+				call, cancel := context.WithTimeout(ctx, spec.timeout)
+				defer cancel()
+				output := &bootstrapDockerOutput{}
+				var sink io.Writer = io.Discard
+				if simulate {
+					sink = output
+				}
+				err := executeBootstrapLockedCommand(call, spec, sink, h.allocation)
+				return output.Bytes(), err
+			})
+		})
+	})
 }

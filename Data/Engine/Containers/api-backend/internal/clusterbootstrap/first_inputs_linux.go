@@ -193,6 +193,32 @@ func (i *FirstHostInputs) material(name string) (int64, string) {
 	return a.Bytes, a.SHA256
 }
 
+// Only the host suite selected from the original allocation can supply the
+// first server's prerequisites. StageHostPackages checks the entire archive
+// and the digest of each member before any bytes are handed to APT.
+func (i *FirstHostInputs) StagePackages(ctx context.Context, suite string, check func(context.Context) error) (*HostPackageSet, error) {
+	if i == nil || i.catalog == nil || imageBoundary(ctx, check) != nil {
+		return nil, ErrSessionAuthority
+	}
+	c := i.catalog
+	f, err := c.OpenAsset(FirstHostCatalog, (HostPackagePlan{Suite: suite}).InventoryName())
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, MaxImageInventoryBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	inv, err := ParseHostPackageInventory(raw, c.expected)
+	if err != nil || inv.Suite() != suite {
+		return nil, ErrPreparationConfig
+	}
+	return StageHostPackages(ctx, "/var/lib", c.expected, inv, func(context.Context) (io.ReadCloser, error) {
+		return c.OpenAsset(FirstHostCatalog, inv.Archive().Name)
+	}, check)
+}
+
 func (i *FirstHostInputs) Reserve(path string) error {
 	root, err := imageInstallRoot(path)
 	if err != nil {

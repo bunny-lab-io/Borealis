@@ -167,10 +167,14 @@ func executeBootstrapHostCommand(ctx context.Context, spec bootstrapHostCommandS
 }
 
 func executeBootstrapHostCommandOutput(ctx context.Context, spec bootstrapHostCommandSpec, hostLock, identityLock *os.File, output io.Writer) error {
+	return executeBootstrapLockedCommand(ctx, spec, output, hostLock, identityLock)
+}
+
+func executeBootstrapLockedCommand(ctx context.Context, spec bootstrapHostCommandSpec, output io.Writer, locks ...*os.File) error {
 	command := exec.CommandContext(ctx, spec.program, spec.args...)
 	command.Dir = "/"
 	command.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", "DEBIAN_FRONTEND=noninteractive"}
-	command.ExtraFiles = []*os.File{hostLock, identityLock}
+	command.ExtraFiles = locks
 	command.Stdin, command.Stdout, command.Stderr = nil, output, io.Discard
 	command.WaitDelay = 250 * time.Millisecond
 	if command.Run() != nil || ctx.Err() != nil {

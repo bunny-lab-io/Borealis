@@ -112,6 +112,16 @@ func prepareBootstrapHostPackagesWith(ctx context.Context, directory string, pha
 	if err != nil {
 		return errBootstrapSource
 	}
+	return applyBootstrapPackagePlan(ctx, plan, boundary, read, run)
+}
+
+// The initial server and a joining member have distinct installation fences
+// and different prerequisite sets, but share the same offline APT contract.
+func applyBootstrapPackagePlan(ctx context.Context, plan *bootstrapHostPackagePlan, boundary func() error, read func(context.Context) ([]byte, error),
+	run func(context.Context, bootstrapHostCommandSpec, bool) ([]byte, error)) error {
+	if boundary() != nil {
+		return errBootstrapSource
+	}
 	simulation, err := plan.simulationCommand()
 	if err != nil {
 		return errBootstrapSource
@@ -130,7 +140,7 @@ func prepareBootstrapHostPackagesWith(ctx context.Context, directory string, pha
 	if err != nil || plan.validateBefore(current) != nil || boundary() != nil {
 		return errBootstrapSource
 	}
-	if preflight || !plan.needsInstall() {
+	if !plan.needsInstall() {
 		return nil
 	}
 	install, err := plan.installCommand()

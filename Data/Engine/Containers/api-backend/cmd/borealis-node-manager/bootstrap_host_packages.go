@@ -20,6 +20,7 @@ type bootstrapHostPackagePlan struct {
 	before    map[string]bootstrapHostPackageState
 	selected  []clusterbootstrap.HostPackagePin
 	preflight bool
+	initial   bool // first-server allocation lock only, no joining identity lock
 	suite     string
 }
 
@@ -104,11 +105,15 @@ func (p *bootstrapHostPackagePlan) command(simulate bool) (bootstrapHostCommandS
 	// enabled for installation. Empty source lists exclude ambient repository
 	// candidates, including identical versions with mixed-origin simulation rows.
 	// Empty pkgcache paths prevent old compiled indexes from reintroducing them.
-	args := []string{"-o", "APT::Keep-Fds::=3", "-o", "APT::Keep-Fds::=4", "-o", "Dpkg::Use-Pty=0",
+	args := []string{"-o", "APT::Keep-Fds::=3"}
+	if !p.initial {
+		args = append(args, "-o", "APT::Keep-Fds::=4")
+	}
+	args = append(args, "-o", "Dpkg::Use-Pty=0",
 		"-o", "DPkg::Lock::Timeout=15", "-o", "Acquire::Retries=0", "-o", "Acquire::http::Timeout=30", "-o", "Acquire::https::Timeout=30",
-		"-o", "Dir::Cache::archives=" + p.directory + "/", "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
+		"-o", "Dir::Cache::archives="+p.directory+"/", "-o", "Dir::Cache::pkgcache=", "-o", "Dir::Cache::srcpkgcache=",
 		"-o", "Dir::Etc::sourcelist=", "-o", "Dir::Etc::sourceparts=",
-		"--no-download", "--no-remove", "--no-upgrade", "--no-install-recommends"}
+		"--no-download", "--no-remove", "--no-upgrade", "--no-install-recommends")
 	if simulate {
 		args = append(args, "--simulate")
 	} else {
@@ -164,7 +169,11 @@ func (p *bootstrapHostPackagePlan) validateSimulation(raw []byte) error {
 	}
 	lines := strings.Split(string(raw[:len(raw)-1]), "\n")
 	prefix := []string{"Reading package lists...", "Building dependency tree...", "Reading state information..."}
-	if p.suite == "resolute" && len(lines) > len(prefix) && lines[len(prefix)] == "Solving dependencies..." {
+	// Resolute APT can proceed directly to the solver on a fresh host
+	// without extended state. This progress label does not prove any effect.
+	if p.initial && p.suite == "resolute" && len(lines) > 2 && lines[2] == "Solving dependencies..." {
+		prefix[2] = lines[2]
+	} else if p.suite == "resolute" && len(lines) > len(prefix) && lines[len(prefix)] == "Solving dependencies..." {
 		prefix = append(prefix, "Solving dependencies...")
 	}
 	if len(lines) < len(prefix)+1 {
