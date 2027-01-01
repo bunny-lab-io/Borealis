@@ -54,6 +54,25 @@ func (b *coldRuntime) pairProof(ctx context.Context, id string, attempt int64) (
 	return expansionProof{operation: o, system: f.System, uid: f.Database}, nil
 }
 
+// The generic backup proof binds a receipt to its current backing. Expansion
+// additionally needs the sealed singleton's exact database and source volume.
+// An onboarding phase name is never evidence that this checkpoint exists.
+func (b *coldRuntime) checkRecovery(ctx context.Context, op clusterControllerOperation) error {
+	if op.Kind == "ssh_onboarding" {
+		d, f := b.a.Storage, b.a.Origin
+		r := nestedMap(op.Payload, snapshotReceiptKey)
+		if !sourceJSONEqual(r["attempt"], coerceInt64(r["attempt"])) || op.State != "running" || !(clusterSSHPreparedAuthorityPhase(op.CurrentStep) || op.CurrentStep == clusterActivateMemberBoot) ||
+			d.ClusterUID != f.Database || d.SystemID != f.System || d.NodeID != b.a.Member.NodeID || d.VolumeHandle != "pvc-"+d.ClaimUID ||
+			r["cluster_uid"] != d.ClusterUID || r["claim_uid"] != d.ClaimUID || r["pv_uid"] != d.PVUID || r["volume_uid"] != d.VolumeUID {
+			return errExpansionHeld
+		}
+	} else if op.Kind == "engine_update" && textInSet(op.CurrentStep, "preflight", "pre_change_snapshot") {
+		return nil
+	}
+	runner := kubernetesClusterStepRunner{kube: b.k, namespace: "borealis", db: b.db}
+	return runner.recheckRecoveryPoint(ctx, op)
+}
+
 // checkpointRead already locked the approved operation and verified the
 // committed SQL drain on this connection. Require independent backing evidence
 // from the same bounded recovery window and the still-closed projection.

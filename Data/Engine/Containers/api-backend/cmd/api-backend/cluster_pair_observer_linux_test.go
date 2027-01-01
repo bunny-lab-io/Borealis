@@ -241,3 +241,70 @@ func TestColdPairServiceRoutes(t *testing.T) {
 		}
 	})
 }
+
+func TestColdPairRecoverySource(t *testing.T) {
+	ctx := context.Background()
+	op, objects, point, _ := recoveryFixture(t)
+	reads := 0
+	b := coldRuntime{k: &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodGet {
+			t.Fatal("recheck attempted mutation")
+		}
+		reads++
+		obj, ok := objects[req.URL.RequestURI()]
+		status := http.StatusOK
+		if !ok {
+			status = http.StatusNotFound
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(expansionWire(obj)))}, nil
+	})}}}
+	op.Kind, op.State, op.CurrentStep = "ssh_onboarding", "running", "apply_membership"
+	runner := kubernetesClusterStepRunner{kube: b.k, namespace: "borealis"}
+	backup := objects[recoveryBackups+clusterActionJobName(op.ID, "attempt:1:snapshot")]
+	receipt, err := runner.proveRecoveryPoint(ctx, op, backup, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.Payload[snapshotReceiptKey] = receipt
+	b.a.Member.NodeID = newClusterUUID()
+	b.a.Origin.System = 42
+	b.a.Origin.Database = receipt["cluster_uid"].(string)
+	d := firstDatabase{SystemID: 42, NodeID: b.a.Member.NodeID, ClusterUID: b.a.Origin.Database, ClaimUID: receipt["claim_uid"].(string), PVUID: receipt["pv_uid"].(string), VolumeUID: receipt["volume_uid"].(string)}
+	d.VolumeHandle = "pvc-" + d.ClaimUID
+	b.a.Storage = d
+	if err := b.checkRecovery(ctx, op); err != nil {
+		t.Fatal(err)
+	}
+	before := reads
+	for _, change := range []func(*firstDatabase){
+		func(s *firstDatabase) { s.ClusterUID = newClusterUUID() },
+		func(s *firstDatabase) { s.ClaimUID = newClusterUUID(); s.VolumeHandle = "pvc-" + s.ClaimUID },
+		func(s *firstDatabase) { s.PVUID = newClusterUUID() },
+		func(s *firstDatabase) { s.VolumeUID = newClusterUUID() },
+		func(s *firstDatabase) { s.SystemID++ },
+		func(s *firstDatabase) { s.NodeID = newClusterUUID() },
+	} {
+		b.a.Storage = d
+		change(&b.a.Storage)
+		if b.checkRecovery(ctx, op) == nil || reads != before {
+			t.Fatal("foreign source reached backing read")
+		}
+	}
+	b.a.Storage = d
+	for _, step := range []string{"preflight", "pre_change_snapshot"} {
+		op.CurrentStep = step
+		if b.checkRecovery(ctx, op) == nil || reads != before {
+			t.Fatal("phase substituted for proof")
+		}
+	}
+	op.CurrentStep = "verify_quorum"
+	receipt["attempt"] = 1.5
+	if b.checkRecovery(ctx, op) == nil || reads != before {
+		t.Fatal("coerced attempt")
+	}
+	receipt["attempt"] = op.Attempt
+	delete(objects, recoveryLonghorn+"snapshots/"+point)
+	if b.checkRecovery(ctx, op) == nil || reads == before {
+		t.Fatal("stale receipt survived loss of backing")
+	}
+}

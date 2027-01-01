@@ -431,11 +431,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 		e.WorkloadsReady, e.EdgeReady = false, false
 	}
 	if op.ID != "" {
-		e.RecoveryVerified = textInSet(op.CurrentStep, "preflight", "pre_change_snapshot")
-		if !e.RecoveryVerified {
-			runner := kubernetesClusterStepRunner{kube: b.k, namespace: "borealis", db: b.db}
-			e.RecoveryVerified = runner.recheckRecoveryPoint(ctx, op) == nil
-		}
+		e.RecoveryVerified = b.checkRecovery(ctx, op) == nil
 	}
 	if ctx.Err() != nil || !time.Now().Before(e.ValidUntil) {
 		return fail(ctx.Err())
