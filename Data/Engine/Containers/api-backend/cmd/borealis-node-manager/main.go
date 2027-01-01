@@ -96,6 +96,10 @@ func main() {
 		}
 	case "initialize-first-host":
 		if err := initializeFirstHost(os.Args[2:]); err != nil {
+			if errors.Is(err, errFirstPending) {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(75)
+			}
 			fatalf("private first-host initialization held: %v", err)
 		}
 	case "verify-first-boot":
@@ -545,7 +549,11 @@ func serve() {
 		fatalf("assign node-action socket group: %v", err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		if clusterbootstrap.PrivateInitialization && r.Header.Get(firstProgressHeader) == "1" {
+			m.writeInitialProgress(w, r)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "node_name": m.nodeName})
 	})
 	mux.HandleFunc("POST /v1/action", m.authorized(m.handleAction))

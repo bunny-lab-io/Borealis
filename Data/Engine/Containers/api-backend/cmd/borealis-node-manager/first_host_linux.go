@@ -13,7 +13,6 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -44,8 +43,11 @@ func initializeFirstHost(args []string) error {
 		return cb.ErrSessionAuthority
 	}
 	defer f.Close()
-	if syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		return cb.ErrMutationBusy
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return fmt.Errorf("%w: %w", errFirstPending, cb.ErrMutationBusy)
+		}
+		return cb.ErrSessionAuthority
 	}
 	a, err := cb.ReadFirstAllocation(f, args[0])
 	if err != nil || cb.CheckFirstHostExecutable(firstManager, a.ManagerSHA256) != nil {
@@ -89,10 +91,13 @@ func initializeFirstHost(args []string) error {
 	if err = h.check(ctx); err != nil {
 		return err
 	}
-	if err = h.begin(ctx); err != nil {
-		return err
+	if err = h.begin(ctx); err == nil {
+		err = h.advance(ctx)
 	}
-	return h.advance(ctx)
+	if err == cb.ErrMutationBusy {
+		return fmt.Errorf("%w: %w", errFirstPending, err)
+	}
+	return err
 }
 
 func sha256First(d string) bool {
@@ -281,6 +286,9 @@ func (h *firstHost) advance(ctx context.Context) error {
 	delay := time.Second
 	for {
 		p, err := cb.InspectInitialReceipt(ctx, initialJournalPath)
+		if err == cb.ErrMutationBusy {
+			return err
+		}
 		if err != nil || !p.Valid(h.intent) || p.Sequence < last {
 			return cb.ErrMutationJournal
 		}
@@ -441,44 +449,4 @@ func (h *firstHost) prepare(ctx context.Context, p cb.InitialReceipt) error {
 func publishFirstUnit(root *os.Root, file bootstrapHostFile, operation string, check func() error) error {
 	file.pending = ".first-host-" + operation + "-" + rand.Text()
 	return publishBootstrapHostFile(root, file, check)
-}
-
-func (h *firstHost) startService(ctx context.Context, p cb.InitialReceipt) error {
-	if !p.Valid(h.intent) || !p.Reached(cb.BootstrapSeal) || h.check(ctx) != nil ||
-		verifyServingDevelopmentHelper(preparedManagerBinary, preparedManagerBinary, defaultRevisionPath, h.origin.ManagerSHA256, h.origin.Seed.SourceSHA) != nil {
-		return cb.ErrSessionAuthority
-	}
-	if !p.Reached(cb.InitialClaim) {
-		cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", "start", defaultServiceName)
-		cmd.Env = []string{"PATH=/usr/bin:/bin"}
-		if cmd.Run() != nil {
-			return cb.ErrMutationUnknown
-		}
-	}
-	read := func() string {
-		cmd := exec.CommandContext(ctx, "/usr/bin/systemctl", "show", "--property=MainPID", "--value", defaultServiceName)
-		cmd.Env = []string{"PATH=/usr/bin:/bin"}
-		raw, err := cmd.Output()
-		pid, parse := strconv.Atoi(strings.TrimSpace(string(raw)))
-		if err != nil || parse != nil || pid < 2 {
-			return ""
-		}
-		return "/proc/" + strconv.Itoa(pid) + "/exe"
-	}
-	proc := read()
-	if proc == "" || verifyServingDevelopmentHelper(proc, preparedManagerBinary, defaultRevisionPath, h.origin.ManagerSHA256, h.origin.Seed.SourceSHA) != nil || read() != proc {
-		return cb.ErrMutationUnknown
-	}
-	if err := h.check(ctx); err != nil {
-		return err
-	}
-	current, err := cb.InspectInitialReceipt(ctx, initialJournalPath)
-	if err != nil || !current.Valid(h.intent) || current.Sequence < p.Sequence {
-		return cb.ErrMutationJournal
-	}
-	if !current.Reached(cb.InitialReady) {
-		return errors.New("installer sealed and manager verified, controller custody or application readiness outstanding")
-	}
-	log.Printf("first host operation=%s installer already sealed, serving manager verified; no operational health inferred", h.origin.Seed.OperationID)
-	return nil
 }

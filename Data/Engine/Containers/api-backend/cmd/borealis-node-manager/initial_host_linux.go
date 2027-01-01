@@ -24,7 +24,8 @@ import (
 const initialJournalPath = "/etc/borealis/initial-bootstrap"
 
 type installedInitialHost struct {
-	mu sync.Mutex
+	mu       sync.Mutex
+	progress firstProgress
 	// Cache only content already verified against this immutable intent.
 	// Never cache the current journal, voting eligibility or a grant.
 	pinned voterPin

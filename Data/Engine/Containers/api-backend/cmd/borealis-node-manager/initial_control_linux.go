@@ -30,20 +30,16 @@ func initialPeerContext(ctx context.Context, conn net.Conn) context.Context {
 	return context.WithValue(ctx, initialPeerKey{}, conn)
 }
 
-// The shared manager credential alone does not establish an initial Job.
-// Bind the live Unix peer to its container and Pod and retain the kernel
-// process reference through the native observation and any mutation.
-func initialPeer(ctx context.Context, caller clusterbootstrap.InitialCaller) (string, func(context.Context) error, func(), error) {
-	fail := func() (string, func(context.Context) error, func(), error) {
-		return "", nil, nil, clusterbootstrap.ErrSessionAuthority
-	}
+// Pin the peer on the accepted Unix connection before interpreting its
+// credentials. Each protocol independently restricts its caller.
+func initialConnection(ctx context.Context) *sourceCSIPeer {
 	conn, ok := ctx.Value(initialPeerKey{}).(*net.UnixConn)
 	if !ok || conn == nil || ctx.Err() != nil {
-		return fail()
+		return nil
 	}
 	raw, err := conn.SyscallConn()
 	if err != nil {
-		return fail()
+		return nil
 	}
 	p := &sourceCSIPeer{pidfd: -1}
 	var peerErr error
@@ -56,7 +52,25 @@ func initialPeer(ctx context.Context, caller clusterbootstrap.InitialCaller) (st
 		p.cred = *cred
 		p.pidfd, peerErr = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_PEERPIDFD)
 	})
-	if err != nil || peerErr != nil || p.cred.Pid < 2 || p.cred.Uid != actionRuntimeID || p.cred.Gid != actionRuntimeID || !p.alive(ctx) {
+	if err != nil || peerErr != nil || p.cred.Pid < 2 || !p.alive(ctx) {
+		p.close()
+		return nil
+	}
+	return p
+}
+
+// The shared manager credential alone does not establish an initial Job.
+// Bind the live Unix peer to its container and Pod and retain the kernel
+// process reference through the native observation and any mutation.
+func initialPeer(ctx context.Context, caller clusterbootstrap.InitialCaller) (string, func(context.Context) error, func(), error) {
+	fail := func() (string, func(context.Context) error, func(), error) {
+		return "", nil, nil, clusterbootstrap.ErrSessionAuthority
+	}
+	p := initialConnection(ctx)
+	if p == nil {
+		return fail()
+	}
+	if p.cred.Uid != actionRuntimeID || p.cred.Gid != actionRuntimeID {
 		p.close()
 		return fail()
 	}

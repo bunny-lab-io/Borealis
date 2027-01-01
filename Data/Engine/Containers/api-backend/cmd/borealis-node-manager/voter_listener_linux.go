@@ -111,6 +111,7 @@ func (m *manager) answerVoter(ctx context.Context, c *net.UnixConn) {
 		if err != nil || check(call) != nil {
 			return none, clusterbootstrap.ErrSessionAuthority
 		}
+		m.recordCompletedStartup(q)
 		return o, nil
 	})
 }
