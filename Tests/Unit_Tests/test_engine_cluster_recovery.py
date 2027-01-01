@@ -2133,6 +2133,13 @@ main --cluster-node-redeploy --revision "$TEST_REVISION" "$TEST_DIGEST"
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.splitlines(), ["hydrated", "reconciled"])
                     self.assertEqual(reads.read_text().splitlines(), ["observed"])
+                if channel == "development":
+                    # The protected manager checked the journal-bound files.
+                    # The original singleton has no peer list to hydrate.
+                    result = self.run_engine_library(script, extra_env={**env, "TEST_STATE": f"1:1:{revision}",
+                                                                       "BOREALIS_C2_PREPARED_MEMBER": "verified-selector"})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout.splitlines(), ["reconciled"])
                 for changes in ({"TEST_STATE": "2:1:" + revision}, {"TEST_STATE": "2:3:" + "a" * 40},
                                 {"TEST_STATE": "2:3:"}, {"TEST_STATE": "2"}, {"TEST_STATE": "0:3:" + revision},
                                 {"TEST_EXIT": "1"}, {"ORDINARY": "image staging"}, {"ORDINARY": "redeploy"}):

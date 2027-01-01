@@ -809,7 +809,7 @@ func (m *manager) execute(ctx context.Context, request actionRequest) (map[strin
 	case "StagePinnedRelease":
 		return m.stagePinnedRelease(ctx, requiredRelease(request.Params), requiredSHA(request.Params))
 	case "RedeployRevision":
-		return m.redeployRevision(ctx, requiredSHA(request.Params), snapshot, "")
+		return m.redeployRevision(ctx, requiredSHA(request.Params), snapshot, nil)
 	case "StageRevisionImages":
 		return m.stageRevisionImages(ctx, requiredSHA(request.Params), snapshot, requiredRelease(request.Params))
 	case "RedeployStagedRevision":
@@ -1690,7 +1690,19 @@ func (m *manager) preflightRelease(ctx context.Context, release, targetSHA strin
 	return map[string]any{"release_tag": release, "revision": targetSHA, "worktree_clean": true, "fast_forward": true}, nil
 }
 
-func (m *manager) redeployRevision(ctx context.Context, targetSHA, snapshot, preparedManifestSHA string) (map[string]any, error) {
+func (m *manager) redeployRevision(ctx context.Context, targetSHA, snapshot string, prepared *clusterbootstrap.PreparedAdmissionRequest) (map[string]any, error) {
+	// The prepared selector may originate only in the guarded call below,
+	// never from an inherited service environment.
+	if _, supplied := os.LookupEnv("BOREALIS_C2_PREPARED_MEMBER"); supplied {
+		return nil, errPreparedAdmission
+	}
+	var preparedManifestSHA string
+	if prepared != nil {
+		preparedManifestSHA = prepared.Receipt.RuntimeManifestSHA256
+		if snapshot != "" || preparedManifestSHA == "" || prepared.Expected.Source.SourceSHA != targetSHA || prepared.Action != "RedeployRevision" {
+			return nil, errPreparedAdmission
+		}
+	}
 	if !shaPattern.MatchString(targetSHA) {
 		return nil, errors.New("target_sha is required and must be a lowercase commit SHA")
 	}
@@ -1705,6 +1717,13 @@ func (m *manager) redeployRevision(ctx context.Context, targetSHA, snapshot, pre
 	engineEnv, err := m.engineChildEnvironment(m.repoRoot)
 	if err != nil {
 		return nil, err
+	}
+	if clusterbootstrap.PrivateInitialization && prepared != nil {
+		selector, err := m.preparedSelector(ctx, *prepared)
+		if err != nil {
+			return nil, err
+		}
+		engineEnv = append(engineEnv, selector)
 	}
 	if snapshot != "" {
 		if _, err := m.developmentMemberManifest(ctx, snapshot, targetSHA, false); err != nil {

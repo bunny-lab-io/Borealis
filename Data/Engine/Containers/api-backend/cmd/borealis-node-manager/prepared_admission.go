@@ -13,6 +13,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -93,8 +96,14 @@ func (m *manager) preparedAdmission(ctx context.Context, params map[string]any) 
 						return errPreparedAdmissionManifest
 					}
 					if request.Action == "RedeployRevision" {
-						_, err := m.redeployRevision(ctx, request.Expected.Source.SourceSHA, "", request.Receipt.RuntimeManifestSHA256)
+						_, err := m.redeployRevision(ctx, request.Expected.Source.SourceSHA, "", &request)
 						return err
+					}
+					if clusterbootstrap.PrivateInitialization {
+						// The ordinary promotion copies a mutable candidate and
+						// refreshes a generic Deployment. Neither is authoritative
+						// on a new permanent peer.
+						return errPreparedAdmission
 					}
 					params["target_sha"] = request.Expected.Source.SourceSHA
 				case "RunK3sProbeConformance":
@@ -394,4 +403,65 @@ func readPreparedAdmissionAcknowledgement(ctx context.Context, client *http.Clie
 		return nil, errPreparedAdmission
 	}
 	return raw, nil
+}
+
+// Only the guarded, journal-bound prepared request can select the fixed
+// private recipes. No secret, request body or caller-supplied path crosses
+// into the renderer. The original controller retains execution authority.
+func (m *manager) preparedSelector(ctx context.Context, q clusterbootstrap.PreparedAdmissionRequest) (string, error) {
+	e, t := q.Expected, q.Expected.Target
+	guard, _ := ctx.Value(preparedAdmissionCheckKey{}).(func(context.Context) error)
+	if !clusterbootstrap.PrivateInitialization || m.joined == nil || m.installed != nil || m.repoRoot != defaultRepoRoot ||
+		guard == nil || guard(ctx) != nil || q.Validate() != nil || !q.RequireMemberBoot || !preparedAdmissionStartValid(time.Now(), q) ||
+		e.Source.Development == "" || t.Hostname != m.nodeName || e.EdgeVIP != e.ControlPlaneVIP || q.Action != "RedeployRevision" {
+		return "", errPreparedAdmission
+	}
+	c, _, err := clusterbootstrap.ReadDevelopmentCatalog(voterCatalogPath, e.Source.Release, e.Source.SourceSHA, e.Source.Repository)
+	if err != nil || c.Expected() != e.Source {
+		return "", errPreparedAdmission
+	}
+	manifest, err := readBootstrapManifest(voterCatalogPath, c)
+	if err != nil || verifyServingDevelopmentHelper("/proc/self/exe", preparedManagerBinary, defaultRevisionPath, manifest.ManagerSHA256(), e.Source.SourceSHA) != nil ||
+		!preparedRecipesMatch(ctx, m.repoRoot, c.SourceTree()) {
+		return "", errPreparedAdmission
+	}
+	root, err := os.OpenRoot("/")
+	if err != nil {
+		return "", errPreparedAdmission
+	}
+	defer root.Close()
+	if q.VerifyPreparedEnvironment(ctx, root, manifest.BundleSHA256()) != nil || guard(ctx) != nil {
+		return "", errPreparedAdmission
+	}
+	return "BOREALIS_C2_PREPARED_MEMBER=" + strings.Join([]string{t.ClusterID, t.OperationID, strconv.FormatInt(t.OperationAttempt, 10), t.Hostname, q.Receipt.Node.NodeUID,
+		e.EdgeVIP, e.K3sVersion, e.Source.Release, q.Receipt.RuntimeManifestSHA256, q.Receipt.ExpectedSHA256}, ","), nil
+}
+
+// Joining hosts retain an authenticated source tree identity.
+// Compare the on-disk recipes to that exact tree. Ignore the index, attributes,
+// replacement refs and any assumption that a clean HEAD proves file content.
+func preparedRecipesMatch(ctx context.Context, root, tree string) bool {
+	if !shaPattern.MatchString(tree) {
+		return false
+	}
+	const d = "Data/Engine/K3s/cluster/"
+	files := []string{"Engine.sh", d + "cluster-node-workflow.sh", d + "render-first-host.py", d + "reconcile-node-workloads.py", d + "controller.yaml", d + "conversion_writers.py", d + "public-edge-tls.py"}
+	refs := []string{"--no-replace-objects", "rev-parse", "HEAD^{tree}"}
+	for _, path := range files {
+		f, err := openBootstrapPublicFile(filepath.Join(root, path), 2<<20)
+		if err != nil || f.Close() != nil {
+			return false
+		}
+		refs = append(refs, tree+":"+path)
+	}
+	out, err := runGit(ctx, root, refs...)
+	if err != nil {
+		return false
+	}
+	pins := strings.Fields(out)
+	if len(pins) != len(files)+1 || pins[0] != tree {
+		return false
+	}
+	digests, err := runGit(ctx, root, append([]string{"--no-replace-objects", "hash-object", "--no-filters", "--"}, files...)...)
+	return err == nil && strings.Join(pins[1:], "\n")+"\n" == digests
 }

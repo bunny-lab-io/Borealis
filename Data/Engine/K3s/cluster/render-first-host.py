@@ -62,6 +62,24 @@ render_k3s_traefik_edge_manifest "$8" "$rev" 64646 8082 1Gi 2
     return list(yaml.safe_load_all(result.stdout))
 
 
+def workload_templates(images, release, revision, k3s):
+    """Only release Deployment recipes are eligible on a joining node."""
+    objects = workload_sources(images, release, revision, k3s)
+    objects.extend(obj for obj in yaml.safe_load_all((HERE / "controller.yaml").read_bytes())
+                   if obj and obj["kind"] in ("Deployment", "Service"))
+    templates = {}
+    dependencies = []
+    for obj in objects:
+        if obj["kind"] != "Deployment":
+            dependencies.append(obj)
+            continue
+        name = obj["metadata"]["name"]
+        if name in templates:
+            raise ValueError("duplicate release deployment")
+        templates[name] = obj
+    return templates, dependencies
+
+
 def render(q):
     postgres = runpy.run_path(str(HERE / "render-postgres.py"))
     pin = json.loads((HERE / "initial-images.json").read_bytes())["postgres"]
@@ -75,18 +93,10 @@ def render(q):
     if q["Workloads"]:
         layout = runpy.run_path(str(HERE / "reconcile-node-workloads.py"))
         images = q["Images"]
-        objects = workload_sources(images, q["Release"], q["Revision"], q["K3s"])
-        objects.extend(obj for obj in yaml.safe_load_all((HERE / "controller.yaml").read_bytes())
-                       if obj and obj["kind"] in ("Deployment", "Service"))
-        templates = {}
+        templates, objects = workload_templates(images, q["Release"], q["Revision"], q["K3s"])
         output["Dependencies"].append(postgres_objects[3])
         for obj in objects:
             name = obj["metadata"]["name"]
-            if obj["kind"] == "Deployment":
-                if name in templates:
-                    raise ValueError("duplicate first-host deployment")
-                templates[name] = obj
-                continue
             if q.get("Sealed") and obj["kind"] != "Service":
                 continue
             if obj["kind"] == "Secret":

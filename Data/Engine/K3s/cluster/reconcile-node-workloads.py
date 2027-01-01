@@ -13,6 +13,7 @@ import json
 import os
 import pathlib
 import re
+import runpy
 import stat
 import subprocess
 import sys
@@ -838,6 +839,185 @@ def voter_projection(pod, *, expected, enabled):
                 items.remove(exact)
 
 
+def verify_private_images(raw, revision, release, images):
+    if (raw.get("source_sha") != revision or raw.get("channel") != "development"
+            or raw.get("project") != "borealis-engine" or raw.get("mode") != "prod"
+            or raw.get("release") != release
+            or set(images) != raw["services"].keys()
+            or not {*DEPLOYMENT_SERVICES.values(), "site-worker"}.issubset(images)):
+        raise RuntimeError("private rollout binding changed")
+    for role, image in images.items():
+        item = raw["services"][role]
+        if (image != item["image"] or not re.fullmatch(r"(?:docker\.io/)?borealis-engine/" +
+                re.escape(role) + r"@sha256:[0-9a-f]{64}", image)
+                or image.split("@")[1] != item["manifest_digest"]):
+            raise RuntimeError("private rollout is not pinned to the selected images")
+
+
+def verify_permanent_workload(obj, role, node, candidate):
+    name = (candidate_deployment_name if candidate else deployment_name)(role, node)
+    if not obj:
+        raise RuntimeError(f"missing permanent workload {name}")
+    meta = obj["metadata"]
+    labels = meta["labels"]
+    if (not meta.get("uid") or meta.get("deletionTimestamp") or meta["name"] != name
+            or obj["kind"] != "Deployment" or obj["apiVersion"] != "apps/v1" or meta.get("ownerReferences")
+            or meta["annotations"]["borealis.io/cluster-template"] != role
+            or meta["namespace"] != NAMESPACE or labels["borealis.io/engine-node"] != node
+            or labels["app.kubernetes.io/name"] != role + ("-candidate" if candidate else "")
+            or labels[CANDIDATE_LABEL] != str(candidate).lower() or labels["borealis.io/node-workload"] != "true"):
+        raise RuntimeError(f"disputed permanent workload {name}")
+    private_database_projection(obj["spec"]["template"]["spec"], role, initialize=False)
+    return name
+
+
+class PreparedMember:
+    """A prepared action can only create candidate objects from local release recipes.
+
+    The original manager retains the host journal, machine, peer and execution
+    checks. The projection is still 1/1 here. Never infer the approved VIP from
+    a missing field, nor publish it by changing the projection.
+    """
+    def __init__(self, selector, node, revision, manifest, images):
+        (self.installation, self.operation, attempt, self.node, self.uid, self.vip,
+         self.k3s, self.release, digest, self.binding) = selector.split(",")
+        self.revision = revision
+        address = ipaddress.IPv4Address(self.vip)
+        ids = (self.installation, self.operation, self.uid)
+        if (self.node != node or not re.fullmatch(r"[1-9][0-9]{0,18}", attempt)
+                or not all(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", v) for v in ids)
+                or len(set(ids)) != 3 or not re.fullmatch(r"[a-f0-9]{64}", self.binding)
+                or not re.fullmatch(r"v[0-9]+[.][0-9]+[.][0-9]+[+]k3s[1-9][0-9]*", self.k3s)
+                or not re.fullmatch(r"dev-[a-f0-9]{64}", self.release)
+                or not any(address in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8","172.16.0.0/12","192.168.0.0/16"))
+                or manifest != pathlib.Path("/opt/Borealis/Engine/Deploy/image-manifest.json") or manifest.is_symlink()
+                or not development_catalog_enabled()):
+            raise RuntimeError("invalid prepared peer identity")
+        self.attempt = int(attempt)
+        self.pin = None
+        data = manifest.read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise RuntimeError("prepared image manifest changed")
+        verify_private_images(json.loads(data), revision, self.release, images)
+        self.check()
+
+    def check(self):
+        obj = load_json("borealiscluster.engine.borealis.io/borealis")
+        node = load_json("node/" + self.node)
+        if not obj or not node:
+            raise RuntimeError("prepared peer unavailable")
+        meta, spec = obj["metadata"], obj["spec"]
+        ann = meta["annotations"]
+        bound = json.loads(ann["engine.borealis.io/write-closure"])
+        stamp = json.loads(ann["engine.borealis.io/expansion-effect"])
+        owner, target = stamp["Owner"], stamp["Target"]
+        direct = spec.get("accessMode") == "Direct" and "clusterVIP" not in spec
+        retained = "accessMode" not in spec and spec.get("clusterVIP") == self.vip
+        pin = (meta["uid"], ann["engine.borealis.io/initial-owner"], ann["borealis.io/initial-completion"],
+               ann["engine.borealis.io/write-closure"], ann["engine.borealis.io/expansion-effect"])
+        if (self.pin is not None and self.pin != pin or not (direct or retained) or meta.get("deletionTimestamp")
+                or obj["kind"] != "BorealisCluster" or obj["apiVersion"] != "engine.borealis.io/v1alpha1"
+                or meta["name"] != "borealis" or meta["namespace"] != NAMESPACE
+                or spec["activeSize"] != 1 or spec["desiredSize"] != 1 or spec.get("hmrNodeID")
+                or spec["releaseChannel"] != "development" or spec["baselineRelease"] != self.release
+                or spec["baselineSHA"] != self.revision
+                or not all(re.fullmatch(r"sha256:[0-9a-f]{64}", ann[key])
+                           for key in ("engine.borealis.io/initial-owner", "borealis.io/initial-completion"))
+                or bound["Installation"] != self.installation or bound["Projection"] != meta["uid"]
+                or bound["Operation"] != self.operation or bound["Closed"] is not False
+                or stamp["From"]["Closed"] is not False or stamp["From"]["Epoch"] < 1 or bound["System"] < 1
+                or not bound["Database"] or not stamp["Before"]
+                or stamp["Action"] != "open quorum" or owner["ID"] != self.operation
+                or owner["Attempt"] != self.attempt or owner["Generation"] < 1 or not owner["Holder"]
+                or target["UID"] != meta["uid"] or target["Name"] != "borealis"
+                or not target["Revision"] or target["Revision"] == meta["resourceVersion"]
+                or bound != dict(stamp["From"], Operation=self.operation, Epoch=stamp["From"]["Epoch"]+2, Closed=False)
+                or node["metadata"]["name"] != self.node or node["metadata"]["uid"] != self.uid
+                or node["metadata"].get("deletionTimestamp")
+                or node["metadata"]["labels"].get("borealis.io/engine-node") != "true"
+                or [c["status"] for c in node["status"]["conditions"] if c["type"] == "Ready"] != ["True"]):
+            raise RuntimeError("prepared peer projection changed")
+        self.pin = pin
+
+    def stage(self, images, network, incumbent, legacy):
+        if network != b"local" or incumbent != staged_site_worker_image(images):
+            raise RuntimeError("prepared peer requires the verified local worker policy")
+        recipes = runpy.run_path(str(pathlib.Path(__file__).with_name("render-first-host.py")))
+        templates, _ = recipes["workload_templates"](images, self.release, self.revision, self.k3s)
+        layout = permanent_layout(templates, self.node, self.revision, images, network, self.installation,
+                                  True, peer=self, incumbent=incumbent, legacy_login_image=legacy)
+        # Observe every collision before the first submission. A concurrent
+        # create then fails atomically. An uncertain attempt returns to native
+        # settlement, never to a force-apply or adoption by matching name.
+        names = ["deployment/" + name(role, self.node)
+                 for role in layout for name in (deployment_name, candidate_deployment_name)]
+        if kubectl("-n", NAMESPACE, "get", *names, "--ignore-not-found", "-o", "name").strip():
+            raise RuntimeError("prepared workload already present, reconcile original action")
+        # A joining host has no SQL membership yet. Stage the complete
+        # layout without starting consumers. Candidate health is a separate
+        # mandatory gate and cannot pass on dormant Deployments.
+        created = {}
+        for role, manifest in layout.items():
+            manifest["spec"]["replicas"] = 0
+            self.check()
+            obj = json.loads(kubectl("create", "--field-manager=borealis-node-workloads", "-f", "-", "-o", "json",
+                                    stdin=json.dumps(manifest)))
+            created[role] = self.identify(obj, role, manifest)
+        # Re-read each created UID. Do not adopt a replacement by name.
+        for role, manifest in layout.items():
+            obj = load_json("deployment/" + manifest["metadata"]["name"])
+            if self.identify(obj, role, manifest) != created[role]:
+                raise RuntimeError("prepared candidate changed during staging")
+        self.check()
+
+    def identify(self, obj, role, manifest):
+        verify_permanent_workload(obj, role, self.node, True)
+        meta, spec = obj["metadata"], obj["spec"]
+        pod, expected = spec["template"]["spec"], manifest["spec"]["template"]["spec"]
+        if role == "borealis-cluster-controller":
+            voter_projection(pod, expected=False, enabled=False)
+        def placement(p):
+            return (p.get("serviceAccountName", "default"), p.get("nodeName"), p.get("nodeSelector", {}),
+                    p.get("affinity", {}), p.get("hostNetwork", False), p.get("hostPID", False),
+                    p.get("hostIPC", False), p.get("automountServiceAccountToken"), p.get("schedulingGates", []),
+                    p.get("schedulerName", "default-scheduler"))
+
+        def volumes(p):
+            items = copy.deepcopy(p.get("volumes", []))
+            for volume in items:
+                for kind in ("projected", "secret", "configMap", "downwardAPI"):
+                    if kind in volume:
+                        volume[kind].setdefault("defaultMode", 0o644)
+                if "hostPath" in volume:
+                    volume["hostPath"].setdefault("type", "")
+            return items
+
+        def commands(p):
+            def bindings(c):
+                fields = copy.deepcopy(c.get("env", []))
+                for field in fields:
+                    if field.get("value") == "":
+                        field.pop("value")
+                    ref = field.get("valueFrom", {}).get("fieldRef")
+                    if ref is not None:
+                        ref.setdefault("apiVersion", "v1")
+                return fields
+            return [(c["name"], c["image"], c.get("command", []), c.get("args", []),
+                     bindings(c), c.get("envFrom", []), c.get("volumeMounts", []),
+                     c.get("securityContext", {}))
+                    for c in [*p.get("initContainers", []), *p["containers"]]]
+
+        if (meta["annotations"].get("borealis.io/prepared-member") != self.binding
+                or meta["annotations"].get("borealis.io/revision") != self.revision
+                or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", meta["uid"])
+                or meta["generation"] != 1 or spec["replicas"] != manifest["spec"]["replicas"]
+                or spec["selector"] != manifest["spec"]["selector"]
+                or placement(pod) != placement(expected) or commands(pod) != commands(expected)
+                or volumes(pod) != volumes(expected) or pod.get("ephemeralContainers")):
+            raise RuntimeError("prepared candidate binding changed")
+        return meta["uid"]
+
+
 class DirectRollout:
     """Corroborate the private manager's observation from named live objects.
 
@@ -856,18 +1036,9 @@ class DirectRollout:
                 r"image-manifest-dev-[0-9a-f]{64}\.json", manifest.name) or manifest.is_symlink()):
             raise RuntimeError("private image inventory required")
         raw = json.loads(manifest.read_text(encoding="utf-8"))
-        if (raw.get("source_sha") != revision or raw.get("channel") != "development"
-                or raw.get("project") != "borealis-engine" or raw.get("mode") != "prod"
-                or manifest.name != f"image-manifest-{raw.get('release')}.json"
-                or set(images) != raw["services"].keys()
-                or not {*DEPLOYMENT_SERVICES.values(), "site-worker"}.issubset(images)):
+        if manifest.name != f"image-manifest-{raw.get('release')}.json":
             raise RuntimeError("private rollout binding changed")
-        for role, image in images.items():
-            item = raw["services"][role]
-            if (image != item["image"] or not re.fullmatch(r"(?:docker\.io/)?borealis-engine/" +
-                    re.escape(role) + r"@sha256:[0-9a-f]{64}", image)
-                    or image.split("@")[1] != item["manifest_digest"]):
-                raise RuntimeError("private rollout is not pinned to the selected images")
+        verify_private_images(raw, revision, raw.get("release"), images)
         self.node, self.installation, self.address = node, installation, address
         self.projection, self.uid = projection, uid
         self.check()
@@ -899,19 +1070,8 @@ class DirectRollout:
             raise RuntimeError("direct member changed or unavailable")
 
     def verify(self, obj, role, *, candidate=False):
-        name = (candidate_deployment_name if candidate else deployment_name)(role, self.node)
-        if not obj:
-            raise RuntimeError(f"missing permanent workload {name}")
+        name = verify_permanent_workload(obj, role, self.node, candidate)
         meta = obj["metadata"]
-        labels = meta["labels"]
-        if (not meta.get("uid") or meta.get("deletionTimestamp") or meta["name"] != name
-                or obj["kind"] != "Deployment" or obj["apiVersion"] != "apps/v1" or meta.get("ownerReferences")
-                or meta["annotations"]["borealis.io/cluster-template"] != role
-                or meta["namespace"] != NAMESPACE or labels["borealis.io/engine-node"] != self.node
-                or labels["app.kubernetes.io/name"] != role + ("-candidate" if candidate else "")
-                or labels[CANDIDATE_LABEL] != str(candidate).lower() or labels["borealis.io/node-workload"] != "true"):
-            raise RuntimeError(f"disputed permanent workload {name}")
-        private_database_projection(obj["spec"]["template"]["spec"], role, initialize=False)
         if role in {"api-backend", "borealis-cluster-controller", "job-scheduler", "borealis-operator"}:
             if role == "borealis-cluster-controller":
                 voter_projection(obj["spec"]["template"]["spec"], expected=not candidate, enabled=not candidate)
@@ -1133,6 +1293,14 @@ def initial_node_layout(templates, node, revision, images, network, *, installat
     if (not isinstance(direct_ip, str) or str(address) != direct_ip or address.is_loopback
             or not any(address in ipaddress.IPv4Network(net) for net in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))):
         raise ValueError("invalid direct edge address")
+    return permanent_layout(templates, node, revision, images, network, installation, private_catalog, direct_ip=direct_ip)
+
+
+def permanent_layout(templates, node, revision, images, network, installation, private_catalog,
+                     *, direct_ip=None, peer=None, incumbent=None, legacy_login_image=""):
+    candidate = peer is not None
+    if candidate == bool(direct_ip):
+        raise ValueError("ambiguous permanent placement")
     if (not NODE_RE.fullmatch(node) or not SHA_RE.fullmatch(revision) or network not in (b"local", b"public")
             or set(templates) != set(DEPLOYMENT_SERVICES)):
         raise ValueError("incomplete first member inputs")
@@ -1180,13 +1348,15 @@ def initial_node_layout(templates, node, revision, images, network, *, installat
                 or {p["key"]: p["values"] for p in predicates if p["operator"] == "In"}
                 != {key: [value] for key, value in expected.items()}):
             raise ValueError(f"{base}: unexpected placement constraint")
-        name = deployment_name(base, node)
-        layout[base] = render_node_manifest(base, service, node, revision, images, False, source,
-                                            name, None, None, network, None, None, "", None,
-                                            vip="", catalog=private_catalog)
+        name = (candidate_deployment_name if candidate else deployment_name)(base, node)
+        layout[base] = render_node_manifest(base, service, node, revision, images, candidate, source,
+                                            name, None, None, network, incumbent, incumbent, legacy_login_image, None,
+                                            vip=peer.vip if candidate else "", catalog=private_catalog)
+        if candidate:
+            layout[base]["metadata"]["annotations"]["borealis.io/prepared-member"] = peer.binding
         private_database_projection(layout[base]["spec"]["template"]["spec"], base, initialize=True)
         if base == "borealis-cluster-controller":
-            voter_projection(layout[base]["spec"]["template"]["spec"], expected=False, enabled=True)
+            voter_projection(layout[base]["spec"]["template"]["spec"], expected=False, enabled=not candidate)
         if base == "api-backend":
             api = layout[base]["spec"]["template"]["spec"]["containers"][0]
             sources = [v.get("value") for v in api.get("env", []) if v.get("name") == "BOREALIS_ENGINE_SOURCE_SHA"]
@@ -1205,9 +1375,10 @@ def initial_node_layout(templates, node, revision, images, network, *, installat
             set_container_environment(container, "BOREALIS_INSTALLATION_ID", installation)
             set_container_environment(container, "BOREALIS_ENGINE_SOURCE_SHA", revision)
             if base == "borealis-operator":
-                set_container_environment(container, "BOREALIS_ENGINE_DIRECT_EDGE_IP", direct_ip)
+                if not candidate:
+                    set_container_environment(container, "BOREALIS_ENGINE_DIRECT_EDGE_IP", direct_ip)
                 set_container_environment(container, "BOREALIS_SITE_WORKER_IMAGE", staged_site_worker_image(images))
-        if predicates:
+        if predicates and not candidate:
             affinity = layout[base]["spec"]["template"]["spec"]["affinity"]["nodeAffinity"]
             term = affinity["requiredDuringSchedulingIgnoredDuringExecution"]["nodeSelectorTerms"][0]
             term["matchExpressions"].extend(copy.deepcopy(predicates))
@@ -1347,6 +1518,8 @@ def promote_one(base: str, node: str, expected_revision: str, images: dict[str, 
     candidate_name = candidate_deployment_name(base, node)
     candidate = load_json(f"deployment/{candidate_name}")
     active = load_json(f"deployment/{active_name}")
+    if candidate and "borealis.io/prepared-member" in candidate["metadata"].get("annotations", {}):
+        raise RuntimeError("prepared peer requires authenticated activation")
     if direct:
         direct.check()
         direct.verify(active, base)
@@ -1640,6 +1813,12 @@ def main() -> int:
         if args.initialize or args.admission or args.service or not (args.candidate or args.promote_candidate):
             raise RuntimeError("invalid direct member update mode")
         direct = DirectRollout(selector, node, revision, args.image_manifest, images)
+    peer = None
+    if "BOREALIS_C2_PREPARED_MEMBER" in os.environ:
+        if (direct or not args.admission or not args.candidate or args.initialize or args.service
+                or args.reconcile_route_image or args.verify_running_images):
+            raise RuntimeError("invalid prepared peer mode")
+        peer = PreparedMember(os.environ["BOREALIS_C2_PREPARED_MEMBER"], node, revision, args.image_manifest, images)
     private = {"direct": direct} if direct else {}
     reconciled = []
     selected = {value for value in (args.service or DEPLOYMENT_SERVICES.values())}
@@ -1650,7 +1829,7 @@ def main() -> int:
         binding = pathlib.Path(__file__).with_name("worker-identity-review.yaml")
         kubectl("apply", "--server-side", "--field-manager=borealis-engine", "-f", str(binding))
     if "api-backend" in selected_bases:
-        if direct:
+        if direct or peer:
             if not load_json("configmap/" + AEGIS_TRUST_CONFIGMAP):
                 raise RuntimeError("existing Aegis trust bundle required")
         else:
@@ -1667,7 +1846,7 @@ def main() -> int:
     local_edge = network == b"local"
     if local_edge:
         installed_runtime = pathlib.Path(__file__).resolve().parents[4] / "Engine/Deploy/runtime.env"
-        subprocess.run([*tls_setup, "check-local", str(installed_runtime), node], check=True)
+        subprocess.run([*tls_setup, "verify-local-peer" if peer else "check-local", str(installed_runtime), node], check=True)
     elif initialize_edge:
         subprocess.run([*tls_setup, "prepare", runtime], check=True)
     incumbent = previous = None
@@ -1677,6 +1856,9 @@ def main() -> int:
     legacy_login_image = ""
     if "borealis-operator" in selected_bases and incumbent and (args.admission or incumbent != staged_site_worker_image(images)):
         legacy_login_image = legacy_worker_login_image(incumbent)
+    if peer:
+        peer.stage(images, network, incumbent, legacy_login_image)
+        return 0
     if args.admission and incumbent:
         # Admission extends the current release. The original scheduler keeps
         # selecting its existing immutable image while the new voters join.

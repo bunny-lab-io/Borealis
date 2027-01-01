@@ -586,3 +586,24 @@ func TestPreparedHealthWindowAcknowledgement(t *testing.T) {
 		})
 	}
 }
+
+func TestPreparedMemberRejectsAmbientSelector(t *testing.T) {
+	t.Setenv("BOREALIS_C2_PREPARED_MEMBER", "foreign")
+	if _, err := (&manager{}).redeployRevision(t.Context(), "", "", nil); err != errPreparedAdmission {
+		t.Fatal("accepted inherited selector")
+	}
+}
+
+func TestPreparedMemberRequiresGuardedAdmission(t *testing.T) {
+	q := nativePreparedAdmissionFixture(t)
+	q.Action = "RedeployRevision"
+	q.RequireMemberBoot = true
+	m := &manager{repoRoot: defaultRepoRoot, nodeName: q.Expected.Target.Hostname, joined: &joinedVoterPins{}}
+	if sel, err := m.preparedSelector(t.Context(), q); err == nil || sel != "" {
+		t.Fatal("unguarded preparation enabled a private peer")
+	}
+	ctx := context.WithValue(t.Context(), preparedAdmissionCheckKey{}, (func(context.Context) error)(nil))
+	if sel, err := m.preparedSelector(ctx, q); err == nil || sel != "" {
+		t.Fatal("nil guard enabled a private peer")
+	}
+}

@@ -1,10 +1,13 @@
 """Render actual Engine templates in library mode without Kubernetes or host discovery."""
 import copy
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import subprocess
+import tempfile
+import runpy
 import unittest
 from unittest.mock import patch
 
@@ -69,6 +72,169 @@ class InitialLayoutTests(unittest.TestCase):
         cls.templates = {name: obj for (kind, name), obj in cls.resources.items() if kind == "Deployment"}
         cls.images = {s: "borealis-engine/" + s + "@sha256:" + "e" * 64
                       for s in {*layout.DEPLOYMENT_SERVICES.values(), "site-worker"}}
+
+    def test_joiner_consumes_actual_first_host_recipes(self):
+        # Only the target filesystem and OS user are fixtures. Render all
+        # roles using the real library functions and no cluster access.
+        render = runpy.run_path(str(CLUSTER / "render-first-host.py"))
+        release = "dev-" + "a" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Engine.sh").write_bytes((ROOT / "Engine.sh").read_bytes())
+            deploy = root / "Engine/Deploy"
+            deploy.mkdir(parents=True)
+            fields = {"BOREALIS_ENGINE_NETWORK_MODE": "local", "TZ": "America/Denver",
+                      "BOREALIS_OPERATOR_SECRET": "fixture", "BOREALIS_DB_SSLMODE": "require",
+                      "BOREALIS_SITE_WORKER_CPU_LIMIT": "1", "BOREALIS_SITE_WORKER_MEMORY_LIMIT": "512m",
+                      "BOREALIS_SITE_WORKER_PIDS_LIMIT": "512"}
+            for role in ("API_BACKEND", "JOB_SCHEDULER", "WEBUI_FRONTEND", "WIREGUARD_TUNNEL",
+                         "TRAEFIK_EDGE", "REMOTE_DESKTOP_GUACD"):
+                fields[f"BOREALIS_{role}_PIDS_LIMIT"] = "1000"
+            for name in ("runtime.env", "compose.env"):
+                (deploy / name).write_text("".join(f"{k}={v}\n" for k, v in fields.items()))
+            run = subprocess.run
+            def isolated(cmd, **kwargs):
+                kwargs["env"].update(BOREALIS_ENGINE_RUNTIME_OWNER_UID="64646", BOREALIS_ENGINE_RUNTIME_OWNER_GID="64646")
+                kwargs["cwd"] = root
+                return run(cmd, **kwargs)
+            with patch.object(subprocess, "run", side_effect=isolated):
+                templates, _ = render["workload_templates"](self.images, release, REV, "v1.36.3+k3s1")
+            self.assertEqual(set(templates), set(layout.DEPLOYMENT_SERVICES))
+            api = templates["api-backend"]["spec"]["template"]["spec"]["containers"][0]
+            self.assertEqual([e["value"] for e in api["env"] if e["name"] == "TZ"], [fields["TZ"]])
+
+    def test_prepared_candidate_creation_under_open_pair_receipt(self):
+        node = "engine-02"
+        installation = HOST["installation"]
+        operation, uid, projection = [installation.replace("1-", f"{i}-") for i in (2, 3, 4)]
+        vip, release = "192.168.10.30", "dev-" + "e" * 64
+        manifest = Path("/opt/Borealis/Engine/Deploy/image-manifest.json")
+        raw = json.dumps({"source_sha": REV, "channel": "development",
+                          "project": "borealis-engine", "mode": "prod", "release": release,
+                          "services": {key: {"image": image, "manifest_digest": image.split("@")[1]}
+                                       for key, image in self.images.items()}}).encode()
+        selector = ",".join([installation, operation, "1", node, uid, vip, "v1.36.3+k3s1",
+                             release, hashlib.sha256(raw).hexdigest(), "e"*64])
+        origin = dict(Installation=installation, Projection=projection, System=123, Closed=False,
+                      Database=installation.replace("1-", "5-"), Epoch=1, Operation=installation.replace("1-", "6-"))
+        opened = dict(origin, Epoch=3, Operation=operation)
+        effect = dict(Target=dict(Name="borealis", UID=projection, Revision="17"),
+                      Owner=dict(ID=operation, Attempt=1, Generation=1, Holder="current-holder"),
+                      Action="open quorum", From=origin, Before="sha256:"+"a"*64)
+        ann = {"engine.borealis.io/initial-owner": "sha256:" + "a"*64,
+               "borealis.io/initial-completion": "sha256:" + "e"*64,
+               "engine.borealis.io/expansion-effect": json.dumps(effect),
+               "engine.borealis.io/write-closure": json.dumps(opened)}
+        spec = dict(accessMode="Direct", activeSize=1, desiredSize=1, baselineSHA=REV,
+                    baselineRelease=release, releaseChannel="development")
+        live = {"borealiscluster.engine.borealis.io/borealis": dict(
+            apiVersion="engine.borealis.io/v1alpha1", kind="BorealisCluster", spec=spec,
+            metadata=dict(name="borealis", namespace="borealis", uid=projection, resourceVersion="19",
+                          annotations=ann)),
+            "node/" + node: dict(metadata=dict(name=node, uid=uid, labels={"borealis.io/engine-node": "true"}),
+                                  status=dict(conditions=[dict(type="Ready", status="True")]))}
+        created = {}
+        def kube(*args, stdin=None):
+            if "get" in args:
+                self.assertTrue(all("engine-02" in x for x in args if x.startswith("deployment/")))
+            elif "create" in args:
+                obj = json.loads(stdin)
+                role = obj["metadata"]["annotations"]["borealis.io/cluster-template"]
+                self.assertEqual(obj["metadata"]["name"], layout.candidate_deployment_name(role, node))
+                self.assertNotIn(role, created)
+                self.assertEqual(args[-2:], ("-o", "json"))
+                obj["metadata"].update(uid=f"{len(created)+1:08x}-1234-4567-890a-123456789abc", generation=1)
+                created[role] = obj
+                live["deployment/" + obj["metadata"]["name"]] = obj
+                return json.dumps(obj)
+            else:
+                self.assertIn("rollout", args)
+            return ""
+
+        with patch.object(Path, "read_bytes", return_value=raw), patch.object(Path, "is_symlink", return_value=False), \
+                patch.object(layout, "load_json", side_effect=live.get), \
+                patch.object(layout, "development_catalog_enabled", return_value=True), \
+                patch.object(layout.runpy, "run_path", return_value={"workload_templates": lambda *a: (self.templates, [])}):
+            for bad in (selector.replace(uid, installation), selector.replace("1.36", "X"),
+                        selector.replace(operation, installation.replace("1-", "9-")),
+                        selector.replace(",1,", ",2,"), selector.replace(installation, uid),
+                        selector.replace(hashlib.sha256(raw).hexdigest(), "b"*64)):
+                with self.assertRaises(RuntimeError):
+                    layout.PreparedMember(bad, node, REV, manifest, self.images)
+            peer = layout.PreparedMember(selector, node, REV, manifest, self.images)
+            worker = self.images["site-worker"]
+            with patch.object(layout, "kubectl", return_value="deployment/foreign") as collision:
+                with self.assertRaisesRegex(RuntimeError, "already present"):
+                    peer.stage(self.images, b"local", worker, "")
+                self.assertEqual(collision.call_count, 1)
+            with patch.object(layout, "kubectl", side_effect=kube):
+                for disputed in (dict(Closed=True), dict(Projection=uid), dict(System=999)):
+                    ann["engine.borealis.io/write-closure"] = json.dumps(dict(opened, **disputed))
+                    with self.assertRaisesRegex(RuntimeError, "projection changed"):
+                        peer.stage(self.images, b"local", worker, "")
+                ann["engine.borealis.io/write-closure"] = json.dumps(opened)
+                spec.pop("accessMode")
+                spec["clusterVIP"] = "192.168.10.22"
+                with self.assertRaisesRegex(RuntimeError, "projection changed"):
+                    peer.stage(self.images, b"local", worker, "")
+                self.assertFalse(created)
+                spec["clusterVIP"] = vip
+                live["configmap/" + layout.AEGIS_TRUST_CONFIGMAP] = {"metadata": {"name": layout.AEGIS_TRUST_CONFIGMAP}}
+                argv = ["reconcile", "--node", node, "--revision", REV, "--image-manifest", str(manifest),
+                        "--admission", "--candidate"]
+                with patch.object(layout.sys, "argv", argv), patch.dict(os.environ, {"BOREALIS_C2_PREPARED_MEMBER": selector}), \
+                        patch.object(layout, "load_images", return_value=self.images), \
+                        patch.object(layout, "edge_network_mode", return_value=b"local"), \
+                        patch.object(layout, "current_worker_images", return_value=(worker, worker)), \
+                        patch.object(layout, "local_image_digest"), patch.object(layout, "legacy_worker_login_image", return_value=""), \
+                        patch.object(layout.subprocess, "run"):
+                    self.assertEqual(layout.main(), 0)
+                    first = created[CONTROLLER]
+                    def replace(resource):
+                        if resource == "deployment/" + first["metadata"]["name"]:
+                            changed = copy.deepcopy(live[resource])
+                            changed["metadata"]["uid"] = uid
+                            return changed
+                        return live.get(resource)
+                    created.clear()
+                    with patch.object(layout, "load_json", side_effect=replace):
+                        with self.assertRaisesRegex(RuntimeError, "changed during staging"):
+                            layout.main()
+                    argv[-1] = "--promote-candidate"
+                    with self.assertRaisesRegex(RuntimeError, "invalid prepared peer mode"):
+                        layout.main()
+        self.assertEqual(set(created), set(layout.DEPLOYMENT_SERVICES))
+        with patch.object(layout, "load_json", side_effect=[created[CONTROLLER], None]):
+            with self.assertRaisesRegex(RuntimeError, "authenticated activation"):
+                layout.promote_one(CONTROLLER, node, REV, self.images)
+        for role, deployment in created.items():
+            self.assertEqual(deployment["metadata"]["annotations"]["borealis.io/prepared-member"], "e"*64)
+            self.assertEqual(deployment["spec"]["replicas"], 0)
+            for unrelated in ({"nodeName": "other"}, {"serviceAccountName": "other"}):
+                altered = copy.deepcopy(deployment)
+                altered["spec"]["template"]["spec"].update(unrelated)
+                with self.assertRaises(RuntimeError):
+                    peer.identify(altered, role, deployment)
+            altered = copy.deepcopy(deployment)
+            altered["spec"]["template"]["spec"]["containers"][0].setdefault("env", []).append(
+                {"name": "BOREALIS_API_BACKGROUND_LOOPS", "value": "1"})
+            with self.assertRaises(RuntimeError):
+                peer.identify(altered, role, deployment)
+            pod = deployment["spec"]["template"]["spec"]
+            container, = pod["containers"]
+            layout.private_database_projection(pod, role, initialize=False)
+            if role in {CONTROLLER, "api-backend", "job-scheduler", "borealis-operator"}:
+                env = {v["name"]: v.get("value") for v in container["env"]}
+                self.assertEqual(env["BOREALIS_INSTALLATION_ID"], installation)
+                self.assertEqual(env["BOREALIS_PROCESS_ROLE"], role)
+                self.assertNotIn("BOREALIS_ENGINE_DIRECT_EDGE_IP", env)
+                if role in {"api-backend", "borealis-operator"}:
+                    self.assertEqual(env["BOREALIS_CLUSTER_EDGE_VIP"], vip)
+                if role in {CONTROLLER, "api-backend"}:
+                    self.assertIn(layout.CATALOG_MOUNT, container["volumeMounts"])
+                if role == CONTROLLER:
+                    self.assertEqual(env["BOREALIS_CLUSTER_CONTROLLER_ELIGIBLE"], "false")
+                    layout.voter_projection(pod, expected=False, enabled=False)
 
     def test_direct_update_preserves_placement_without_generic_templates(self):
         node, target = "first", "e" * 40

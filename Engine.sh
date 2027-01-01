@@ -12596,7 +12596,12 @@ cluster_node_redeploy() {
       && -z "${BOREALIS_CLUSTER_SNAPSHOT_CANDIDATE:-}" && "${BOREALIS_CLUSTER_DEPLOYMENT_MODE:-}" == candidate ]] || die "Invalid prepared admission manifest binding."
     validate_cluster_node_revision "redeploy" prepared
     wait_for_snapshot_images "${prepared_digest}"
-    prepare_cluster_node_runtime
+    # The protected manager already checked both target files against the
+    # sealed source receipt. Founder hydration would drop the local node and
+    # exact three peer addresses and invoke standalone credential generation.
+    if [[ -z "${BOREALIS_C2_PREPARED_MEMBER:-}" ]]; then
+      prepare_cluster_node_runtime
+    fi
     load_existing_image_tags
   else
     validate_cluster_node_revision "redeploy"
