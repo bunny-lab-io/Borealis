@@ -42,7 +42,7 @@ func TestInitialPostSealWitnessIdentity(t *testing.T) {
 	const address = "10.42.0.11"
 	pod := map[string]any{"metadata": map[string]any{"name": target.PodName, "uid": target.PodUID}, "status": map[string]any{"podIP": address}}
 	q := protectedObservationRequest{Role: "api-backend", KeyReported: true, Revision: a.Seed.SourceSHA, Installation: a.Seed.ClusterID, Target: target, Expires: now.Add(time.Second).UnixMilli()}
-	var api coldAPIStatus
+	api := coldAPIStatus{node: a.Member.Name}
 	api.record(q, address)
 	if !api.lockedSetup(pod, a, now) || api.matches(pod, a, q.Revision, now) || api.lockedSetup(pod, a, now.Add(time.Second)) {
 		t.Fatal("locked report escaped target or validity")

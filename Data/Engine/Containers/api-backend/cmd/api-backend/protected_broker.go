@@ -17,13 +17,17 @@ const protectedControllerPath = "/internal/cluster/protected-observation"
 // Local key availability can veto readiness. It cannot confer authority.
 // The receiver independently binds it to the deployed API, transport peer,
 // process, revision, installation and mounted public identity.
-type coldAPIStatus struct{ last atomic.Pointer[apiPresence] }
+type coldAPIStatus struct {
+	node string
+	last atomic.Pointer[apiPresence]
+}
 
 // Replies can arrive out of order on independent connections. A delayed
 // positive report cannot replace a newer veto. Locked wins a timestamp tie.
 func (s *coldAPIStatus) record(q protectedObservationRequest, address string) {
-	// A liveness probe has no process key to report.
-	if !q.KeyReported {
+	// Every peer can receive the broadcast. Only the local member supplies
+	// this controller's readiness input. A liveness probe has no key report.
+	if !q.KeyReported || s.node == "" || q.Target.Node != s.node {
 		return
 	}
 	next := &apiPresence{q, address}

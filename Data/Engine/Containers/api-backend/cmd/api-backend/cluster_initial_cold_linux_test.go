@@ -559,7 +559,7 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 		if mode == "await-key" && i == 2 {
 			// A positive status can wake the manager but cannot grant an
 			// unlock. The independently observed native fixture stays locked.
-			s.apiStatus.record(protectedObservationRequest{KeyReported: true, Wire: initialWireGuardFixture(), Expires: time.Now().Add(time.Second * 5).UnixMilli()}, "10.10.0.8")
+			s.apiStatus.record(protectedObservationRequest{Target: protectedLaunchTarget{Node: os.Getenv("BOREALIS_ENGINE_NODE_NAME")}, KeyReported: true, Wire: initialWireGuardFixture(), Expires: time.Now().Add(time.Second * 5).UnixMilli()}, "10.10.0.8")
 		}
 		if mode == "await-renew" && i == 1 {
 			short, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewInterval)

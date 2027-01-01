@@ -18,7 +18,7 @@ func TestProtectedAPIKeyObservation(t *testing.T) {
 	t.Setenv("BOREALIS_ENGINE_NODE_NAME", "borealis-node-01")
 	t.Setenv("BOREALIS_INSTALLATION_ID", p.Origin.Installation)
 	t.Setenv("BOREALIS_ENGINE_SOURCE_SHA", p.Revision)
-	status := &coldAPIStatus{}
+	status := &coldAPIStatus{node: "borealis-node-01"}
 	startup := &initialControllerStartup{holder: p.Holder, boundary: childOwnership{}, deploymentUID: p.ControllerUID, apiStatus: status,
 		launch: func(context.Context, *clusterController, string, protectedLaunchTarget) (protectedLaunchProof, error) {
 			return p, nil
@@ -77,6 +77,25 @@ func TestProtectedAPIKeyObservation(t *testing.T) {
 	now := time.Now()
 	if err = o.adopt(&expansionWriter{runtime: new(expansionRuntime), origin: p.Origin}, nil, now); err != nil {
 		t.Fatal(err)
+	}
+	// Reports are broadcast to controller peers. A newer sibling report must
+	// neither displace local proof nor prevent the next local veto.
+	for _, wire := range []initialWireGuardBinding{{}, p.WireGuard} {
+		peer := o.Request
+		peer.Target = protectedLaunchTarget{"backend-2", newClusterUUID(), "borealis-node-02"}
+		peer.Wire, peer.Challenge = wire, newClusterUUID()
+		peer.Expires++
+		body, err := sealInternalObservation(c.requestCipher, protectedControllerPath, peer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		request := httptest.NewRequest(http.MethodPost, protectedControllerPath, bytes.NewReader(body))
+		request.RemoteAddr = "10.42.0.12:45431"
+		request.Header.Set("Content-Type", "application/octet-stream")
+		handler.ServeHTTP(httptest.NewRecorder(), request)
+		if !status.matches(actual, a, p.Revision, now) {
+			t.Fatal("remote API masked the selected local API")
+		}
 	}
 	probe := o.Request
 	probe.Wire = initialWireGuardBinding{}

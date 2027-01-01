@@ -66,7 +66,7 @@ func composeColdController(ctx context.Context, cfg gatewayConfig, db *sql.DB, k
 		s, err := p.passiveCandidate(call, &local, protectedLaunchTarget{PodName: pod, PodUID: uid, Node: name}, update)
 		return s, &expansionWriter{origin: a.Origin, runtime: new(expansionRuntime)}, err
 	}
-	var status coldAPIStatus
+	status := coldAPIStatus{node: p.member.Name}
 	runtime := &coldRuntime{a: a, controller: p, db: db, k: &local, api: &status, holder: pod, revision: rev}
 	w, err := runtime.recoveryWriter()
 	if err != nil {
