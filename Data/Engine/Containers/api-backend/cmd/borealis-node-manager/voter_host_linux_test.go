@@ -223,7 +223,8 @@ func TestVoterListenerRecreation(t *testing.T) {
 	}
 }
 
-func TestVoterSealedIdentity(t *testing.T) {
+func sealedVoterFixture(t *testing.T) (voterHostIdentity, clusterbootstrap.VoterRequest, clusterbootstrap.InitialReceipt) {
+	t.Helper()
 	h, q := voterIdentityFixture(bootstrapHostFilesFixture())
 	id := func(i int) string { return fmt.Sprintf("30000000-0000-4000-8000-%012d", i) }
 	seed := clusterbootstrap.InstallationSeed{ClusterID: h.Installation, OriginalNodeID: id(1), MachineID: h.MachineID, SourceSHA: h.Revision, Generation: 1, OperationID: id(2)}
@@ -243,6 +244,11 @@ func TestVoterSealedIdentity(t *testing.T) {
 		return fmt.Sprintf("sha256:%x", sha256.Sum256(b))
 	}
 	q.Binding, q.Completion = digest(intent), digest(p)
+	return h, q, p
+}
+
+func TestVoterSealedIdentity(t *testing.T) {
+	h, q, p := sealedVoterFixture(t)
 	got, err := initialVoterIdentity(p, h.Node)
 	got.Image = h.Image
 	if err != nil || !got.matches(q) || got.MachineID != h.MachineID || got.VoterID != h.VoterID {
@@ -251,7 +257,7 @@ func TestVoterSealedIdentity(t *testing.T) {
 	for _, change := range []func(*clusterbootstrap.InitialReceipt){
 		func(r *clusterbootstrap.InitialReceipt) { r.Sequence -= 2 },
 		func(r *clusterbootstrap.InitialReceipt) { r.ControllerUID = h.NodeUID },
-		func(r *clusterbootstrap.InitialReceipt) { r.ControllerUID = id(11) },
+		func(r *clusterbootstrap.InitialReceipt) { r.ControllerUID = "30000000-0000-4000-8000-000000000011" },
 		func(r *clusterbootstrap.InitialReceipt) { r.Identity.Intent.Release = "dev-" + strings.Repeat("f", 64) },
 		func(r *clusterbootstrap.InitialReceipt) { r.Storage.SystemID++ },
 	} {
