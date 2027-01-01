@@ -248,6 +248,8 @@ m=runpy.run_path(str(pathlib.Path('../../../../../../Data/Engine/K3s/cluster/ren
 source='''apiVersion: apps/v1
 kind: DaemonSet
 metadata:
+  labels:
+    app: longhorn-manager
   name: longhorn-manager
   namespace: longhorn-system
 spec:
