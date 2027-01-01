@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"borealis/api-backend/internal/engineidentity"
 )
 
 const (
@@ -80,6 +82,21 @@ type dpopVerifier struct {
 }
 
 func registerAgentTokenRoutes(mux *http.ServeMux, auth *authService, broadcaster agentStatusBroadcaster, engineSecretPath string) error {
+	var identity *engineidentity.Material
+	if protectedBuild {
+		root := filepath.Dir(engineSecretPath)
+		tokenPath, e1 := agentJWTKeyPath()
+		scriptPath, e2 := scriptSigningKeyPath()
+		if e1 != nil || e2 != nil || tokenPath != filepath.Join(root, engineidentity.AgentJWTPath) ||
+			scriptPath != filepath.Join(root, engineidentity.ScriptKeyPath) || engineSecretPath != filepath.Join(root, engineidentity.EngineSecretPath) {
+			return errBootstrapPassive
+		}
+		var err error
+		identity, err = processIdentityConsumer.LoadFrom(root)
+		if err != nil {
+			return errBootstrapPassive
+		}
+	}
 	signer, err := loadOrCreateAgentJWTSigner()
 	if err != nil {
 		return fmt.Errorf("failed to initialise agent JWT signer: %w", err)
@@ -89,14 +106,14 @@ func registerAgentTokenRoutes(mux *http.ServeMux, auth *authService, broadcaster
 		check = verifyExistingWorkerCredentials
 	}
 	if err := check(filepath.Dir(engineSecretPath), signer, auth.verifier.secret); err != nil {
-		return fmt.Errorf("cannot publish Site Worker credentials: %w", err)
+		return fmt.Errorf("Site Worker credential check failed: %w", err)
+	}
+	scriptSigner, err := loadOrCreateScriptSigner()
+	if protectedBuild && (err != nil || scriptSigner == nil || !identity.MatchesAPI(auth.verifier.secret, signer.privateKey, scriptSigner.privateKey)) {
+		return errBootstrapPassive
 	}
 	auth.workerInventorySigner = signer
 	registerRecoveryArtifactRead(mux, auth, signer)
-	scriptSigner, err := loadOrCreateScriptSigner()
-	if protectedBuild && err != nil {
-		return errBootstrapPassive
-	}
 	verifier := &dpopVerifier{seenJTI: map[string]time.Time{}}
 	mux.HandleFunc("POST "+agentTokenRefreshRoutePath, agentTokenRefreshHandler(auth, signer, verifier))
 	registerAgentEnrollmentRoutes(mux, auth, signer, scriptSigner)

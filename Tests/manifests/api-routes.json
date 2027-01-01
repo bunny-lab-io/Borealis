@@ -1190,7 +1190,7 @@
   {
     "pattern": "POST /api/agent/token/refresh",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/agent_tokens.go",
-    "line": 101,
+    "line": 118,
     "class": "agent",
     "authentication": "device-token-dpop",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/main_test.go",
