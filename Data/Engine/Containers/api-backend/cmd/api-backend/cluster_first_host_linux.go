@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
+	"borealis/api-backend/internal/engineidentity"
 	"borealis/api-backend/internal/wireguardcontrol"
 )
 
@@ -289,6 +290,13 @@ func firstHostStep(ctx context.Context, s clusterbootstrap.FirstHostSample, p cl
 			}
 			if _, _, err := wireguardcontrol.InitialServerKeys(true); err != nil {
 				return errInitialNative
+			}
+		}
+		// Only this pre-seal API child holds the original allocation and
+		// journal, with verified quiescence. Never mint on a later slot.
+		if p.PendingExternal() == initialDependencies || p.Reached(initialBindController) {
+			if err := engineidentity.FirstSessionSecret(s.Intent.ProfileDigest, p.PendingExternal() == initialDependencies, func() error { return fence(call) }); err != nil {
+				return err
 			}
 		}
 		snapshot, identity = r, id

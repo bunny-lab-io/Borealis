@@ -5,9 +5,11 @@ package engineidentity
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +29,17 @@ const (
 	ScriptKeyPath           = "Certificates/Code-Signing/borealis-script-ed25519.key"
 	ScriptPublicPath        = "Certificates/Code-Signing/borealis-script-ed25519.pub"
 )
+
+// NewSessionSecret is the API's existing session secret format. Creation
+// authority and publication stay with the caller.
+func NewSessionSecret() (string, error) {
+	randomBytes := make([]byte, 64)
+	defer clear(randomBytes)
+	if _, err := rand.Read(randomBytes); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(randomBytes), nil
+}
 
 var canonicalUUID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 

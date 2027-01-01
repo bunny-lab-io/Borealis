@@ -42,3 +42,37 @@ func TestIdentityConsumerEntrypointHelper(t *testing.T) {
 	main()
 	t.Fatal("startup unexpectedly returned")
 }
+
+func TestMountedEngineSecret(t *testing.T) {
+	cfg := gatewayConfig{EngineSecretPath: filepath.Join(t.TempDir(), "engine_secret.txt"), protected: new(expansionWriter)}
+	old := processIdentityConsumer
+	if err := holdProcessIdentityConsumer(cfg); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { processIdentityConsumer.Close(); processIdentityConsumer = old }()
+	denied := func() {
+		t.Helper()
+		if _, err := mountedEngineSecret(cfg); !errors.Is(err, errBootstrapPassive) {
+			t.Fatal("missing or conflicted session identity accepted")
+		}
+	}
+	t.Setenv("SECRET_KEY", "")
+	denied()
+	if _, err := os.Lstat(cfg.EngineSecretPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("reminted protected session identity")
+	}
+	secret, err := loadOrCreateEngineSecret(cfg.EngineSecretPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := mountedEngineSecret(cfg); err != nil || secret != got {
+		t.Fatal("projected session identity unavailable")
+	}
+	t.Setenv("SECRET_KEY", "unexpected")
+	denied()
+	t.Setenv("SECRET_KEY", "")
+	if err := os.Remove(cfg.EngineSecretPath); err != nil {
+		t.Fatal(err)
+	}
+	denied()
+}

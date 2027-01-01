@@ -115,6 +115,22 @@ func (fence *Consumer) Load() (*Material, error) {
 	return first, nil
 }
 
+// SessionSecret reads the one API identity needed before Aegis setup,
+// without requiring or generating later signing keys.
+func (fence *Consumer) SessionSecret(path string) (string, error) {
+	if fence.check() != nil || path != filepath.Join(fence.path, EngineSecretPath) {
+		return "", errors.New("session secret projection unavailable")
+	}
+	raw, m, err := readIdentityFile(fence.root, EngineSecretPath)
+	defer clear(raw)
+	_, marker := fence.root.Lstat(recoveryMarker)
+	secret := strings.TrimSpace(string(raw))
+	if err != nil || !m.Present || len(secret) < 32 || len(secret) > 256 || !errors.Is(marker, os.ErrNotExist) || fence.check() != nil {
+		return "", errors.New("session secret identity unavailable")
+	}
+	return secret, nil
+}
+
 // LoadFrom binds an existing consumer to the exact reviewed mount path. It
 // neither opens another directory nor creates a second consumer. Native host
 // and Pod/mount proof remains the caller's separate responsibility.

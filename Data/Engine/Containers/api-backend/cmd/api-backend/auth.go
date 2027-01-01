@@ -5,7 +5,6 @@ import (
 	"compress/zlib"
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -24,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"borealis/api-backend/internal/engineidentity"
 	_ "github.com/lib/pq"
 )
 
@@ -130,13 +130,11 @@ func protectedEngineSecret(cfg gatewayConfig) (string, error) {
 }
 
 func mountedEngineSecret(cfg gatewayConfig) (string, error) {
-	if secret := strings.TrimSpace(os.Getenv("SECRET_KEY")); secret != "" {
-		return secret, nil
+	if cfg.protected == nil || os.Getenv("SECRET_KEY") != "" {
+		return "", errBootstrapPassive
 	}
-	data, err := os.ReadFile(cfg.EngineSecretPath)
-	defer clear(data)
-	secret := strings.TrimSpace(string(data))
-	if err != nil || secret == "" {
+	secret, err := processIdentityConsumer.SessionSecret(cfg.EngineSecretPath)
+	if err != nil {
 		return "", errBootstrapPassive
 	}
 	return secret, nil
@@ -751,11 +749,10 @@ func loadOrCreateEngineSecret(secretPath string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
-	randomBytes := make([]byte, 64)
-	if _, err := rand.Read(randomBytes); err != nil {
+	secret, err := engineidentity.NewSessionSecret()
+	if err != nil {
 		return "", err
 	}
-	secret := base64.RawURLEncoding.EncodeToString(randomBytes)
 	if err := os.WriteFile(path, []byte(secret+"\n"), 0o600); err != nil {
 		return "", err
 	}
