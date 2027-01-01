@@ -226,32 +226,6 @@ func recoveryDatabaseReplication(b clusterAutomaticRecoveryDatabaseBinding, rows
 	return len(seen) == 2 && synchronous
 }
 
-func recoveryDatabaseExactFields(value any) bool {
-	if !recoveryApplicationExactFields(value) {
-		return false
-	}
-	switch object := value.(type) {
-	case clusterNativeObservationObject:
-		return recoveryDatabaseExactFields(map[string]any(object))
-	case map[string]any:
-		if !clusterNativeObservationFieldNames(object, "items", "continue", "remainingItemCount", "instances", "readyInstances", "currentPrimary", "targetPrimary", "imageName", "postgresql", "parameters", "synchronous", "method", "number", "dataDurability", "failoverQuorum", "synchronous_commit", "initContainerStatuses", "restartPolicy", "terminated", "exitCode", "reason", "podIPs", "ip") {
-			return false
-		}
-		for _, child := range object {
-			if !recoveryDatabaseExactFields(child) {
-				return false
-			}
-		}
-	case []any:
-		for _, child := range object {
-			if !recoveryDatabaseExactFields(child) {
-				return false
-			}
-		}
-	}
-	return true
-}
-
 func recoveryDatabaseCluster(object map[string]any, b clusterAutomaticRecoveryDatabaseBinding) bool {
 	spec, status := clusterSSHStorageMap(object, "spec"), clusterSSHStorageMap(object, "status")
 	instances, ok := clusterSSHStorageInteger(spec["instances"])

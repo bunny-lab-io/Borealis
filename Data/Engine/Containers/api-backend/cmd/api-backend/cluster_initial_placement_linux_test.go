@@ -116,7 +116,7 @@ func exercisePlacementObjects(t *testing.T, modes []string, run func(*testing.T,
 			if mode == "scheduler ineligible" {
 				delete(labels, "borealis.io/scheduler-eligible")
 			}
-			node := obj{"kind": "Node", "apiVersion": "v1", "metadata": obj{"name": p.member.Name, "uid": p.member.UID, "resourceVersion": "20", "labels": labels}, "spec": obj{"unschedulable": mode == "cordoned"}, "status": obj{"nodeInfo": obj{"machineID": seed.MachineID}, "conditions": []any{obj{"type": "Ready", "status": "True"}}}}
+			node := obj{"kind": "Node", "apiVersion": "v1", "metadata": obj{"name": p.member.Name, "uid": p.member.UID, "resourceVersion": "20", "labels": labels}, "spec": obj{"unschedulable": mode == "cordoned"}, "status": obj{"daemonEndpoints": obj{"kubeletEndpoint": obj{"Port": 10250}}, "nodeInfo": obj{"machineID": seed.MachineID}, "conditions": []any{obj{"type": "Ready", "status": "True"}}}}
 			objects := map[string]obj{"/api/v1/nodes/first": node}
 			list := func(path, version, kind string) func(obj) {
 				l := obj{"apiVersion": version, "kind": kind + "List", "metadata": obj{}, "items": []any{}}

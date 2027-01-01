@@ -415,3 +415,68 @@ func TestFirstHostSQLResolution(t *testing.T) {
 		}
 	}
 }
+
+func TestFirstHostKubeletEndpoint(t *testing.T) {
+	// The core/v1 Node emitted by K3s uses uppercase Port here. The first
+	// label check and every post-seal placement read use this same reader.
+	exercisePlacementObjects(t, []string{"all"}, func(t *testing.T, _ string, p initialControllerPlan, _ initialRead, objects map[string]map[string]any, _ map[string]protectedLaunchTarget) {
+		node := objects["/api/v1/nodes/first"]
+		labels := node["metadata"].(map[string]any)["labels"].(map[string]string)
+		for _, key := range []string{"control-plane-eligible", "postgres-primary-eligible", "scheduler-eligible", "engine-node", "edge-eligible"} {
+			labels["borealis.io/"+key] = "true"
+		}
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.Path != "/api/v1/nodes/first" {
+				t.Error("unexpected request", r.Method, r.URL.Path)
+				http.NotFound(w, r)
+				return
+			}
+			if err := json.NewEncoder(w).Encode(node); err != nil {
+				t.Error(err)
+			}
+		}))
+		defer srv.Close()
+		k := &kubernetesAPIClient{baseURL: srv.URL, httpClient: srv.Client()}
+		if err := firstHostLabels(t.Context(), k, p.member, true, func(context.Context) error { t.Fatal("unexpected mutation"); return nil }); err != nil {
+			t.Fatal(err)
+		}
+		p.member.UID = newClusterUUID()
+		if firstHostLabels(t.Context(), k, p.member, false, nil) == nil {
+			t.Fatal("accepted replacement Node")
+		}
+	})
+}
+
+func TestRecoveryKubeletPortScope(t *testing.T) {
+	const status = `"status":{"daemonEndpoints":{"kubeletEndpoint":{"Port":10250}}}`
+	const node = `{"apiVersion":"v1","kind":"Node",` + status + `}`
+	const list = `{"apiVersion":"v1","kind":"NodeList","items":[` + node + `,{` + status + `}]}`
+	for raw, valid := range map[string]bool{
+		node: true, list: true,
+		strings.Replace(node, "Node", "Service", 1):                                          false,
+		strings.Replace(node, "v1", "v2", 1):                                                 false,
+		strings.Replace(node, "Port", "port", 1):                                             false,
+		strings.Replace(node, "Port", "PORT", 1):                                             false,
+		strings.Replace(node, "Port", "port\":10250,\"Port", 1):                              false,
+		strings.Replace(node, "10250", "0", 1):                                               false,
+		strings.Replace(node, "10250", "65536", 1):                                           false,
+		strings.Replace(node, "10250", "1.2", 1):                                             false,
+		strings.Replace(node, `{"Port":10250}`, "true", 1):                                   false,
+		strings.Replace(node, "10250", "\"10250\"", 1):                                       false,
+		strings.Replace(node, "daemonEndpoints", "other", 1):                                 false,
+		strings.Replace(list, "Node\",", "Pod\",", 1):                                        false,
+		strings.Replace(list, "NodeList", "PodList", 1):                                      false,
+		`{"apiVersion":"v1","kind":"Node","metadata":{"UID":"bogus"},` + status + `}`:        false,
+		`{"apiVersion":"v1","kind":"Service","spec":{"ports":[{"Port":443}]}}`:               false,
+		`{"apiVersion":"v1","kind":"Service","spec":{"ports":[{"port":443}]}}`:               true,
+		`{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","ports":[{"Port":443}]}`: false,
+	} {
+		obj, err := decodeClusterSSHStorageObject([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recoveryApplicationExactFields(obj) != valid || recoveryDatabaseExactFields(clusterNativeObservationObject(obj)) != valid {
+			t.Errorf("wrong field policy for %s", raw)
+		}
+	}
+}

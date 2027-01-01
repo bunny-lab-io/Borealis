@@ -431,21 +431,59 @@ func recoveryApplicationEndpoint(objects map[string]map[string]any, b clusterAut
 }
 
 func recoveryApplicationExactFields(value any) bool {
+	return recoveryObjectFields(value, false, "root")
+}
+
+func recoveryDatabaseExactFields(value any) bool {
+	return recoveryObjectFields(value, true, "root")
+}
+
+// Validate each object once. A core/v1 Node's daemon endpoint uses the
+// literal JSON field "Port". Keep that spelling local to its schema, even
+// when a built-in NodeList omits TypeMeta on individual items.
+func recoveryObjectFields(value any, database bool, scope string) bool {
+	if native, ok := value.(clusterNativeObservationObject); ok {
+		value = map[string]any(native)
+	}
+	if scope == "kubeletEndpoint" {
+		endpoint, ok := value.(map[string]any)
+		port, valid := clusterSSHStorageInteger(endpoint["Port"])
+		return ok && len(endpoint) == 1 && valid && port > 0 && port <= 65535
+	}
 	switch object := value.(type) {
-	case clusterNativeObservationObject:
-		return recoveryApplicationExactFields(map[string]any(object))
 	case map[string]any:
-		if !clusterNativeObservationFieldNames(object, "apiVersion", "kind", "metadata", "name", "uid", "namespace", "resourceVersion", "deletionTimestamp", "generation", "labels", "spec", "status", "ownerReferences", "controller", "selector", "matchLabels", "template", "replicas", "observedGeneration", "readyReplicas", "availableReplicas", "updatedReplicas", "unavailableReplicas", "terminatingReplicas", "containers", "initContainers", "ephemeralContainers", "hostNetwork", "image", "imageID", "containerID", "nodeName", "phase", "conditions", "type", "ready", "started", "state", "running", "startedAt", "containerStatuses", "podIP", "clusterIP", "ports", "port", "targetPort", "containerPort", "protocol", "addressType", "endpoints", "targetRef", "addresses", "serving", "terminating") {
+		if !clusterNativeObservationFieldNames(object, "apiVersion", "kind", "metadata", "name", "uid", "namespace", "resourceVersion", "deletionTimestamp", "generation", "labels", "spec", "status", "ownerReferences", "controller", "selector", "matchLabels", "template", "replicas", "observedGeneration", "readyReplicas", "availableReplicas", "updatedReplicas", "unavailableReplicas", "terminatingReplicas", "containers", "initContainers", "ephemeralContainers", "hostNetwork", "image", "imageID", "containerID", "nodeName", "phase", "conditions", "type", "ready", "started", "state", "running", "startedAt", "containerStatuses", "podIP", "clusterIP", "ports", "port", "targetPort", "containerPort", "protocol", "addressType", "endpoints", "targetRef", "addresses", "serving", "terminating") ||
+			database && !clusterNativeObservationFieldNames(object, "items", "continue", "remainingItemCount", "instances", "readyInstances", "currentPrimary", "targetPrimary", "imageName", "postgresql", "parameters", "synchronous", "method", "number", "dataDurability", "failoverQuorum", "synchronous_commit", "initContainerStatuses", "restartPolicy", "terminated", "exitCode", "reason", "podIPs", "ip") {
 			return false
 		}
-		for _, child := range object {
-			if !recoveryApplicationExactFields(child) {
+		if scope == "root" && object["apiVersion"] == "v1" && (object["kind"] == "Node" || object["kind"] == "NodeList") {
+			scope = object["kind"].(string)
+		}
+		for key, child := range object {
+			next := ""
+			switch {
+			case scope == "NodeList" && key == "items":
+				next = "items"
+			case scope == "Node" && key == "status",
+				scope == "status" && key == "daemonEndpoints",
+				scope == "daemonEndpoints" && key == "kubeletEndpoint":
+				next = key
+			}
+			if !recoveryObjectFields(child, database, next) {
 				return false
 			}
 		}
 	case []any:
 		for _, child := range object {
-			if !recoveryApplicationExactFields(child) {
+			next := ""
+			if scope == "items" {
+				item, _ := child.(map[string]any)
+				if _, ok := clusterSSHListItemType(item, "v1", "Node"); !ok {
+					return false
+				}
+				next = "Node"
+			}
+			if !recoveryObjectFields(child, database, next) {
 				return false
 			}
 		}
