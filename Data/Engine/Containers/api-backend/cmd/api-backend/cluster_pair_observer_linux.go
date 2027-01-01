@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -59,17 +60,49 @@ func (b *coldRuntime) pairProof(ctx context.Context, id string, attempt int64) (
 // An onboarding phase name is never evidence that this checkpoint exists.
 func (b *coldRuntime) checkRecovery(ctx context.Context, op clusterControllerOperation) error {
 	if op.Kind == "ssh_onboarding" {
-		d, f := b.a.Storage, b.a.Origin
-		r := nestedMap(op.Payload, snapshotReceiptKey)
-		if !sourceJSONEqual(r["attempt"], coerceInt64(r["attempt"])) || op.State != "running" || !(clusterSSHPreparedAuthorityPhase(op.CurrentStep) || op.CurrentStep == clusterActivateMemberBoot) ||
-			!pairRecoverySource(d, f, b.a.Member.NodeID, r) {
+		a, f := b.a, b.a.Origin
+		if b.db == nil || !vipScopeUUID(op.ID) || op.Attempt < 1 {
 			return errExpansionHeld
 		}
+		// Bind the historical request to the original approver, never to
+		// the current controller. A successor may verify but cannot reissue.
+		var approved clusterSSHPreparationAuthorization
+		if json.Unmarshal([]byte(expansionWire(op.Payload["ssh_preparation_authorization"])), &approved) != nil ||
+			approved.Version != 2 || len(approved.Targets) != 2 || approved.OperationID != op.ID || approved.Attempt != op.Attempt {
+			return errExpansionHeld
+		}
+		source := clusterSSHSourceCohort{ClusterID: f.Installation, Members: []clusterSSHSourceMember{{NodeID: a.Member.NodeID, NodeUID: a.Member.UID}}}
+		confirmation, err := parseClusterSSHPreparationConfirmation([]byte(expansionWire(op.Payload["ssh_preparation_confirmation"])), approved, source)
+		if err != nil || !sourceJSONEqual(op.Payload["ssh_preparation_request"], op.Payload["ssh_preparation_confirmation"]) {
+			return errExpansionHeld
+		}
+		backup, err := readPairBackup(ctx, b.db, f.Installation, op.ID, op.Attempt)
+		if err != nil || !backup.matches(nestedMap(op.Payload, snapshotReceiptKey), f, a.Storage, confirmation, approved.ControllerHolder) {
+			return errors.Join(errExpansionHeld, err)
+		}
+		return b.checkPairBacking(ctx, op, backup.Request)
 	} else if op.Kind == "engine_update" && textInSet(op.CurrentStep, "preflight", "pre_change_snapshot") {
 		return nil
 	}
 	runner := kubernetesClusterStepRunner{kube: b.k, namespace: "borealis", db: b.db}
 	return runner.recheckRecoveryPoint(ctx, op)
+}
+
+func (b *coldRuntime) checkPairBacking(ctx context.Context, op clusterControllerOperation, request string) error {
+	receipt := nestedMap(op.Payload, snapshotReceiptKey)
+	if !validClusterSSHPreparationDigest(request) || !sourceJSONEqual(receipt["attempt"], op.Attempt) || op.State != "running" ||
+		!(clusterSSHPreparedAuthorityPhase(op.CurrentStep) || op.CurrentStep == clusterActivateMemberBoot) ||
+		!pairRecoverySource(b.a.Storage, b.a.Origin, b.a.Member.NodeID, receipt) {
+		return errExpansionHeld
+	}
+	runner := kubernetesClusterStepRunner{kube: b.k, namespace: "borealis", db: b.db}
+	name := clusterActionJobName(op.ID, fmt.Sprintf("attempt:%d:snapshot", op.Attempt))
+	backup, err := runner.backingObject(ctx, recoveryBackups+name)
+	if err != nil || expansionAnnotation(backup, pairSnapshotAnnotation) != request {
+		return errors.Join(errExpansionHeld, err)
+	}
+	_, err = runner.proveRecoveryPoint(ctx, op, backup, nil, nil, receipt)
+	return err
 }
 
 // checkpointRead already locked the approved operation and verified the

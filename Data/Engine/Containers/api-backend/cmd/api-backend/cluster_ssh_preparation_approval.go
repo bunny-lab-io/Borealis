@@ -248,6 +248,12 @@ func (c *clusterController) commitSSHInstallation(ctx context.Context, snapshot 
 		if err := c.preparing.current(ctx, tx); err != nil {
 			return err
 		}
+		// Backing reads released SQL custody. Recheck the complete submission
+		// before making either target eligible for a claim.
+		recorded, err := readPairBackup(ctx, tx, w.Source.ClusterID, confirmation.OperationID, confirmation.Attempt)
+		if err != nil || recorded.UID == "" || recorded != c.preparing.backup {
+			return errExpansionHeld
+		}
 	}
 	var now int64
 	// All expiry checks use one fresh database clock after every row-lock wait.

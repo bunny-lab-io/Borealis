@@ -27,7 +27,6 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 	f, snap, _, proof := newSSHPreparationApprovalFixture(t, false, &s.origin)
 	f.op.Payload["require_member_boot"] = true
 	f.op.Payload["ssh_source_staging_required"] = false
-	f = requestedPairPrejoin(t, f, snap, proof)
 	schedulerOwnershipFixture(t)
 	db, ctx := f.c.store.db, f.ctx
 	_, objects, point, _ := recoveryFixtureFor(t, f.op.ID)
@@ -41,6 +40,10 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 	member := snap.work.Proof.Source.Members[0]
 	node := member.NodeID
 	d := firstDatabase{NodeID: node, ClusterUID: s.origin.Database, SystemID: s.origin.System, VolumeHandle: volume, ClaimUID: clusterSSHStorageMap(claim, "metadata")["uid"].(string), PVUID: clusterSSHStorageMap(objects[clusterSSHStoragePVPrefix+volume], "metadata")["uid"].(string), VolumeUID: clusterSSHStorageMap(objects[clusterSSHStorageVolumePrefix+volume], "metadata")["uid"].(string)}
+	// Seal the same source storage projection before requesting the v2 plan.
+	f.exec(t, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{initial_origin}',to_jsonb($1::text))::text WHERE id=1`,
+		expansionWire(initialAuthority{Origin: s.origin, Storage: d}))
+	f = requestedPairPrejoin(t, f, snap, proof)
 	// The actual lease and tenure row must agree. Do not use the worker
 	// inspection generation or a timestamp as controller ownership.
 	f.exec(t, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
@@ -203,6 +206,22 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 		t.Fatal("missing backing")
 	}
 	objects[key] = prior
+	// A valid observed UID cannot settle a different pending request.
+	var pending string
+	if err = db.QueryRowContext(ctx, `SELECT details_json FROM engine.cluster_operation_events
+ WHERE operation_id=$1 AND event_type='ssh_pair_backup' AND state='pending'`, f.op.ID).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	replacePending := func(raw string) {
+		f.exec(t, `UPDATE engine.cluster_operation_events SET details_json=$1 WHERE operation_id=$2 AND event_type='ssh_pair_backup' AND state='pending'`, raw, f.op.ID)
+	}
+	other := parseClusterJSON(pending)
+	other["request"] = sha256HexText("other pair")
+	replacePending(expansionWire(other))
+	if err = tick(); !errors.Is(err, errExpansionHeld) || calls != 1 {
+		t.Fatal("approved mixed backup history", err, calls)
+	}
+	replacePending(pending)
 	refreshPreparedFixture(t, &f)
 	if f.op.State != "waiting" || f.op.Payload[snapshotReceiptKey] != nil {
 		t.Fatal("premature release")
@@ -218,6 +237,43 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 	if err = settled(); err != nil {
 		t.Fatal("verified backup blocked admission", err)
 	}
+	// Discard the controller and reconstruct recovery from the actual
+	// authorization, historical submission and live Backup before claiming.
+	cold := coldRuntime{db: db, k: k, a: initialAuthority{Origin: s.origin, Storage: d, Member: e.Enrolled[0]}}
+	if err = cold.checkRecovery(ctx, f.op); err != nil {
+		t.Fatal("cold recovery of selected backup", err)
+	}
+	annotations := clusterSSHStorageMap(metadata, "annotations")
+	request := annotations[pairSnapshotAnnotation]
+	annotations[pairSnapshotAnnotation] = other["request"]
+	if err = cold.checkRecovery(ctx, f.op); err == nil {
+		t.Fatal("accepted substituted live request")
+	}
+	annotations[pairSnapshotAnnotation] = request
+	stale := f.op
+	stale.Attempt++
+	if err = cold.checkRecovery(ctx, stale); err == nil {
+		t.Fatal("accepted a prior pair attempt")
+	}
+	replacePending(expansionWire(other))
+	if err = cold.checkRecovery(ctx, f.op); err == nil {
+		t.Fatal("accepted mixed history after restart")
+	}
+	if _, err = f.c.store.claimFencedSSHPreparation(ctx, f.op, f.c.holder, newClusterUUID()); err == nil {
+		t.Fatal("claimed targets with mixed backup history")
+	}
+	replacePending(pending)
+	// Removing the receipt cannot downgrade the signed source to the
+	// ordinary claim path, even though the reservation itself is intact.
+	var raw string
+	if err = db.QueryRowContext(ctx, `SELECT payload_json FROM engine.cluster_operations WHERE id=$1`, f.op.ID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(t, `UPDATE engine.cluster_operations SET payload_json=(payload_json::jsonb-'verified_recovery_point')::text WHERE id=$1`, f.op.ID)
+	if _, err = f.c.store.claimFencedSSHPreparation(ctx, f.op, f.c.holder, newClusterUUID()); err == nil {
+		t.Fatal("missing recovery point downgraded the claim")
+	}
+	f.exec(t, `UPDATE engine.cluster_operations SET payload_json=$2 WHERE id=$1`, f.op.ID, raw)
 	if _, err = f.c.store.claimFencedSSHPreparation(ctx, f.op, f.c.holder, newClusterUUID()); err != nil {
 		t.Fatal("prepared claim", err)
 	}

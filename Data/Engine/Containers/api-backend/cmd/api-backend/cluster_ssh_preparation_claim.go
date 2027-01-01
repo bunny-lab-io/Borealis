@@ -198,8 +198,9 @@ func (s *postgresOperatorStore) claimSSHPreparation(ctx context.Context, operati
 	source.ActiveOperationID = ""
 	count, err := source.validate()
 	var configured string
+	var origin string
 	if err != nil || count != len(work.Proof.Cohort.Targets) ||
-		clusterBootstrapObject([]byte(source.ConfigJSON), map[string]any{"k3s_version": &configured}) != nil || configured != version {
+		clusterBootstrapObject([]byte(source.ConfigJSON), map[string]any{"k3s_version": &configured, "initial_origin": &origin}) != nil || configured != version {
 		return fail()
 	}
 	var qualification *clusterSSHQualificationReport
@@ -207,12 +208,26 @@ func (s *postgresOperatorStore) claimSSHPreparation(ctx context.Context, operati
 	if err != nil {
 		return fail()
 	}
-	var confirmationRaw json.RawMessage
-	if clusterBootstrapObject([]byte(work.Payload), map[string]any{"ssh_preparation_confirmation": &confirmationRaw}) != nil {
+	var confirmationRaw, requestRaw json.RawMessage
+	var receipt map[string]any
+	if clusterBootstrapObject([]byte(work.Payload), map[string]any{"ssh_preparation_confirmation": &confirmationRaw, "ssh_preparation_request": &requestRaw, snapshotReceiptKey: &receipt}) != nil {
 		return fail()
 	}
 	confirmation, err := parseClusterSSHPreparationConfirmation(confirmationRaw, work.Authorization, work.Proof.Source)
 	if err != nil {
+		return fail()
+	}
+	// Only the two-member expansion uses a protected recovery point.
+	// The v2 approval binds the source configuration including initial_origin.
+	// Use its storage projection to identify the request, never as a grant.
+	managed := receipt != nil || origin != "" && len(work.Authorization.Targets) == 2
+	var initial struct {
+		Origin  expansionFence
+		Storage firstDatabase
+	}
+	if managed && (!fenced || len(work.Authorization.Targets) != 2 || work.Authorization.Version != 2 ||
+		!sameClusterSSHStoredJSON(requestRaw, confirmationRaw, 0) || len(origin) > 16384 || json.Unmarshal([]byte(origin), &initial) != nil ||
+		initial.Origin.Installation != work.Source.ClusterID || !pairRecoverySource(initial.Storage, initial.Origin, confirmation.IdentitySource.SourceID, receipt)) {
 		return fail()
 	}
 	if pairRecoveryOffset(work.Payload) > 0 {
@@ -273,6 +288,15 @@ func (s *postgresOperatorStore) claimSSHPreparation(ctx context.Context, operati
  AND (SELECT count(*) FROM engine.cluster_onboarding_targets WHERE operation_id=o.id)=$5`, operation.ID,
 		clusterSSHPreparationOperationStep, operation.Attempt, work.Payload, len(targets)).Scan(&present) != nil {
 		return fail()
+	}
+	// A protected reservation cannot fall back to an ordinary preparation
+	// claim if its receipt disappears. This verifies custody only. Live
+	// backing and current execution authority remain controller checks.
+	if managed {
+		backup, err := readPairBackup(ctx, tx, work.Source.ClusterID, operation.ID, operation.Attempt)
+		if err != nil || !backup.matches(receipt, initial.Origin, initial.Storage, confirmation, work.Authorization.ControllerHolder) {
+			return fail()
+		}
 	}
 	offset := pairRecoveryOffset(work.Payload)
 	if a, ok := automaticPair(work.Payload); ok && (time.Now().Unix() < a.After || time.Now().Unix() >= a.After+int64(pairReadinessWindow/time.Second)) {

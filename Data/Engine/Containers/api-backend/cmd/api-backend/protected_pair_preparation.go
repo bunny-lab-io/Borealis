@@ -51,6 +51,7 @@ type pairPreparation struct {
 	raw, address, history string
 	namespace             string
 	member                clusterSSHSourceMember
+	backup                pairBackup
 }
 
 func (c *clusterController) advancePairInspection(ctx context.Context, r *kubernetesClusterStepRunner, w expansionWriter, op clusterControllerOperation, raw string) error {
@@ -148,6 +149,61 @@ func (p *pairPreparation) current(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
+// The first row reserves the request. Only an observation of that same
+// submission can pin a UID. The generation belongs to the submitting tenure,
+// even when the same holder has renewed its authority before readback.
+type pairBackup struct {
+	Request    string `json:"request"`
+	Attempt    int64  `json:"attempt"`
+	Generation int64  `json:"generation"`
+	UID        string `json:"backup_uid"`
+}
+
+func readPairBackup(ctx context.Context, db clusterAutomaticRecoveryReader, cluster, operation string, attempt int64) (pairBackup, error) {
+	rows, err := db.QueryContext(ctx, `SELECT state,CASE WHEN octet_length(details_json)<=1024 THEN details_json END
+ FROM engine.cluster_operation_events WHERE cluster_id=$1 AND operation_id=$2 AND event_type='ssh_pair_backup'
+ ORDER BY id LIMIT 3`, cluster, operation)
+	if err != nil {
+		return pairBackup{}, errors.Join(errExpansionHeld, err)
+	}
+	defer rows.Close()
+	var reserved pairBackup
+	for rows.Next() {
+		var state string
+		var raw []byte
+		var item pairBackup
+		if err = rows.Scan(&state, &raw); err != nil || json.Unmarshal(raw, &item) != nil || !sameClusterSSHStoredJSON(raw, []byte(expansionWire(item)), 0) ||
+			item.Attempt != attempt || item.Generation < 1 || !validClusterSSHPreparationDigest(item.Request) {
+			return pairBackup{}, errExpansionHeld
+		}
+		if reserved.Request == "" {
+			if state != "pending" || item.UID != "" {
+				return pairBackup{}, errExpansionHeld
+			}
+			reserved = item
+			continue
+		}
+		if state != "observed" || reserved.UID != "" || !vipScopeUUID(item.UID) {
+			return pairBackup{}, errExpansionHeld
+		}
+		reserved.UID = item.UID
+		if reserved != item {
+			return pairBackup{}, errExpansionHeld
+		}
+	}
+	return reserved, rows.Err()
+}
+
+func (b pairBackup) matches(receipt map[string]any, f expansionFence, source firstDatabase, confirmation clusterSSHPreparationConfirmation, holder string) bool {
+	name := clusterActionJobName(confirmation.OperationID, fmt.Sprintf("attempt:%d:snapshot", confirmation.Attempt))
+	return b.UID != "" && receipt["backup_uid"] == b.UID && sourceJSONEqual(receipt["attempt"], b.Attempt) &&
+		b.Attempt == confirmation.Attempt && b.Request == pairBackupRequest(f, source, name, confirmation, b.Generation, holder)
+}
+
+func pairBackupRequest(f expansionFence, source firstDatabase, name string, confirmation clusterSSHPreparationConfirmation, generation int64, holder string) string {
+	return sha256HexText(expansionWire([]any{f, source, name, confirmation, generation, holder}))
+}
+
 // Issue at most once. The operation event precedes the only POST. A restart
 // or response loss can only read that exact request, never infer absence
 // from a missing object or post a second backup. Pin the first observed UID.
@@ -181,30 +237,26 @@ func (c *clusterController) pairSnapshot(ctx context.Context, snapshot clusterSS
 	if err = settledExpansionEffects(ctx, tx, f.Installation); err != nil {
 		return nil, err
 	}
-	var prior, state, pinned string
-	var generation, attempt, events int64
-	err = tx.QueryRowContext(ctx, `SELECT count(*) OVER (),state,(details_json::jsonb->>'attempt')::bigint,details_json::jsonb->>'request',(details_json::jsonb->>'generation')::bigint,
- details_json::jsonb->>'backup_uid' FROM engine.cluster_operation_events
- WHERE cluster_id=$1 AND operation_id=$2 AND event_type='ssh_pair_backup' ORDER BY id DESC LIMIT 1`, f.Installation, op.ID).Scan(&events, &state, &attempt, &prior, &generation, &pinned)
-	first := errors.Is(err, sql.ErrNoRows)
-	if first {
-		generation = owner.Generation
-	} else if err != nil || attempt != op.Attempt || generation <= 0 || generation > owner.Generation {
+	prior, err := readPairBackup(ctx, tx, f.Installation, op.ID, op.Attempt)
+	if err != nil || prior.Generation > owner.Generation {
 		return nil, errors.Join(errExpansionHeld, err)
 	}
-	request := sha256HexText(expansionWire([]any{f, p.source, name, confirmation, generation, owner.Holder}))
-	reserved := events == 1 && state == "pending" && pinned == ""
-	observed := events == 2 && state == "observed" && vipScopeUUID(pinned)
-	if !first && (request != prior || !reserved && !observed) {
+	first := prior.Request == ""
+	if first {
+		prior.Generation = owner.Generation
+	}
+	request := pairBackupRequest(f, p.source, name, confirmation, prior.Generation, owner.Holder)
+	if !first && request != prior.Request {
 		return nil, errExpansionHeld
 	}
+	pinned := prior.UID
 	record := func(tx *sql.Tx, uid string) error {
 		state := "pending"
 		if uid != "" {
 			state = "observed"
 		}
 		if err := insertClusterEvent(ctx, tx, op.ID, "", f.Installation, "ssh_pair_backup", state, "Protected preparation recovery point "+state+".",
-			map[string]any{"request": request, "attempt": op.Attempt, "generation": generation, "backup_uid": uid}, time.Now().Unix()); err != nil {
+			map[string]any{"request": request, "attempt": op.Attempt, "generation": prior.Generation, "backup_uid": uid}, time.Now().Unix()); err != nil {
 			return err
 		}
 		if !time.Now().Before(p.until) {
@@ -227,9 +279,8 @@ func (c *clusterController) pairSnapshot(ctx context.Context, snapshot clusterSS
 		if err = p.current(ctx, bind); err != nil {
 			return err
 		}
-		var pending bool
-		if err = bind.QueryRowContext(ctx, `SELECT state='pending' AND details_json::jsonb->>'request'=$3 FROM engine.cluster_operation_events
- WHERE cluster_id=$1 AND operation_id=$2 AND event_type='ssh_pair_backup' ORDER BY id DESC LIMIT 1`, f.Installation, op.ID, request).Scan(&pending); err != nil || !pending {
+		pending, err := readPairBackup(ctx, bind, f.Installation, op.ID, op.Attempt)
+		if err != nil || pending.Request != request || pending.UID != "" || pending.Generation != prior.Generation {
 			return errors.Join(errExpansionHeld, err)
 		}
 		return record(bind, uid)
@@ -289,5 +340,6 @@ func (c *clusterController) pairSnapshot(ctx context.Context, snapshot clusterSS
 	if err != nil || !pairRecoverySource(p.source, f, confirmation.IdentitySource.SourceID, receipt) {
 		return nil, errors.Join(errExpansionHeld, err)
 	}
+	p.backup = pairBackup{Request: request, Attempt: op.Attempt, Generation: prior.Generation, UID: uid}
 	return json.Marshal(receipt)
 }
