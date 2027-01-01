@@ -127,9 +127,31 @@ func fanoutAegisClusterKey(ctx context.Context, auth *authService) (int, error) 
 	defer cancelFanout()
 	host := envDefault("BOREALIS_AEGIS_CLUSTER_PEER_HOST", "api-backend-aegis.borealis.svc")
 	port := envDefault("BOREALIS_AEGIS_CLUSTER_PORT", "9444")
+	// Only the restricted singleton API can accept a key before a
+	// runtime grant. A scheduler may already be Ready for launch but
+	// cannot start its key listener until that grant. Retain the same
+	// authenticated peer name, trust checks and mTLS listener for self.
+	// Maintenance and ordinary operation use the full peer Service.
+	destination := host
+	if _, pending := ctx.Value(pendingFanoutKey{}).(func(context.Context) bool); protectedBuild && pending {
+		if service.db == nil || verifyKeyFanout(ctx, auth) != nil {
+			return 0, errBootstrapPassive
+		}
+		// In the installed process the restricted pool also verifies
+		// the exact member, lease and database on this transaction.
+		var self bool
+		if err := service.db.QueryRowContext(ctx, `SELECT active_operation_id IS NULL
+ FROM engine.cluster_state WHERE id=1 AND active_size=1 AND desired_size=1
+ AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state IN ('Pending Quorum','Active'))=1`).Scan(&self); err != nil {
+			return 0, errBootstrapPassive
+		}
+		if self {
+			destination = "127.0.0.1"
+		}
+	}
 	lookupCtx, cancel := context.WithTimeout(fanoutCtx, 3*time.Second)
 	defer cancel()
-	addresses, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	addresses, err := net.DefaultResolver.LookupIPAddr(lookupCtx, destination)
 	if err != nil {
 		return 0, fmt.Errorf("resolve Aegis API peers: %w", err)
 	}

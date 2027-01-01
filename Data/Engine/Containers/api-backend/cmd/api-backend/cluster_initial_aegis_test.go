@@ -31,6 +31,12 @@ func exerciseInitialSetupSelfFanout(t *testing.T, db *sql.DB, current func(conte
 	now := time.Now().Truncate(time.Second)
 	ca := newAegisTestCA(t, now, 1)
 	projection := newAegisTestProjection(t, now, ca.identity(t, now, 10, time.Hour), ca.pem)
+	if protectedBuild {
+		// The isolated fixture has no Kubernetes DNS. Keep the installed
+		// Service identity for mutual authentication over the local listener.
+		projection.loader.serverName = "api-backend-aegis.borealis.svc"
+		t.Setenv("BOREALIS_AEGIS_CLUSTER_PEER_HOST", projection.loader.serverName)
+	}
 	start := func(action, phase string) {
 		t.Helper()
 		store := &postgresOperatorStore{db: db}
@@ -70,6 +76,18 @@ func exerciseInitialSetupSelfFanout(t *testing.T, db *sql.DB, current func(conte
 		if result.Code != http.StatusOK || json.Unmarshal(result.Body.Bytes(), &status) != nil ||
 			status.Phase != bootstrapPhaseAdminSetupRequired || status.Peers != 1 {
 			t.Fatalf("%s did not reach the local API over mTLS, HTTP %d peers %d", action, result.Code, status.Peers)
+		}
+		if protectedBuild {
+			pending := context.WithValue(ctx, pendingFanoutKey{}, current)
+			t.Setenv("BOREALIS_AEGIS_CLUSTER_PEER_HOST", "foreign.borealis.svc")
+			if n, err := fanoutAegisClusterKey(pending, auth); n != 0 || err == nil {
+				t.Fatal("self fanout bypassed peer identity")
+			}
+			t.Setenv("BOREALIS_AEGIS_CLUSTER_PEER_HOST", projection.loader.serverName)
+			stale := context.WithValue(ctx, pendingFanoutKey{}, func(context.Context) bool { return false })
+			if n, err := fanoutAegisClusterKey(stale, auth); n != 0 || err == nil {
+				t.Fatal("self fanout accepted expired controller")
+			}
 		}
 		successor := newGoAegisService(db, nil)
 		defer successor.clearActiveKey()
