@@ -14,18 +14,22 @@ import (
 
 const InitialControlVerb = "InitialController"
 const (
-	ObserveInitial  = "observe"
-	ClaimInitial    = "claim"
-	CompleteInitial = "complete"
-	BoundInitial    = "bound"
-	SealedInitial   = "sealed"
-	ClaimedInitial  = "claimed"
-	ReadyInitial    = "ready"
+	ObserveInitial    = "observe"
+	ClaimInitial      = "claim"
+	CompleteInitial   = "complete"
+	BoundInitial      = "bound"
+	SealedInitial     = "sealed"
+	ClaimedInitial    = "claimed"
+	FinalizingInitial = "finalizing"
+	ReadyInitial      = "ready"
 )
 
 // The binding commits the entire immutable native plan and journal identity.
 // No paths, arbitrary actions, leases or credentials are accepted on the wire.
 type InitialRequest struct {
+	// Current broker observation, corroborated independently at the host.
+	// It can only veto privileged creation. No key or grant travels here.
+	APIWitness                                                                 string `json:",omitempty"`
 	Revision                                                                   string `json:",omitempty"`
 	Action, Nonce, Binding, Node, Deployment, Holder, ControllerPod, Container string
 	Expires                                                                    int64
@@ -47,7 +51,8 @@ func (r InitialRequest) Challenge() string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
 }
 func (r InitialRequest) Valid(now time.Time) bool {
-	return r.Revision == "" && (r.Action == ObserveInitial || r.Action == ClaimInitial || r.Action == CompleteInitial) &&
+	return (r.APIWitness == "" || r.Action == CompleteInitial && strings.HasPrefix(r.APIWitness, "sha256:") && digestPattern.MatchString(r.APIWitness[7:])) &&
+		r.Revision == "" && (r.Action == ObserveInitial || r.Action == ClaimInitial || r.Action == CompleteInitial) &&
 		digestPattern.MatchString(r.Container) && nonzeroPreparationUUID(r.Nonce) && nonzeroPreparationUUID(r.ControllerPod) && nonzeroPreparationUUID(r.Deployment) &&
 		r.Deployment != r.ControllerPod && r.Nonce != r.ControllerPod && r.Nonce != r.Deployment &&
 		sessionHostname.MatchString(r.Node) && len(r.Holder) <= 253 && strings.HasPrefix(r.Holder, "borealis-cluster-controller-") &&
@@ -89,13 +94,17 @@ func (a InitialAnswer) valid(q InitialRequest, who InitialCaller) bool {
 		!digestPattern.MatchString(a.Receipt[7:]) {
 		return false
 	}
-	if a.AwaitingUnlock && (q.Action != CompleteInitial || a.Stage != ClaimedInitial || len(a.Setup) != 1 || !nonzeroPreparationUUID(a.Setup["api-backend"])) {
+	if a.AwaitingUnlock && (q.Action != CompleteInitial || (a.Stage != ClaimedInitial && a.Stage != FinalizingInitial) || len(a.Setup) != 1 || !nonzeroPreparationUUID(a.Setup["api-backend"])) {
 		return false
 	}
 	switch a.Stage {
 	case BoundInitial, SealedInitial:
 		return q.Action == ObserveInitial && len(a.Setup) == 0
-	case ClaimedInitial, ReadyInitial:
+	case ClaimedInitial, FinalizingInitial, ReadyInitial:
+		// A final native receipt alone is not evidence of SQL completion.
+		if a.Stage == ReadyInitial && (q.Action != CompleteInitial || len(a.Setup) != 0) {
+			return false
+		}
 		if q.Action != CompleteInitial && len(a.Setup) != 0 || q.Action == ClaimInitial && a.Stage != ClaimedInitial {
 			return false
 		}

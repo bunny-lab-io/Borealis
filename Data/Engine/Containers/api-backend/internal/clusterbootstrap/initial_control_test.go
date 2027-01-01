@@ -72,6 +72,27 @@ func TestInitialAuthorityAudience(t *testing.T) {
 	if !wait.valid(complete, who) {
 		t.Fatal("restricted API unavailable during wait")
 	}
+	wait.Stage = FinalizingInitial
+	if !wait.valid(complete, who) {
+		t.Fatal("interrupted completion denied a restricted restart")
+	}
+	observe := q
+	observe.Action = ObserveInitial
+	read := a
+	read.Challenge, read.Stage = observe.Challenge(), ReadyInitial
+	if read.valid(observe, who) {
+		t.Fatal("passive response reported SQL completion")
+	}
+	read.Stage = FinalizingInitial
+	if !read.valid(observe, who) {
+		t.Fatal("passive finalizing response rejected")
+	}
+	complete.APIWitness = "sha256:" + strings.Repeat("d", 64)
+	observe.APIWitness = complete.APIWitness
+	if !complete.Valid(now) || observe.Valid(now) || wait.valid(complete, who) {
+		t.Fatal("unlock observation audience not bound")
+	}
+	complete.APIWitness = ""
 	wait.Setup["job-scheduler"] = "10000000-0000-4000-8000-000000000007"
 	if wait.valid(complete, who) {
 		t.Fatal("protected work during setup wait")
