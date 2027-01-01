@@ -27,6 +27,17 @@ import (
 // Private release only. Never fall through to the API, its credential
 // resolution or its normal schema runner after a malformed invocation.
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == clusterbootstrap.PostSealMode {
+		if len(os.Args) != 2 || os.Geteuid() != 0 || os.Getegid() != 0 {
+			os.Exit(1)
+		}
+		syscall.CloseOnExec(3)
+		syscall.CloseOnExec(4)
+		if err := runSealedHost(context.Background(), os.Stdin, os.Stdout); err != nil {
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) < 2 || os.Args[1] != "--protected-first-host" {
 		runAPICommand()
 		return
@@ -193,14 +204,11 @@ func firstHostStep(ctx context.Context, s clusterbootstrap.FirstHostSample, p cl
 	if err != nil {
 		return err
 	}
-	plan := initialNativePlan{kube: k, cluster: resources.Cluster, clusterDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(resources.Cluster)), manifestDigest: s.Intent.ManifestDigest, operand: resources.Operand, postgresIndex: s.Archive.Reference, osVersion: "Ubuntu " + s.Ubuntu,
-		voter: func(call context.Context) (clusterbootstrap.K3sJoinedNodeIdentity, string, []byte, error) {
-			return s.Node, s.Member, s.Members, clusterbootstrap.RefreshFirstHostSample(call, s)
-		},
-		selectedKeys: func(call context.Context) (vpnClientKeys, error) {
-			private, public, err := wireguardcontrol.InitialServerKeys(false)
-			return vpnClientKeys{Private: private, Public: public}, err
-		}}
+	plan := firstNative(k, s, resources, func(call context.Context) error { return clusterbootstrap.RefreshFirstHostSample(call, s) })
+	plan.selectedKeys = func(call context.Context) (vpnClientKeys, error) {
+		private, public, err := wireguardcontrol.InitialServerKeys(false)
+		return vpnClientKeys{Private: private, Public: public}, err
+	}
 	if _, err := plan.recipe(); err != nil {
 		return err
 	}
@@ -299,4 +307,11 @@ func firstHostStep(ctx context.Context, s clusterbootstrap.FirstHostSample, p cl
 		return resources.createController(call, k, s.Node.Hostname, owner, guard)
 	}
 	return reconcileProtectedFirstBoot(ctx, host, media, plan)
+}
+
+func firstNative(k *kubernetesAPIClient, s clusterbootstrap.FirstHostSample, resources firstResources, check func(context.Context) error) initialNativePlan {
+	return initialNativePlan{kube: k, cluster: resources.Cluster, clusterDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(resources.Cluster)), manifestDigest: s.Intent.ManifestDigest, operand: resources.Operand, postgresIndex: s.Archive.Reference, osVersion: "Ubuntu " + s.Ubuntu,
+		voter: func(call context.Context) (clusterbootstrap.K3sJoinedNodeIdentity, string, []byte, error) {
+			return s.Node, s.Member, s.Members, check(call)
+		}}
 }

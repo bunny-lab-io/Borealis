@@ -87,6 +87,8 @@ def render(q):
                     raise ValueError("duplicate first-host deployment")
                 templates[name] = obj
                 continue
+            if q.get("Sealed") and obj["kind"] != "Service":
+                continue
             if obj["kind"] == "Secret":
                 if name == "borealis-api-backend-runtime-env":
                     continue  # The original installer owns this source.
