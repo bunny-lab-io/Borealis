@@ -60,10 +60,18 @@ type fixtureControllerLease struct {
 	tx             *sql.Tx
 	database, role string
 	paired         bool
+	joiningVoters  int
 }
 
 func (f fixtureControllerLease) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
-	if (f.paired && len(args) != 19) || (!f.paired && len(args) != 17) || args[10] != "borealis" || args[11] != "borealis" {
+	want := 17
+	if f.paired || f.joiningVoters == 1 {
+		want = 19
+	}
+	if f.joiningVoters > 1 {
+		want = 22
+	}
+	if len(args) != want || args[10] != "borealis" || args[11] != "borealis" {
 		return nil, errBootstrapPassive
 	}
 	args[10], args[11] = f.database, f.role

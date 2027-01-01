@@ -19,6 +19,7 @@ type controllerLeaseRoute struct {
 	predecessor operationOwner
 	expires     int64
 	canary      *renewalCanary
+	joining     *joiningVoters
 }
 
 func controllerRoute(e topologyEvidence, members []expansionMember, origin expansionFence, now time.Time) (controllerLeaseRoute, bool) {
@@ -32,7 +33,7 @@ func controllerRoute(e topologyEvidence, members []expansionMember, origin expan
 	if e.CurrentOwner.Generation <= 0 || e.CurrentOwner.Holder == "" || e.LeaseUntil.IsZero() || e.CurrentOwner != e.ExpectedOwner {
 		return controllerLeaseRoute{}, false
 	}
-	target := controllerLeaseRoute{canary: e.renewal, origin: origin, timeline: e.Database.Timeline, until: e.ValidUntil, predecessor: e.CurrentOwner, expires: e.LeaseUntil.Unix()}
+	target := controllerLeaseRoute{joining: e.joining, canary: e.renewal, origin: origin, timeline: e.Database.Timeline, until: e.ValidUntil, predecessor: e.CurrentOwner, expires: e.LeaseUntil.Unix()}
 	// A renewal proof cannot be used as an acquisition proof after expiry.
 	if e.ObservedAt.Before(e.LeaseUntil) && e.LeaseUntil.Before(target.until) {
 		target.until = e.LeaseUntil
@@ -80,6 +81,37 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
 		confirm = ` AND current_setting('fsync')='on' AND current_setting('synchronous_standby_names')=$18
  AND s.config_json::jsonb->>'expansion_drain'=$19 AND p.holder=$2 AND p.expires_at>extract(epoch FROM clock_timestamp()) `
 		args = append(args, p.policy, expansionWire(p.drain))
+	}
+	if j := t.joining; j != nil {
+		if p != nil || t.predecessor.ID == "" || !validClusterSSHPreparationDigest(j.payloadSHA) || len(j.nodes) < 1 || len(j.nodes) > 3 {
+			return false, errBootstrapPassive
+		}
+		// A live voter observation cannot be consumed after settlement or
+		// a changed approval, even in the same operation and lease generation.
+		confirm = ` AND s.active_size=1 AND s.desired_size=1 AND s.config_json::jsonb->>'expansion_drain'=$18
+ AND current_setting('synchronous_standby_names')='' AND EXISTS (
+ SELECT FROM engine.cluster_operations o WHERE o.id=$16 AND o.kind='ssh_onboarding' AND o.state='running'
+ AND o.attempt=$17 AND o.current_step='prepare_ssh_targets' AND o.finished_at IS NULL AND coalesce(o.error_text,'')=''
+ AND encode(sha256(convert_to(o.payload_json,'UTF8')),'hex')=$19 FOR SHARE NOWAIT)`
+		args = append(args, expansionWire(t.origin), j.payloadSHA)
+		if len(j.nodes) > 1 {
+			// Before the allocation barrier neither inspected host may join.
+			// The worker remains independently fenced. This receipt never
+			// supplies a claim, credentials, or authority to replay its work.
+			confirm += ` AND (SELECT count(*) FROM engine.cluster_onboarding_targets WHERE operation_id=$16)=2
+ AND (SELECT count(*)=2 AND count(DISTINCT t.lease_holder)=1 FROM engine.cluster_onboarding_targets t
+ JOIN engine.cluster_operations o ON o.id=t.operation_id
+ JOIN LATERAL jsonb_array_elements(o.payload_json::jsonb #> '{ssh_preparation_authorization,targets}') approved
+ ON approved->>'target_id'=t.id
+ WHERE t.operation_id=$16 AND t.cluster_id=$4 AND t.operation_attempt=$17 AND t.state='running'
+ AND t.current_step='stage_source' AND t.lease_holder<>'' AND t.lease_generation=(approved->>'qualification_generation')::bigint+1+$20
+ AND (SELECT count(*)=1 FROM engine.cluster_operation_events a WHERE a.operation_id=$16 AND a.event_type=$21 AND a.state='running'
+ AND a.details_json::jsonb->>'attempt'=$17::bigint::text AND a.details_json::jsonb->>'payload_sha256'=$19
+ AND a.details_json::jsonb->>'worker_sha256'=encode(sha256(convert_to(t.lease_holder,'UTF8')),'hex'))
+ AND NOT EXISTS(SELECT FROM engine.cluster_operation_events r WHERE r.operation_id=$16 AND r.event_type=$22
+ AND r.details_json::jsonb->>'worker_sha256'=encode(sha256(convert_to(t.lease_holder,'UTF8')),'hex')))`
+			args = append(args, j.offset, sshPreparationAllocated, sshPreparationReturned)
+		}
 	}
 	result, err := executor.ExecContext(ctx, `WITH prior AS MATERIALIZED (
  SELECT name,holder,expires_at FROM engine.cluster_application_leases WHERE name=$1 FOR UPDATE NOWAIT

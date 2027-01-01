@@ -28,8 +28,8 @@ func pairInspection(op clusterControllerOperation) bool {
 	return false
 }
 
-// Until both hosts have joined, only the original singleton can authorize
-// lease continuation. This is never preparation, grant or membership proof.
+// Only the original SQL member may seek tenure during the joins. The
+// pending operation cannot prove a live roster, admission or a grant.
 func pairAwaitingTargets(op clusterControllerOperation) bool {
 	return op.Kind == "ssh_onboarding" && op.State == "running" && op.CurrentStep == clusterSSHPreparationOperationStep &&
 		op.Payload["require_member_boot"] == true && sourceJSONEqual(op.Payload["target_count"], 2) && op.Payload["ssh_preparation"] == nil &&

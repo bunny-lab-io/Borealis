@@ -72,7 +72,11 @@ func (q VoterRequest) Valid(now time.Time) bool {
 	peers := q.Peers
 	if len(peers) == 0 {
 		peers = []string{q.Address}
-	} else if len(peers) != 3 || !slices.IsSorted(peers) || !slices.Contains(peers, q.Address) {
+	} else if !slices.IsSorted(peers) || !slices.Contains(peers, q.Address) {
+		return false
+	} else if len(peers) != 3 && !(len(peers) == 2 && q.Operation != "" && q.Joined == nil && q.TargetSHA == "") {
+		// Only a founder observing an active operation may encounter two
+		// voters. The controller must still bind the exact preparation.
 		return false
 	}
 	for i, s := range peers {

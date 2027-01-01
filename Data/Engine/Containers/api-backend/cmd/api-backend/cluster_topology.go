@@ -64,6 +64,7 @@ type founderRetirement struct {
 }
 
 type topologyEvidence struct {
+	joining                                                  *joiningVoters                    // only for lease observation during sequential preparation
 	joined                                                   clusterbootstrap.VoterPreparation // admitted native voter on this controller host only
 	renewal                                                  *renewalCanary                    // process-only, bound to the actual lease statement
 	Retirement                                               *founderRetirement
@@ -121,7 +122,7 @@ func (v topologyView) blocked(phase topologyPhase, reason string) topologyView {
 // fresh-install signal. Historical identity and current effects both veto it.
 func (e topologyEvidence) cleanPreflight() bool {
 	s, db := e.State, e.Database
-	return e.joined == (clusterbootstrap.VoterPreparation{}) && db.initial == (firstDatabase{}) &&
+	return e.joining == nil && e.joined == (clusterbootstrap.VoterPreparation{}) && db.initial == (firstDatabase{}) &&
 		e.Retirement == nil && e.Fresh.Valid() && e.CleanHost && e.SQL == observationAbsent && e.Projection == observationAbsent &&
 		e.Seed == (installationSeed{}) && e.Handoff == (bootstrapDecision{}) && e.KubeSystemUID == "" &&
 		e.ProjectionUID == "" && e.ProjectedGeneration == 0 && e.ServingRelease == "" && e.ServingSHA == "" &&
@@ -221,7 +222,16 @@ func projectTopology(e topologyEvidence, now time.Time) topologyView {
 		}
 		delete(uids, n.NodeUID)
 	}
+	// Pending voters count in the live roster. Only the original voter
+	// can match an enrolled SQL row before the admission transaction.
+	if e.joining != nil && (!pairAwaitingTargets(e.Operation) || s.ActiveSize != 1 || s.DesiredSize != 1 || len(members) != 1 ||
+		e.Retirement != nil || access.VoterID != e.SourceVoter.ID || !e.joining.matches(e.Voters, e.SourceVoter)) {
+		return v.blocked(topologyDisputed, "verify joining voters")
+	}
 	for _, vote := range e.Voters {
+		if e.joining != nil && vote != e.SourceVoter {
+			continue
+		}
 		m, ok := byAddress[vote.Address]
 		if !ok || !ids[vote.ID] || m.VoterID != vote.ID || !clusterbootstrap.ValidK3sMemberName(vote.Name, m.Name) {
 			return v.blocked(topologyDisputed, "reconcile voting identity")
@@ -250,7 +260,7 @@ func projectTopology(e topologyEvidence, now time.Time) topologyView {
 		}
 		// A specific checkpoint may resume while application roles are down.
 		// This never authorizes ordinary dispatch, a retry or a new operation.
-		v.CanResume = e.Operation.State == "running" && e.RecoveryVerified && e.Fenced &&
+		v.CanResume = e.joining == nil && e.Operation.State == "running" && e.RecoveryVerified && e.Fenced &&
 			now.Before(e.LeaseUntil) && e.Quorum && v.Votes > 0 && v.DatabaseReady && e.KeysVerified && e.Unlocked && releaseReady && s.HMRState == "inactive"
 		if !v.CanResume {
 			return v.blocked(topologyTransition, "verify checkpoint and authority")

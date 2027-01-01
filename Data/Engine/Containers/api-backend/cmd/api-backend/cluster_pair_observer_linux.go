@@ -192,7 +192,7 @@ func (b *coldRuntime) observePair(ctx context.Context, e *topologyEvidence, peer
 	a, f := b.a, b.a.Origin
 	get := initialKubeReader(ctx, b.k)
 	v := b.voter.Load()
-	if v == nil || len(peers) != 3 || !slices.Equal(v.roster, e.Voters) || !v.applies(e.CurrentOwner, e.LeaseUntil, time.Now()) {
+	if v == nil || v.joining != nil || len(peers) != 3 || !slices.Equal(v.roster, e.Voters) || !v.applies(e.CurrentOwner, e.LeaseUntil, time.Now()) {
 		return nil, errBootstrapPassive
 	}
 	var source, local clusterSSHSourceMember

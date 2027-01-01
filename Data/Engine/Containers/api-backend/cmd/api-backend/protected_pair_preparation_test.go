@@ -274,8 +274,12 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 		t.Fatal("missing recovery point downgraded the claim")
 	}
 	f.exec(t, `UPDATE engine.cluster_operations SET payload_json=$2 WHERE id=$1`, f.op.ID, raw)
-	if _, err = f.c.store.claimFencedSSHPreparation(ctx, f.op, f.c.holder, newClusterUUID()); err != nil {
+	work, err := f.c.store.claimFencedSSHPreparation(ctx, f.op, f.c.holder, newClusterUUID())
+	if err != nil {
 		t.Fatal("prepared claim", err)
+	}
+	if lost {
+		checkJoiningVoters(t, f, s.origin, e, work)
 	}
 }
 

@@ -179,20 +179,24 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 	}
 	nodes, err := get("/api/v1/nodes?limit=4")
 	list, valid := clusterSSHTypedListItems(nodes, "v1", "Node", 4)
-	if err != nil || !valid || len(list) != 1 {
-		return zero, errBootstrapPassive
-	}
-	node := list[0]
-	status := nestedMap(node, "status")
 	v := b.voter.Load()
-	if v == nil || !v.applies(e.CurrentOwner, e.LeaseUntil, time.Now()) || nestedMap(status, "nodeInfo")["bootID"] != v.boot {
-		// A native answer from a different boot or tenure is spent. The
-		// next tick needs a new observation, not a wait for the old TTL.
-		b.voter.CompareAndSwap(v, nil)
+	if err != nil || !valid || v == nil || !v.applies(e.CurrentOwner, e.LeaseUntil, time.Now()) {
 		return zero, errBootstrapPassive
 	}
-	if _, ok := currentVoterNode(node, m, a.VoterName); !ok {
-		return zero, errBootstrapPassive
+	if e.joining != nil {
+		if v.joining != e.joining || !e.joining.current(list, v, e.SourceVoter) {
+			b.voter.CompareAndSwap(v, nil)
+			return zero, errBootstrapPassive
+		}
+	} else {
+		if len(list) != 1 || v.joining != nil {
+			return zero, errBootstrapPassive
+		}
+		boot, ok := currentVoterNode(list[0], m, a.VoterName)
+		if !ok || boot != v.boot {
+			b.voter.CompareAndSwap(v, nil)
+			return zero, errBootstrapPassive
+		}
 	}
 	if v.until.Before(e.ValidUntil) {
 		e.ValidUntil = v.until
@@ -217,7 +221,7 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 	}
 	e.Enrolled = []topologyMember{m}
 	e.Nodes = []clusterSSHSourceMember{{Name: m.Name, NodeID: m.NodeID, NodeUID: m.UID, Address: m.Address, MachineID: m.MachineID, BootID: v.boot}}
-	e.Voters = []clusterbootstrap.K3sEtcdMember{{ID: m.VoterID, Name: a.VoterName, Address: m.Address}}
+	e.Voters = slices.Clone(v.roster)
 	e.KubeSystemUID, e.ProjectionUID, e.ProjectedGeneration = a.Namespace, f.Projection, a.Seed.Generation
 	e.Projection = observationPresent
 	e.Database = databaseAuthority{initial: storage, ClusterUID: f.Database, SystemID: f.System, PrimaryNodeID: m.NodeID, ReadyNodes: []string{m.NodeID}}
@@ -359,9 +363,18 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	sample := coldPrimary{flush: flush}
 	var peers []clusterSSHSourceMember
 	if pairInspection(op) || pairAwaitingTargets(op) {
-		// The live voter proof must still show the exact singleton.
+		// SQL remains a singleton. A confirmed pending join may change
+		// the live roster only on the isolated lease path.
 		if s.ActiveSize != 1 || admitted != "" || policy != "" || drain != expansionWire(f) {
 			return fail(errExpansionHeld)
+		}
+		if pairAwaitingTargets(op) {
+			if !leaseOnly {
+				return fail(errExpansionHeld)
+			}
+			if err := b.joiningVoters(ctx, &e, raw); err != nil {
+				return fail(err)
+			}
 		}
 		sample.pairStep, sample.pairState = op.CurrentStep, op.State
 	} else if op.Kind == "ssh_onboarding" || s.ActiveSize == 3 {
@@ -467,6 +480,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 // and operation. The live Node UID, boot, kube-system and closure epoch
 // are rechecked by singleton. An expired lease can reach acquisition only.
 type coldVoter struct {
+	joining                 *joiningVoters
 	joined                  clusterbootstrap.VoterPreparation
 	roster                  []clusterbootstrap.K3sEtcdMember
 	acquisition             bool
@@ -539,7 +553,11 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if len(expected) == 0 {
 		expected = []clusterbootstrap.K3sEtcdMember{{ID: a.Member.VoterID, Name: a.VoterName, Address: a.Member.Address}}
 	}
-	if v := b.voter.Load(); v != nil && !v.acquisition && v.joined == e.joined && slices.Equal(v.roster, expected) && v.completion == completion && v.release == e.ServingRelease &&
+	if e.joining == nil && len(expected) != 1 && len(expected) != 3 {
+		b.voter.Store(nil)
+		return errBootstrapPassive
+	}
+	if v := b.voter.Load(); e.joining == nil && v != nil && v.joining == nil && !v.acquisition && v.joined == e.joined && slices.Equal(v.roster, expected) && v.completion == completion && v.release == e.ServingRelease &&
 		v.step == op.CurrentStep && v.target == op.TargetRelease && v.targetSHA == op.TargetSHA && v.applies(owner, exp, now) && v.until.Sub(now) > clusterControllerLeaseRenewInterval {
 		e.CurrentOwner, e.LeaseUntil = owner, exp
 		return ctx.Err()
@@ -561,7 +579,11 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 		j := e.joined
 		q.Joined = &j
 	}
-	if len(expected) > 1 {
+	if e.joining != nil && len(e.joining.nodes) > 1 {
+		for _, n := range e.joining.nodes {
+			q.Peers = append(q.Peers, n.Node.Address)
+		}
+	} else if len(expected) > 1 {
 		for _, peer := range expected {
 			q.Peers = append(q.Peers, peer.Address)
 		}
@@ -582,8 +604,12 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	}
 	ans, err := observe(ctx, q)
 	r := ans.Roster
-	if err != nil || !vipScopeUUID(ans.Boot) || !r.Voting || r.LocalID != local.VoterID || !slices.Equal(r.Members, expected) ||
-		!slices.Contains(expected, clusterbootstrap.K3sEtcdMember{ID: local.VoterID, Name: name, Address: local.Address}) {
+	matched := slices.Equal(r.Members, expected)
+	if e.joining != nil {
+		matched = e.joining.matches(r.Members, e.SourceVoter)
+	}
+	if err != nil || !vipScopeUUID(ans.Boot) || !r.Voting || r.LocalID != local.VoterID || !matched ||
+		!slices.Contains(r.Members, clusterbootstrap.K3sEtcdMember{ID: local.VoterID, Name: name, Address: local.Address}) {
 		return errors.Join(errBootstrapPassive, err)
 	}
 	// A delayed reply cannot cross a takeover, renewal from expiry or change
@@ -596,7 +622,7 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if q.Acquisition {
 		until = deadline
 	}
-	b.voter.Store(&coldVoter{joined: e.joined, roster: slices.Clone(r.Members), acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, step: op.CurrentStep, target: op.TargetRelease, targetSHA: op.TargetSHA, owner: owner, boot: ans.Boot, until: until})
+	b.voter.Store(&coldVoter{joining: e.joining, joined: e.joined, roster: slices.Clone(r.Members), acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, step: op.CurrentStep, target: op.TargetRelease, targetSHA: op.TargetSHA, owner: owner, boot: ans.Boot, until: until})
 	e.CurrentOwner, e.LeaseUntil = current, lease
 	return nil
 }

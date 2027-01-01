@@ -230,3 +230,42 @@ func TestVoterSocketChallengeAndReconnection(t *testing.T) {
 		t.Fatal("unavailable socket accepted")
 	}
 }
+
+func TestVoterIntermediateRoster(t *testing.T) {
+	p, node := joinedNodeFixture(t)
+	now := time.Now()
+	q, _ := voterFixture(now)
+	q.Operation = "10000000-0000-4000-8000-000000000010"
+	q.Attempt = 1
+	q.Address, q.Node, q.NodeUID = p.Target.Address, p.Target.Hostname, "99999999-9999-4999-8999-999999999999"
+	peer := "10.13.2.1"
+	q.Peers = []string{peer, q.Address}
+	if q.Address < peer {
+		q.Peers[0], q.Peers[1] = q.Peers[1], q.Peers[0]
+	}
+	local := q.Node + "-abc12345"
+	member := func(name, addr string, id uint64) string {
+		return fmt.Sprintf(`{"ID":%d,"name":"%s","peerURLs":["https://%s:2380"],"clientURLs":["https://%s:2379"]}`, id, name, addr, addr)
+	}
+	founder := member(local, q.Address, 53)
+	target := member("peer-12345678", peer, ^uint64(0))
+	verify := func(q VoterRequest, list string) bool {
+		got, err := q.VerifyVoters(node, []byte(`{"members":[`+list+`]}`), p.Target.MachineID, p.TargetBootID, local, 53)
+		return err == nil && got.Roster.LocalID == 53 && len(got.Roster.Members) == 2
+	}
+	both := founder + "," + target
+	if !verify(q, both) {
+		t.Fatal("approved observation could not read two live voters")
+	}
+	for _, bad := range []string{founder, both + "," + member("third-12345678", "10.13.2.3", 55), strings.Replace(both, `"ID":184`, `"isLearner":true,"ID":184`, 1), strings.ReplaceAll(both, peer, "10.13.2.2"), strings.ReplaceAll(both, "18446744073709551615", "53")} {
+		if verify(q, bad) {
+			t.Fatal("accepted incomplete, changed or nonvoting roster")
+		}
+	}
+	staged := q
+	staged.TargetSHA, staged.TargetRelease = q.Revision, q.Release
+	q.Operation, q.Attempt = "", 0
+	if q.Valid(now) || staged.Valid(now) {
+		t.Fatal("intermediate roster escaped active preparation")
+	}
+}
