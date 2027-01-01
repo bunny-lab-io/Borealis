@@ -69,7 +69,7 @@ func (f fixtureControllerLease) ExecContext(ctx context.Context, q string, args 
 		want = 19
 	}
 	if f.joiningVoters > 1 {
-		want = 22
+		want = 23
 	}
 	if len(args) != want || args[10] != "borealis" || args[11] != "borealis" {
 		return nil, errBootstrapPassive

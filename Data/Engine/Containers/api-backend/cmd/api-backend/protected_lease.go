@@ -105,12 +105,12 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
  ON approved->>'target_id'=t.id
  WHERE t.operation_id=$16 AND t.cluster_id=$4 AND t.operation_attempt=$17 AND t.state='running'
  AND t.current_step='stage_source' AND t.lease_holder<>'' AND t.lease_generation=(approved->>'qualification_generation')::bigint+1+$20
- AND (SELECT count(*)=1 FROM engine.cluster_operation_events a WHERE a.operation_id=$16 AND a.event_type=$21 AND a.state='running'
+ AND (SELECT count(*)=1 AND max(a.id)=$23 FROM engine.cluster_operation_events a WHERE a.operation_id=$16 AND a.event_type=$21 AND a.state='running'
  AND a.details_json::jsonb->>'attempt'=$17::bigint::text AND a.details_json::jsonb->>'payload_sha256'=$19
  AND a.details_json::jsonb->>'worker_sha256'=encode(sha256(convert_to(t.lease_holder,'UTF8')),'hex'))
  AND NOT EXISTS(SELECT FROM engine.cluster_operation_events r WHERE r.operation_id=$16 AND r.event_type=$22
  AND r.details_json::jsonb->>'worker_sha256'=encode(sha256(convert_to(t.lease_holder,'UTF8')),'hex')))`
-			args = append(args, j.offset, sshPreparationAllocated, sshPreparationReturned)
+			args = append(args, j.offset, sshPreparationAllocated, sshPreparationReturned, j.allocation)
 		}
 	}
 	result, err := executor.ExecContext(ctx, `WITH prior AS MATERIALIZED (

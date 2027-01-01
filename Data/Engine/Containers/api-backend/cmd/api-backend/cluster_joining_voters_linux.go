@@ -17,6 +17,7 @@ type joiningVoters struct {
 	payloadSHA string
 	nodes      []clusterbootstrap.MembershipNodeExpectation
 	offset     int64
+	allocation int64
 }
 
 func (b *coldRuntime) joiningVoters(ctx context.Context, e *topologyEvidence, payload string) error {
@@ -52,16 +53,27 @@ func (b *coldRuntime) joiningVoters(ctx context.Context, e *topologyEvidence, pa
 	if deadline.Before(e.ValidUntil) {
 		e.ValidUntil = deadline
 	}
+	// Pin the last committed allocation before looking at Nodes. Its ID
+	// alone grants nothing. The lease statement must still match that
+	// exact event to this attempt, payload, worker and both target claims.
+	var allocation int64
+	if err := b.db.QueryRowContext(ctx, `SELECT coalesce(max(id),0) FROM engine.cluster_operation_events
+ WHERE operation_id=$1 AND event_type=$2`, op.ID, sshPreparationAllocated).Scan(&allocation); err != nil {
+		return errors.Join(errBootstrapPassive, err)
+	}
 	// The first read constrains the supervisor request. Compare the complete
 	// UID, boot and placement set again after the fresh native response.
 	nodes, _, err := readSSHMembershipNodes(ctx, b.k.getClusterSSHNodeCohortJSON, proof.Cohort, proof.Source, version, nil)
 	if err != nil {
 		return err
 	}
+	if len(nodes) > 1 && allocation <= 0 {
+		return errBootstrapPassive
+	}
 	slices.SortFunc(nodes, func(i, j clusterbootstrap.MembershipNodeExpectation) int {
 		return strings.Compare(i.Node.Address, j.Node.Address)
 	})
-	p := &joiningVoters{payloadSHA: sshPreparationFenceDigest(payload), nodes: nodes, offset: pairRecoveryOffset(payload)}
+	p := &joiningVoters{payloadSHA: sshPreparationFenceDigest(payload), nodes: nodes, offset: pairRecoveryOffset(payload), allocation: allocation}
 	e.joining = p
 	return ctx.Err()
 }

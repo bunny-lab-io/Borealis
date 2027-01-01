@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"slices"
@@ -23,9 +24,14 @@ func checkJoiningVoters(t *testing.T, f sshPreparationAuthorityFixture, origin e
 	e.Operation, e.SourceVoter, e.Voters = f.op, source, []clusterbootstrap.K3sEtcdMember{source}
 	e.KeysVerified, e.RecoveryVerified = true, true // neither can elevate a pending roster
 	uids := map[string]string{}
+	var onNodes func()
 	h.k = &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
 		if r.Method != http.MethodGet || db.Stats().InUse != 0 {
 			t.Fatal("mutation or retained connection")
+		}
+		if r.URL.Path == "/api/v1/nodes" && onNodes != nil {
+			onNodes()
+			onNodes = nil
 		}
 		obj := sshMembershipNativeFixture(a, uids, r.URL.Path)
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(expansionWire(obj)))}, nil
@@ -80,12 +86,22 @@ func checkJoiningVoters(t *testing.T, f sshPreparationAuthorityFixture, origin e
 	check(p, false, `UPDATE engine.cluster_operations SET current_step='other' WHERE id=$1`)
 	first, second := work.Claims[0].Lease.TargetID, work.Claims[1].Lease.TargetID
 	uids[first] = newClusterUUID()
-	p = read()
-	check(p, false, "") // No installation allocation yet.
-	if err := f.c.store.openSSHPreparationAllocation(ctx, work.Claims); err != nil {
-		t.Fatal(err)
+	// An allocation committed during the Node read cannot authorize that
+	// observation. Only a fresh sample can cover the joining voter.
+	onNodes = func() {
+		if err := f.c.store.openSSHPreparationAllocation(ctx, work.Claims); err != nil {
+			t.Fatal(err)
+		}
 	}
+	e.joining = nil
+	if err := h.joiningVoters(ctx, &e, work.Payload); !errors.Is(err, errBootstrapPassive) || e.joining != nil || onNodes != nil {
+		t.Fatal("accepted observation begun before worker allocation", err)
+	}
+	p = read()
 	check(p, true, "")
+	p.allocation++
+	check(p, false, "") // Another event cannot certify this observation.
+	p.allocation--
 	check(p, false, `UPDATE engine.cluster_operations SET payload_json=payload_json||' ' WHERE id=$1`)
 	check(p, false, `UPDATE engine.cluster_onboarding_targets SET lease_generation=lease_generation+1 WHERE operation_id=$1`)
 	for _, n := range []int{2, 3} {
