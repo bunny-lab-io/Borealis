@@ -127,7 +127,7 @@ func (b *coldRuntime) locked(ctx context.Context, tx *sql.Tx) (expansionGate, er
 
 // A status reply is supplemental to the actual selected, running Pod.
 // Authentication alone, a stale Pod address or the role name is insufficient.
-func (s *coldAPIStatus) current(a initialAuthority, rev string, now time.Time) *apiPresence {
+func (s *coldAPIStatus) report(a initialAuthority, rev string, now time.Time) *apiPresence {
 	if s == nil {
 		return nil
 	}
@@ -136,15 +136,31 @@ func (s *coldAPIStatus) current(a initialAuthority, rev string, now time.Time) *
 		return nil
 	}
 	q := x.q
-	if q.Role != "api-backend" || q.Installation != a.Seed.ClusterID || q.Revision != rev || !q.Wire.Bound() || q.Wire != a.WireGuard || q.Target.Node != a.Member.Name ||
+	if !q.KeyReported || q.Role != "api-backend" || q.Installation != a.Seed.ClusterID || q.Revision != rev || q.Target.Node != a.Member.Name ||
 		q.Expires <= now.UnixMilli() || q.Expires > now.Add(clusterControllerLeaseRenewInterval).UnixMilli() {
 		return nil
 	}
 	return x
 }
 
+func (s *coldAPIStatus) current(a initialAuthority, rev string, now time.Time) *apiPresence {
+	x := s.report(a, rev, now)
+	if x == nil || !x.q.Wire.Bound() || x.q.Wire != a.WireGuard {
+		return nil
+	}
+	return x
+}
+
 func (s *coldAPIStatus) matches(pod map[string]any, a initialAuthority, rev string, now time.Time) bool {
-	x := s.current(a, rev, now)
+	return s.current(a, rev, now).matchesPod(pod)
+}
+
+func (s *coldAPIStatus) lockedSetup(pod map[string]any, a initialAuthority, now time.Time) bool {
+	x := s.report(a, a.Seed.SourceSHA, now)
+	return x.matchesPod(pod) && x.q.Wire == (initialWireGuardBinding{})
+}
+
+func (x *apiPresence) matchesPod(pod map[string]any) bool {
 	return x != nil && nestedMap(pod, "metadata")["uid"] == x.q.Target.PodUID && nestedMap(pod, "metadata")["name"] == x.q.Target.PodName &&
 		nestedMap(pod, "status")["podIP"] == x.address
 }

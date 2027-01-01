@@ -273,22 +273,6 @@ func (b *coldInitialController) setupWaiting(ctx context.Context, s *initialCont
 	}, until: until})
 }
 
-func (s *coldAPIStatus) lockedSetup(pod map[string]any, a initialAuthority, now time.Time) bool {
-	if s == nil {
-		return false
-	}
-	x := s.last.Load()
-	if x == nil {
-		return false
-	}
-	q := x.q
-	return q.KeyReported && q.Role == "api-backend" && q.Wire == (initialWireGuardBinding{}) &&
-		q.Installation == a.Seed.ClusterID && q.Revision == a.Seed.SourceSHA && q.Target.Node == a.Member.Name &&
-		q.Expires > now.UnixMilli() && q.Expires <= now.Add(clusterControllerLeaseRenewInterval).UnixMilli() &&
-		nestedMap(pod, "metadata")["uid"] == q.Target.PodUID && nestedMap(pod, "metadata")["name"] == q.Target.PodName &&
-		nestedMap(pod, "status")["podIP"] == x.address
-}
-
 func (b *coldInitialController) launch(ctx context.Context, c *clusterController, role string, target protectedLaunchTarget) (protectedLaunchProof, error) {
 	if c.startup.completed() {
 		return b.host.launch(ctx, c, role, target)
