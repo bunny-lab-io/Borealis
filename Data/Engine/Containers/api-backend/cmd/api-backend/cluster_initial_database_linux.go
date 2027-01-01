@@ -192,7 +192,20 @@ func (p initialNativePlan) firstPlacement(ctx context.Context, obj map[string]an
 	if why != "" || runtime.Claims[primary] != m.Name || runtime.Instances != 1 {
 		return fail()
 	}
-	claim := read(clusterSSHStorageClaimsPath + "/" + primary)
+	ip := clusterSSHStorageText(clusterSSHStorageMap(pods[0], "status"), "podIP")
+	d, err := verifiedLocalPlacement(ctx, read, runtime, m, primary, number)
+	if err != nil {
+		return fail()
+	}
+	return d, ip, nil
+}
+
+func verifiedLocalPlacement(ctx context.Context, read func(string) map[string]any, runtime clusterSSHPostgresRuntime, m topologyMember, member string, number uint64) (firstDatabase, error) {
+	fail := func() (firstDatabase, error) { return firstDatabase{}, errInitialNative }
+	if runtime.Claims[member] != m.Name || !clusterSSHStorageInstanceRE.MatchString(member) || m.Name == "" || number == 0 {
+		return fail()
+	}
+	claim := read(clusterSSHStorageClaimsPath + "/" + member)
 	cs := clusterSSHStorageMap(claim, "spec")
 	name := clusterSSHStorageText(cs, "volumeName")
 	if !clusterSSHStorageName(name) || !clusterSSHStorageOwner(claim, runtime.Owner) ||
@@ -206,13 +219,12 @@ func (p initialNativePlan) firstPlacement(ctx context.Context, obj map[string]an
 	}
 	volume := read(clusterSSHStorageVolumePrefix + name)
 	v, err := inspectClusterVolumeBinding(claim, pv, volume)
-	if err != nil || v.Claim != primary || v.PV != name || v.Bytes != runtime.Bytes || v.StorageClass != runtime.Class ||
+	if err != nil || v.Claim != member || v.PV != name || v.Bytes != runtime.Bytes || v.StorageClass != runtime.Class ||
 		v.DataLocality != "strict-local" || v.Replicas != 1 || v.State != "attached" || v.Robustness != "healthy" ||
 		clusterSSHStorageMap(volume, "spec")["nodeID"] != m.Name || clusterSSHStorageMap(volume, "status")["currentNodeID"] != m.Name || ctx.Err() != nil {
 		return fail()
 	}
-	ip := clusterSSHStorageText(clusterSSHStorageMap(pods[0], "status"), "podIP")
-	return firstDatabase{ClusterUID: runtime.Owner.UID, NodeID: m.NodeID, ClaimUID: v.ClaimUID, PVUID: v.PVUID, VolumeHandle: v.PV, VolumeUID: v.VolumeUID, SystemID: number}, ip, nil
+	return firstDatabase{ClusterUID: runtime.Owner.UID, NodeID: m.NodeID, ClaimUID: v.ClaimUID, PVUID: v.PVUID, VolumeHandle: v.PV, VolumeUID: v.VolumeUID, SystemID: number}, nil
 }
 
 func newInitialSQL(action string, intent initialIntent, m topologyMember, d firstDatabase) initialSQLRequest {
