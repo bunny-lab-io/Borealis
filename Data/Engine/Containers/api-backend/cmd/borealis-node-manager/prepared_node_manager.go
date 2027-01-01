@@ -8,12 +8,12 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
+	"borealis/api-backend/internal/clusterbootstrap"
 	"golang.org/x/sys/unix"
 )
 
@@ -159,6 +159,9 @@ func preparedManagerFiles(ctx context.Context, root *os.Root, pin *bootstrapExec
 				return bootstrapSourceStage("manager_file_conflict")
 			}
 		}
+		if pin.catalog != nil && preparedCatalog(ctx, root, *pin.catalog, pin.digest, tokenGID, true, boundary) != nil {
+			return bootstrapSourceStage("manager_catalog")
+		}
 		if boundary() != nil || bootstrapHostParents(ctx, root, config, boundary, true) != nil || bootstrapHostParents(ctx, root, dropIn, boundary, true) != nil {
 			return bootstrapSourceStage("manager_host_paths")
 		}
@@ -174,12 +177,27 @@ func preparedManagerFiles(ctx context.Context, root *os.Root, pin *bootstrapExec
 				return bootstrapSourceStage("manager_publish")
 			}
 		}
+		if clusterbootstrap.PrivateInitialization {
+			voter := strings.TrimPrefix(clusterbootstrap.VoterDirectory, "/")
+			if !preparedGroupDirectory(root, voter, tokenGID, true, boundary) {
+				return bootstrapSourceStage("manager_voter_directory")
+			}
+		}
+		if pin.catalog != nil && publishBootstrapHostFile(root, preparedCatalogMarker(), boundary) != nil {
+			return bootstrapSourceStage("manager_catalog")
+		}
 		if err := publishPreparedManagerToken(root, token, tokenGID, boundary); err != nil {
 			return err
 		}
 	} else {
 		dir, err := root.Lstat(config)
-		if err != nil || dir.Mode() != os.ModeDir|0750 || proveBootstrapHostDirectory(root, config, map[string]bool{filepath.Base(defaultRevisionPath): false, filepath.Base(defaultSecretPath): false}) != nil {
+		// Before the transfer arrives the host observer independently checks the
+		// expected profile. After transfer, bind the exact authenticated bytes too.
+		catalog := pin.catalog != nil || clusterbootstrap.PrivateInitialization && !bootstrapDockerPathAbsent(root, preparedCatalogMarker().path)
+		if pin.catalog != nil && preparedCatalog(ctx, root, *pin.catalog, pin.digest, tokenGID, false, boundary) != nil {
+			return bootstrapSourceStage("manager_catalog")
+		}
+		if err != nil || dir.Mode() != os.ModeDir|0750 || !preparedManagerConfiguration(root, tokenGID, catalog) {
 			return bootstrapSourceStage("manager_configuration")
 		}
 		for _, f := range files {

@@ -40,7 +40,11 @@ func clusterDevelopmentAsset(catalog *clusterbootstrap.DevelopmentCatalog, name 
 	if !ok || obj.Bytes > maxBytes {
 		return clusterBootstrapAsset{}, errClusterUnavailable
 	}
-	return clusterBootstrapAsset{ID: obj.ID, Name: name, Size: obj.Bytes, Digest: "sha256:" + obj.SHA256, State: "development", development: catalog.Expected()}, nil
+	asset := clusterBootstrapAsset{ID: obj.ID, Name: name, Size: obj.Bytes, Digest: "sha256:" + obj.SHA256, State: "development", development: catalog.Expected()}
+	if name == clusterbootstrap.BundleName {
+		asset.memberCatalog = catalog.MemberManifest()
+	}
+	return asset, nil
 }
 
 func resolveClusterDevelopmentAssets(ctx context.Context, expected clusterbootstrap.Expected, required map[string]int64) (map[string]clusterBootstrapAsset, error) {

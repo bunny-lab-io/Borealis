@@ -237,6 +237,13 @@ func bootstrapSourceSessionContainedFor(args []string, artifacts bool) {
 				}
 				switch request.Action {
 				case "activate_prejoin_identity", "reconcile_prejoin_identity_activation":
+					if clusterbootstrap.PreparingMemberCatalog(expected.Source) {
+						catalog, catalogErr := inputs.MemberCatalog(assets)
+						if catalogErr != nil || catalog.Source != expected.Source || catalog.Verify(pin.digest) != nil {
+							return errors.Join(report(request, "member_catalog", errBootstrapSource), report(request, "journal_close", journal.Close()))
+						}
+						pin.catalog = &catalog
+					}
 					manager := clusterbootstrap.PreparedNodeManagerActions{
 						Verify: func(ctx context.Context) error {
 							return observeBootstrapHostStep(ctx, "node_manager.verify", func() error {

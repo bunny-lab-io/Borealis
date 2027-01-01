@@ -33,8 +33,8 @@ type installedInitialHost struct {
 }
 
 // The original installer must establish the private custody directory
-// before starting this manager. A joining member has an exact two-file
-// configuration inventory. Do not create a socket directory on that path.
+// before starting this manager. A joining member uses its own prepared
+// journal. Neither its mount nor its listener may select the founder path.
 // Opening an observation channel does not prove a complete installation.
 func installedFirstHost(root *os.Root) *installedInitialHost {
 	path := strings.TrimPrefix(initialJournalPath, "/")
@@ -228,7 +228,7 @@ func (m *manager) voterGeneration(intent clusterbootstrap.InitialIntent, q clust
 
 func (m *manager) verifyVoterGeneration(ctx context.Context, pin voterPin, active []byte) (clusterbootstrap.ImageArchiveProof, error) {
 	var none clusterbootstrap.ImageArchiveProof
-	parent := os.Getenv("BOREALIS_ENGINE_DEVELOPMENT_CANDIDATES")
+	parent := os.Getenv(voterCatalogEnv)
 	repository := envDefault("BOREALIS_ENGINE_GITHUB_REPOSITORY", "bunny-lab-io/Borealis")
 	catalog, raw, err := clusterbootstrap.ReadDevelopmentCatalog(parent, pin.release, pin.revision, repository)
 	if err != nil {
@@ -263,10 +263,14 @@ func (m *manager) verifyVoterGeneration(ctx context.Context, pin voterPin, activ
 	if (pin.revision == intent.Seed.SourceSHA || pin.oldController) && intent.ManifestDigest != fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) {
 		return none, clusterbootstrap.ErrPreparationConfig
 	}
+	return controllerImage(ctx, inventory)
+}
+
+func controllerImage(ctx context.Context, inventory *clusterbootstrap.ImageInventory) (clusterbootstrap.ImageArchiveProof, error) {
 	for _, image := range inventory.Images() {
 		if image.Role == "api-backend" && (clusterbootstrap.InitialWorkload{Role: image.Role}).ValidImage(image.PinnedImage()) {
 			return image, ctx.Err()
 		}
 	}
-	return none, clusterbootstrap.ErrImageArchive
+	return clusterbootstrap.ImageArchiveProof{}, clusterbootstrap.ErrImageArchive
 }

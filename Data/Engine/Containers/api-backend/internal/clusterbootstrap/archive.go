@@ -27,12 +27,13 @@ import (
 // Caller must Close after SSH transfer. Paths remain private to trusted caller;
 // mutation of scratch after verification invalidates its proof.
 type Bundle struct {
-	rawManifest string
-	expected    Expected
-	root        string
-	identity    identity
-	asset       assetIdentity
-	index       *bootstrapArchiveIndex
+	rawManifest   string
+	memberCatalog string
+	expected      Expected
+	root          string
+	identity      identity
+	asset         assetIdentity
+	index         *bootstrapArchiveIndex
 }
 
 func (b *Bundle) ArchivePath() string { return filepath.Join(b.root, BundleName) }

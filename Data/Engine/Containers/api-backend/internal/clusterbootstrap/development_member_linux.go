@@ -171,11 +171,8 @@ func (c *DevelopmentCatalog) ReadImageInventory(parent string) (*ImageInventory,
 	if err != nil {
 		return nil, err
 	}
-	for _, proof := range inv.Images() {
-		obj, ok := c.Asset(ImageAssetName(proof.Role))
-		if !ok || obj.SHA256 != proof.ArchiveSHA256 || obj.Bytes != proof.ArchiveBytes {
-			return nil, ErrImageArchive
-		}
+	if err := c.matchMemberImages(inv); err != nil {
+		return nil, err
 	}
 	return inv, nil
 }

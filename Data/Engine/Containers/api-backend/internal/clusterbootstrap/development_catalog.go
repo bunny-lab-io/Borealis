@@ -28,10 +28,11 @@ type DevelopmentUpgrade struct {
 }
 
 type DevelopmentCatalog struct {
-	sourceTree string
-	upgrade    *DevelopmentUpgrade
-	expected   Expected
-	assets     map[string]DevelopmentAsset
+	memberManifest string
+	sourceTree     string
+	upgrade        *DevelopmentUpgrade
+	expected       Expected
+	assets         map[string]DevelopmentAsset
 }
 
 func (c *DevelopmentCatalog) SourceTree() string { return c.sourceTree }
@@ -125,6 +126,9 @@ func ParseDevelopmentCatalog(expected Expected, raw []byte) (*DevelopmentCatalog
 		}
 		obj.ID, obj.Path = int64(i+1), path
 		c.assets[name] = obj
+	}
+	if PreparingMemberCatalog(expected) {
+		c.memberManifest = string(raw)
 	}
 	return c, nil
 }

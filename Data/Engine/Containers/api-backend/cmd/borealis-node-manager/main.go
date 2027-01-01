@@ -65,6 +65,7 @@ type actionRequest struct {
 
 type manager struct {
 	installed       *installedInitialHost
+	joined          *joinedVoterPins
 	initial         *initialDeliveryAuthority
 	bootstrap       *clusterbootstrap.InitialManager
 	memberLifecycle sync.Mutex
@@ -574,7 +575,7 @@ func serve() {
 	go m.monitorRemoval(rootCtx)
 	go m.reportEtcdLeadership(rootCtx)
 	exited := make(chan error, 2)
-	if m.installed != nil {
+	if m.installed != nil || m.joined != nil {
 		observations, closeObservations, err := voterListener()
 		if err != nil {
 			fatalf("voter observation directory or socket unavailable")
@@ -665,6 +666,9 @@ func loadManager(requireSecret bool) *manager {
 		root, err := os.OpenRoot("/")
 		if err == nil {
 			m.installed = installedFirstHost(root)
+			if m.installed == nil && m.repoRoot == defaultRepoRoot && installedVoterPeer(root) {
+				m.joined = &joinedVoterPins{}
+			}
 			m.attachInitialControl()
 			root.Close()
 		}

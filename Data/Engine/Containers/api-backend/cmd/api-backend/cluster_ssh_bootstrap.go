@@ -20,6 +20,7 @@ import (
 )
 
 type clusterBootstrapAsset struct {
+	memberCatalog      string
 	development        clusterbootstrap.Expected
 	ID                 int64  `json:"id"`
 	Name               string `json:"name"`
@@ -120,7 +121,14 @@ func prepareClusterSSHBootstrap(ctx context.Context, expected clusterbootstrap.E
 		return nil, err
 	}
 	defer response.Body.Close()
-	return clusterbootstrap.Stage(ctx, scratchParent, manifest, response.Body, "")
+	bundle, err := clusterbootstrap.Stage(ctx, scratchParent, manifest, response.Body, "")
+	if raw := assets[clusterbootstrap.BundleName].memberCatalog; err == nil && raw != "" {
+		if err = bundle.BindMemberCatalog(raw); err != nil {
+			_ = bundle.Close()
+			return nil, err
+		}
+	}
+	return bundle, err
 }
 
 // Publication proof authenticates the manifest and exact archive identity. It

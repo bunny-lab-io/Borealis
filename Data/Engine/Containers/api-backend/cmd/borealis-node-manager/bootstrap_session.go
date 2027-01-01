@@ -296,7 +296,8 @@ type bootstrapExecutablePin struct {
 	file      *os.File
 	info      os.FileInfo
 	digest    string
-	installed sourceKubeletExecutableProof // Same native executor and immutable package digest.
+	catalog   *clusterbootstrap.MemberCatalog // private prejoin activation only
+	installed sourceKubeletExecutableProof    // Same native executor and immutable package digest.
 }
 
 type bootstrapExecutablePinKey struct{}

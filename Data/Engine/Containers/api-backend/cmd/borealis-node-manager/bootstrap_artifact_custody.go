@@ -62,7 +62,7 @@ func verifyBootstrapArtifactPaths(root *os.Root, expected clusterbootstrap.Prepa
 			if path == "etc/borealis" && bootstrapPreparedManagerPhase(action, initial) {
 				// The independent service proof checks both files and their contents.
 				info, err := root.Lstat(path)
-				if err == nil && info.Mode() == os.ModeDir|0750 && proveBootstrapHostDirectory(root, path, map[string]bool{filepath.Base(defaultRevisionPath): false, filepath.Base(defaultSecretPath): false}) == nil {
+				if err == nil && info.Mode() == os.ModeDir|0750 && preparedManagerConfiguration(root, actionRuntimeID, clusterbootstrap.PreparingMemberCatalog(expected.Source)) {
 					continue
 				}
 			}

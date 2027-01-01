@@ -31,6 +31,7 @@ type VoterRequest struct {
 	Attempt, Generation, LeaseUntil                                   int64
 	Acquisition                                                       bool
 	Peers                                                             []string
+	Joined                                                            *VoterPreparation `json:",omitempty"`
 }
 
 type VoterObservation struct {
@@ -62,6 +63,11 @@ func (q VoterRequest) Valid(now time.Time) bool {
 			return false
 		}
 		seen[id] = true
+	}
+	if j := q.Joined; j != nil && (q.Operation != "" || len(q.Peers) != 3 || !nonzeroPreparationUUID(j.Admission) || j.Attempt < 1 ||
+		!digestPattern.MatchString(j.Digest) || !digestPattern.MatchString(j.Manifest) || !nonzeroPreparationUUID(j.Boot) ||
+		j.ID == 0 || !ValidK3sMemberName(j.Name, q.Node)) {
+		return false
 	}
 	peers := q.Peers
 	if len(peers) == 0 {
@@ -96,12 +102,15 @@ func (o VoterObservation) matches(q VoterRequest) bool {
 		peers = []string{q.Address}
 	}
 	r := o.Roster
+	if q.Joined != nil && r.LocalID != q.Joined.ID {
+		return false
+	}
 	if !nonzeroPreparationUUID(o.Boot) || !r.Voting || len(r.Members) != len(peers) {
 		return false
 	}
 	for i, m := range r.Members {
 		j := strings.LastIndexByte(m.Name, '-')
-		if m.Learner || m.ID == 0 || m.Address != peers[i] || j < 1 || !ValidK3sMemberName(m.Name, m.Name[:j]) ||
+		if m.Learner || m.ID == 0 || q.Joined != nil && m.ID == r.LocalID && m.Name != q.Joined.Name || m.Address != peers[i] || j < 1 || !ValidK3sMemberName(m.Name, m.Name[:j]) ||
 			(m.Address == q.Address) != (m.ID == r.LocalID) || (m.Address == q.Address) != (m.Name[:j] == q.Node) {
 			return false
 		}

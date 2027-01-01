@@ -117,16 +117,26 @@ func (h voterHostIdentity) controller(raw []byte, q clusterbootstrap.VoterReques
 	if strings.TrimPrefix(status.ImageID, "docker.io/") != image || reported == "" || reported != image && reported != imported {
 		return false
 	}
-	// Only the private managed update renderer may supply this second
-	// read-only host directory. It must be the manager's existing catalog.
+	// A joined voter uses the fixed catalog verified against the preparation
+	// journal. The founding manager must still opt in to its own exact path.
 	expected := map[string]string{"native-voter": clusterbootstrap.VoterDirectory}
+	installation := false
 	for _, e := range c.Env {
+		if q.Joined != nil && e.Name == "BOREALIS_INSTALLATION_ID" {
+			if installation || e.Value != h.Installation || len(e.ValueFrom) != 0 {
+				return false
+			}
+			installation = true
+		}
 		if e.Name == voterCatalogEnv {
-			if len(expected) != 1 || e.Value != voterCatalogPath || os.Getenv(voterCatalogEnv) != voterCatalogPath || len(e.ValueFrom) != 0 {
+			if len(expected) != 1 || e.Value != voterCatalogPath || q.Joined == nil && os.Getenv(voterCatalogEnv) != voterCatalogPath || len(e.ValueFrom) != 0 {
 				return false
 			}
 			expected["engine-development-catalog"] = voterCatalogPath
 		}
+	}
+	if q.Joined != nil && (!installation || len(expected) != 2) {
+		return false
 	}
 	volumes := map[string]bool{}
 	for _, v := range s.Volumes {

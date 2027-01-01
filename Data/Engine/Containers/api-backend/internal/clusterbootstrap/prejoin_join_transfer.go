@@ -11,7 +11,7 @@ func (p *PreparationInputs) WritePrejoinK3sJoinPreparation(ctx context.Context, 
 	if join.Verify(ctx, expected, source, check) != nil || out == nil {
 		return ErrK3sJoinMaterial
 	}
-	if p.WritePrejoinPublishedPreparation(ctx, expected, source, identity, artifacts, postgresReference, out, check) != nil || join.WriteJoinMaterial(ctx, expected, source, out, check) != nil {
+	if p.WritePrejoinPublishedPreparation(ctx, expected, source, identity, artifacts, postgresReference, out, check) != nil || join.WriteJoinMaterial(ctx, expected, source, out, check) != nil || p.bundle.writeMemberCatalog(out) != nil {
 		return ErrK3sJoinMaterial
 	}
 	return imageBoundary(ctx, check)
@@ -41,6 +41,9 @@ func consumePrejoinK3sJoinPreparation(ctx context.Context, parent string, expect
 				return ErrK3sJoinMaterial
 			}
 			defer join.Close()
+			if inputs.bundle.readMemberCatalog(ctx, input) != nil {
+				return ErrK3sJoinMaterial
+			}
 			var trailing [1]byte
 			if n, err := input.Read(trailing[:]); n != 0 || err != io.EOF || join.Verify(ctx, expected, source, check) != nil {
 				return ErrK3sJoinMaterial

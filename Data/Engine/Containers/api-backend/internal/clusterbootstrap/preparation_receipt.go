@@ -68,6 +68,8 @@ func startedPreparationReceipt(input string, node K3sJoinedNode, memberID uint64
 	}{"prepared-k3s-started-v1", input, node, memberID, memberName})
 }
 
+var preparationSteps = [...]string{"stage_source", "prepare_runtime_identity", "prepare_identity_root", "install_identity", "prepare_host", "stage_images", "install_k3s", "configure_k3s", "start_k3s", "verify_images", "activate_identity"}
+
 // Validate binds an untrusted private frame to caller-owned expected inputs.
 // Structural/hash consistency alone cannot establish actual host completion.
 func (r PrejoinPreparationReceipt) Validate(expected PreparationExpected, source engineidentity.Binding) error {
@@ -76,9 +78,8 @@ func (r PrejoinPreparationReceipt) Validate(expected PreparationExpected, source
 		r.MemberID == 0 || !ValidK3sMemberName(r.MemberName, r.Node.Hostname) {
 		return ErrSessionProtocol
 	}
-	names := [...]string{"stage_source", "prepare_runtime_identity", "prepare_identity_root", "install_identity", "prepare_host", "stage_images", "install_k3s", "configure_k3s", "start_k3s", "verify_images", "activate_identity"}
 	for i, step := range r.Steps {
-		if step.Step != names[i] {
+		if step.Step != preparationSteps[i] {
 			return ErrSessionProtocol
 		}
 		for _, digest := range []string{step.InputSHA256, step.ResultSHA256} {
@@ -131,4 +132,14 @@ func decodePreparationReceipt(encoded string, expected PreparationExpected, sour
 		return fail()
 	}
 	return result, nil
+}
+
+// VoterPreparation selects the exact eleven steps already admitted by SQL.
+// Never transfer the journal or the preparation session. The original boot
+// is used only to verify the historical start receipt. The current boot and
+// roster must still come from the live host and authenticated supervisor.
+type VoterPreparation struct {
+	Admission, Boot, Name, Manifest, Digest string
+	Attempt                                 int64
+	ID                                      uint64
 }

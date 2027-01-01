@@ -33,12 +33,23 @@ func (r PrejoinPreparationReceipt) VerifyRuntimeManifest(ctx context.Context, ro
 // current operation authority and independent live host/identity observations.
 func WithPreparedAdmissionJournal(ctx context.Context, path string, request PreparedAdmissionRequest, consume func(func(context.Context) error) error) (resultErr error) {
 	encoded, err := EncodePreparedAdmissionRequest(request)
-	if err != nil || consume == nil || ctx.Err() != nil || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+	if err != nil {
 		return ErrMutationJournal
 	}
 	// Freeze slices/pointers before callbacks can mutate the caller's request.
 	request, err = DecodePreparedAdmissionRequest(encoded)
 	if err != nil {
+		return ErrMutationJournal
+	}
+	return withSettledPreparation(ctx, path, func(state mutationState, steps [11]PreparationStepReceipt) bool {
+		return state.Owner == request.Expected.Target && state.Source == request.Expected.Source && steps == request.Receipt.Steps
+	}, consume)
+}
+
+// Both actions and passive voter reads pin the original host, exclusive lock
+// and applied journal throughout consumption. Neither can create a journal.
+func withSettledPreparation(ctx context.Context, path string, matches func(mutationState, [11]PreparationStepReceipt) bool, consume func(func(context.Context) error) error) (resultErr error) {
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path || consume == nil || ctx.Err() != nil {
 		return ErrMutationJournal
 	}
 	real, err := filepath.EvalSymlinks(path)
@@ -117,14 +128,19 @@ func WithPreparedAdmissionJournal(ctx context.Context, path string, request Prep
 			return fail()
 		}
 		canonical, err := json.Marshal(state)
-		if err != nil || !bytes.Equal(raw, canonical) || state.Owner != request.Expected.Target || state.Source != request.Expected.Source || len(state.Steps) != len(request.Receipt.Steps) {
+		if err != nil || !bytes.Equal(raw, canonical) || len(state.Steps) != len(preparationSteps) {
 			return fail()
 		}
-		for _, receipt := range request.Receipt.Steps {
-			step, ok := state.Steps[receipt.Step]
-			if !ok || step.State != "applied" || step.InputSHA256 != receipt.InputSHA256 || step.ResultSHA256 != receipt.ResultSHA256 {
+		var steps [11]PreparationStepReceipt
+		for i, name := range preparationSteps {
+			step, ok := state.Steps[name]
+			if !ok || step.State != "applied" {
 				return fail()
 			}
+			steps[i] = PreparationStepReceipt{name, step.InputSHA256, step.ResultSHA256}
+		}
+		if !matches(state, steps) {
+			return fail()
 		}
 		if original != nil && (!os.SameFile(original, fileInfo) || !original.ModTime().Equal(fileInfo.ModTime())) {
 			return fail()

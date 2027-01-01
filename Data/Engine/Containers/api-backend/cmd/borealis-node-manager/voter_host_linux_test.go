@@ -293,6 +293,14 @@ func TestVoterExistingCatalogProjection(t *testing.T) {
 	}
 	t.Setenv(voterCatalogEnv, "")
 	check(false)
+	q.Joined = &clusterbootstrap.VoterPreparation{}
+	check(false)
+	container["env"] = []obj{env, {"name": "BOREALIS_INSTALLATION_ID", "value": h.Installation}}
+	check(true)
+	container["env"] = []obj{env, {"name": "BOREALIS_INSTALLATION_ID", "value": q.ControllerPod}}
+	check(false)
+	container["env"] = []obj{env}
+	q.Joined = nil
 	t.Setenv(voterCatalogEnv, voterCatalogPath)
 	check(true)
 	for _, bad := range []struct {
@@ -333,5 +341,49 @@ func TestVoterReusedImageAlias(t *testing.T) {
 		if err != nil || h.controller(raw, q) != trial.accept {
 			t.Fatal("observed image did not match authenticated inventory", trial)
 		}
+	}
+}
+
+func TestVoterJoinedDirectoryAndBoot(t *testing.T) {
+	if os.Geteuid() != 0 || os.Getegid() != 0 {
+		t.Skip("isolated root fixture required")
+	}
+	dir := t.TempDir()
+	const unit = "etc/systemd/system/k3s.service"
+	const link = "etc/systemd/system/multi-user.target.wants/k3s.service"
+	for _, path := range []string{clusterbootstrap.VoterDirectory, bootstrapMutationRoot, filepath.Dir(link)} {
+		if err := os.MkdirAll(filepath.Join(dir, path), 0750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	voter := strings.TrimPrefix(clusterbootstrap.VoterDirectory, "/")
+	if root.Chown(voter, 0, actionRuntimeID) != nil || root.Chmod(voter, 0750) != nil || !installedVoterPeer(root) {
+		t.Fatal("prepared voter channel")
+	}
+	if joinedBootEnabled(root) {
+		t.Fatal("manager existence confirms boot")
+	}
+	if root.WriteFile(unit, []byte("fixture"), 0644) != nil || root.Symlink("/"+unit, link) != nil || !joinedBootEnabled(root) {
+		t.Fatal("settled boot")
+	}
+	listener, closeSocket, err := openVoterListener(filepath.Join(dir, voter), actionRuntimeID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSocket()
+	defer listener.Close()
+	if !installedVoterPeer(root) {
+		t.Fatal("observation socket invalidated prepared directory")
+	}
+	if root.WriteFile(strings.TrimPrefix(memberFencePath, "/"), nil, 0600) != nil || joinedBootEnabled(root) {
+		t.Fatal("retired member accepted")
+	}
+	if root.Mkdir(strings.TrimPrefix(initialJournalPath, "/"), 0700) != nil || installedVoterPeer(root) {
+		t.Fatal("ambiguous founder custody")
 	}
 }
