@@ -104,15 +104,25 @@ func (b *coldRuntime) locked(ctx context.Context, tx *sql.Tx) (expansionGate, er
 
 // A status reply is supplemental to the actual selected, running Pod.
 // Authentication alone, a stale Pod address or the role name is insufficient.
-func (s *coldAPIStatus) matches(pod map[string]any, a initialAuthority, rev string, now time.Time) bool {
+func (s *coldAPIStatus) current(a initialAuthority, rev string, now time.Time) *apiPresence {
+	if s == nil {
+		return nil
+	}
 	x := s.last.Load()
 	if x == nil {
-		return false
+		return nil
 	}
 	q := x.q
-	return q.Role == "api-backend" && q.Installation == a.Seed.ClusterID && q.Revision == rev && q.Wire.Bound() && q.Wire == a.WireGuard && q.Target.Node == a.Member.Name &&
-		q.Expires > now.UnixMilli() && q.Expires <= now.Add(clusterControllerLeaseRenewInterval).UnixMilli() &&
-		nestedMap(pod, "metadata")["uid"] == q.Target.PodUID && nestedMap(pod, "metadata")["name"] == q.Target.PodName &&
+	if q.Role != "api-backend" || q.Installation != a.Seed.ClusterID || q.Revision != rev || !q.Wire.Bound() || q.Wire != a.WireGuard || q.Target.Node != a.Member.Name ||
+		q.Expires <= now.UnixMilli() || q.Expires > now.Add(clusterControllerLeaseRenewInterval).UnixMilli() {
+		return nil
+	}
+	return x
+}
+
+func (s *coldAPIStatus) matches(pod map[string]any, a initialAuthority, rev string, now time.Time) bool {
+	x := s.current(a, rev, now)
+	return x != nil && nestedMap(pod, "metadata")["uid"] == x.q.Target.PodUID && nestedMap(pod, "metadata")["name"] == x.q.Target.PodName &&
 		nestedMap(pod, "status")["podIP"] == x.address
 }
 
