@@ -278,6 +278,33 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		beforePassive := counts()
 		m, err := h.initialManager(ctx, media, native)
 		must(err)
+		// Exercise the installed combined tenure and schema observation on
+		// first claim. The fixture supplies the physical Pod address and
+		// deployment census, never the SQL or migration decision.
+		claimHost := h
+		claimHost.custody.Read = func(call context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+			v, id, err := h.custody.Read(call, actor)
+			id.MigrationDigest = ""
+			v.SchemaCommitted, v.Bootstrap.Live.SchemaVerified = false, false
+			v.primaryIP = "127.0.0.1"
+			return v, id, err
+		}
+		claimHost.controller.verifyRole = func(role string, dep map[string]any) (initialRole, error) {
+			d, ok := clusterSSHStorageMetadata(dep, "apps/v1", "Deployment", "borealis")
+			if !ok || role != initialControllerRole || d.UID != p.deploymentUID || d.Name != nodeWorkloadDeploymentName(role, p.member.Name) {
+				return initialRole{}, errBootstrapPassive
+			}
+			return initialRole{Read: observationPresent, UID: d.UID, Owned: true}, nil
+		}
+		claimManager, err := claimHost.initialManager(ctx, media, native)
+		must(err)
+		other := m.Control
+		m.Control = func(call context.Context, q clusterbootstrap.InitialRequest, who clusterbootstrap.InitialCaller, container string, check func(context.Context) error) (clusterbootstrap.InitialAnswer, error) {
+			if q.Action == clusterbootstrap.ClaimInitial {
+				return claimManager.Control(call, q, who, container, check)
+			}
+			return other(call, q, who, container, check)
+		}
 		facility.connect(t, m)
 		currentName := p.member.Name
 		run := func(mode string) {
