@@ -244,8 +244,12 @@ func (h *firstHost) run(ctx context.Context, phase string, sample *cb.FirstHostS
 				return fmt.Errorf("%w: %s awaiting %s after %s, reconcile the existing allocation", errFirstPending, phase, steps[i], time.Since(start))
 			}
 		}
-		if phase == "reconcile" && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 75 {
-			return errFirstWait
+		if phase == "reconcile" && cmd.ProcessState != nil {
+			code := cmd.ProcessState.ExitCode()
+			if code == 75 {
+				return errFirstWait
+			}
+			return fmt.Errorf("reconcile checkpoint=%d check=%q result uncertain after %s (%w)", sample.Sequence, cb.FirstHostCheck(code).Error(), time.Since(start), err)
 		}
 		return fmt.Errorf("%s result uncertain after %s (%w)", phase, time.Since(start), err)
 	}

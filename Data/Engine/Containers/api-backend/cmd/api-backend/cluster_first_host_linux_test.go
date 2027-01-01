@@ -480,3 +480,28 @@ func TestRecoveryKubeletPortScope(t *testing.T) {
 		}
 	}
 }
+
+func TestFirstHostDiagnosticBoundary(t *testing.T) {
+	secret := errors.New("sensitive response must stay private")
+	node := errors.Join(secret, clusterbootstrap.FirstLabels, clusterbootstrap.FirstDependencies)
+	for _, tc := range []struct {
+		err  error
+		want int
+	}{
+		{secret, 1},
+		{node, int(clusterbootstrap.FirstLabels)},
+		{errors.Join(node, errInitialProvisioning), 75},
+		{errors.Join(node, errInitialProvisioning, clusterbootstrap.ErrMutationUnknown), int(clusterbootstrap.FirstEffect)},
+		{errors.Join(node, clusterbootstrap.ErrMutationJournal), int(clusterbootstrap.FirstJournal)},
+		{errors.Join(node, context.DeadlineExceeded), int(clusterbootstrap.FirstDeadline)},
+		{clusterbootstrap.FirstHostCheck(75), 1},
+	} {
+		code := firstHostExit(tc.err)
+		if code != tc.want || strings.Contains(clusterbootstrap.FirstHostCheck(code).Error(), secret.Error()) {
+			t.Fatalf("unexpected diagnostic %d, want %d", code, tc.want)
+		}
+	}
+	if text := clusterbootstrap.FirstHostCheck(firstHostExit(node)).Error(); !strings.Contains(text, "Node identity") {
+		t.Fatal("lost label check")
+	}
+}

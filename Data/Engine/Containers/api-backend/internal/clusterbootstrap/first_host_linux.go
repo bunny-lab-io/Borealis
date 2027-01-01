@@ -19,6 +19,42 @@ import (
 	"time"
 )
 
+// The API child and its parent are pinned together. Only these numeric
+// diagnostics cross the process boundary. They never imply settlement.
+type FirstHostCheck int
+
+const (
+	FirstKubeClient FirstHostCheck = 90 + iota
+	FirstCatalog
+	FirstRender
+	FirstDatabaseRecipe
+	FirstMember
+	FirstController
+	FirstQuiescence
+	FirstArtifacts
+	FirstLabels
+	FirstDependencies
+	FirstWireGuard
+	FirstSigning
+	FirstDeadline
+	FirstJournal
+	FirstEffect
+)
+
+func (c FirstHostCheck) Error() string {
+	names := [...]string{
+		"pinned K3s client identity", "authenticated image inventory", "permanent workload rendering",
+		"initial database recipe", "installation and voter identity", "controller ownership",
+		"workload quiescence", "artifact volume binding", "Node identity, readiness and labels",
+		"pinned resource creation or readback", "WireGuard identity", "initial signing custody",
+		"child deadline", "journal consistency", "external effect settlement",
+	}
+	if i := int(c - FirstKubeClient); i >= 0 && i < len(names) {
+		return names[i]
+	}
+	return "unclassified first-host check"
+}
+
 const (
 	FirstHostInventory = "/etc/borealis/first-host.json"
 	FirstHostJournal   = "/etc/borealis/initial-bootstrap"

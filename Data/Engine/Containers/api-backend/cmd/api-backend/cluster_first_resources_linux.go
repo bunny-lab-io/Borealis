@@ -312,7 +312,7 @@ func firstEnsure(ctx context.Context, k *kubernetesAPIClient, obj map[string]any
 
 func (d firstResources) prepare(ctx context.Context, k *kubernetesAPIClient, p clusterbootstrap.InitialReceipt, m topologyMember, owner string, guard func(context.Context) error) error {
 	if err := firstHostLabels(ctx, k, m, !p.Reached(initialWireGuard), guard); err != nil {
-		return err
+		return errors.Join(err, clusterbootstrap.FirstLabels)
 	}
 	seen := map[string]bool{}
 	for _, obj := range d.Dependencies {

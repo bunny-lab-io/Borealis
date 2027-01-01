@@ -52,21 +52,32 @@ func main() {
 	if err == nil {
 		return
 	}
-	// Never surface rejected API payloads or subprocess output.
-	reason := "installation authority or resource conflict"
-	switch {
-	case errors.Is(err, errInitialProvisioning):
+	code := firstHostExit(err)
+	if code == 75 {
 		fmt.Fprintln(os.Stderr, "first host waiting for verified provisioning")
-		os.Exit(75)
-	case errors.Is(err, clusterbootstrap.ErrMutationUnknown):
-		reason = "unsettled effect, reconcile before continuing"
-	case errors.Is(err, clusterbootstrap.ErrMutationJournal):
-		reason = "journal conflict"
-	case errors.Is(err, context.DeadlineExceeded):
-		reason = "deadline exceeded, reconcile before continuing"
+	} else {
+		fmt.Fprintln(os.Stderr, "first host refused:", clusterbootstrap.FirstHostCheck(code))
 	}
-	fmt.Fprintln(os.Stderr, "first host refused:", reason)
-	os.Exit(1)
+	os.Exit(code)
+}
+
+// A transport or write error never becomes permission to retry. Preserve
+// the existing read-only wait status, and never forward raw error text.
+func firstHostExit(err error) int {
+	var check clusterbootstrap.FirstHostCheck
+	switch {
+	case errors.Is(err, clusterbootstrap.ErrMutationJournal):
+		return int(clusterbootstrap.FirstJournal)
+	case errors.Is(err, clusterbootstrap.ErrMutationUnknown):
+		return int(clusterbootstrap.FirstEffect)
+	case errors.Is(err, context.DeadlineExceeded):
+		return int(clusterbootstrap.FirstDeadline)
+	case errors.Is(err, errInitialProvisioning):
+		return 75
+	case errors.As(err, &check) && check >= clusterbootstrap.FirstKubeClient && check <= clusterbootstrap.FirstEffect:
+		return int(check)
+	}
+	return 1
 }
 
 var errInitialProvisioning = errors.New("initial provisioning in progress")
@@ -188,7 +199,7 @@ func runFirstHost(ctx context.Context, in io.Reader) error {
 	}
 	kube, err := firstHostKube(s)
 	if err != nil {
-		return err
+		return errors.Join(err, clusterbootstrap.FirstKubeClient)
 	}
 	defer kube.httpClient.CloseIdleConnections()
 	return firstHostStep(ctx, s, p, kube)
@@ -199,11 +210,11 @@ func firstHostStep(ctx context.Context, s clusterbootstrap.FirstHostSample, p cl
 	source := s.Intent.Seed
 	images, err := privateRevisionImages(ctx, s.Intent.Release, source.SourceSHA)
 	if err != nil {
-		return errInitialNative
+		return errors.Join(errInitialNative, clusterbootstrap.FirstCatalog)
 	}
 	resources, err := renderFirstHost(ctx, s, images, p)
 	if err != nil {
-		return err
+		return errors.Join(err, clusterbootstrap.FirstRender)
 	}
 	plan := firstNative(k, s, resources, func(call context.Context) error { return clusterbootstrap.RefreshFirstHostSample(call, s) })
 	plan.selectedKeys = func(call context.Context) (vpnClientKeys, error) {
@@ -211,7 +222,7 @@ func firstHostStep(ctx context.Context, s clusterbootstrap.FirstHostSample, p cl
 		return vpnClientKeys{Private: private, Public: public}, err
 	}
 	if _, err := plan.recipe(); err != nil {
-		return err
+		return errors.Join(err, clusterbootstrap.FirstDatabaseRecipe)
 	}
 	owner := plan.owner(s.Intent, p.Binding.KubeSystemUID)
 	// Nothing in the receipt or caller can override the local role images.
@@ -264,39 +275,39 @@ func firstHostStep(ctx context.Context, s clusterbootstrap.FirstHostSample, p cl
 		id := initialIdentity{Intent: s.Intent, ClusterCADigest: s.ClusterCA, NodeUID: p.Identity.NodeUID, VoterID: p.Identity.VoterID}
 		member, err := plan.identity(call, s.Intent, &r, &id, nil, nil)
 		if err != nil {
-			return err
+			return errors.Join(err, clusterbootstrap.FirstMember)
 		}
 		r.Current = true
 		custody = fence
 		if err := resources.controller(call, k, p, member, owner, images, &r); err != nil {
-			return err
+			return errors.Join(err, clusterbootstrap.FirstController)
 		}
 		if err := firstHostQuiescent(call, k, p, member, images["api-backend"]); err != nil {
-			return err
+			return errors.Join(err, clusterbootstrap.FirstQuiescence)
 		}
 		r.NoConflicts, r.SchemaJob = true, observationAbsent
 		if !p.Reached(initialWireGuard) || p.Reached(initialBindController) {
 			if err := firstArtifactStorage(initialKubeReader(call, k), s.Intent.ProfileDigest); err != nil {
-				return err
+				return errors.Join(err, clusterbootstrap.FirstArtifacts)
 			}
 		}
 		if err := resources.prepare(call, k, p, member, owner, fence); err != nil {
-			return err
+			return errors.Join(err, clusterbootstrap.FirstDependencies)
 		}
 		if !p.Reached(initialWireGuard) {
 			secret, err := plan.named(call, initialSecretPrefix+initialWireGuardName)
 			if err != nil || secret != nil || fence(call) != nil || clusterbootstrap.RefreshFirstHostSample(call, s) != nil {
-				return errInitialNative
+				return errors.Join(errInitialNative, clusterbootstrap.FirstWireGuard)
 			}
 			if _, _, err := wireguardcontrol.InitialServerKeys(true); err != nil {
-				return errInitialNative
+				return errors.Join(errInitialNative, clusterbootstrap.FirstWireGuard)
 			}
 		}
 		// Only this pre-seal API child holds the original allocation and
 		// journal, with verified quiescence. Never mint on a later slot.
 		if p.PendingExternal() == initialDependencies || p.Reached(initialBindController) {
 			if err := engineidentity.FirstAPIIdentity(s.Intent.ProfileDigest, p.PendingExternal() == initialDependencies, func() error { return fence(call) }); err != nil {
-				return err
+				return errors.Join(err, clusterbootstrap.FirstSigning)
 			}
 		}
 		snapshot, identity = r, id
