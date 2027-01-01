@@ -63,6 +63,7 @@ type founderRetirement struct {
 }
 
 type topologyEvidence struct {
+	renewal                                                  *renewalCanary // process-only, bound to the actual lease statement
 	Retirement                                               *founderRetirement
 	Seed                                                     installationSeed
 	State                                                    clusterControllerState

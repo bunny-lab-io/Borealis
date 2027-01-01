@@ -82,26 +82,8 @@ func (w expansionWriter) recoveredPair(ctx context.Context, db *sql.DB, e topolo
 // inspection and admitted resources. Neither the signed approval nor these
 // historical bindings prove current voting, a present grant or WAL lineage.
 func admittedPairMatches(e topologyEvidence, f expansionFence, id string, attempt int64, payload, details string) bool {
-	var baseline clusterbootstrap.Expected
-	var members json.RawMessage
-	var system string
-	if clusterBootstrapObject([]byte(details), map[string]any{"admitted_members": &members, "postgres_system_identifier": &system}) != nil ||
-		system != strconv.FormatUint(f.System, 10) || e.Database.SystemID != f.System || e.Database.ClusterUID != f.Database ||
-		clusterBootstrapObject([]byte(payload), map[string]any{"baseline_release": &baseline.Release, "baseline_sha": &baseline.SourceSHA}) != nil {
-		return false
-	}
-	receipt, err := parseClusterSSHAdmittedMembers(members)
-	if err != nil || receipt.ClusterID != f.Installation || receipt.OperationID != id || receipt.Attempt != attempt || receipt.KubeSystemUID != e.KubeSystemUID ||
-		receipt.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(payload))) || receipt.Controller != preparedExecutor(payload) {
-		return false
-	}
-	anchor := clusterSSHTargetLease{OperationID: id, OperationAttempt: attempt, ControllerHolder: receipt.Controller}
-	proof, _, err := parseClusterSSHPreparationInspection([]byte(payload), anchor, baseline)
-	if err != nil || proof.Source.ClusterID != f.Installation || proof.Source.KubeSystemUID != e.KubeSystemUID || len(proof.Source.Members) != 1 {
-		return false
-	}
-	prepared, err := parseClusterSSHPreparationReceiptVersion(payload, proof, 2)
-	if err != nil || len(prepared.Targets) != 2 {
+	receipt, proof, prepared, ok := admissionEvidence(f, e.KubeSystemUID, id, attempt, payload, details)
+	if !ok || e.Database.SystemID != f.System || e.Database.ClusterUID != f.Database {
 		return false
 	}
 	roster := pairRoster(e)
@@ -174,4 +156,30 @@ func pairRoster(e topologyEvidence) map[string]admittedVoter {
 		return nil
 	}
 	return roster
+}
+
+func admissionEvidence(f expansionFence, namespace, id string, attempt int64, payload, details string) (clusterSSHAdmittedMembers, clusterSSHParentProof, clusterSSHPreparationReceipt, bool) {
+	var baseline clusterbootstrap.Expected
+	var members json.RawMessage
+	var system string
+	if clusterBootstrapObject([]byte(details), map[string]any{"admitted_members": &members, "postgres_system_identifier": &system}) != nil ||
+		system != strconv.FormatUint(f.System, 10) ||
+		clusterBootstrapObject([]byte(payload), map[string]any{"baseline_release": &baseline.Release, "baseline_sha": &baseline.SourceSHA}) != nil {
+		return clusterSSHAdmittedMembers{}, clusterSSHParentProof{}, clusterSSHPreparationReceipt{}, false
+	}
+	receipt, err := parseClusterSSHAdmittedMembers(members)
+	if err != nil || receipt.ClusterID != f.Installation || receipt.OperationID != id || receipt.Attempt != attempt || receipt.KubeSystemUID != namespace ||
+		receipt.PayloadSHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(payload))) || receipt.Controller != preparedExecutor(payload) {
+		return clusterSSHAdmittedMembers{}, clusterSSHParentProof{}, clusterSSHPreparationReceipt{}, false
+	}
+	anchor := clusterSSHTargetLease{OperationID: id, OperationAttempt: attempt, ControllerHolder: receipt.Controller}
+	proof, _, err := parseClusterSSHPreparationInspection([]byte(payload), anchor, baseline)
+	if err != nil || proof.Source.ClusterID != f.Installation || proof.Source.KubeSystemUID != namespace || len(proof.Source.Members) != 1 {
+		return clusterSSHAdmittedMembers{}, clusterSSHParentProof{}, clusterSSHPreparationReceipt{}, false
+	}
+	prepared, err := parseClusterSSHPreparationReceiptVersion(payload, proof, 2)
+	if err != nil || len(prepared.Targets) != 2 {
+		return clusterSSHAdmittedMembers{}, clusterSSHParentProof{}, clusterSSHPreparationReceipt{}, false
+	}
+	return receipt, proof, prepared, true
 }

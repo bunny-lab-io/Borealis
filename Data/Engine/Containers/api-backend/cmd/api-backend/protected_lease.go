@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strconv"
+	"sync/atomic"
 	"time"
 )
 
@@ -17,6 +18,7 @@ type controllerLeaseRoute struct {
 	until       time.Time
 	predecessor operationOwner
 	expires     int64
+	canary      *renewalCanary
 }
 
 func controllerRoute(e topologyEvidence, members []expansionMember, origin expansionFence, now time.Time) (controllerLeaseRoute, bool) {
@@ -30,7 +32,7 @@ func controllerRoute(e topologyEvidence, members []expansionMember, origin expan
 	if e.CurrentOwner.Generation <= 0 || e.CurrentOwner.Holder == "" || e.LeaseUntil.IsZero() || e.CurrentOwner != e.ExpectedOwner {
 		return controllerLeaseRoute{}, false
 	}
-	target := controllerLeaseRoute{origin: origin, timeline: e.Database.Timeline, until: e.ValidUntil, predecessor: e.CurrentOwner, expires: e.LeaseUntil.Unix()}
+	target := controllerLeaseRoute{canary: e.renewal, origin: origin, timeline: e.Database.Timeline, until: e.ValidUntil, predecessor: e.CurrentOwner, expires: e.LeaseUntil.Unix()}
 	// A renewal proof cannot be used as an acquisition proof after expiry.
 	if e.ObservedAt.Before(e.LeaseUntil) && e.LeaseUntil.Before(target.until) {
 		target.until = e.LeaseUntil
@@ -63,6 +65,22 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
 	// Lock and retain the displaced tuple in this statement on both PG17
 	// and PG19. An unseen concurrent first insert cannot be classified as
 	// renewal or takeover. Leave its row untouched and reobserve next time.
+	args := []any{clusterControllerLeaseName, holder, int64(clusterControllerLeaseTTL / time.Second),
+		t.origin.Installation, t.origin.Projection, t.origin.Database,
+		strconv.FormatUint(t.origin.System, 10), fmt.Sprintf("%08X", t.timeline), t.address, t.until, "borealis", "borealis",
+		t.predecessor.Generation, t.predecessor.Holder, t.expires, t.predecessor.ID, t.predecessor.Attempt}
+	confirm := ""
+	p := t.canary
+	if p != nil {
+		base, valid := t.origin.cycle(p.fence.Operation, p.drain)
+		if !valid || p.fence != base.transition(p.fence.Operation, true) || (p.owner.ID != "" && p.owner.ID != p.fence.Operation) || p.drain == base || p.record == nil || p.owner != t.predecessor || p.owner.Holder != holder || p.owner.Generation <= 0 || !p.fence.Closed || p.policy == "" || p.stamp == "" ||
+			!time.Now().Before(p.until) || p.until.Unix() != t.expires || p.lineup.primary.timeline != t.timeline || p.lineup.primary.system != t.origin.System || p.addresses[0] != t.address {
+			return false, errBootstrapPassive
+		}
+		confirm = ` AND current_setting('fsync')='on' AND current_setting('synchronous_standby_names')=$18
+ AND s.config_json::jsonb->>'expansion_drain'=$19 AND p.holder=$2 AND p.expires_at>extract(epoch FROM clock_timestamp()) `
+		args = append(args, p.policy, expansionWire(p.drain))
+	}
 	result, err := executor.ExecContext(ctx, `WITH prior AS MATERIALIZED (
  SELECT name,holder,expires_at FROM engine.cluster_application_leases WHERE name=$1 FOR UPDATE NOWAIT
  ), acquired AS (INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at)
@@ -83,7 +101,7 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
  AND (($13::bigint=0 AND p.name IS NULL AND NOT EXISTS (SELECT FROM engine.cluster_operation_events WHERE cluster_id=$4 AND event_type='controller_tenure')) OR (p.holder=$14 AND p.expires_at=$15 AND coalesce(s.active_operation_id,'')=$16
  AND coalesce((SELECT attempt FROM engine.cluster_operations WHERE id=s.active_operation_id),0)=$17
  AND (SELECT id FROM engine.cluster_operation_events WHERE cluster_id=$4 AND event_type='controller_tenure' ORDER BY id DESC LIMIT 1)=$13))
- FOR SHARE OF s NOWAIT
+ `+confirm+` FOR SHARE OF s NOWAIT
  ON CONFLICT(name) DO UPDATE SET holder=EXCLUDED.holder,
  (updated_at,expires_at)=(SELECT stamp,stamp+$3::bigint FROM
  (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS stamp WHERE EXCLUDED.name=$1 OFFSET 0) t)
@@ -97,14 +115,53 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
  jsonb_build_object('holder',holder,'database',$6::text,'projection',$5::text)::text,updated_at FROM acquired a
  WHERE NOT EXISTS (SELECT FROM prior p WHERE p.holder=a.holder AND p.expires_at>a.updated_at)
  )
- SELECT 1 FROM acquired`,
-		clusterControllerLeaseName, holder, int64(clusterControllerLeaseTTL/time.Second),
-		t.origin.Installation, t.origin.Projection, t.origin.Database,
-		strconv.FormatUint(t.origin.System, 10), fmt.Sprintf("%08X", t.timeline), t.address, t.until, "borealis", "borealis",
-		t.predecessor.Generation, t.predecessor.Holder, t.expires, t.predecessor.ID, t.predecessor.Attempt)
+ SELECT 1 FROM acquired`, args...)
 	if err != nil {
 		return false, err
 	}
 	rows, err := result.RowsAffected()
-	return rows == 1 && ctx.Err() == nil && time.Now().Before(t.until), err
+	ok := err == nil && rows == 1 && ctx.Err() == nil && time.Now().Before(t.until)
+	if ok && p != nil && time.Now().Before(p.until) {
+		p.record.Store(&renewalCanary{renewalProof: p.renewalProof, drain: p.drain, acknowledged: time.Now(), until: p.until})
+	}
+	return ok, err
+}
+
+// Use the existing synchronous renewal as the recovery canary. The receipt
+// stays process-local, never grants execution, and is unusable until another
+// observation sees that renewal, the same policy and placements, and replay
+// through a flush point sampled *after* acknowledgement. Restart loses only
+// this transient proof. The next renewal supplies a new canary.
+type renewalProof struct {
+	owner         operationOwner
+	lineup        expansionLineup
+	addresses     [3]string
+	fence         expansionFence
+	policy, stamp string
+}
+
+type renewalCanary struct {
+	renewalProof
+	drain        expansionFence
+	acknowledged time.Time
+	until        time.Time
+	post         atomic.Uint64
+	record       *atomic.Pointer[renewalCanary]
+}
+
+func (p *renewalCanary) covers(proof renewalProof, now, lease time.Time, flush uint64, replicas [3]expansionReplica) bool {
+	if p == nil || p.renewalProof != proof || p.acknowledged.IsZero() || !p.acknowledged.Before(now) || !now.Before(p.until) || !p.until.Before(lease) || flush == 0 || !proof.fence.Closed {
+		return false
+	}
+	p.post.CompareAndSwap(0, flush)
+	horizon := p.post.Load()
+	if flush < horizon {
+		return false
+	}
+	for _, r := range replicas {
+		if r.member != proof.lineup.primary.member && r.replay >= horizon {
+			return true
+		}
+	}
+	return false
 }

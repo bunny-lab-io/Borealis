@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +25,7 @@ type coldRuntime struct {
 	pins             initialLaunchState
 	api              *coldAPIStatus
 	sampled          atomic.Pointer[coldPrimary]
+	canary           atomic.Pointer[renewalCanary]
 	voter            atomic.Pointer[coldVoter]
 	controller       initialControllerPlan
 	refresh          sync.Mutex
@@ -32,7 +35,9 @@ type coldRuntime struct {
 // primary. It cannot describe a standby, prove a fork or certify a client
 // acknowledgement. It expires with the observation and never issues a grant.
 type coldPrimary struct {
-	recovery bool
+	recovery            bool
+	pairStep, admission string
+	admittedAttempt     int64
 	expansionGate
 	flush string
 }
@@ -56,25 +61,41 @@ func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expa
  AND l.updated_at>0 AND l.updated_at<l.expires_at AND l.holder<>'' AND t.proof->>'holder'=l.holder
  AND t.proof->>'database'=$3 AND t.proof->>'projection'=$4`
 	args := []any{f.Installation, clusterControllerLeaseName, f.Database, f.Projection}
-	if update != nil && update.ID != "" {
+	if update != nil && update.Kind == "ssh_onboarding" {
+		query += ` AND op.kind='ssh_onboarding' AND op.finished_at IS NULL AND op.state='running' AND op.current_step=$5`
+		args = append(args, update.CurrentStep)
+	} else if update != nil && update.ID != "" {
 		query += ` AND op.kind='engine_update' AND op.finished_at IS NULL AND op.state=$5 AND op.current_step=$6
  AND op.target_release=$7 AND op.target_sha=$8`
 		args = append(args, update.State, update.CurrentStep, update.TargetRelease, update.TargetSHA)
 	} else if primary != nil {
-		// Only the locked singleton caller can consume a control sample.
+		// Consume the matching singleton, prepared pair or admitted cohort.
 		// Recheck the route and WAL on this connection. Hold the actual
 		// lease while consuming its event generation, even across a retry
 		// by a controller with the same name.
 		query += `
- AND s.active_size=1 AND s.desired_size=1 AND s.enabled=1
+ AND s.active_size=s.desired_size AND s.enabled=1
  AND host(inet_server_addr())=$5 AND NOT pg_catalog.pg_is_in_recovery()
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$6
  AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$7
- AND pg_catalog.pg_current_wal_flush_lsn()>=$8::pg_lsn
- AND (s.active_operation_id IS NULL OR
-      (op.kind='engine_update' AND NOT EXISTS(SELECT FROM pg_catalog.pg_stat_replication)))
- FOR SHARE OF s,l NOWAIT`
+ AND pg_catalog.pg_current_wal_flush_lsn()>=$8::pg_lsn`
 		args = append(args, primary.addresses[0], strconv.FormatUint(f.System, 10), primary.primary.history, primary.flush)
+		if primary.admission != "" {
+			query += " AND s.active_size=3"
+		} else {
+			query += " AND s.active_size=1"
+		}
+		if primary.pairStep != "" {
+			query += ` AND op.kind='ssh_onboarding' AND op.state='running' AND op.finished_at IS NULL AND op.current_step=$9`
+			args = append(args, primary.pairStep)
+		} else if primary.admission != "" {
+			query += ` AND s.active_operation_id IS NULL AND s.config_json::jsonb->>'current_admission_operation_id'=$9`
+			args = append(args, primary.admission)
+		} else {
+			query += ` AND (s.active_operation_id IS NULL OR
+      (op.kind='engine_update' AND NOT EXISTS(SELECT FROM pg_catalog.pg_stat_replication)))`
+		}
+		query += " FOR SHARE OF s,l NOWAIT"
 	}
 	err := q.QueryRowContext(ctx, query, args...).Scan(&o.Holder, &o.Generation, &expires, &o.ID, &o.Attempt)
 	return o, time.Unix(expires, 0), err
@@ -98,7 +119,9 @@ func (b *coldRuntime) locked(ctx context.Context, tx *sql.Tx) (expansionGate, er
 	locked.settled = true
 	// Only a lease observation. The active private update must independently
 	// lock the matching operation, target, generation and outstanding effects.
-	locked.owner.ID, locked.owner.Attempt = "", 0
+	if g.pairStep == "" {
+		locked.owner.ID, locked.owner.Attempt = "", 0
+	}
 	return locked, nil
 }
 
@@ -144,8 +167,6 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 		return zero, errBootstrapPassive
 	}
 	node := list[0]
-	meta, ok := clusterSSHStorageMetadata(node, "v1", "Node", "")
-	annotations := nestedMap(nestedMap(node, "metadata"), "annotations")
 	status := nestedMap(node, "status")
 	v := b.voter.Load()
 	if v == nil || !v.applies(e.CurrentOwner, e.LeaseUntil, time.Now()) || nestedMap(status, "nodeInfo")["bootID"] != v.boot {
@@ -154,27 +175,11 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 		b.voter.CompareAndSwap(v, nil)
 		return zero, errBootstrapPassive
 	}
-	if !ok || meta.Name != m.Name || meta.UID != m.UID || nestedMap(status, "nodeInfo")["machineID"] != m.MachineID ||
-		!validSourceConditions(status) || !sourceConditionTrue(status, "Ready") || !sourceConditionTrue(status, "EtcdIsVoter") || !clusterbootstrap.ValidK3sMemberName(a.VoterName, m.Name) ||
-		annotations["etcd.k3s.cattle.io/node-name"] != a.VoterName || annotations["etcd.k3s.cattle.io/remove"] != nil ||
-		annotations["etcd.k3s.cattle.io/removed-node-name"] != nil {
+	if _, ok := currentVoterNode(node, m, a.VoterName); !ok {
 		return zero, errBootstrapPassive
 	}
 	if v.until.Before(e.ValidUntil) {
 		e.ValidUntil = v.until
-	}
-	internal := 0
-	for _, raw := range anySlice(status["addresses"]) {
-		v, _ := raw.(map[string]any)
-		if v["type"] == "InternalIP" {
-			if v["address"] != m.Address {
-				return zero, errBootstrapPassive
-			}
-			internal++
-		}
-	}
-	if internal != 1 {
-		return zero, errBootstrapPassive
 	}
 	db, err := get(clusterSSHStoragePostgresPath)
 	if err != nil {
@@ -205,7 +210,7 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 	return expansionMember{m.NodeID, primary, ip}, nil
 }
 
-func (b *coldRuntime) workloads(ctx context.Context, get initialGet, e *topologyEvidence) error {
+func (b *coldRuntime) workloads(ctx context.Context, get initialGet, e *topologyEvidence, peers []clusterSSHSourceMember) error {
 	p := initialControllerPlan{member: b.a.Member, apiServiceUID: b.a.APIServiceUID, webServiceUID: b.a.WebServiceUID, images: b.a.Images}
 	var err error
 	if b.revision != b.a.Seed.SourceSHA || b.a.Release != e.ServingRelease {
@@ -214,34 +219,38 @@ func (b *coldRuntime) workloads(ctx context.Context, get initialGet, e *topology
 			return err
 		}
 	}
-	const key = "app.kubernetes.io/name"
-	deps, err := get.byRole(maintenanceAPIOwnerPrefix+"deployments", "apps/v1", "Deployment", key, permanentRoles[:])
-	if err != nil {
-		return err
-	}
-	pods, err := get.byRole("/api/v1/namespaces/borealis/pods", "v1", "Pod", key, permanentRoles[:])
-	if err != nil {
-		return err
-	}
-	// The selected API can prove the current key independently of a
-	// temporarily unavailable scheduler. Final readiness still needs every role.
-	api := "api-backend"
-	if ready, err := p.roleOnTarget(get, api, b.revision, deps[api], pods[api], true); err != nil || !ready {
-		return errors.Join(errBootstrapPassive, err)
-	}
-	e.KeysVerified = b.api.matches(pods[api], b.a, b.revision, time.Now())
-	e.Unlocked = e.KeysVerified
-	for _, role := range permanentRoles {
-		if role == api {
-			continue
+	names := []string{p.member.Name}
+	for _, n := range peers {
+		if n.Name != p.member.Name {
+			names = append(names, n.Name)
 		}
-		ready, err := p.roleOnTarget(get, role, b.revision, deps[role], pods[role], true)
-		if !ready || err != nil {
-			return errors.Join(errBootstrapPassive, err)
+	}
+	const key = "app.kubernetes.io/name"
+	deps, err := get.groupRoles(maintenanceAPIOwnerPrefix+"deployments", "apps/v1", "Deployment", key, permanentRoles[:], names)
+	if err != nil {
+		return err
+	}
+	pods, err := get.groupRoles("/api/v1/namespaces/borealis/pods", "v1", "Pod", key, permanentRoles[:], names)
+	if err != nil {
+		return err
+	}
+	// Check the selected API first. Missing peer roles can hold readiness
+	// without preventing an authorized controller from repairing them.
+	for _, name := range names {
+		p.member.Name = name
+		for _, role := range permanentRoles {
+			ready, err := p.roleOnTarget(get, role, b.revision, deps[name][role], pods[name][role], true)
+			if !ready || err != nil {
+				return errors.Join(errBootstrapPassive, err)
+			}
+			if name == b.a.Member.Name && role == "api-backend" {
+				e.KeysVerified = b.api.matches(pods[name][role], b.a, b.revision, time.Now())
+				e.Unlocked = e.KeysVerified
+			}
 		}
 	}
 	e.WorkloadsReady = true
-	e.EdgeReady, err = p.setupRoutes(get, pods)
+	e.EdgeReady, err = p.setupFleetRoutes(get, pods)
 	if err != nil || !e.EdgeReady {
 		return errors.Join(errBootstrapPassive, err)
 	}
@@ -262,36 +271,38 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	e := topologyEvidence{Seed: a.Seed, ObservedAt: now, ValidUntil: now.Add(clusterControllerLeaseRenewInterval),
 		Handoff: bootstrapDecision{Seed: a.Seed, DatabaseUID: f.Database, ProjectionUID: f.Projection, KubeSystemUID: a.Namespace, Action: bootstrapController}}
 	s := &e.State
-	var address, history, raw, flush, completion string
+	var address, history, raw, flush, completion, drain, policy string
 	var timeline uint64
 	var op clusterControllerOperation
-	var storageNode string
+	var storageNode, admitted string
 	err := b.db.QueryRowContext(ctx, `WITH wal AS MATERIALIZED (SELECT pg_catalog.pg_current_wal_flush_lsn() AS point)
  SELECT s.cluster_id,s.enabled=1,s.status,s.active_size,s.desired_size,coalesce(s.control_plane_vip,''),coalesce(s.edge_vip,''),
  s.baseline_release,s.baseline_sha,s.hmr_state,coalesce(s.active_operation_id,''),n.id,
  coalesce(o.kind,''),coalesce(o.state,''),coalesce(o.current_step,''),coalesce(o.attempt,0),coalesce(o.target_release,''),coalesce(o.target_sha,''),
  CASE WHEN o.id IS NULL THEN '{}' WHEN octet_length(o.payload_json)<=262144 THEN o.payload_json END,
- host(inet_server_addr()),left(pg_catalog.pg_walfile_name(wal.point),8),wal.point::text,s.config_json::jsonb->>'initial_completion'
+ host(inet_server_addr()),left(pg_catalog.pg_walfile_name(wal.point),8),wal.point::text,s.config_json::jsonb->>'initial_completion',
+ s.config_json::jsonb->>'expansion_drain',current_setting('synchronous_standby_names'),
+ coalesce(s.config_json::jsonb->>'current_admission_operation_id','')
  FROM wal CROSS JOIN engine.cluster_state s JOIN engine.cluster_nodes n ON n.membership_state='Active'
  LEFT JOIN engine.cluster_operations o ON o.id=s.active_operation_id
- WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND s.hmr_state='inactive' AND s.active_size=1 AND s.desired_size=1
- AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active')=1
+ WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND s.hmr_state='inactive' AND s.active_size=s.desired_size AND s.active_size IN (1,3)
+ AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state='Active')=s.active_size
  AND n.id=$2 AND n.node_name=$3 AND n.management_ip=$4
- AND s.config_json::jsonb->>'initial_origin'=$5 AND s.config_json::jsonb->>'expansion_drain'=$6
+ AND s.config_json::jsonb->>'initial_origin'=$5 AND (s.config_json::jsonb->>'expansion_drain'=$6 OR o.kind='ssh_onboarding' OR s.active_size=3)
  AND s.config_json::jsonb->>'k3s_version'=$7 AND s.config_json::jsonb ? 'initial_completion'
  AND ((s.active_operation_id IS NULL AND s.status='Healthy' AND n.application_state='active'
  AND coalesce(n.drain_reason,'')='' AND n.release_tag=s.baseline_release AND n.release_sha=s.baseline_sha)
- OR (o.kind='engine_update' AND o.finished_at IS NULL))
+ OR ((o.kind='ssh_onboarding' OR (o.kind='engine_update' AND s.active_size=1)) AND o.finished_at IS NULL))
  AND NOT pg_is_in_recovery() AND current_setting('synchronous_commit')='on'
- AND current_setting('synchronous_standby_names')='' AND current_setting('transaction_read_only')='off'
+ AND (current_setting('synchronous_standby_names')='' OR o.kind='ssh_onboarding' OR s.active_size=3) AND current_setting('transaction_read_only')='off'
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$8
  AND current_database()='borealis' AND current_user='borealis'`, f.Installation, a.Member.NodeID, a.Member.Name, a.Member.Address, expansionWire(a), expansionWire(f), clusterbootstrap.K3sPins().Version, strconv.FormatUint(f.System, 10)).Scan(
 		&s.ClusterID, &s.Enabled, &s.Status, &s.ActiveSize, &s.DesiredSize, &s.ControlPlaneVIP, &s.EdgeVIP, &s.BaselineRelease, &s.BaselineSHA, &s.HMRState, &s.ActiveOperation, &storageNode,
-		&op.Kind, &op.State, &op.CurrentStep, &op.Attempt, &op.TargetRelease, &op.TargetSHA, &raw, &address, &history, &flush, &completion)
+		&op.Kind, &op.State, &op.CurrentStep, &op.Attempt, &op.TargetRelease, &op.TargetSHA, &raw, &address, &history, &flush, &completion, &drain, &policy, &admitted)
 	if err != nil {
 		return fail(err)
 	}
-	_, validFlush := recoveryDatabaseWAL(sql.NullString{String: flush, Valid: true})
+	point, validFlush := recoveryDatabaseWAL(sql.NullString{String: flush, Valid: true})
 	timeline, err = strconv.ParseUint(history, 16, 32)
 	// A fresh initdb timeline has no parent. A recovered timeline needs the
 	// independently verified ancestry and acknowledged witness, never a guess.
@@ -309,7 +320,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 		if !textInSet(op.State, "queued", "running") || op.Attempt <= 0 || !vipScopeUUID(op.ID) {
 			return fail(errExpansionHeld)
 		}
-		if b.revision == op.TargetSHA {
+		if op.Kind == "engine_update" && b.revision == op.TargetSHA {
 			e.ServingRelease = op.TargetRelease
 		} else if b.revision != s.BaselineSHA {
 			return fail(errExpansionHeld)
@@ -320,15 +331,56 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	if !validClusterBaselineRelease(e.ServingRelease, b.revision) {
 		return fail(errExpansionHeld)
 	}
+	sample := coldPrimary{flush: flush}
+	var peers []clusterSSHSourceMember
+	if op.Kind == "ssh_onboarding" || s.ActiveSize == 3 {
+		opID := op.ID
+		if opID == "" {
+			opID = admitted
+		}
+		if !vipScopeUUID(opID) || opID == f.Operation || len(drain) > 2048 || json.Unmarshal([]byte(drain), &sample.sql) != nil || expansionWire(sample.sql) != drain {
+			return fail(errExpansionHeld)
+		}
+		if _, ok := f.cycle(opID, sample.sql); !ok {
+			return fail(errExpansionHeld)
+		}
+		sample.pairStep = op.CurrentStep
+		if s.ActiveSize == 3 {
+			if op.ID != "" && (admitted != "" || op.CurrentStep != clusterActivateMemberBoot || s.Status != "Pending Quorum") {
+				return fail(errExpansionHeld)
+			}
+			s.Config = map[string]any{"current_admission_operation_id": admitted, "expansion_drain": drain}
+			sample.admission = opID
+			peers, err = b.admittedVoters(ctx, &e, &sample)
+		} else {
+			peers, err = b.preparedVoters(ctx, &e, raw)
+		}
+		if err != nil {
+			return fail(err)
+		}
+	}
 	// Activation already corroborated the sealed, immutable origin. Confirm
 	// current backing, actual node and UID-bound veto on every control sample.
 	if err := b.refreshVoter(ctx, &e, completion, b.db, clusterbootstrap.ObserveVoters); err != nil {
 		return fail(err)
 	}
 	get := initialKubeReader(ctx, b.k)
-	m, err := b.singleton(ctx, get, &e)
-	if err != nil || m.address != address {
-		return fail(err)
+	var members []expansionMember
+	if peers != nil {
+		members, err = b.observePair(ctx, &e, peers, address, policy, point, &sample)
+		if err != nil {
+			return fail(err)
+		}
+	} else {
+		m, err := b.singleton(ctx, get, &e)
+		if err != nil || m.address != address {
+			return fail(err)
+		}
+		members = []expansionMember{m}
+		sample.quorum, sample.sql = f, f
+		sample.primary = expansionPrimary{member: m.member, storage: a.Storage.VolumeUID, history: history, system: f.System, timeline: timeline}
+		sample.replicas[0] = expansionReplica{member: m.member, storage: a.Storage.VolumeUID, history: history, system: f.System, timeline: timeline, fencedOldPrimary: e.Fenced}
+		sample.addresses[0] = address
 	}
 	e.Database.Timeline = timeline
 	e.ExpectedOwner = e.CurrentOwner
@@ -351,13 +403,13 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	// controller, current membership, storage, primary, veto and tenure.
 	// Do not scan the application fleet twice per tick. This partial view
 	// has no serving proof and must never publish a transaction sample.
-	if leaseOnly && op.ID == "" {
+	if leaseOnly && (op.ID == "" || peers != nil) {
 		if ctx.Err() != nil || !time.Now().Before(e.ValidUntil) {
 			return fail(ctx.Err())
 		}
-		return e, []expansionMember{m}, nil
+		return e, members, nil
 	}
-	if err = b.workloads(ctx, get, &e); err != nil {
+	if err = b.workloads(ctx, get, &e, peers); err != nil {
 		// Renewal stays possible on a held application. Missing role evidence
 		// never grants serving authority or proves completed maintenance.
 		e.WorkloadsReady, e.EdgeReady = false, false
@@ -373,23 +425,22 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 		return fail(ctx.Err())
 	}
 	if e.CurrentOwner.Holder == b.holder && time.Now().Before(e.LeaseUntil) {
-		g := expansionGate{quorum: f, sql: f, actor: controller, owner: e.CurrentOwner, until: e.ValidUntil, votes: e.Quorum, lease: true, sqlCommits: true}
-
+		g := &sample.expansionGate
+		g.actor, g.owner, g.until, g.votes, g.lease, g.sqlCommits = controller, e.CurrentOwner, e.ValidUntil, e.Quorum, true, true
 		if e.LeaseUntil.Before(g.until) {
 			g.until = e.LeaseUntil
 		}
-		g.primary = expansionPrimary{member: m.member, storage: a.Storage.VolumeUID, history: history, system: f.System, timeline: timeline}
-		g.replicas[0] = expansionReplica{member: m.member, storage: a.Storage.VolumeUID, history: history, system: f.System, timeline: timeline, fencedOldPrimary: e.Fenced}
-		g.addresses[0] = address
-		b.sampled.Store(&coldPrimary{expansionGate: g, flush: flush})
+		sample.recovery = e.RecoveryVerified
+		b.sampled.Store(&sample)
 	}
-	return e, []expansionMember{m}, nil
+	return e, members, nil
 }
 
 // Reuse the native identity only for one uninterrupted controller tenure
 // and operation. The live Node UID, boot, kube-system and closure epoch
 // are rechecked by singleton. An expired lease can reach acquisition only.
 type coldVoter struct {
+	roster                  []clusterbootstrap.K3sEtcdMember
 	acquisition             bool
 	completion, release     string
 	step, target, targetSHA string
@@ -430,7 +481,11 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if now.Before(exp) && exp.Before(e.ValidUntil) {
 		e.ValidUntil = exp
 	}
-	if v := b.voter.Load(); v != nil && !v.acquisition && v.completion == completion && v.release == e.ServingRelease &&
+	expected := e.Voters
+	if len(expected) == 0 {
+		expected = []clusterbootstrap.K3sEtcdMember{{ID: a.Member.VoterID, Name: a.VoterName, Address: a.Member.Address}}
+	}
+	if v := b.voter.Load(); v != nil && !v.acquisition && slices.Equal(v.roster, expected) && v.completion == completion && v.release == e.ServingRelease &&
 		v.step == op.CurrentStep && v.target == op.TargetRelease && v.targetSHA == op.TargetSHA && v.applies(owner, exp, now) && v.until.Sub(now) > clusterControllerLeaseRenewInterval {
 		e.CurrentOwner, e.LeaseUntil = owner, exp
 		return ctx.Err()
@@ -448,6 +503,11 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 		Installation:   a.Seed.ClusterID, Namespace: a.Namespace, NodeUID: p.member.UID, ReplicaSet: rs, Completion: completion, Release: e.ServingRelease, Address: p.member.Address,
 		Operation: owner.ID, Owner: owner.Holder, Attempt: owner.Attempt, Generation: owner.Generation, LeaseUntil: exp.UnixMilli(), Acquisition: !now.Before(exp),
 	}
+	if len(expected) > 1 {
+		for _, peer := range expected {
+			q.Peers = append(q.Peers, peer.Address)
+		}
+	}
 	if stagedVoterTarget(*op, a.Member.NodeID) {
 		if b.db == nil {
 			return errBootstrapPassive
@@ -464,8 +524,8 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	}
 	ans, err := observe(ctx, q)
 	r := ans.Roster
-	if err != nil || !vipScopeUUID(ans.Boot) || !r.Voting || r.LocalID != a.Member.VoterID || len(r.Members) != 1 ||
-		r.Members[0] != (clusterbootstrap.K3sEtcdMember{ID: a.Member.VoterID, Name: a.VoterName, Address: p.member.Address}) {
+	if err != nil || !vipScopeUUID(ans.Boot) || !r.Voting || r.LocalID != a.Member.VoterID || !slices.Equal(r.Members, expected) ||
+		!slices.Contains(expected, clusterbootstrap.K3sEtcdMember{ID: a.Member.VoterID, Name: a.VoterName, Address: p.member.Address}) {
 		return errors.Join(errBootstrapPassive, err)
 	}
 	// A delayed reply cannot cross a takeover, renewal from expiry or change
@@ -478,7 +538,32 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if q.Acquisition {
 		until = deadline
 	}
-	b.voter.Store(&coldVoter{acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, step: op.CurrentStep, target: op.TargetRelease, targetSHA: op.TargetSHA, owner: owner, boot: ans.Boot, until: until})
+	b.voter.Store(&coldVoter{roster: slices.Clone(r.Members), acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, step: op.CurrentStep, target: op.TargetRelease, targetSHA: op.TargetSHA, owner: owner, boot: ans.Boot, until: until})
 	e.CurrentOwner, e.LeaseUntil = current, lease
 	return nil
+}
+
+// Use the same live identity checks in singleton and admitted observations.
+func currentVoterNode(node map[string]any, m topologyMember, name string) (string, bool) {
+	id, ok := clusterSSHStorageMetadata(node, "v1", "Node", "")
+	ann := nestedMap(nestedMap(node, "metadata"), "annotations")
+	status := nestedMap(node, "status")
+	info := nestedMap(status, "nodeInfo")
+	boot := clusterSSHStorageText(info, "bootID")
+	if !ok || id.Name != m.Name || id.UID != m.UID || !vipScopeUUID(boot) || info["machineID"] != m.MachineID ||
+		!clusterbootstrap.ValidK3sMemberName(name, m.Name) || ann["etcd.k3s.cattle.io/node-name"] != name || ann["etcd.k3s.cattle.io/remove"] != nil || ann["etcd.k3s.cattle.io/removed-node-name"] != nil ||
+		!validSourceConditions(status) || !sourceConditionTrue(status, "Ready") || !sourceConditionTrue(status, "EtcdIsVoter") {
+		return "", false
+	}
+	internal := 0
+	for _, raw := range anySlice(status["addresses"]) {
+		x, _ := raw.(map[string]any)
+		if x["type"] == "InternalIP" {
+			internal++
+			if x["address"] != m.Address {
+				return "", false
+			}
+		}
+	}
+	return boot, internal == 1
 }

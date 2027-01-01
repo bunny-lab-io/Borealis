@@ -25,6 +25,8 @@ type expansionWriter struct {
 	observe     func(context.Context, *sql.Tx) (expansionObservation, error)
 }
 
+const expansionPublicationPath = "/apis/postgresql.cnpg.io/v1/namespaces/borealis/failoverquorums/borealis-postgres"
+
 type expansionObservation struct {
 	gate                           expansionGate
 	cluster, database, publication map[string]any
@@ -54,7 +56,7 @@ func (k *kubernetesAPIClient) expansionTargets(ctx context.Context, g expansionG
 		return expansionObservation{}, err
 	}
 	if g.protected {
-		if err := read("/apis/postgresql.cnpg.io/v1/namespaces/borealis/failoverquorums/borealis-postgres", &o.publication); err != nil {
+		if err := read(expansionPublicationPath, &o.publication); err != nil {
 			return expansionObservation{}, err
 		}
 	}

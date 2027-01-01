@@ -19,6 +19,15 @@ const initialControllerRole = "borealis-cluster-controller"
 type initialGet func(string) (map[string]any, error)
 
 func (get initialGet) byRole(path, version, kind, key string, roles []string) (map[string]map[string]any, error) {
+	found, err := get.groupRoles(path, version, kind, key, roles, nil)
+	return found[""], err
+}
+
+// Keep the bootstrap singleton's global uniqueness rule. Once the approved
+// pair is present, uniqueness is per verified node and role instead.
+type engineRoles map[string]map[string]map[string]any
+
+func (get initialGet) groupRoles(path, version, kind, key string, roles, nodes []string) (engineRoles, error) {
 	path += "?labelSelector=" + url.QueryEscape(key+" in ("+strings.Join(roles, ",")+")") + "&limit=128"
 	list, err := get(path)
 	if err != nil {
@@ -28,7 +37,7 @@ func (get initialGet) byRole(path, version, kind, key string, roles []string) (m
 	if !ok {
 		return nil, fmt.Errorf("%s inventory incomplete: %w", kind, errBootstrapPassive)
 	}
-	byRole := make(map[string]map[string]any)
+	grouped := engineRoles{}
 	seen := make(map[string]bool)
 	for _, obj := range objects {
 		id, ok := clusterSSHStorageMetadata(obj, version, kind, "borealis")
@@ -40,12 +49,23 @@ func (get initialGet) byRole(path, version, kind, key string, roles []string) (m
 		if kind == "Pod" && initialCompletedPod(obj) {
 			continue
 		}
+		node := ""
+		if nodes != nil {
+			node = clusterSSHStorageText(nestedMap(nestedMap(obj, "metadata"), "labels"), "borealis.io/engine-node")
+			if node == "" || !slices.Contains(nodes, node) {
+				return nil, errBootstrapPassive
+			}
+		}
+		if grouped[node] == nil {
+			grouped[node] = map[string]map[string]any{}
+		}
+		byRole := grouped[node]
 		if byRole[role] != nil {
 			return nil, fmt.Errorf("multiple %s objects for %s: %w", kind, role, errBootstrapPassive)
 		}
 		byRole[role] = obj
 	}
-	return byRole, nil
+	return grouped, nil
 }
 
 func initialKubeReader(ctx context.Context, kube *kubernetesAPIClient) initialGet {
@@ -259,6 +279,10 @@ func (p initialControllerPlan) selectedRole(get initialGet, role, revision strin
 // The native observer supplies the original Service UIDs and verifies the
 // selectors and ports. The controller has no need for additional Service GETs.
 func (p initialControllerPlan) setupRoutes(get initialGet, pods map[string]map[string]any) (bool, error) {
+	return p.setupFleetRoutes(get, engineRoles{p.member.Name: pods})
+}
+
+func (p initialControllerPlan) setupFleetRoutes(get initialGet, pods engineRoles) (bool, error) {
 	routes := setupRoles[:2]
 	slicesByRole, err := get.byRole("/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices", "discovery.k8s.io/v1", "EndpointSlice", "kubernetes.io/service-name", routes)
 	if err != nil {
@@ -268,26 +292,35 @@ func (p initialControllerPlan) setupRoutes(get initialGet, pods map[string]map[s
 		return false, errBootstrapPassive
 	}
 	for _, role := range routes {
-		obj, pod := slicesByRole[role], pods[role]
+		obj := slicesByRole[role]
 		owners := anySlice(clusterSSHStorageMap(obj, "metadata")["ownerReferences"])
 		endpoints := anySlice(obj["endpoints"])
-		if len(owners) != 1 || len(endpoints) != 1 {
+		if len(owners) != 1 || len(endpoints) != len(pods) || len(pods) == 0 {
 			return false, nil
 		}
 		owner, _ := owners[0].(map[string]any)
-		endpoint, _ := endpoints[0].(map[string]any)
-		ref, conditions := clusterSSHStorageMap(endpoint, "targetRef"), clusterSSHStorageMap(endpoint, "conditions")
-		uid := p.apiServiceUID
-		if role == "webui-frontend" {
-			uid = p.webServiceUID
-		}
-		ip := clusterSSHStorageText(clusterSSHStorageMap(pod, "status"), "podIP")
-		if obj["addressType"] != "IPv4" || ref["apiVersion"] != nil && ref["apiVersion"] != "v1" ||
-			owner["name"] != role || owner["uid"] != uid || owner["kind"] != "Service" || owner["apiVersion"] != "v1" || owner["controller"] != true ||
-			ref["kind"] != "Pod" || ref["namespace"] != "borealis" || ref["name"] != clusterSSHStorageMap(pod, "metadata")["name"] || ref["uid"] != clusterSSHStorageMap(pod, "metadata")["uid"] ||
-			endpoint["nodeName"] != p.member.Name || conditions["ready"] != true || conditions["serving"] != true || conditions["terminating"] != false ||
-			!recoveryApplicationIP(ip) || !clusterSSHStorageStrings(endpoint["addresses"], ip) {
-			return false, nil
+		seen := map[string]bool{}
+		for _, raw := range endpoints {
+			endpoint, _ := raw.(map[string]any)
+			node := clusterSSHStorageText(endpoint, "nodeName")
+			pod := pods[node][role]
+			if pod == nil || seen[node] {
+				return false, nil
+			}
+			seen[node] = true
+			ref, conditions := clusterSSHStorageMap(endpoint, "targetRef"), clusterSSHStorageMap(endpoint, "conditions")
+			uid := p.apiServiceUID
+			if role == "webui-frontend" {
+				uid = p.webServiceUID
+			}
+			ip := clusterSSHStorageText(clusterSSHStorageMap(pod, "status"), "podIP")
+			if obj["addressType"] != "IPv4" || ref["apiVersion"] != nil && ref["apiVersion"] != "v1" ||
+				owner["name"] != role || owner["uid"] != uid || owner["kind"] != "Service" || owner["apiVersion"] != "v1" || owner["controller"] != true ||
+				ref["kind"] != "Pod" || ref["namespace"] != "borealis" || ref["name"] != clusterSSHStorageMap(pod, "metadata")["name"] || ref["uid"] != clusterSSHStorageMap(pod, "metadata")["uid"] ||
+				conditions["ready"] != true || conditions["serving"] != true || conditions["terminating"] != false ||
+				!recoveryApplicationIP(ip) || !clusterSSHStorageStrings(endpoint["addresses"], ip) {
+				return false, nil
+			}
 		}
 	}
 	return true, nil

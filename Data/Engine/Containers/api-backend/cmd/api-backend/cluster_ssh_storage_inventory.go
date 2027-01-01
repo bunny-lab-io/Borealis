@@ -386,8 +386,14 @@ type clusterSSHPostgresRuntime struct {
 }
 
 func clusterSSHPostgresRuntimeFor(source clusterSSHSourceCohort, cluster map[string]any, pods []map[string]any) (clusterSSHPostgresRuntime, string) {
+	return observePostgresPlacements(source, cluster, pods, false)
+}
+
+// Three active placements are only admissible in the protected post-scale
+// observer. The existing SSH source still requires one or two members.
+func observePostgresPlacements(source clusterSSHSourceCohort, cluster map[string]any, pods []map[string]any, expanded bool) (clusterSSHPostgresRuntime, string) {
 	fail := func(reason string) (clusterSSHPostgresRuntime, string) { return clusterSSHPostgresRuntime{}, reason }
-	if len(source.Members) < 1 || len(source.Members) > 2 || len(pods) != len(source.Members) {
+	if len(pods) != len(source.Members) || (expanded && len(pods) != 3) || (!expanded && (len(pods) < 1 || len(pods) > 2)) {
 		return fail("PostgreSQL pod count")
 	}
 	pg := clusterSSHPostgresRuntime{PodUIDs: map[string]string{}}
@@ -398,7 +404,7 @@ func clusterSSHPostgresRuntimeFor(source clusterSSHSourceCohort, cluster map[str
 	pgClass := clusterSSHStorageText(storage, "storageClass")
 	instances, instancesOK := clusterSSHStorageInteger(spec["instances"])
 	ready, readyOK := clusterSSHStorageInteger(status["readyInstances"])
-	if !ok || owner.Name != "borealis-postgres" || !sizeOK || !clusterSSHStorageName(pgClass) || !instancesOK || !validSourceDatabaseSize(len(source.Members), instances) || !readyOK || ready != int64(len(source.Members)) ||
+	if !ok || owner.Name != "borealis-postgres" || !sizeOK || !clusterSSHStorageName(pgClass) || !instancesOK || (expanded && instances != 3) || (!expanded && !validSourceDatabaseSize(len(source.Members), instances)) || !readyOK || ready != int64(len(source.Members)) ||
 		!clusterSSHStorageEmptyMap(spec["walStorage"]) || !clusterSSHStorageEmptyList(spec["tablespaces"]) || !clusterSSHStorageEmptyMap(spec["ephemeralVolumeSource"]) || !clusterSSHStorageEmptyMap(storage["pvcTemplate"]) {
 		return fail("PostgreSQL cluster sizing and readiness")
 	}
