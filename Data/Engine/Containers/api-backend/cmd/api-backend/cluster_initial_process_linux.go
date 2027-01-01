@@ -188,12 +188,12 @@ func (c *clusterSSHSourceBrokerClient) startupLaunch(ctx context.Context, role s
 // Never cache an expired proof or cross Pod, install, wire identity, or
 // revision boundaries. The current member lease is also checked on the
 // transaction connection at BEGIN and before COMMIT.
-func setupObserver(initial protectedLaunchProof, read func(context.Context, string) (protectedLaunchProof, error)) (pendingSetupProof, <-chan struct{}) {
+func setupObserver(initial protectedLaunchProof, read func(context.Context, string) (protectedLaunchProof, error)) (pendingSetupProof, pendingSetupProof, <-chan struct{}) {
 	var mu sync.Mutex
 	last := initial
 	resumed := initial.Resume
 	normal := make(chan struct{})
-	readPending := func(ctx context.Context) (protectedLaunchProof, error) {
+	sample := func(ctx context.Context, refresh bool) (protectedLaunchProof, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		select {
@@ -204,7 +204,7 @@ func setupObserver(initial protectedLaunchProof, read func(context.Context, stri
 		if ctx.Err() != nil || read == nil || (initial.Pending == nil && !initial.Resume) {
 			return protectedLaunchProof{}, errBootstrapPassive
 		}
-		if last.pendingValid() && time.Until(last.Until) > clusterControllerLeaseRenewInterval/2 {
+		if !refresh && last.pendingValid() && time.Until(last.Until) > clusterControllerLeaseRenewInterval/2 {
 			return last, nil
 		}
 		p, err := read(ctx, "api-backend")
@@ -235,7 +235,12 @@ func setupObserver(initial protectedLaunchProof, read func(context.Context, stri
 		last = p
 		return last, nil
 	}
-	return readPending, normal
+	// API presence sent in a broker request expires after half the renewal
+	// interval, sooner than its launch proof. The periodic reporter must
+	// publish every tick even when a local request can still reuse its proof.
+	readPending := func(ctx context.Context) (protectedLaunchProof, error) { return sample(ctx, false) }
+	refresh := func(ctx context.Context) (protectedLaunchProof, error) { return sample(ctx, true) }
+	return readPending, refresh, normal
 }
 
 func runClaimedAPI(ctx context.Context, cfg gatewayConfig, launch protectedLaunchProof) (*goAegisService, error) {
@@ -250,7 +255,7 @@ func runClaimedAPI(ctx context.Context, cfg gatewayConfig, launch protectedLaunc
 	if err != nil {
 		return nil, err
 	}
-	observe, normal := setupObserver(launch, func(ctx context.Context, role string) (protectedLaunchProof, error) {
+	observe, refresh, normal := setupObserver(launch, func(ctx context.Context, role string) (protectedLaunchProof, error) {
 		o, err := client.protectedObservation(ctx, role)
 		p := o.Launch
 		if err == nil && !p.Setup && !p.Resume && p.Maintenance == nil {
@@ -292,7 +297,7 @@ func runClaimedAPI(ctx context.Context, cfg gatewayConfig, launch protectedLaunc
 			case <-normal:
 				return
 			case <-ticker.C:
-				_, _ = observe(poll)
+				_, _ = refresh(poll)
 			}
 		}
 	}()

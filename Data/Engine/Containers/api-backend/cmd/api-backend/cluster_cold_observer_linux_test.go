@@ -154,13 +154,13 @@ func TestProtectedColdTenure(t *testing.T) {
 	_, p := testLaunchObservation(t)
 	p.Resume = true
 	last := p
-	observe, done := setupObserver(p, func(context.Context, string) (protectedLaunchProof, error) { return last, nil })
+	observe, _, done := setupObserver(p, func(context.Context, string) (protectedLaunchProof, error) { return last, nil })
 	ctx := context.Background()
 	if _, err := observe(ctx); err != nil {
 		t.Fatal(err)
 	}
 	p.Until = time.Now()
-	observe, done = setupObserver(p, func(context.Context, string) (protectedLaunchProof, error) { return last, nil })
+	observe, _, done = setupObserver(p, func(context.Context, string) (protectedLaunchProof, error) { return last, nil })
 	last.DeploymentUID = newClusterUUID()
 	if _, err := observe(ctx); err == nil {
 		t.Fatal("foreign Deployment")

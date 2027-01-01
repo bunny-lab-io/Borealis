@@ -45,9 +45,15 @@ func TestInitialLaunchBoundaries(t *testing.T) {
 	if _, err := controller.protectedLaunch(context.Background(), proof.Role); err == nil {
 		t.Fatal("missing workload target")
 	}
-	read, ready := setupObserver(proof, controller.protectedLaunch)
+	// A local request may reuse the launch proof between reports. Each
+	// periodic report must still reflect a changed controller outcome.
+	live.Until = time.Now().Add(clusterControllerLeaseRenewInterval)
+	read, refresh, ready := setupObserver(live, controller.protectedLaunch)
 	live.Origin.System++
-	if _, err := read(ctx); err == nil {
+	if _, err := read(ctx); err != nil {
+		t.Fatal("local proof unnecessarily refreshed", err)
+	}
+	if _, err := refresh(ctx); err == nil {
 		t.Fatal("foreign installation accepted")
 	}
 	live = proof
