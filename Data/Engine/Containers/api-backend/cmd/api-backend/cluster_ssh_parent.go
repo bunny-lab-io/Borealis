@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sort"
 	"time"
 )
@@ -306,6 +307,19 @@ func (c *clusterController) transitionSSHInspectionParent(ctx context.Context, o
 func cancelClusterSSHInspectionTargets(ctx context.Context, tx *sql.Tx, operationID, step string) error {
 	if !textInSet(step, "preflight", clusterSSHInspectionOperationStep, clusterSSHQualificationStep) {
 		return errClusterConflict
+	}
+	// State and operation are locked before cancellation. A returned UID
+	// alone does not establish a usable recovery point. Preserve custody
+	// until the preparation approval commits its verified receipt.
+	if step == clusterSSHQualificationStep {
+		var submitted bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM engine.cluster_operation_events
+ WHERE operation_id=$1 AND event_type='ssh_pair_backup')`, operationID).Scan(&submitted); err != nil {
+			return errClusterUnavailable
+		}
+		if submitted {
+			return fmt.Errorf("%w: reconcile the pending preparation backup before cancellation", errClusterConflict)
+		}
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT state,current_step FROM engine.cluster_onboarding_targets WHERE operation_id=$1 FOR UPDATE`, operationID)
 	if err != nil {

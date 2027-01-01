@@ -279,10 +279,12 @@ func (p initialControllerPlan) selectedRole(get initialGet, role, revision strin
 // The native observer supplies the original Service UIDs and verifies the
 // selectors and ports. The controller has no need for additional Service GETs.
 func (p initialControllerPlan) setupRoutes(get initialGet, pods map[string]map[string]any) (bool, error) {
-	return p.setupFleetRoutes(get, engineRoles{p.member.Name: pods})
+	return p.setupFleetRoutes(get, engineRoles{p.member.Name: pods}, "")
 }
 
-func (p initialControllerPlan) setupFleetRoutes(get initialGet, pods engineRoles) (bool, error) {
+// One admitted unavailable peer may remain explicitly out of service in
+// the EndpointSlice. Never accept a route to that peer or a missing live one.
+func (p initialControllerPlan) setupFleetRoutes(get initialGet, pods engineRoles, unavailable string) (bool, error) {
 	routes := setupRoles[:2]
 	slicesByRole, err := get.byRole("/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices", "discovery.k8s.io/v1", "EndpointSlice", "kubernetes.io/service-name", routes)
 	if err != nil {
@@ -295,7 +297,7 @@ func (p initialControllerPlan) setupFleetRoutes(get initialGet, pods engineRoles
 		obj := slicesByRole[role]
 		owners := anySlice(clusterSSHStorageMap(obj, "metadata")["ownerReferences"])
 		endpoints := anySlice(obj["endpoints"])
-		if len(owners) != 1 || len(endpoints) != len(pods) || len(pods) == 0 {
+		if len(owners) != 1 || len(pods) == 0 || len(endpoints) > 3 {
 			return false, nil
 		}
 		owner, _ := owners[0].(map[string]any)
@@ -317,10 +319,18 @@ func (p initialControllerPlan) setupFleetRoutes(get initialGet, pods engineRoles
 			if obj["addressType"] != "IPv4" || ref["apiVersion"] != nil && ref["apiVersion"] != "v1" ||
 				owner["name"] != role || owner["uid"] != uid || owner["kind"] != "Service" || owner["apiVersion"] != "v1" || owner["controller"] != true ||
 				ref["kind"] != "Pod" || ref["namespace"] != "borealis" || ref["name"] != clusterSSHStorageMap(pod, "metadata")["name"] || ref["uid"] != clusterSSHStorageMap(pod, "metadata")["uid"] ||
-				conditions["ready"] != true || conditions["serving"] != true || conditions["terminating"] != false ||
+				conditions["ready"] != (node != unavailable) || conditions["serving"] != (node != unavailable) || conditions["terminating"] != false ||
 				!recoveryApplicationIP(ip) || !clusterSSHStorageStrings(endpoint["addresses"], ip) {
 				return false, nil
 			}
+		}
+		if unavailable != "" {
+			delete(seen, unavailable)
+			if len(seen) != 2 {
+				return false, nil
+			}
+		} else if len(seen) != len(pods) {
+			return false, nil
 		}
 	}
 	return true, nil

@@ -376,6 +376,7 @@ func retainedReplicaInventory(owner clusterSSHStorageIdentity, claim, pv, volume
 // complete typed lists. Revisions are required for native reads but are not
 // identities of an approved artifact.
 type clusterSSHPostgresRuntime struct {
+	unavailable     string // Settled runtime only. Never a Ready replica or an expansion witness.
 	Owner           clusterSSHStorageIdentity
 	Image           clusterSSHPostgresImage
 	Resources       clusterSSHApplicationResource
@@ -386,12 +387,12 @@ type clusterSSHPostgresRuntime struct {
 }
 
 func clusterSSHPostgresRuntimeFor(source clusterSSHSourceCohort, cluster map[string]any, pods []map[string]any) (clusterSSHPostgresRuntime, string) {
-	return observePostgresPlacements(source, cluster, pods, false)
+	return observePostgresPlacements(source, cluster, pods, false, false)
 }
 
 // Three active placements are only admissible in the protected post-scale
 // observer. The existing SSH source still requires one or two members.
-func observePostgresPlacements(source clusterSSHSourceCohort, cluster map[string]any, pods []map[string]any, expanded bool) (clusterSSHPostgresRuntime, string) {
+func observePostgresPlacements(source clusterSSHSourceCohort, cluster map[string]any, pods []map[string]any, expanded, admitted bool) (clusterSSHPostgresRuntime, string) {
 	fail := func(reason string) (clusterSSHPostgresRuntime, string) { return clusterSSHPostgresRuntime{}, reason }
 	if len(pods) != len(source.Members) || (expanded && len(pods) != 3) || (!expanded && (len(pods) < 1 || len(pods) > 2)) {
 		return fail("PostgreSQL pod count")
@@ -404,7 +405,10 @@ func observePostgresPlacements(source clusterSSHSourceCohort, cluster map[string
 	pgClass := clusterSSHStorageText(storage, "storageClass")
 	instances, instancesOK := clusterSSHStorageInteger(spec["instances"])
 	ready, readyOK := clusterSSHStorageInteger(status["readyInstances"])
-	if !ok || owner.Name != "borealis-postgres" || !sizeOK || !clusterSSHStorageName(pgClass) || !instancesOK || (expanded && instances != 3) || (!expanded && !validSourceDatabaseSize(len(source.Members), instances)) || !readyOK || ready != int64(len(source.Members)) ||
+	// Keep all three assignments, even during a loss of readiness. Only the
+	// fully admitted pair may continue with one known, unready standby.
+	degraded := expanded && admitted && ready == 2
+	if !ok || owner.Name != "borealis-postgres" || !sizeOK || !clusterSSHStorageName(pgClass) || !instancesOK || (expanded && instances != 3) || (!expanded && !validSourceDatabaseSize(len(source.Members), instances)) || !readyOK || !degraded && ready != int64(len(source.Members)) ||
 		!clusterSSHStorageEmptyMap(spec["walStorage"]) || !clusterSSHStorageEmptyList(spec["tablespaces"]) || !clusterSSHStorageEmptyMap(spec["ephemeralVolumeSource"]) || !clusterSSHStorageEmptyMap(storage["pvcTemplate"]) {
 		return fail("PostgreSQL cluster sizing and readiness")
 	}
@@ -448,7 +452,11 @@ func observePostgresPlacements(source clusterSSHSourceCohort, cluster map[string
 			}
 			if c["type"] == "Ready" {
 				if c["status"] != "True" {
-					return fail("PostgreSQL pod readiness")
+					if !degraded || pg.unavailable != "" || status["currentPrimary"] == id.Name ||
+						c["status"] != "False" && c["status"] != "Unknown" {
+						return fail("PostgreSQL pod readiness")
+					}
+					pg.unavailable = id.Name
 				}
 				readyConditions++
 			}
@@ -497,6 +505,9 @@ func observePostgresPlacements(source clusterSSHSourceCohort, cluster map[string
 		pg.PodUIDs[id.Name] = id.UID
 		occupiedNodes[node] = true
 		primaryFound = primaryFound || status["currentPrimary"] == id.Name
+	}
+	if degraded && pg.unavailable == "" {
+		return fail("PostgreSQL pod readiness")
 	}
 	if !primaryFound {
 		return fail("PostgreSQL primary")

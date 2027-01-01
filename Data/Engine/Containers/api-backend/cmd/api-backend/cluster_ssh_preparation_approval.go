@@ -211,15 +211,28 @@ func (c *clusterController) commitSSHInstallation(ctx context.Context, snapshot 
 	if err != nil {
 		return errClusterConflict
 	}
+	check, err := clusterSSHPreparationProposalCheck(snapshot)
+	if err != nil {
+		return errClusterConflict
+	}
+	// The authenticated request and target plan remain unchanged. Publish
+	// the recovery receipt atomically with authorization, never afterwards.
+	if c.preparing != nil {
+		if readiness.Version != 5 || payload[snapshotReceiptKey] != nil {
+			return errExpansionHeld
+		}
+		payload[snapshotReceiptKey], err = c.pairSnapshot(ctx, snapshot, confirmation, check)
+		if err != nil {
+			return err
+		}
+	} else if r, ok := c.runner.(*kubernetesClusterStepRunner); ok && r != nil && r.protected != nil {
+		return errExpansionHeld
+	}
 	updated, err := json.Marshal(payload)
 	if err != nil || len(updated) > 256<<10 {
 		return errClusterConflict
 	}
 	_, qualification, err := parseClusterSSHPreparationAuthorization(string(updated), w.Proof, w.Source)
-	if err != nil {
-		return errClusterConflict
-	}
-	check, err := clusterSSHPreparationProposalCheck(snapshot)
 	if err != nil {
 		return errClusterConflict
 	}
@@ -230,6 +243,11 @@ func (c *clusterController) commitSSHInstallation(ctx context.Context, snapshot 
 	defer tx.Rollback()
 	if check(ctx, tx) != nil {
 		return errClusterConflict
+	}
+	if c.preparing != nil {
+		if err := c.preparing.current(ctx, tx); err != nil {
+			return err
+		}
 	}
 	var now int64
 	// All expiry checks use one fresh database clock after every row-lock wait.

@@ -184,6 +184,12 @@ func settledExpansionEffects(ctx context.Context, tx *sql.Tx, installation strin
 // The admission runner holds the exclusive installation lock when appending
 // these events. It must still be able to reconcile a pending request.
 func settledExpansionIntents(ctx context.Context, tx *sql.Tx, installation string) error {
+	return checkExpansionIntents(ctx, tx, installation, "")
+}
+
+// Only waiting preparation can reconcile its own request. Other callers
+// need the observed UID and the verified receipt committed at approval.
+func checkExpansionIntents(ctx context.Context, tx *sql.Tx, installation, reconciling string) error {
 	var settled bool
 	err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
  SELECT FROM engine.cluster_operation_events p
@@ -192,7 +198,16 @@ func settledExpansionIntents(ctx context.Context, tx *sql.Tx, installation strin
    SELECT FROM engine.cluster_operation_events r
    WHERE r.operation_id=p.operation_id AND r.id>p.id AND r.cluster_id=p.cluster_id
    AND r.event_type=p.event_type AND r.state IN ('applied','invalidated')
-   AND r.details_json::jsonb->>'intent'=NULLIF(p.details_json::jsonb->>'intent','')))))`, installation).Scan(&settled)
+   AND r.details_json::jsonb->>'intent'=NULLIF(p.details_json::jsonb->>'intent','')))))
+ AND NOT EXISTS (
+ SELECT FROM engine.cluster_operation_events p
+ WHERE p.cluster_id=$1 AND p.event_type='ssh_pair_backup' AND p.operation_id IS DISTINCT FROM NULLIF($2,'')
+ AND p.state='pending' AND NOT EXISTS (
+   SELECT FROM engine.cluster_operation_events r JOIN engine.cluster_operations o ON o.id=r.operation_id
+   WHERE r.operation_id=p.operation_id AND r.id>p.id AND r.cluster_id=p.cluster_id
+   AND r.event_type=p.event_type AND r.state='observed'
+   AND r.details_json::jsonb->>'request'=NULLIF(p.details_json::jsonb->>'request','')
+   AND o.payload_json::jsonb#>>'{verified_recovery_point,backup_uid}'=NULLIF(r.details_json::jsonb->>'backup_uid','')))`, installation, reconciling).Scan(&settled)
 	if err != nil || !settled {
 		return errors.Join(errExpansionHeld, err)
 	}

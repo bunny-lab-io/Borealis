@@ -134,6 +134,7 @@ type clusterControllerStepRunner interface {
 }
 
 type clusterController struct {
+	preparing                  *pairPreparation
 	sourceStage                *clusterSSHSourceStage
 	leaseTransport             leaseExecutor
 	startup                    *initialControllerStartup
@@ -1711,6 +1712,9 @@ func (c *clusterController) requireLeaseOwnership(ctx context.Context, tx *sql.T
 	if holder != c.holder || expiresAt < now {
 		return fmt.Errorf("%w: holder=%q expires_at=%d", errClusterControllerLeaseLost, holder, expiresAt)
 	}
+	if c.preparing != nil {
+		return c.preparing.current(ctx, tx)
+	}
 	return nil
 }
 
@@ -1780,6 +1784,13 @@ func (c *clusterController) claimOperation(ctx context.Context) (clusterControll
 		}
 		query += ` AND o.id=$5 AND o.kind='engine_update' AND o.attempt=$6 AND o.current_step=$7 AND o.state=$8 AND c.cluster_id=$9`
 		args = append(args, u.id, u.attempt, u.step, u.state, u.writer.origin.Installation)
+	}
+	if p := c.preparing; p != nil {
+		if len(args) != 4 {
+			return operation, false, errExpansionHeld
+		}
+		query += " AND o.id=$5 AND o.kind='ssh_onboarding' AND o.attempt=$6 AND o.current_step=$7 AND o.state=$8 AND o.payload_json=$9"
+		args = append(args, p.op.ID, p.op.Attempt, p.op.CurrentStep, p.op.State, p.raw)
 	}
 	err = tx.QueryRowContext(ctx, query+" FOR UPDATE OF o SKIP LOCKED", args...).Scan(&operation.ID, &operation.Kind, &operation.State, &operation.CurrentStep, &targetNodeID, &targetRelease, &targetSHA, &payloadJSON, &operation.Attempt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -6176,7 +6187,7 @@ func (r *kubernetesClusterStepRunner) verifyReadyEndpointsForNode(ctx context.Co
 	return nil
 }
 
-func (r *kubernetesClusterStepRunner) createCNPGBackup(ctx context.Context, operation clusterControllerOperation) error {
+func (r *kubernetesClusterStepRunner) submitCNPGBackup(ctx context.Context, operation clusterControllerOperation, annotation string) (string, error) {
 	name := clusterActionJobName(operation.ID, fmt.Sprintf("attempt:%d:snapshot", operation.Attempt))
 	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/backups", r.namespace)
 	manifest := map[string]any{
@@ -6184,11 +6195,20 @@ func (r *kubernetesClusterStepRunner) createCNPGBackup(ctx context.Context, oper
 		"metadata": map[string]any{"name": name, "namespace": r.namespace, "labels": map[string]string{"borealis.io/operation-id": operation.ID}},
 		"spec":     map[string]any{"method": "volumeSnapshot", "cluster": map[string]any{"name": "borealis-postgres"}},
 	}
+	if annotation != "" {
+		manifest["metadata"].(map[string]any)["annotations"] = map[string]string{pairSnapshotAnnotation: annotation}
+	}
+	var created map[string]any
+	err := r.kube.doJSON(ctx, http.MethodPost, path, manifest, "application/json", &created, 30*time.Second)
+	return cleanText(nestedMap(created, "metadata")["uid"]), err
+}
+
+func (r *kubernetesClusterStepRunner) createCNPGBackup(ctx context.Context, operation clusterControllerOperation) error {
+	name := clusterActionJobName(operation.ID, fmt.Sprintf("attempt:%d:snapshot", operation.Attempt))
+	path := fmt.Sprintf("/apis/postgresql.cnpg.io/v1/namespaces/%s/backups", r.namespace)
 	// A conflict or lost reply must be reconciled by exact operation ownership.
 	// Never merge an earlier response into a later incomplete observation.
-	var created map[string]any
-	createErr := r.kube.doJSON(ctx, http.MethodPost, path, manifest, "application/json", &created, 30*time.Second)
-	boundUID := cleanText(nestedMap(created, "metadata")["uid"])
+	boundUID, createErr := r.submitCNPGBackup(ctx, operation, "")
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {

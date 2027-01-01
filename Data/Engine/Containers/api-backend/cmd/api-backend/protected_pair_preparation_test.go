@@ -1,0 +1,271 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Exercise the real controller entry, target and credential locking,
+// PostgreSQL approval, lost POST response, restart and live backing reader.
+// Only the external kube objects and native voter evidence are fixtures.
+func checkProtectedPairPreparation(t *testing.T) {
+	t.Run("lost submission acknowledgement", func(t *testing.T) { checkPreparedBackup(t, true) })
+	t.Run("lost initial readback", func(t *testing.T) { checkPreparedBackup(t, false) })
+}
+
+func checkPreparedBackup(t *testing.T, lost bool) {
+	s := newExpansionTrial()
+	s.origin.Epoch = 1
+	f, snap, _, proof := newSSHPreparationApprovalFixture(t, false, &s.origin)
+	f.op.Payload["require_member_boot"] = true
+	f.op.Payload["ssh_source_staging_required"] = false
+	f = requestedPairPrejoin(t, f, snap, proof)
+	schedulerOwnershipFixture(t)
+	db, ctx := f.c.store.db, f.ctx
+	_, objects, point, _ := recoveryFixtureFor(t, f.op.ID)
+	name := clusterActionJobName(f.op.ID, "attempt:1:snapshot")
+	pg := objects[clusterSSHStoragePostgresPath]
+	clusterSSHStorageMap(pg, "metadata")["uid"] = s.origin.Database
+	src := "borealis-postgres-1"
+	claim := objects[clusterSSHStorageClaimsPath+"/"+src]
+	anySlice(clusterSSHStorageMap(claim, "metadata")["ownerReferences"])[0].(map[string]any)["uid"] = s.origin.Database
+	volume := clusterSSHStorageMap(claim, "spec")["volumeName"].(string)
+	member := snap.work.Proof.Source.Members[0]
+	node := member.NodeID
+	d := firstDatabase{NodeID: node, ClusterUID: s.origin.Database, SystemID: s.origin.System, VolumeHandle: volume, ClaimUID: clusterSSHStorageMap(claim, "metadata")["uid"].(string), PVUID: clusterSSHStorageMap(objects[clusterSSHStoragePVPrefix+volume], "metadata")["uid"].(string), VolumeUID: clusterSSHStorageMap(objects[clusterSSHStorageVolumePrefix+volume], "metadata")["uid"].(string)}
+	// The actual lease and tenure row must agree. Do not use the worker
+	// inspection generation or a timestamp as controller ownership.
+	f.exec(t, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+ VALUES($1,'controller_tenure','succeeded','fixture',$2,$3)`, s.origin.Installation,
+		expansionWire(map[string]any{"holder": f.c.holder, "projection": s.origin.Projection, "database": s.origin.Database}), time.Now().Unix())
+	var err error
+	s.p.operation, s.g.until, err = readTenure(ctx, db, s.origin)
+	if err != nil {
+		t.Fatal("tenure", err)
+	}
+	if err = db.QueryRowContext(ctx, "SELECT host(inet_server_addr()),timeline_id FROM pg_catalog.pg_control_checkpoint()").Scan(&s.g.addresses[0], &s.p.timeline); err != nil {
+		t.Fatal(err)
+	}
+	s.p.system, s.p.uid = s.origin.System, s.origin.Database
+	s.g.owner = s.p.operation
+	s.g.primary = expansionPrimary{src, d.VolumeUID, fmt.Sprintf("%08X", s.p.timeline), d.SystemID, s.p.timeline}
+	s.g.replicas[0] = expansionReplica{member: src, storage: d.VolumeUID, fencedOldPrimary: true}
+	clusterSSHStorageMap(pg, "metadata")["generation"] = json.Number("1")
+	clusterSSHStorageMap(pg, "metadata")["resourceVersion"] = "121"
+	pg["spec"] = s.db["spec"]
+	for key, val := range map[string]any{"currentPrimary": src, "targetPrimary": src, "instances": 1, "readyInstances": 1, "systemID": fmt.Sprint(s.origin.System)} {
+		clusterSSHStorageMap(pg, "status")[key] = val
+	}
+	clusterSSHStorageMap(s.cr, "metadata")["generation"] = json.Number("1")
+	clusterSSHStorageMap(clusterSSHStorageMap(s.cr, "metadata"), "annotations")[expansionClosureKey] = expansionWire(s.origin)
+	e := pairCheckpoint(s)
+	e.Operation = f.op
+	e.Seed.OriginalNodeID = node
+	e.Seed.MachineID = member.MachineID
+	e.Handoff.Seed = e.Seed
+	e.Nodes[0].NodeID, e.Enrolled[0].NodeID, e.Database.PrimaryNodeID, e.Database.ReadyNodes[0] = node, node, node, node
+	e.KubeSystemUID, e.Handoff.KubeSystemUID = snap.work.Proof.Source.KubeSystemUID, snap.work.Proof.Source.KubeSystemUID
+	e.Nodes[0] = member
+	e.Enrolled[0] = topologyMember{NodeID: node, UID: member.NodeUID, MachineID: member.MachineID, Name: member.Name, Address: member.Address, VoterID: e.Voters[0].ID}
+	e.Voters[0].Address, e.Voters[0].Name = member.Address, member.Name+"-abcdef01"
+	e.State.Status = "Healthy"
+	e.State.EdgeVIP, e.State.ControlPlaneVIP = snap.work.Source.EdgeVIP, snap.work.Source.ControlVIP
+	e.State.BaselineSHA, e.State.BaselineRelease = snap.work.Source.SHA, snap.work.Source.Release
+	e.ServingSHA, e.ServingRelease = e.State.BaselineSHA, e.State.BaselineRelease
+	e.Database.initial = d
+	e.RecoveryVerified = false
+	obj := objects[recoveryBackups+name]
+	metadata := clusterSSHStorageMap(obj, "metadata")
+	uid := metadata["uid"]
+	calls := 0
+	phase := "pending"
+	k := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost {
+			var wire map[string]any
+			if req.URL.Path != strings.TrimSuffix(recoveryBackups, "/") || calls != 0 || json.NewDecoder(req.Body).Decode(&wire) != nil || clusterSSHStorageMap(wire, "metadata")["name"] != name || db.Stats().InUse != 0 {
+				t.Fatal("duplicate or invalid submission")
+			}
+			calls++
+			var intent string
+			if db.QueryRowContext(ctx, `SELECT details_json::jsonb->>'request' FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_pair_backup' AND state='pending'`, f.op.ID).Scan(&intent) != nil || intent == "" || intent != clusterSSHStorageMap(clusterSSHStorageMap(wire, "metadata"), "annotations")[pairSnapshotAnnotation] {
+				t.Fatal("missing prior intent")
+			}
+			if _, err := f.c.store.transitionClusterOperation(ctx, "operator", f.op.ID, "cancel"); !errors.Is(err, errClusterConflict) {
+				t.Fatal("cancellation released a pending backup submission", err)
+			}
+			metadata["annotations"] = map[string]any{pairSnapshotAnnotation: intent}
+			if lost {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return &http.Response{StatusCode: http.StatusCreated, Body: io.NopCloser(strings.NewReader(expansionWire(obj)))}, nil
+		}
+		if req.Method != http.MethodGet {
+			t.Fatal("unexpected request", req.Method)
+		}
+		data := objects[req.URL.RequestURI()]
+		if req.URL.Path == expansionProjection {
+			data = s.cr
+		}
+		if req.URL.Path == recoveryBackups+name {
+			if !lost && phase == "pending" {
+				return nil, io.ErrUnexpectedEOF
+			}
+			clusterSSHStorageMap(obj, "status")["phase"] = phase
+		}
+		status := http.StatusOK
+		if data == nil {
+			status = http.StatusNotFound
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(expansionWire(data)))}, nil
+	})}}
+	// Every tick discards process-local observations and rebuilds the controller.
+	tick := func() error {
+		evidence := protectedExpansionEvidence{
+			proof: func(context.Context, string, int64) (expansionProof, error) { return s.p, nil },
+			gate:  func(context.Context, *sql.Tx) (expansionGate, error) { return s.g, nil },
+			witness: func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error) {
+				t.Fatal("premature WAL witness")
+				return expansionRead{}, errExpansionHeld
+			}}
+		w, err := evidence.writer(k, s.origin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctrl := clusterController{holder: f.c.holder, store: f.c.store, now: time.Now, startup: &initialControllerStartup{pendingDB: db, resume: func(context.Context) (topologyEvidence, error) { return e, nil }}, runner: &kubernetesClusterStepRunner{kube: k, namespace: "borealis", controllerHolder: f.c.holder, protected: &w}}
+		handled, err := ctrl.advanceProtectedPair(ctx)
+		if !handled {
+			t.Fatal("escaped private lane")
+		}
+		return err
+	}
+	before := expansionWire(f.op.Payload["ssh_preparation_request"])
+	e.CurrentOwner.Generation++
+	if err = tick(); err == nil || calls != 0 {
+		t.Fatal("stale controller")
+	}
+	e.CurrentOwner = s.p.operation
+	e.Nodes[0].BootID = newClusterUUID()
+	if err = tick(); err == nil || calls != 0 {
+		t.Fatal("changed source boot")
+	}
+	e.Nodes[0] = member
+	want := errBackingPending
+	if !lost {
+		want = errExpansionCommit
+	}
+	if err = tick(); !errors.Is(err, want) || calls != 1 {
+		t.Fatal("await backup", err, calls, projectTopology(e, time.Now()))
+	}
+	if _, err = f.c.store.transitionClusterOperation(ctx, "operator", f.op.ID, "cancel"); !errors.Is(err, errClusterConflict) {
+		t.Fatal("cancellation released an unverified backup", err)
+	}
+	settled := func() error {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		return settledExpansionIntents(ctx, tx, s.origin.Installation)
+	}
+	if err = settled(); !errors.Is(err, errExpansionHeld) {
+		t.Fatal("pending backup admitted unrelated work", err)
+	}
+	// A new tenure of the very same controller invalidates a cached proof,
+	// but can reconcile the bound request after observing the new tenure.
+	f.exec(t, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+	 SELECT cluster_id,event_type,state,message,details_json,created_at FROM engine.cluster_operation_events WHERE id=$1`, s.p.operation.Generation)
+	if err = tick(); err == nil || calls != 1 {
+		t.Fatal("expired generation")
+	}
+	s.p.operation, s.g.until, err = readTenure(ctx, db, s.origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ExpectedOwner, e.CurrentOwner, s.g.owner = s.p.operation, s.p.operation, s.p.operation
+	phase = "completed"
+	metadata["uid"] = newClusterUUID()
+	if err = tick(); err == nil {
+		t.Fatal("replaced backup")
+	}
+	metadata["uid"] = uid
+	key := recoveryLonghorn + "snapshots/" + point
+	prior := objects[key]
+	delete(objects, key)
+	if err = tick(); err == nil {
+		t.Fatal("missing backing")
+	}
+	objects[key] = prior
+	refreshPreparedFixture(t, &f)
+	if f.op.State != "waiting" || f.op.Payload[snapshotReceiptKey] != nil {
+		t.Fatal("premature release")
+	}
+	if err = tick(); err != nil {
+		t.Fatal("recovery", err)
+	}
+	refreshPreparedFixture(t, &f)
+	receipt := clusterSSHStorageMap(f.op.Payload, snapshotReceiptKey)
+	if calls != 1 || f.op.CurrentStep != clusterSSHPreparationOperationStep || !pairAwaitingTargets(f.op) || before != expansionWire(f.op.Payload["ssh_preparation_request"]) || !pairRecoverySource(d, s.origin, node, receipt) || receipt["backup_uid"] != uid {
+		t.Fatal("missing exact atomic recovery point", calls, f.op.State)
+	}
+	if err = settled(); err != nil {
+		t.Fatal("verified backup blocked admission", err)
+	}
+	if _, err = f.c.store.claimFencedSSHPreparation(ctx, f.op, f.c.holder, newClusterUUID()); err != nil {
+		t.Fatal("prepared claim", err)
+	}
+}
+
+// Follow an actual queued (or committed, response-lost) reservation. Only
+// the inspection transition may run. Nothing here reports hosts as joined.
+func checkQueuedPairInspection(t *testing.T, ctx context.Context, db *sql.DB, s *expansionTrial, source clusterSSHQueueSource, id, address string) {
+	t.Helper()
+	o := s.origin
+	if _, err := db.ExecContext(ctx, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+ VALUES($1,'controller_tenure','succeeded','fixture',$2,$3)`, o.Installation,
+		expansionWire(map[string]any{"holder": s.g.owner.Holder, "projection": o.Projection, "database": o.Database}), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	s.p.operation, s.g.until, err = readTenure(ctx, db, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.g.owner = s.p.operation
+	s.g.addresses[0] = address
+	s.g.primary = expansionPrimary{"borealis-postgres-1", newClusterUUID(), fmt.Sprintf("%08X", s.p.timeline), o.System, s.p.timeline}
+	e := pairCheckpoint(s)
+	e.State.Status, e.State.EdgeVIP, e.State.ControlPlaneVIP = source.Status, source.EdgeVIP, source.ControlVIP
+	e.ServingSHA, e.State.BaselineSHA, e.ServingRelease, e.State.BaselineRelease = source.SHA, source.SHA, source.Release, source.Release
+	e.Database.initial = firstDatabase{NodeID: e.Database.PrimaryNodeID, ClusterUID: o.Database, SystemID: o.System, VolumeUID: s.g.primary.storage}
+	e.RecoveryVerified = false
+	w := expansionWriter{origin: o, proof: s.p, runtime: new(expansionRuntime),
+		witness: func(context.Context, *sql.Tx, expansionObservation) (expansionRead, error) {
+			t.Fatal("WAL before inspection")
+			return expansionRead{}, errExpansionHeld
+		},
+		observe: func(context.Context, *sql.Tx) (expansionObservation, error) {
+			return expansionObservation{gate: s.g, database: s.db, cluster: s.cr}, nil
+		}}
+	c := clusterController{holder: s.g.owner.Holder, now: time.Now, startup: &initialControllerStartup{pendingDB: db, resume: func(context.Context) (topologyEvidence, error) { return e, nil }},
+		runner: &kubernetesClusterStepRunner{kube: &kubernetesAPIClient{}, actionImage: "registry.example/borealis@sha256:" + strings.Repeat("a", 64), namespace: "borealis", controllerHolder: s.g.owner.Holder, protected: &w}}
+	for _, step := range []string{"preflight", "preflight", clusterSSHInspectionOperationStep} {
+		if err := db.QueryRowContext(ctx, "SELECT state,current_step FROM engine.cluster_operations WHERE id=$1", id).Scan(&e.Operation.State, &e.Operation.CurrentStep); err != nil || e.Operation.CurrentStep != step {
+			t.Fatal("unexpected phase", err, e.Operation.State, e.Operation.CurrentStep)
+		}
+		if ok, err := c.advanceProtectedPair(ctx); !ok || err != nil {
+			t.Fatal("inspection", step, err)
+		}
+	}
+	var starts int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_inspection_started'", id).Scan(&starts); err != nil || starts != 1 {
+		t.Fatal("inspection started", starts, err)
+	}
+}

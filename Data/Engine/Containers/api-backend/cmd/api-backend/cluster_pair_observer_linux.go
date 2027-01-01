@@ -16,7 +16,7 @@ import (
 
 // Existing operations and previously admitted membership must remain
 // observable on cold startup. Do not advertise fresh pair enqueue until
-// the inspection and recovery-point producers can also run from that host.
+// the approved VIP transition and scoped inspection workers are available.
 // selectProof retains its checkpoint reader only for an identified pair.
 func (b *coldRuntime) recoveryWriter() (expansionWriter, error) {
 	w, err := (protectedExpansionEvidence{gate: b.locked, proof: b.pairProof, witness: b.pairCheckpoint}).writer(b.k, b.a.Origin)
@@ -62,8 +62,7 @@ func (b *coldRuntime) checkRecovery(ctx context.Context, op clusterControllerOpe
 		d, f := b.a.Storage, b.a.Origin
 		r := nestedMap(op.Payload, snapshotReceiptKey)
 		if !sourceJSONEqual(r["attempt"], coerceInt64(r["attempt"])) || op.State != "running" || !(clusterSSHPreparedAuthorityPhase(op.CurrentStep) || op.CurrentStep == clusterActivateMemberBoot) ||
-			d.ClusterUID != f.Database || d.SystemID != f.System || d.NodeID != b.a.Member.NodeID || d.VolumeHandle != "pvc-"+d.ClaimUID ||
-			r["cluster_uid"] != d.ClusterUID || r["claim_uid"] != d.ClaimUID || r["pv_uid"] != d.PVUID || r["volume_uid"] != d.VolumeUID {
+			!pairRecoverySource(d, f, b.a.Member.NodeID, r) {
 			return errExpansionHeld
 		}
 	} else if op.Kind == "engine_update" && textInSet(op.CurrentStep, "preflight", "pre_change_snapshot") {
@@ -163,13 +162,16 @@ func (b *coldRuntime) observePair(ctx context.Context, e *topologyEvidence, peer
 	if v == nil || len(peers) != 3 || !slices.Equal(v.roster, e.Voters) || !v.applies(e.CurrentOwner, e.LeaseUntil, time.Now()) {
 		return nil, errBootstrapPassive
 	}
-	var source clusterSSHSourceMember
+	var source, local clusterSSHSourceMember
 	for _, n := range peers {
+		if n.NodeID == b.controller.member.NodeID {
+			local = n
+		}
 		if n.NodeID == a.Member.NodeID {
 			source = n
 		}
 	}
-	if source.BootID != v.boot {
+	if local.BootID != v.boot || v.joined != e.joined {
 		b.voter.CompareAndSwap(v, nil)
 		return nil, errBootstrapPassive
 	}
@@ -231,7 +233,7 @@ func (b *coldRuntime) observePair(ctx context.Context, e *topologyEvidence, peer
 		e.Fenced = true
 		return []expansionMember{{a.Member.NodeID, primary, address}}, nil
 	}
-	if !sample.drained || !managedFailoverQuorum(db) || !sourceJSONEqual(status["instances"], 3) || !sourceJSONEqual(status["readyInstances"], 3) {
+	if !sample.drained || !managedFailoverQuorum(db) || !sourceJSONEqual(status["instances"], 3) {
 		return nil, errExpansionHeld
 	}
 	members, err := b.expandedPlacements(ctx, get, db, peers, sample)
@@ -249,7 +251,11 @@ func (b *coldRuntime) observePair(ctx context.Context, e *topologyEvidence, peer
 	}
 	if sample.admission != "" && sample.protected {
 		e.Database.Synchronous = true
-		e.Database.ReadyNodes = []string{members[0].nodeID, members[1].nodeID, members[2].nodeID}
+		for _, member := range members[1:] {
+			if member.member != sample.unavailable {
+				e.Database.ReadyNodes = append(e.Database.ReadyNodes, member.nodeID)
+			}
+		}
 	}
 	return members, ctx.Err()
 }
@@ -268,7 +274,7 @@ func (b *coldRuntime) expandedPlacements(ctx context.Context, get initialGet, db
 		return nil, errExpansionHeld
 	}
 	pods = slices.DeleteFunc(pods, initialCompletedPod)
-	runtime, why := observePostgresPlacements(clusterSSHSourceCohort{Members: peers}, db, pods, true)
+	runtime, why := observePostgresPlacements(clusterSSHSourceCohort{Members: peers}, db, pods, true, sample.admission != "" && sample.pairStep == "")
 	if why != "" || runtime.Owner.UID != f.Database || runtime.Claims[sample.primary.member] != a.Member.Name {
 		return nil, errExpansionHeld
 	}
@@ -318,6 +324,7 @@ func (b *coldRuntime) expandedPlacements(ctx context.Context, get initialGet, db
 	if next != 3 || members[0].nodeID != a.Member.NodeID {
 		return nil, errExpansionHeld
 	}
+	sample.unavailable = runtime.unavailable
 	return members, ctx.Err()
 }
 
@@ -327,14 +334,38 @@ func (b *coldRuntime) expandedPlacements(ctx context.Context, get initialGet, db
 func (s *coldPrimary) bindReplay(w expansionWriter, o expansionObservation, policy string, senders []expansionSender) bool {
 	m, ok := w.walReceipt(o.database, "protect replicas")
 	if !ok || m.WAL.History != "00000001" || m.WAL.Timeline != 1 || m.WAL.Primary != s.primary.member || m.WAL.Storage != s.primary.storage ||
-		s.primary.timeline != 1 || s.primary.history != m.WAL.History || s.primary.system != w.origin.System || s.replicas[0].replay < m.WAL.Flush ||
-		!alignedExpansionSenders(s.expansionGate, expansionSQL{address: s.addresses[0], policy: policy}, senders, m.WAL.Flush) {
+		s.primary.timeline != 1 || s.primary.history != m.WAL.History || s.primary.system != w.origin.System || s.replicas[0].replay < m.WAL.Flush {
 		return false
+	}
+	if s.unavailable == "" {
+		if !alignedExpansionSenders(s.expansionGate, expansionSQL{address: s.addresses[0], policy: policy}, senders, m.WAL.Flush) {
+			return false
+		}
+	} else {
+		eligible, ok := publishedExpansionStandbys(o.database, o.publication, w.origin, s.primary.member, 2)
+		if !ok || eligible[s.unavailable] || s.admission != m.Owner.ID || s.admittedAttempt != m.Owner.Attempt || s.pairStep != "" {
+			return false
+		}
+		assigned, ready := map[string]string{}, map[string]string{}
+		for i := 1; i < len(s.replicas); i++ {
+			name := s.replicas[i].member
+			assigned[name] = s.addresses[i]
+			if name != s.unavailable {
+				ready[name] = s.addresses[i]
+			}
+		}
+		if len(assigned) != 2 || len(ready) != 1 || !synchronousExpansion(policy, s.primary.member, eligible, assigned, ready, senders, m.WAL.Flush) {
+			return false
+		}
 	}
 	p := w.acknowledged(m.WAL, m.Target.Revision)
 	s.replicas[0].acknowledged = p.marker
 	for i := 1; i < len(s.replicas); i++ {
 		r := &s.replicas[i]
+		if r.member == s.unavailable {
+			*r = expansionReplica{member: r.member, storage: r.storage}
+			continue
+		}
 		var replay uint64
 		for _, sender := range senders {
 			if sender.name == r.member && sender.address == s.addresses[i] {
@@ -363,7 +394,8 @@ func (b *coldRuntime) observeDurability(ctx context.Context, e *topologyEvidence
 		return errExpansionHeld
 	}
 	quorum, err := initialKubeReader(ctx, b.k)(expansionPublicationPath)
-	if err != nil || !expansionPublication(db, quorum, f, s.primary.member, s.replicas) {
+	o.publication = quorum
+	if err != nil || s.unavailable == "" && !expansionPublication(db, quorum, f, s.primary.member, s.replicas) {
 		return errExpansionHeld
 	}
 	tx, err := b.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -384,7 +416,7 @@ func (b *coldRuntime) observeDurability(ctx context.Context, e *topologyEvidence
 		return errExpansionHeld
 	}
 	s.protected = true
-	proof := renewalProof{owner: owner, lineup: s.lineup(), addresses: s.addresses, fence: base.transition(history.ID, true), policy: policy, stamp: expansionAnnotation(db, expansionReceiptKey)}
+	proof := renewalProof{unavailable: s.unavailable, owner: owner, lineup: s.lineup(), addresses: s.addresses, fence: base.transition(history.ID, true), policy: policy, stamp: expansionAnnotation(db, expansionReceiptKey)}
 	if prior := b.canary.Load(); prior.covers(proof, e.ObservedAt, e.LeaseUntil, point, s.replicas) {
 		if prior.until.Before(e.ValidUntil) {
 			e.ValidUntil = prior.until
@@ -428,6 +460,7 @@ func (b *coldRuntime) admittedVoters(ctx context.Context, e *topologyEvidence, s
 	if err != nil || !ok || len(live) != 3 {
 		return nil, errors.Join(errBootstrapPassive, err)
 	}
+	var peers []clusterSSHSourceMember
 	for _, r := range receipt.Members {
 		n := enrolled[r.NodeID]
 		if len(n) != 2 || n[0] != r.NodeName {
@@ -445,6 +478,14 @@ func (b *coldRuntime) admittedVoters(ctx context.Context, e *topologyEvidence, s
 			for _, t := range prepared.Targets {
 				if t.TargetID == r.TargetID && t.Prejoin != nil {
 					x := t.Prejoin.Receipt
+					if r.NodeID == b.controller.member.NodeID {
+						j, err := x.VoterPreparation(t.Prejoin.Expected)
+						if err != nil || t.Prejoin.Expected.KubeSystemUID != a.Namespace || j.Admission != s.admission || j.Attempt != s.admittedAttempt || e.Operation.ID != "" ||
+							t.Prejoin.Expected.Source.Release != e.ServingRelease || t.Prejoin.Expected.Source.SourceSHA != e.ServingSHA {
+							return nil, errExpansionHeld
+						}
+						e.joined = j
+					}
 					m = topologyMember{NodeID: r.NodeID, UID: x.Node.NodeUID, Name: x.Node.Hostname, Address: x.Node.Address, MachineID: x.Node.MachineID, VoterID: x.MemberID}
 					vote = clusterbootstrap.K3sEtcdMember{ID: m.VoterID, Name: x.MemberName, Address: m.Address}
 				}
@@ -461,20 +502,24 @@ func (b *coldRuntime) admittedVoters(ctx context.Context, e *topologyEvidence, s
 			if !ok || id.UID != m.UID || id.Name != m.Name {
 				continue
 			}
-			boot, ok := currentVoterNode(obj, m, vote.Name)
-			if !ok || nestedMap(nestedMap(obj, "status"), "nodeInfo")["kubeletVersion"] != clusterbootstrap.K3sPins().Version {
+			boot, ok := voterNodeIdentity(obj, m, vote.Name)
+			if !ok || boot == "" && (s.pairStep != "" || m.NodeID == b.controller.member.NodeID) || nestedMap(nestedMap(obj, "status"), "nodeInfo")["kubeletVersion"] != clusterbootstrap.K3sPins().Version {
 				return nil, errExpansionHeld
 			}
-			e.Nodes = append(e.Nodes, clusterSSHSourceMember{NodeID: m.NodeID, Name: m.Name, NodeUID: m.UID, MachineID: m.MachineID, Address: m.Address, BootID: boot})
+			peer := clusterSSHSourceMember{NodeID: m.NodeID, Name: m.Name, NodeUID: m.UID, MachineID: m.MachineID, Address: m.Address, BootID: boot}
+			peers = append(peers, peer)
+			if boot != "" {
+				e.Nodes = append(e.Nodes, peer)
+			}
 			e.Enrolled = append(e.Enrolled, m)
 			e.Voters = append(e.Voters, vote)
 			break
 		}
 	}
 	e.KubeSystemUID = a.Namespace
-	if len(pairRoster(*e)) != 3 {
+	if len(e.Nodes) < 2 || len(pairRoster(*e)) != 3 {
 		return nil, errExpansionHeld
 	}
 	slices.SortFunc(e.Voters, func(i, j clusterbootstrap.K3sEtcdMember) int { return strings.Compare(i.Address, j.Address) })
-	return e.Nodes, ctx.Err()
+	return peers, ctx.Err()
 }

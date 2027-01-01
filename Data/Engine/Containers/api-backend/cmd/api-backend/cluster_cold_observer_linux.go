@@ -35,11 +35,11 @@ type coldRuntime struct {
 // primary. It cannot describe a standby, prove a fork or certify a client
 // acknowledgement. It expires with the observation and never issues a grant.
 type coldPrimary struct {
-	recovery            bool
-	pairStep, admission string
-	admittedAttempt     int64
+	recovery                       bool
+	pairStep, pairState, admission string
+	admittedAttempt                int64
 	expansionGate
-	flush string
+	flush, unavailable string
 }
 
 // A lease can be acquired with incomplete readiness. An absent, expired
@@ -62,8 +62,8 @@ func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expa
  AND t.proof->>'database'=$3 AND t.proof->>'projection'=$4`
 	args := []any{f.Installation, clusterControllerLeaseName, f.Database, f.Projection}
 	if update != nil && update.Kind == "ssh_onboarding" {
-		query += ` AND op.kind='ssh_onboarding' AND op.finished_at IS NULL AND op.state='running' AND op.current_step=$5`
-		args = append(args, update.CurrentStep)
+		query += ` AND op.kind='ssh_onboarding' AND op.finished_at IS NULL AND op.state=$6 AND op.current_step=$5`
+		args = append(args, update.CurrentStep, update.State)
 	} else if update != nil && update.ID != "" {
 		query += ` AND op.kind='engine_update' AND op.finished_at IS NULL AND op.state=$5 AND op.current_step=$6
  AND op.target_release=$7 AND op.target_sha=$8`
@@ -86,8 +86,8 @@ func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expa
 			query += " AND s.active_size=1"
 		}
 		if primary.pairStep != "" {
-			query += ` AND op.kind='ssh_onboarding' AND op.state='running' AND op.finished_at IS NULL AND op.current_step=$9`
-			args = append(args, primary.pairStep)
+			query += ` AND op.kind='ssh_onboarding' AND op.state=$10 AND op.finished_at IS NULL AND op.current_step=$9`
+			args = append(args, primary.pairStep, primary.pairState)
 		} else if primary.admission != "" {
 			query += ` AND s.active_operation_id IS NULL AND s.config_json::jsonb->>'current_admission_operation_id'=$9`
 			args = append(args, primary.admission)
@@ -216,18 +216,20 @@ func (b *coldRuntime) singleton(ctx context.Context, get initialGet, e *topology
 		return zero, errExpansionHeld
 	}
 	e.Enrolled = []topologyMember{m}
-	e.Nodes = []clusterSSHSourceMember{{Name: m.Name, NodeID: m.NodeID, NodeUID: m.UID, Address: m.Address, MachineID: m.MachineID}}
+	e.Nodes = []clusterSSHSourceMember{{Name: m.Name, NodeID: m.NodeID, NodeUID: m.UID, Address: m.Address, MachineID: m.MachineID, BootID: v.boot}}
 	e.Voters = []clusterbootstrap.K3sEtcdMember{{ID: m.VoterID, Name: a.VoterName, Address: m.Address}}
 	e.KubeSystemUID, e.ProjectionUID, e.ProjectedGeneration = a.Namespace, f.Projection, a.Seed.Generation
 	e.Projection = observationPresent
-	e.Database = databaseAuthority{ClusterUID: f.Database, SystemID: f.System, PrimaryNodeID: m.NodeID, ReadyNodes: []string{m.NodeID}}
+	e.Database = databaseAuthority{initial: storage, ClusterUID: f.Database, SystemID: f.System, PrimaryNodeID: m.NodeID, ReadyNodes: []string{m.NodeID}}
 	e.DatabaseSystemID = f.System
 	e.Quorum, e.Fenced = true, true
 	return expansionMember{m.NodeID, primary, ip}, nil
 }
 
 func (b *coldRuntime) workloads(ctx context.Context, get initialGet, e *topologyEvidence, peers []clusterSSHSourceMember) error {
-	p := initialControllerPlan{member: b.a.Member, apiServiceUID: b.a.APIServiceUID, webServiceUID: b.a.WebServiceUID, images: b.a.Images}
+	local := b.a
+	local.Member = b.controller.member
+	p := initialControllerPlan{member: local.Member, apiServiceUID: b.a.APIServiceUID, webServiceUID: b.a.WebServiceUID, images: b.a.Images}
 	var err error
 	if b.revision != b.a.Seed.SourceSHA || b.a.Release != e.ServingRelease {
 		p.images, err = b.pins.images(ctx, e.ServingRelease, b.revision)
@@ -236,7 +238,14 @@ func (b *coldRuntime) workloads(ctx context.Context, get initialGet, e *topology
 		}
 	}
 	names := []string{p.member.Name}
+	unavailable := ""
 	for _, n := range peers {
+		if n.BootID == "" && e.State.ActiveSize == 3 {
+			if unavailable != "" || n.Name == p.member.Name || e.Operation.ID != "" || len(e.Nodes) != 2 || len(peers) != 3 {
+				return errBootstrapPassive
+			}
+			unavailable = n.Name
+		}
 		if n.Name != p.member.Name {
 			names = append(names, n.Name)
 		}
@@ -256,17 +265,17 @@ func (b *coldRuntime) workloads(ctx context.Context, get initialGet, e *topology
 		p.member.Name = name
 		for _, role := range permanentRoles {
 			ready, err := p.roleOnTarget(get, role, b.revision, deps[name][role], pods[name][role], true)
-			if !ready || err != nil {
+			if err != nil || ready != (name != unavailable) {
 				return errors.Join(errBootstrapPassive, err)
 			}
-			if name == b.a.Member.Name && role == "api-backend" {
-				e.KeysVerified = b.api.matches(pods[name][role], b.a, b.revision, time.Now())
+			if name == local.Member.Name && role == "api-backend" {
+				e.KeysVerified = b.api.matches(pods[name][role], local, b.revision, time.Now())
 				e.Unlocked = e.KeysVerified
 			}
 		}
 	}
 	e.WorkloadsReady = true
-	e.EdgeReady, err = p.setupFleetRoutes(get, pods)
+	e.EdgeReady, err = p.setupFleetRoutes(get, pods, unavailable)
 	if err != nil || !e.EdgeReady {
 		return errors.Join(errBootstrapPassive, err)
 	}
@@ -283,7 +292,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	fail := func(err error) (topologyEvidence, []expansionMember, error) {
 		return topologyEvidence{}, nil, errors.Join(errBootstrapPassive, err)
 	}
-	a, f := b.a, b.a.Origin
+	a, f, local := b.a, b.a.Origin, b.controller.member
 	e := topologyEvidence{Seed: a.Seed, ObservedAt: now, ValidUntil: now.Add(clusterControllerLeaseRenewInterval),
 		Handoff: bootstrapDecision{Seed: a.Seed, DatabaseUID: f.Database, ProjectionUID: f.Projection, KubeSystemUID: a.Namespace, Action: bootstrapController}}
 	s := &e.State
@@ -306,13 +315,13 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
  AND n.id=$2 AND n.node_name=$3 AND n.management_ip=$4
  AND s.config_json::jsonb->>'initial_origin'=$5 AND (s.config_json::jsonb->>'expansion_drain'=$6 OR o.kind='ssh_onboarding' OR s.active_size=3)
  AND s.config_json::jsonb->>'k3s_version'=$7 AND s.config_json::jsonb ? 'initial_completion'
- AND ((s.active_operation_id IS NULL AND s.status='Healthy' AND n.application_state='active'
+ AND ((s.active_operation_id IS NULL AND (s.status='Healthy' OR (s.active_size=3 AND s.status IN ('Degraded Quorum','Degraded Database'))) AND n.application_state='active'
  AND coalesce(n.drain_reason,'')='' AND n.release_tag=s.baseline_release AND n.release_sha=s.baseline_sha)
  OR ((o.kind='ssh_onboarding' OR (o.kind='engine_update' AND s.active_size=1)) AND o.finished_at IS NULL))
  AND NOT pg_is_in_recovery() AND current_setting('synchronous_commit')='on'
  AND (current_setting('synchronous_standby_names')='' OR o.kind='ssh_onboarding' OR s.active_size=3) AND current_setting('transaction_read_only')='off'
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$8
- AND current_database()='borealis' AND current_user='borealis'`, f.Installation, a.Member.NodeID, a.Member.Name, a.Member.Address, expansionWire(a), expansionWire(f), clusterbootstrap.K3sPins().Version, strconv.FormatUint(f.System, 10)).Scan(
+ AND current_database()='borealis' AND current_user='borealis'`, f.Installation, local.NodeID, local.Name, local.Address, expansionWire(a), expansionWire(f), clusterbootstrap.K3sPins().Version, strconv.FormatUint(f.System, 10)).Scan(
 		&s.ClusterID, &s.Enabled, &s.Status, &s.ActiveSize, &s.DesiredSize, &s.ControlPlaneVIP, &s.EdgeVIP, &s.BaselineRelease, &s.BaselineSHA, &s.HMRState, &s.ActiveOperation, &storageNode,
 		&op.Kind, &op.State, &op.CurrentStep, &op.Attempt, &op.TargetRelease, &op.TargetSHA, &raw, &address, &history, &flush, &completion, &drain, &policy, &admitted)
 	if err != nil {
@@ -322,7 +331,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	timeline, err = strconv.ParseUint(history, 16, 32)
 	// A fresh initdb timeline has no parent. A recovered timeline needs the
 	// independently verified ancestry and acknowledged witness, never a guess.
-	if err != nil || !validFlush || timeline != 1 || storageNode != a.Member.NodeID || !clusterControllerSHARegex.MatchString(b.revision) {
+	if err != nil || !validFlush || timeline != 1 || storageNode != local.NodeID || !clusterControllerSHARegex.MatchString(b.revision) {
 		return fail(errExpansionHeld)
 	}
 	e.SQL = observationPresent
@@ -333,7 +342,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	e.Operation = op
 	e.ServingRelease, e.ServingSHA = s.BaselineRelease, b.revision
 	if op.ID != "" {
-		if !textInSet(op.State, "queued", "running") || op.Attempt <= 0 || !vipScopeUUID(op.ID) {
+		if (!pairInspection(op) && op.State != "running" && !(op.Kind == "engine_update" && op.State == "queued")) || op.Attempt <= 0 || !vipScopeUUID(op.ID) {
 			return fail(errExpansionHeld)
 		}
 		if op.Kind == "engine_update" && b.revision == op.TargetSHA {
@@ -349,7 +358,13 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	}
 	sample := coldPrimary{flush: flush}
 	var peers []clusterSSHSourceMember
-	if op.Kind == "ssh_onboarding" || s.ActiveSize == 3 {
+	if pairInspection(op) || pairAwaitingTargets(op) {
+		// The live voter proof must still show the exact singleton.
+		if s.ActiveSize != 1 || admitted != "" || policy != "" || drain != expansionWire(f) {
+			return fail(errExpansionHeld)
+		}
+		sample.pairStep, sample.pairState = op.CurrentStep, op.State
+	} else if op.Kind == "ssh_onboarding" || s.ActiveSize == 3 {
 		opID := op.ID
 		if opID == "" {
 			opID = admitted
@@ -360,7 +375,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 		if _, ok := f.cycle(opID, sample.sql); !ok {
 			return fail(errExpansionHeld)
 		}
-		sample.pairStep = op.CurrentStep
+		sample.pairStep, sample.pairState = op.CurrentStep, op.State
 		if s.ActiveSize == 3 {
 			if op.ID != "" && (admitted != "" || op.CurrentStep != clusterActivateMemberBoot || s.Status != "Pending Quorum") {
 				return fail(errExpansionHeld)
@@ -419,7 +434,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 	// controller, current membership, storage, primary, veto and tenure.
 	// Do not scan the application fleet twice per tick. This partial view
 	// has no serving proof and must never publish a transaction sample.
-	if leaseOnly && (op.ID == "" || peers != nil) {
+	if leaseOnly && (op.ID == "" || op.Kind == "ssh_onboarding") {
 		if ctx.Err() != nil || !time.Now().Before(e.ValidUntil) {
 			return fail(ctx.Err())
 		}
@@ -430,7 +445,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 		// never grants serving authority or proves completed maintenance.
 		e.WorkloadsReady, e.EdgeReady = false, false
 	}
-	if op.ID != "" {
+	if op.ID != "" && !pairInspection(op) {
 		e.RecoveryVerified = b.checkRecovery(ctx, op) == nil
 	}
 	if ctx.Err() != nil || !time.Now().Before(e.ValidUntil) {
@@ -452,6 +467,7 @@ func (b *coldRuntime) observe(parent context.Context, leaseOnly bool) (topologyE
 // and operation. The live Node UID, boot, kube-system and closure epoch
 // are rechecked by singleton. An expired lease can reach acquisition only.
 type coldVoter struct {
+	joined                  clusterbootstrap.VoterPreparation
 	roster                  []clusterbootstrap.K3sEtcdMember
 	acquisition             bool
 	completion, release     string
@@ -473,6 +489,29 @@ func stagedVoterTarget(op clusterControllerOperation, node string) bool {
 		textInSet(step, "redeploy_revision", "inspect_candidate_health", "minimum_candidate_soak", "promote_candidate")
 }
 
+// A surviving peer has its own Deployment and installed admission journal.
+// Never lend it the founder’s bootstrap receipt or post-seal privileges.
+func (b *coldRuntime) voterIdentity(e *topologyEvidence) (topologyMember, string, bool) {
+	a, p := b.a, b.controller
+	if p.member == a.Member {
+		return p.member, a.VoterName, p.deploymentUID == a.Deployment && e.joined == (clusterbootstrap.VoterPreparation{})
+	}
+	m := pairRoster(*e)[p.member.NodeID]
+	j := e.joined
+	if e.State.ActiveSize != 3 || e.Operation.ID != "" || e.State.ActiveOperation != "" || m.Source || m.NodeID == "" ||
+		m.Name != p.member.Name || m.Address != p.member.Address || m.NamespaceUID != a.Namespace ||
+		p.deploymentUID == a.Deployment || !vipScopeUUID(p.deploymentUID) ||
+		j.ID == 0 || j.ID != m.VoterID || j.Name != m.VoterName || j.Admission != e.State.Config["current_admission_operation_id"] {
+		return topologyMember{}, "", false
+	}
+	for _, n := range e.Nodes {
+		if n.NodeID == m.NodeID && n.NodeUID == m.UID && n.MachineID == m.MachineID && n.Address == m.Address && n.Name == m.Name {
+			return m.topologyMember, m.VoterName, true
+		}
+	}
+	return topologyMember{}, "", false
+}
+
 // Serialize refreshes from renewal and admission. A sample taken without a
 // current lease only supplies evidence for the conditional acquisition. A
 // successful acquisition changes the generation and requires a new sample.
@@ -480,9 +519,12 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	b.refresh.Lock()
 	defer b.refresh.Unlock()
 	a, p := b.a, b.controller
-	if reader == nil || b.k == nil || observe == nil || p.member != a.Member || p.deploymentUID != a.Deployment || !clusterControllerSHARegex.MatchString(b.revision) {
+	local, name, ok := b.voterIdentity(e)
+	if !ok || reader == nil || b.k == nil || observe == nil || !clusterControllerSHARegex.MatchString(b.revision) {
+		b.voter.Store(nil)
 		return errBootstrapPassive
 	}
+	p.member = local
 	op := &e.Operation
 	owner, exp, err := currentTenure(ctx, reader, a.Origin, nil, op)
 	now := time.Now()
@@ -497,7 +539,7 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if len(expected) == 0 {
 		expected = []clusterbootstrap.K3sEtcdMember{{ID: a.Member.VoterID, Name: a.VoterName, Address: a.Member.Address}}
 	}
-	if v := b.voter.Load(); v != nil && !v.acquisition && slices.Equal(v.roster, expected) && v.completion == completion && v.release == e.ServingRelease &&
+	if v := b.voter.Load(); v != nil && !v.acquisition && v.joined == e.joined && slices.Equal(v.roster, expected) && v.completion == completion && v.release == e.ServingRelease &&
 		v.step == op.CurrentStep && v.target == op.TargetRelease && v.targetSHA == op.TargetSHA && v.applies(owner, exp, now) && v.until.Sub(now) > clusterControllerLeaseRenewInterval {
 		e.CurrentOwner, e.LeaseUntil = owner, exp
 		return ctx.Err()
@@ -514,6 +556,10 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 		InitialRequest: clusterbootstrap.InitialRequest{Revision: b.revision, Action: clusterbootstrap.ObserveInitial, Nonce: newClusterUUID(), Binding: initialDigest(a.initialIntent), Node: p.member.Name, Deployment: p.deploymentUID, Container: container, ControllerPod: p.podUID, Holder: b.holder, Expires: deadline.UnixMilli()},
 		Installation:   a.Seed.ClusterID, Namespace: a.Namespace, NodeUID: p.member.UID, ReplicaSet: rs, Completion: completion, Release: e.ServingRelease, Address: p.member.Address,
 		Operation: owner.ID, Owner: owner.Holder, Attempt: owner.Attempt, Generation: owner.Generation, LeaseUntil: exp.UnixMilli(), Acquisition: !now.Before(exp),
+	}
+	if e.joined.ID != 0 {
+		j := e.joined
+		q.Joined = &j
 	}
 	if len(expected) > 1 {
 		for _, peer := range expected {
@@ -536,8 +582,8 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	}
 	ans, err := observe(ctx, q)
 	r := ans.Roster
-	if err != nil || !vipScopeUUID(ans.Boot) || !r.Voting || r.LocalID != a.Member.VoterID || !slices.Equal(r.Members, expected) ||
-		!slices.Contains(expected, clusterbootstrap.K3sEtcdMember{ID: a.Member.VoterID, Name: a.VoterName, Address: p.member.Address}) {
+	if err != nil || !vipScopeUUID(ans.Boot) || !r.Voting || r.LocalID != local.VoterID || !slices.Equal(r.Members, expected) ||
+		!slices.Contains(expected, clusterbootstrap.K3sEtcdMember{ID: local.VoterID, Name: name, Address: local.Address}) {
 		return errors.Join(errBootstrapPassive, err)
 	}
 	// A delayed reply cannot cross a takeover, renewal from expiry or change
@@ -550,13 +596,21 @@ func (b *coldRuntime) refreshVoter(ctx context.Context, e *topologyEvidence, com
 	if q.Acquisition {
 		until = deadline
 	}
-	b.voter.Store(&coldVoter{roster: slices.Clone(r.Members), acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, step: op.CurrentStep, target: op.TargetRelease, targetSHA: op.TargetSHA, owner: owner, boot: ans.Boot, until: until})
+	b.voter.Store(&coldVoter{joined: e.joined, roster: slices.Clone(r.Members), acquisition: q.Acquisition, completion: completion, release: e.ServingRelease, step: op.CurrentStep, target: op.TargetRelease, targetSHA: op.TargetSHA, owner: owner, boot: ans.Boot, until: until})
 	e.CurrentOwner, e.LeaseUntil = current, lease
 	return nil
 }
 
 // Use the same live identity checks in singleton and admitted observations.
 func currentVoterNode(node map[string]any, m topologyMember, name string) (string, bool) {
+	boot, ok := voterNodeIdentity(node, m, name)
+	return boot, ok && boot != ""
+}
+
+// An explicit Ready=False/Unknown is evidence of an unavailable member,
+// never a reason to remove its vote. Missing or contradictory evidence
+// rejects the whole observation, including in an admitted cluster.
+func voterNodeIdentity(node map[string]any, m topologyMember, name string) (string, bool) {
 	id, ok := clusterSSHStorageMetadata(node, "v1", "Node", "")
 	ann := nestedMap(nestedMap(node, "metadata"), "annotations")
 	status := nestedMap(node, "status")
@@ -564,7 +618,7 @@ func currentVoterNode(node map[string]any, m topologyMember, name string) (strin
 	boot := clusterSSHStorageText(info, "bootID")
 	if !ok || id.Name != m.Name || id.UID != m.UID || !vipScopeUUID(boot) || info["machineID"] != m.MachineID ||
 		!clusterbootstrap.ValidK3sMemberName(name, m.Name) || ann["etcd.k3s.cattle.io/node-name"] != name || ann["etcd.k3s.cattle.io/remove"] != nil || ann["etcd.k3s.cattle.io/removed-node-name"] != nil ||
-		!validSourceConditions(status) || !sourceConditionTrue(status, "Ready") || !sourceConditionTrue(status, "EtcdIsVoter") {
+		!validSourceConditions(status) || !sourceConditionTrue(status, "EtcdIsVoter") {
 		return "", false
 	}
 	internal := 0
@@ -577,5 +631,14 @@ func currentVoterNode(node map[string]any, m topologyMember, name string) (strin
 			}
 		}
 	}
-	return boot, internal == 1
+	for _, raw := range anySlice(status["conditions"]) {
+		condition, _ := raw.(map[string]any)
+		if condition["type"] == "Ready" {
+			if condition["status"] != "True" {
+				boot = ""
+			}
+			return boot, internal == 1
+		}
+	}
+	return "", false
 }

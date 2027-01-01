@@ -133,6 +133,7 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
 // through a flush point sampled *after* acknowledgement. Restart loses only
 // this transient proof. The next renewal supplies a new canary.
 type renewalProof struct {
+	unavailable   string // a changed Ready set needs a new synchronous renewal
 	owner         operationOwner
 	lineup        expansionLineup
 	addresses     [3]string

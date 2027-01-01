@@ -282,20 +282,11 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 		return err
 	}
 	defer tx.Rollback()
-	o, err := w.observe(ctx, tx)
+	o, row, err := w.pendingSingleton(ctx, tx, e)
 	if err != nil {
 		return err
 	}
-	g := o.gate
-	f, ok := readExpansionClosure(o.cluster, o.database, w.origin)
-	if !ok || f != w.origin || !g.settled || g.protected || g.pending != nil || g.current != nil || g.owner.Holder != u.holder || g.owner.Generation != u.owner.Generation ||
-		g.primary.timeline != e.Database.Timeline || !sourceJSONEqual(nestedMap(o.database, "spec")["instances"], 1) {
-		return errExpansionHeld
-	}
-	row, err := readExpansionSQL(ctx, tx, f, g.primary, u.holder)
-	if err != nil || row.idle || row.active != 1 || row.desired != 1 || row.receipt != expansionWire(f) || row.policy != "" || row.address == "" || row.address != g.addresses[0] {
-		return errors.Join(errExpansionHeld, err)
-	}
+	g, f := o.gate, w.origin
 	if err = u.bound(ctx, tx, op); err != nil {
 		return err
 	}
@@ -458,4 +449,24 @@ func (u *privateUpdate) bound(ctx context.Context, tx *sql.Tx, op clusterControl
 		return errors.Join(errExpansionHeld, err)
 	}
 	return nil
+}
+
+// Both the managed update and pre-join path operate on the original
+// singleton. Neither may infer an open write veto from an SQL lease.
+func (w expansionWriter) pendingSingleton(ctx context.Context, tx *sql.Tx, e topologyEvidence) (expansionObservation, expansionSQL, error) {
+	o, err := w.observe(ctx, tx)
+	if err != nil {
+		return expansionObservation{}, expansionSQL{}, err
+	}
+	g := o.gate
+	f, ok := readExpansionClosure(o.cluster, o.database, w.origin)
+	if !ok || f != w.origin || !g.settled || g.protected || g.pending != nil || g.current != nil || g.owner.Holder != e.CurrentOwner.Holder || g.owner.Generation != e.CurrentOwner.Generation ||
+		g.primary.timeline != e.Database.Timeline || !sourceJSONEqual(nestedMap(o.database, "spec")["instances"], 1) {
+		return expansionObservation{}, expansionSQL{}, errExpansionHeld
+	}
+	row, err := readExpansionSQL(ctx, tx, f, g.primary, e.CurrentOwner.Holder)
+	if err != nil || row.idle || row.active != 1 || row.desired != 1 || row.receipt != expansionWire(f) || row.policy != "" || row.address == "" || row.address != g.addresses[0] {
+		return expansionObservation{}, expansionSQL{}, errors.Join(errExpansionHeld, err)
+	}
+	return o, row, nil
 }

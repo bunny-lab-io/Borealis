@@ -74,6 +74,7 @@ func newSSHPreparationApprovalFixture(t *testing.T, replacement bool, origin ...
 
 func TestClusterSSHPreparationApprovalPostgresLifecycle(t *testing.T) {
 	t.Run("pre-write ownership lock", checkSSHPreparationLockRetry)
+	t.Run("protected pair recovery point", checkProtectedPairPreparation)
 	t.Run("confirmed pair ownership recovery and cancellation", func(t *testing.T) {
 		f, snap, _, proof := newSSHPreparationApprovalFixture(t, false)
 		f = approvedPairPrejoin(t, f, snap, proof)
@@ -405,7 +406,7 @@ func TestClusterSSHPreparationApprovalPostgresWaitFence(t *testing.T) {
 
 // Bind the current pair readiness contract without replacing its original
 // authorization. Shared by preparation cancellation and protected admission.
-func approvedPairPrejoin(t *testing.T, f sshPreparationAuthorityFixture, snap clusterSSHPreparationApprovalSnapshot, proof clusterSSHPreparationApprovalProof) sshPreparationAuthorityFixture {
+func requestedPairPrejoin(t *testing.T, f sshPreparationAuthorityFixture, snap clusterSSHPreparationApprovalSnapshot, proof clusterSSHPreparationApprovalProof) sshPreparationAuthorityFixture {
 	t.Helper()
 	plan := &clusterSSHPairInstallation{Inspection: snap.work.Authorization.InspectionSHA256, Configuration: proof.receipts[4], Targets: proof.targetCPU, Packages: proof.packages, Demand: proof.capacity.Targets, SystemDiskBytes: []uint64{clusterSSHSystemDiskMinimum, clusterSSHSystemDiskMinimum}, PostgresImage: clusterbootstrap.PostgresImageRepository + "@sha256:" + strings.Repeat("a", 64), Manifests: map[string]string{}}
 	for n := range pairManifestLimits("noble") {
@@ -436,7 +437,13 @@ func approvedPairPrejoin(t *testing.T, f sshPreparationAuthorityFixture, snap cl
 		t.Fatal("confirm", err)
 	}
 	refreshPreparedFixture(t, &f)
-	if err = f.c.runSSHPreparationParent(f.ctx, f.op, nil); err != nil {
+	return f
+}
+
+func approvedPairPrejoin(t *testing.T, f sshPreparationAuthorityFixture, snap clusterSSHPreparationApprovalSnapshot, proof clusterSSHPreparationApprovalProof) sshPreparationAuthorityFixture {
+	t.Helper()
+	f = requestedPairPrejoin(t, f, snap, proof)
+	if err := f.c.runSSHPreparationParent(f.ctx, f.op, nil); err != nil {
 		t.Fatal("approve", err)
 	}
 	refreshPreparedFixture(t, &f)

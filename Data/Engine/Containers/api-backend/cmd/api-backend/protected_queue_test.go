@@ -117,6 +117,7 @@ func exerciseProtectedQueue(t *testing.T) {
 			if err != nil || !retained {
 				t.Fatal("independent paired reservation", mode, err)
 			}
+			checkQueuedPairInspection(t, ctx, db, s, source, id, address)
 		})
 	}
 }

@@ -370,6 +370,9 @@ func (c *clusterController) advanceProtectedPair(ctx context.Context) (bool, err
 		return true, errExpansionHeld
 	}
 	op.Payload = parseClusterJSON(payload)
+	if pairInspection(op) {
+		return true, c.advancePairInspection(ctx, r, w, op, payload)
+	}
 	if op.CurrentStep == clusterActivateMemberBoot || op.CurrentStep == clusterSSHPreparationOperationStep {
 		b := protectedPair{w: w, kube: r.kube, db: c.startup.pendingDB, resume: c.startup.resume, executor: preparedExecutor(payload), binding: clusterSSHPreparedStoreBinding{operation: op, holder: c.holder}}
 		return true, c.resumeProtectedMembership(parent, op, b)

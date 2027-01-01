@@ -127,6 +127,16 @@ func TestTopologyBootstrapAndResume(t *testing.T) {
 	if projectTopology(other, now).Phase == topologyFresh {
 		t.Fatal("existing data ignored")
 	}
+	other = e
+	other.joined.Admission = "prior"
+	if projectTopology(other, now).Phase == topologyFresh {
+		t.Fatal("existing admission ignored")
+	}
+	other = e
+	other.Database.initial.VolumeUID = "prior"
+	if projectTopology(other, now).Phase == topologyFresh {
+		t.Fatal("existing storage identity ignored")
+	}
 	if projectTopology(e, now).Phase != topologyFresh {
 		t.Fatal("positive clean preflight ignored")
 	}

@@ -38,6 +38,7 @@ type topologyMember struct {
 }
 
 type databaseAuthority struct {
+	initial       firstDatabase // Original storage confirmed by the live singleton placement check.
 	ClusterUID    string
 	SystemID      uint64
 	Timeline      uint64
@@ -63,7 +64,8 @@ type founderRetirement struct {
 }
 
 type topologyEvidence struct {
-	renewal                                                  *renewalCanary // process-only, bound to the actual lease statement
+	joined                                                   clusterbootstrap.VoterPreparation // admitted native voter on this controller host only
+	renewal                                                  *renewalCanary                    // process-only, bound to the actual lease statement
 	Retirement                                               *founderRetirement
 	Seed                                                     installationSeed
 	State                                                    clusterControllerState
@@ -119,7 +121,8 @@ func (v topologyView) blocked(phase topologyPhase, reason string) topologyView {
 // fresh-install signal. Historical identity and current effects both veto it.
 func (e topologyEvidence) cleanPreflight() bool {
 	s, db := e.State, e.Database
-	return e.Retirement == nil && e.Fresh.Valid() && e.CleanHost && e.SQL == observationAbsent && e.Projection == observationAbsent &&
+	return e.joined == (clusterbootstrap.VoterPreparation{}) && db.initial == (firstDatabase{}) &&
+		e.Retirement == nil && e.Fresh.Valid() && e.CleanHost && e.SQL == observationAbsent && e.Projection == observationAbsent &&
 		e.Seed == (installationSeed{}) && e.Handoff == (bootstrapDecision{}) && e.KubeSystemUID == "" &&
 		e.ProjectionUID == "" && e.ProjectedGeneration == 0 && e.ServingRelease == "" && e.ServingSHA == "" &&
 		s.ClusterID == "" && s.ActiveSize == 0 && s.DesiredSize == 0 && !s.Enabled && s.ActiveOperation == "" &&

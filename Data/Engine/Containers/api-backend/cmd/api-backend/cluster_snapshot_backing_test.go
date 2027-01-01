@@ -15,9 +15,14 @@ import (
 // All UIDs and backing objects are disposable fixtures.
 func recoveryFixture(t *testing.T) (clusterControllerOperation, map[string]map[string]any, string, string) {
 	t.Helper()
+	return recoveryFixtureFor(t, newClusterUUID())
+}
+
+func recoveryFixtureFor(t *testing.T, id string) (clusterControllerOperation, map[string]map[string]any, string, string) {
+	t.Helper()
 	f := newSSHStorageFixture(t, false)
 	o := f.objects
-	op := clusterControllerOperation{ID: newClusterUUID(), Attempt: 1, Kind: "engine_update", CurrentStep: "pre_change_snapshot", Payload: map[string]any{}}
+	op := clusterControllerOperation{ID: id, Attempt: 1, Kind: "engine_update", CurrentStep: "pre_change_snapshot", Payload: map[string]any{}}
 	name := clusterActionJobName(op.ID, "attempt:1:snapshot")
 	src := "borealis-postgres-1"
 	m := func(x map[string]any) map[string]any { return clusterSSHStorageMap(x, "metadata") }

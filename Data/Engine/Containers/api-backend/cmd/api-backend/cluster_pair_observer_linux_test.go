@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -80,8 +81,9 @@ func TestColdExpandedPlacements(t *testing.T) {
 			h.a.Storage = firstDatabase{ClusterUID: uid, NodeID: one.NodeID, ClaimUID: v.ClaimUID, PVUID: v.PVUID, VolumeHandle: v.PV, VolumeUID: v.VolumeUID, SystemID: 42}
 		}
 	}
+	admission, step := "", ""
 	apply := func() error {
-		var s coldPrimary
+		s := coldPrimary{admission: admission, pairStep: step}
 		s.primary.member = "borealis-postgres-1"
 		s.addresses[0] = "10.22.0.1"
 		_, err := h.expandedPlacements(context.Background(), func(path string) (map[string]any, error) { return f.objects[path], nil }, db, a.Source.Members, &s)
@@ -89,6 +91,42 @@ func TestColdExpandedPlacements(t *testing.T) {
 	}
 	if err := apply(); err != nil {
 		t.Fatal("complete cohort", err)
+	}
+	status := clusterSSHStorageMap(db, "status")
+	ready := func(i int, state string) {
+		for _, c := range anySlice(clusterSSHStorageMap(f.pod(i), "status")["conditions"]) {
+			if obj := c.(map[string]any); obj["type"] == "Ready" {
+				obj["status"] = state
+				return
+			}
+		}
+		t.Fatal("fixture Ready condition")
+	}
+	status["readyInstances"] = json.Number("2")
+	ready(2, "False")
+	if apply() == nil {
+		t.Fatal("two instances established expansion")
+	}
+	admission, step = newClusterUUID(), clusterActivateMemberBoot
+	if apply() == nil {
+		t.Fatal("two instances finished pending activation")
+	}
+	step = ""
+	if err := apply(); err != nil {
+		t.Fatal("settled two replicas", err)
+	}
+	ready(2, "True")
+	if apply() == nil {
+		t.Fatal("stale ready count")
+	}
+	ready(0, "Unknown")
+	if apply() == nil {
+		t.Fatal("unknown primary")
+	}
+	ready(0, "True")
+	status["readyInstances"] = json.Number("3")
+	if err := apply(); err != nil {
+		t.Fatal("returning standby", err)
 	}
 	metadata := clusterSSHStorageMap(f.volume(1), "metadata")
 	first := metadata["uid"]
@@ -126,7 +164,7 @@ func (oneCanaryRow) RowsAffected() (int64, error) { return 1, nil }
 
 func TestColdPairRenewalAndReplay(t *testing.T) {
 	s := newExpansionTrial()
-	s.published = map[string]any{}
+	s.testedReplicas()
 	r := runtimeFixtureFor(s, 3, 3)
 	db := r.o.database
 	g := r.o.gate
@@ -154,6 +192,36 @@ func TestColdPairRenewalAndReplay(t *testing.T) {
 	if !sample.bindReplay(w, r.o, r.sql.policy, r.senders) {
 		t.Fatal("covered acknowledged boundary")
 	}
+	// A degraded placement may count one explicitly eligible physical
+	// sender only after completed admission. Never reuse a stale replay.
+	degraded := sample
+	degraded.unavailable = g.replicas[2].member
+	degraded.admission, degraded.admittedAttempt = m.Owner.ID, m.Owner.Attempt
+	status, publication := clusterSSHStorageMap(db, "status"), clusterSSHStorageMap(r.o.publication, "status")
+	status["readyInstances"] = json.Number("2")
+	only := "ANY 1 (" + g.replicas[1].member + ")"
+	if degraded.bindReplay(w, r.o, only, r.senders[:1]) {
+		t.Fatal("unavailable replica still eligible")
+	}
+	publication["standbyNames"] = []any{g.replicas[1].member}
+	if !degraded.bindReplay(w, r.o, only, r.senders[:1]) || degraded.replicas[2].timeline != 0 || degraded.replicas[2].replay != 0 {
+		t.Fatal("one synchronous standby, stale replay")
+	}
+	if degraded.bindReplay(w, r.o, r.sql.policy, r.senders[:1]) {
+		t.Fatal("effective policy drift")
+	}
+	degraded.pairStep = clusterActivateMemberBoot
+	if degraded.bindReplay(w, r.o, only, r.senders[:1]) {
+		t.Fatal("unsettled operation")
+	}
+	degraded.pairStep = ""
+	r.senders[0].sync = "async"
+	if degraded.bindReplay(w, r.o, only, r.senders[:1]) {
+		t.Fatal("async sender")
+	}
+	r.senders[0].sync = "quorum"
+	status["readyInstances"] = json.Number("3")
+	publication["standbyNames"] = []any{g.replicas[1].member, g.replicas[2].member}
 	old := sample
 	old.primary.timeline++
 	if old.bindReplay(w, r.o, r.sql.policy, r.senders) {
@@ -191,7 +259,7 @@ func TestColdPairRenewalAndReplay(t *testing.T) {
 		t.Fatal("lost original horizon")
 	}
 	for _, drift := range []func(*renewalProof){
-		func(p *renewalProof) { p.owner.Generation++ }, func(p *renewalProof) { p.fence.Epoch += 2 }, func(p *renewalProof) { p.lineup.primary.timeline++ }, func(p *renewalProof) { p.addresses[1] = "10.10.0.1" }, func(p *renewalProof) { p.stamp = "" }, func(p *renewalProof) { p.policy = "" }} {
+		func(p *renewalProof) { p.unavailable = "borealis-postgres-3" }, func(p *renewalProof) { p.owner.Generation++ }, func(p *renewalProof) { p.fence.Epoch += 2 }, func(p *renewalProof) { p.lineup.primary.timeline++ }, func(p *renewalProof) { p.addresses[1] = "10.10.0.1" }, func(p *renewalProof) { p.stamp = "" }, func(p *renewalProof) { p.policy = "" }} {
 		x := proof
 		drift(&x)
 		if post.covers(x, time.Now(), next, 0x200, sample.replicas) {
@@ -227,16 +295,33 @@ func TestColdPairServiceRoutes(t *testing.T) {
 			obj["endpoints"] = items
 		}
 		get := func(q string) (map[string]any, error) { return objects[strings.SplitN(q, "?", 2)[0]], nil }
-		if ok, err := p.setupFleetRoutes(get, pods); !ok || err != nil {
+		if ok, err := p.setupFleetRoutes(get, pods, ""); !ok || err != nil {
 			t.Fatal("complete routes", err)
 		}
+		if ok, _ := p.setupFleetRoutes(get, pods, nodes[2]); ok {
+			t.Fatal("unavailable member still routed")
+		}
+		for _, raw := range anySlice(objects[path]["items"]) {
+			endpoints := anySlice(raw.(map[string]any)["endpoints"])
+			endpoints[2].(map[string]any)["conditions"] = map[string]any{"ready": false, "serving": false, "terminating": false}
+		}
+		if ok, _ := p.setupFleetRoutes(get, pods, nodes[2]); !ok {
+			t.Fatal("both live endpoints verified while unavailable member excluded")
+		}
+		if ok, _ := p.setupFleetRoutes(get, pods, ""); ok {
+			t.Fatal("unavailable endpoint during admission")
+		}
+		for _, raw := range anySlice(objects[path]["items"]) {
+			endpoints := anySlice(raw.(map[string]any)["endpoints"])
+			endpoints[2].(map[string]any)["conditions"] = endpoints[1].(map[string]any)["conditions"]
+		}
 		last["nodeName"] = nodes[0]
-		if ok, _ := p.setupFleetRoutes(get, pods); ok {
+		if ok, _ := p.setupFleetRoutes(get, pods, ""); ok {
 			t.Fatal("duplicate node")
 		}
 		last["nodeName"] = nodes[2]
 		last["targetRef"].(map[string]any)["uid"] = newClusterUUID()
-		if ok, _ := p.setupFleetRoutes(get, pods); ok {
+		if ok, _ := p.setupFleetRoutes(get, pods, ""); ok {
 			t.Fatal("foreign peer endpoint")
 		}
 	})
@@ -306,5 +391,40 @@ func TestColdPairRecoverySource(t *testing.T) {
 	delete(objects, recoveryLonghorn+"snapshots/"+point)
 	if b.checkRecovery(ctx, op) == nil || reads == before {
 		t.Fatal("stale receipt survived loss of backing")
+	}
+}
+
+func TestColdAdmittedVoterIdentity(t *testing.T) {
+	e := topologyFixture(3, time.Now())
+	e.KubeSystemUID = newClusterUUID()
+	e.SourceVoter = e.Voters[0]
+	e.joined.ID, e.joined.Name, e.joined.Admission = e.Voters[1].ID, e.Voters[1].Name, newClusterUUID()
+	e.State.Config = map[string]any{"current_admission_operation_id": e.joined.Admission}
+	b := coldRuntime{a: initialAuthority{Member: e.Enrolled[0], Deployment: newClusterUUID(), Namespace: e.KubeSystemUID}}
+	p := e.Enrolled[1]
+	b.controller.member = topologyMember{NodeID: p.NodeID, Name: p.Name, Address: p.Address}
+	b.controller.deploymentUID = newClusterUUID()
+	e.Nodes = e.Nodes[1:]
+	if m, name, ok := b.voterIdentity(&e); !ok || m != p || name != e.joined.Name {
+		t.Fatal("nonfounder could not prove own voter")
+	}
+	for _, change := range []func(*topologyEvidence){
+		func(x *topologyEvidence) { x.joined.ID++ },
+		func(x *topologyEvidence) { x.joined.Admission = newClusterUUID() },
+		func(x *topologyEvidence) { x.Operation.ID = newClusterUUID() },
+		func(x *topologyEvidence) { x.KubeSystemUID = newClusterUUID() },
+		func(x *topologyEvidence) { x.Nodes = x.Nodes[1:] },
+		func(x *topologyEvidence) { x.Voters = x.Voters[1:] },
+		func(x *topologyEvidence) { x.SourceVoter.ID++ },
+	} {
+		s := e
+		change(&s)
+		if _, _, ok := b.voterIdentity(&s); ok {
+			t.Fatal("unbound surviving voter")
+		}
+	}
+	b.controller.deploymentUID = b.a.Deployment
+	if _, _, ok := b.voterIdentity(&e); ok {
+		t.Fatal("founder Deployment reused")
 	}
 }

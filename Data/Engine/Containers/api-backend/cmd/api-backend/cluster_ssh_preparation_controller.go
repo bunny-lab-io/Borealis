@@ -213,6 +213,11 @@ func (c *clusterController) recordSSHPreparationBlocked(parent context.Context, 
 		return errClusterUnavailable
 	}
 	defer tx.Rollback()
+	if c.preparing != nil {
+		if err := c.requireLeaseOwnership(ctx, tx); err != nil {
+			return err
+		}
+	}
 	var clusterID string
 	var now int64
 	err = tx.QueryRowContext(ctx, `WITH moment AS MATERIALIZED(SELECT extract(epoch FROM clock_timestamp()) AS now)
