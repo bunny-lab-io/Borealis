@@ -38,7 +38,7 @@ func (install Installation) WithPreparedPrejoinPrefix(material *Material, tree f
 	if err != nil {
 		return errIdentityPrefix
 	}
-	files := material.Files()
+	files := material.InstalledFiles()
 	defer func() {
 		for _, raw := range files {
 			clear(raw)
@@ -75,7 +75,7 @@ func (install Installation) WithPreparedPrejoinPrefix(material *Material, tree f
 		if boundary() != nil {
 			return errIdentityPrefix
 		}
-		for i, name := range identityPaths {
+		for i, name := range installedPaths {
 			raw, m, err := readIdentityFile(fence.root, name)
 			exact := bytes.Equal(raw, files[name]) && m.UID == install.UID && m.GID == install.GID
 			clear(raw)
@@ -99,11 +99,15 @@ func (install Installation) WithPreparedPrejoinPrefix(material *Material, tree f
 		if check() != nil {
 			return errIdentityPrefix
 		}
-		for _, name := range identityPaths[len(prefix):] {
+		for _, name := range installedPaths[len(prefix):] {
 			if boundary() != nil {
 				return errIdentityPrefix
 			}
-			if err := publishPrivateFile(fence.root, name, files[name], fileRecord{UID: install.UID, GID: install.GID, Mode: 0600}, true); err != nil {
+			if len(prefix) >= len(identityPaths) {
+				if check() != nil || install.publishWorker(fence.root, name, files[name], boundary) != nil {
+					return errIdentityPrefix
+				}
+			} else if err := publishPrivateFile(fence.root, name, files[name], fileRecord{UID: install.UID, GID: install.GID, Mode: 0600}, true); err != nil {
 				return errIdentityPrefix
 			}
 			prefix[name] = files[name]

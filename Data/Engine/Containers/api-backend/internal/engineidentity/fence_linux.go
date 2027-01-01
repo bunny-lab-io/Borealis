@@ -321,22 +321,11 @@ func (install Installation) recheckCommittedFence(material *Material, proof *com
 			return errors.New("identity recovery journal inventory incomplete")
 		}
 	}
-	files := make(map[string][]byte, len(identityPaths))
-	defer func() {
-		for _, raw := range files {
-			clear(raw)
-		}
-	}()
-	for _, name := range identityPaths {
-		raw, metadata, err := readIdentityFile(fence.root, name)
-		if err != nil || !metadata.Present || metadata.UID != install.UID || metadata.GID != install.GID {
-			return errors.New("committed identity files changed")
-		}
-		files[name] = raw
+	if protectedImport && syncDirectory(backup, ".") != nil {
+		return errors.New("identity journal durability uncertain")
 	}
-	current, err := ParseFiles(files)
-	if err != nil || !material.Equal(current) {
-		return errors.New("committed identity files changed")
+	if err := install.verifyInstalled(fence.root, material); err != nil {
+		return err
 	}
 	if err := checkFence(); err != nil {
 		return err
@@ -458,6 +447,11 @@ func (install Installation) releaseFencedCommittedMode(material *Material, prejo
 	}
 	if err := checkReleased(); err != nil {
 		return "", err
+	}
+	if protectedImport {
+		if err := install.verifyInstalled(proof.fence.root, material); err != nil {
+			return "", err
+		}
 	}
 	return "released", nil
 }
@@ -582,6 +576,7 @@ func (install Installation) installFencedMode(material *Material, commit func(fu
 		}
 		return checkFence()
 	}
+	install.deriveWorkers = protectedImport
 	var state string
 	if commit == nil {
 		state, err = install.Install(material)
@@ -610,8 +605,7 @@ func (install Installation) installFencedMode(material *Material, commit func(fu
 	if err := install.Quiesced(); err != nil {
 		return state, err
 	}
-	current, err := Load(install.Root)
-	if err != nil || !material.Equal(current) {
+	if err := install.verifyInstalled(fence.root, material); err != nil {
 		return state, errors.New("committed identity changed; keep target stopped")
 	}
 	// File verification can block on storage; do not release on authority that

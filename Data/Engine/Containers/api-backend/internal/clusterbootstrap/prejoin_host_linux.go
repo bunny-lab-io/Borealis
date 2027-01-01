@@ -152,7 +152,7 @@ func (p *PreparationInputs) prejoinHostTransaction(ctx context.Context, j *Mutat
 		return "", err
 	}
 	defer clear(environment)
-	proof.files = material.Files()
+	proof.files = material.InstalledFiles()
 	defer func() {
 		for _, raw := range proof.files {
 			clear(raw)

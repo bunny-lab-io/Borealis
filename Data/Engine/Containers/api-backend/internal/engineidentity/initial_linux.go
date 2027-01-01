@@ -35,6 +35,10 @@ func FirstAPIIdentity(allocation string, create bool, check func() error) error 
 
 var firstPaths = [...]string{EngineSecretPath, AgentJWTPath, ScriptKeyPath, ScriptPublicPath, WorkerVerifierFile, WorkerInternalTokenFile}
 
+const protectedImport = true
+
+var installedPaths = firstPaths[:]
+
 type firstIdentityFile struct {
 	pending, issued string
 	raw             []byte
@@ -330,10 +334,8 @@ func (m *Material) firstValue(name string, existing []byte) ([]byte, error) {
 		return privatePEM(key), nil
 	case ScriptPublicPath:
 		return x509.MarshalPKIXPublicKey(m.script.Public())
-	case WorkerVerifierFile:
-		return m.jwt.Public().(ed25519.PublicKey), nil
-	case WorkerInternalTokenFile:
-		return []byte(WorkerToken([]byte(m.secret))), nil
+	case WorkerVerifierFile, WorkerInternalTokenFile:
+		return m.workerValue(name), nil
 	}
 	return nil, errFirstSecret
 }

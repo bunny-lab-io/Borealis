@@ -50,7 +50,8 @@ type Installation struct {
 	// operation/authority check fails. Rollback cannot write through a lost fence.
 	Quiesced func() error
 	// Set only by the explicit pre-join fence; never inferred from missing UID.
-	requireFresh bool
+	requireFresh  bool
+	deriveWorkers bool // Set only inside installFencedMode while holding exclusive custody.
 }
 
 // openIdentityRoot rejects symlinks in the supplied root path. os.Root keeps
@@ -203,8 +204,8 @@ func writeJournal(root *os.Root, journal installationJournal) error {
 func backupName(index int) string { return fmt.Sprintf("previous-%d.bin", index) }
 
 // Workers hold the same directory fence as other consumers. Remove the derived
-// worker file before replacing or restoring its source key. The next API startup
-// republishes it from the committed identity under its shared fence.
+// worker file before replacing or restoring its source key. Protected imports
+// publish and verify both derivatives before committing or releasing custody.
 func invalidateWorkerDerivative(root *os.Root, identityFile string) error {
 	var name string
 	switch identityFile {
@@ -223,7 +224,7 @@ func invalidateWorkerDerivative(root *os.Root, identityFile string) error {
 	return syncDirectory(root, ".")
 }
 
-func restoreIdentity(root, backup *os.Root, journal installationJournal, quiesced func() error) error {
+func (install Installation) restoreIdentity(root, backup *os.Root, journal installationJournal) error {
 	allowedDirectories := map[string]bool{"Auth_Tokens": true, "Certificates": true, "Certificates/Code-Signing": true}
 	for _, directory := range journal.Created {
 		if !allowedDirectories[directory] {
@@ -247,8 +248,16 @@ func restoreIdentity(root, backup *os.Root, journal installationJournal, quiesce
 		}
 		files[name] = raw
 	}
+	var previous *Material
+	if install.deriveWorkers && len(files) != 0 {
+		var err error
+		previous, err = ParseFiles(files)
+		if err != nil {
+			return errWorkerIdentity
+		}
+	}
 	for _, name := range identityPaths {
-		if err := quiesced(); err != nil {
+		if err := install.Quiesced(); err != nil {
 			return errors.New("identity rollback requires stopped target consumers; retain private journal")
 		}
 		if err := invalidateWorkerDerivative(root, name); err != nil {
@@ -275,7 +284,10 @@ func restoreIdentity(root, backup *os.Root, journal installationJournal, quiesce
 			return err
 		}
 	}
-	return syncDirectory(root, ".")
+	if err := syncDirectory(root, "."); err != nil {
+		return err
+	}
+	return install.finishIdentity(root, previous)
 }
 
 func removePrivateTemporary(root *os.Root, name string) error {
@@ -350,13 +362,19 @@ func (install Installation) Install(material *Material) (state string, resultErr
 		journal = retained
 		switch journal.State {
 		case "committed":
+			if install.deriveWorkers {
+				if err := install.verifyInstalled(root, material); err != nil {
+					return "", err
+				}
+				return "already_committed", syncDirectory(backup, ".")
+			}
 			current, err := Load(install.Root)
 			if err != nil || !material.Equal(current) {
 				return "", errors.New("committed identity files changed; explicit recovery required")
 			}
 			return "already_committed", nil
 		case "prepared":
-			if err := restoreIdentity(root, backup, journal, install.Quiesced); err != nil {
+			if err := install.restoreIdentity(root, backup, journal); err != nil {
 				return "", err
 			}
 			if err := removePrivateTemporary(backup, "journal.json"); err != nil {
@@ -368,6 +386,12 @@ func (install Installation) Install(material *Material) (state string, resultErr
 			return "", errors.New("retained rollback journal requires a new reviewed attempt directory")
 		}
 	}
+	prior := make(map[string][]byte, len(identityPaths))
+	defer func() {
+		for _, raw := range prior {
+			clear(raw)
+		}
+	}()
 	for index, name := range identityPaths {
 		if _, existing, err := readIdentityFile(root, name+".borealis-identity-tmp"); err != nil || existing.Present {
 			return "", errors.New("identity temporary file predates transaction; inspect before retry")
@@ -381,9 +405,29 @@ func (install Installation) Install(material *Material) (state string, resultErr
 		}
 		journal.Files[name] = record
 		if record.Present {
+			if install.deriveWorkers {
+				if record.UID != install.UID || record.GID != install.GID {
+					return "", errWorkerIdentity
+				}
+				prior[name] = raw
+			}
 			if err := atomicPrivateFile(backup, backupName(index), raw,
 				fileRecord{UID: os.Geteuid(), GID: os.Getegid(), Mode: 0o600}); err != nil {
 				return "", err
+			}
+		}
+	}
+	if install.deriveWorkers {
+		if len(prior) > 0 {
+			if _, err := ParseFiles(prior); err != nil {
+				return "", errWorkerIdentity
+			}
+		}
+		for _, name := range installedPaths[len(identityPaths):] {
+			raw, meta, err := readIdentityFile(root, name)
+			clear(raw)
+			if err != nil || meta.Present && (len(prior) == 0 || meta.UID != install.UID || meta.GID != install.GID) {
+				return "", errWorkerIdentity
 			}
 		}
 	}
@@ -398,10 +442,12 @@ func (install Installation) Install(material *Material) (state string, resultErr
 		return "", err
 	}
 	defer func() {
-		if resultErr == nil {
+		// Rename may have committed before a directory sync error. Leave both
+		// outcomes fenced for exact journal readback, never overwrite a commit.
+		if resultErr == nil || install.deriveWorkers && journal.State == "committed" {
 			return
 		}
-		if err := restoreIdentity(root, backup, journal, install.Quiesced); err != nil {
+		if err := install.restoreIdentity(root, backup, journal); err != nil {
 			resultErr = errors.Join(resultErr, errors.New("identity rollback failed; retain private journal and keep target stopped"), err)
 			return
 		}
@@ -436,6 +482,9 @@ func (install Installation) Install(material *Material) (state string, resultErr
 		if err := install.Check(); err != nil {
 			return "", err
 		}
+	}
+	if err := install.finishIdentity(root, material); err != nil {
+		return "", err
 	}
 	journal.State = "committed"
 	if err := writeJournal(backup, journal); err != nil {

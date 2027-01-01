@@ -68,7 +68,7 @@ func TestPreparationArtifactSourceCustody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity.files = material.Files()
+	identity.files = material.InstalledFiles()
 	defer func() {
 		for _, raw := range identity.files {
 			clear(raw)

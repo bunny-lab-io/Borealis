@@ -92,8 +92,8 @@ func (p *PreparationInputs) settlePrejoinIdentity(ctx context.Context, j *Mutati
 		})
 		return result, err
 	}
-	proof.files = material.Files()
-	if len(proof.files) != 4 {
+	proof.files = material.InstalledFiles()
+	if proof.files == nil {
 		return "", ErrMutationJournal
 	}
 	defer func() {

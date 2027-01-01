@@ -274,7 +274,7 @@ func (p *PreparationInputs) prejoinArtifactPhaseTransactionWithReceipt(ctx conte
 		return "", err
 	}
 	defer clear(environment)
-	identity.files = material.Files()
+	identity.files = material.InstalledFiles()
 	defer func() {
 		for _, raw := range identity.files {
 			clear(raw)

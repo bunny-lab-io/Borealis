@@ -211,3 +211,54 @@ func TestPreparedIdentityPrefixContinuation(t *testing.T) {
 		})
 	}
 }
+
+func TestProtectedWorkerPrefixContinuation(t *testing.T) {
+	if !PrivateInitialization {
+		t.Skip("protected identity import")
+	}
+	for _, slot := range []string{engineidentity.ScriptPublicPath, engineidentity.WorkerVerifierFile, engineidentity.WorkerInternalTokenFile} {
+		t.Run(slot, func(t *testing.T) {
+			ctx := context.Background()
+			p, j, path, parent, i, m := prejoinDirectoryFixture(t)
+			if _, err := p.preparePrejoinIdentityRoot(ctx, j, i, m, parent); err != nil {
+				t.Fatal(err)
+			}
+			cut := filepath.Join(i.Root, slot)
+			interrupted := i
+			interrupted.Check = func() error {
+				if _, e := os.Stat(cut); e == nil {
+					return ErrSessionAuthority
+				}
+				return nil
+			}
+			interrupted.Quiesced = interrupted.Check
+			if _, err := p.installPreparedPrejoinIdentity(ctx, j, interrupted, m, parent); err == nil || identityJournalState(i.Journal) != "prepared" {
+				t.Fatal("missing interruption", err)
+			}
+			first, err := os.Stat(cut)
+			if err != nil {
+				t.Fatal(err)
+			}
+			identityConsumerBlocked(t, i.Root)
+			j = reopenSourcePublication(t, p, j, path)
+			if _, err = p.reconcilePreparedPrejoinIdentity(ctx, j, i, m, parent); err == nil {
+				t.Fatal("incomplete transaction accepted")
+			}
+			if _, err = p.settlePrejoinIdentity(ctx, j, i, m, parent, true); err != nil {
+				t.Fatal(err)
+			}
+			again, err := os.Stat(cut)
+			if err != nil || !os.SameFile(first, again) {
+				t.Fatal("existing publication replaced")
+			}
+			j = reopenSourcePublication(t, p, j, path)
+			if _, err = p.reconcilePreparedPrejoinIdentity(ctx, j, i, m, parent); err != nil {
+				t.Fatal(err)
+			}
+			if err = i.ProvePrejoinFencedCommitted(m); err != nil {
+				t.Fatal(err)
+			}
+			identityConsumerBlocked(t, i.Root)
+		})
+	}
+}

@@ -77,13 +77,13 @@ func (p *PreparationInputs) installPreparedPrejoinIdentity(ctx context.Context, 
 	// The fixed-key transaction changes the permitted tree. Recheck the entire
 	// installed source/configuration plus exact new keys before acknowledging it;
 	// a committed journal alone cannot hide source drift during key publication.
-	proof.files = material.Files()
+	proof.files = material.InstalledFiles()
 	defer func() {
 		for _, raw := range proof.files {
 			clear(raw)
 		}
 	}()
-	if len(proof.files) != 4 || verifySourceArchive(ctx, archive, p.bundle.asset) != nil ||
+	if proof.files == nil || verifySourceArchive(ctx, archive, p.bundle.asset) != nil ||
 		verifyPublishedSourceWithIdentityRoot(ctx, archive, filepath.Join(parent, "Borealis"), environment, &proof) != nil ||
 		verifySourceArchive(ctx, archive, p.bundle.asset) != nil || prejoinDirectoryBoundary(ctx, j, install) != nil {
 		return "", ErrMutationUnknown
