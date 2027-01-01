@@ -87,6 +87,7 @@ func validatePreparationNetwork(managementCIDR, podCIDR, serviceCIDR, controlPla
 var (
 	preparationK3s      = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+\+k3s[1-9][0-9]*$`)
 	preparationDBName   = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]{0,62}$`)
+	preparationZone     = regexp.MustCompile(`^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-][A-Za-z0-9_+.-]*)*$`)
 	preparationInteger  = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})$`)
 	preparationQuantity = regexp.MustCompile(`^[1-9][0-9]{0,8}(?:[kKmMgGtT](?:[iI]?[bB])?|[kKmMgGtT]i)?$`)
 	preparationNumber   = regexp.MustCompile(`^(?:0|[1-9][0-9]{0,5})(?:\.[0-9]{1,6})?$`)
@@ -242,7 +243,7 @@ func preparationRequiredKeys(source Expected) []string {
 	keys := []string{"BOREALIS_PUBLIC_HOSTNAME", "BOREALIS_ENGINE_NETWORK_MODE", "BOREALIS_AGENT_ENGINE_CA_PEM_B64",
 		"BOREALIS_CLUSTER_SIZING_RANK", "BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "POSTGRES_DB", "POSTGRES_USER", "BOREALIS_OPERATOR_SECRET"}
 	if PreparingMemberCatalog(source) {
-		return append(keys, "BOREALIS_DB_SSLMODE")
+		return append(keys, "BOREALIS_DB_SSLMODE", "TZ")
 	}
 	return append(keys, "POSTGRES_PASSWORD", "BOREALIS_DATABASE_URL")
 }
@@ -345,6 +346,22 @@ func validatePreparationRuntime(source Expected, runtime map[string]string) erro
 		return ErrPreparationConfig
 	}
 	if PreparingMemberCatalog(source) {
+		// The pinned renderer reads these values from the journal-bound
+		// projection. Do not fall back to the joining machine's settings.
+		if zone := runtime["TZ"]; len(zone) > 128 || !preparationZone.MatchString(zone) {
+			return ErrPreparationConfig
+		}
+		for _, service := range preparationServices {
+			if service == "POSTGRES_DB" {
+				continue
+			}
+			if n := runtime["BOREALIS_"+service+"_PIDS_LIMIT"]; n == "" || n == "0" {
+				return ErrPreparationConfig
+			}
+		}
+		if runtime["BOREALIS_SITE_WORKER_MEMORY_LIMIT"] == "" || runtime["BOREALIS_SITE_WORKER_CPU_LIMIT"] == "" {
+			return ErrPreparationConfig
+		}
 		// The workload receives the SQL URI from its single-key CNPG projection.
 		if mode != "local" || runtime["BOREALIS_DB_SSLMODE"] != "require" || runtime["POSTGRES_DB"] != "borealis" || runtime["POSTGRES_USER"] != "borealis" {
 			return ErrPreparationConfig

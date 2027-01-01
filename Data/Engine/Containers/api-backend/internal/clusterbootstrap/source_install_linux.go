@@ -70,13 +70,17 @@ func (p *PreparationInputs) sourcePublicationBinding(j *MutationJournal) (string
 	if e.Target != j.state.Owner || e.Source != j.state.Source {
 		return "", ErrSessionAuthority
 	}
-	wire := p.configuration.wire
+	return p.configuration.publicationBinding(p.bundle.asset.SHA256)
+}
+
+func (c *PreparationConfiguration) publicationBinding(archive string) (string, error) {
+	wire := c.wire
 	wire.Expected.Target = stableMutationBinding(wire.Expected.Target)
 	raw, err := json.Marshal(struct {
 		Domain  string                `json:"domain"`
 		Archive string                `json:"archive"`
 		Config  preparationConfigWire `json:"config"`
-	}{"fresh-source-publication-v1", p.bundle.asset.SHA256, wire})
+	}{"fresh-source-publication-v1", archive, wire})
 	if err != nil {
 		return "", ErrPreparationConfig
 	}

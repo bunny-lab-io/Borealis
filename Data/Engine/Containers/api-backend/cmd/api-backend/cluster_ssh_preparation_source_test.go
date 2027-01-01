@@ -298,6 +298,12 @@ func TestClusterSSHPreparationSourceMemberProjection(t *testing.T) {
 	set("BOREALIS_CLUSTER_SIZING_RANK", "2")
 	set("BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "32768")
 	set("BOREALIS_POSTGRES_DB_MEMORY_LIMIT", "12Gi")
+	set("TZ", "America/Denver")
+	for _, svc := range []string{"API_BACKEND", "JOB_SCHEDULER", "SITE_WORKER", "WEBUI_FRONTEND", "TRAEFIK_EDGE", "REMOTE_DESKTOP_GUACD", "WIREGUARD_TUNNEL"} {
+		set("BOREALIS_"+svc+"_PIDS_LIMIT", "512")
+	}
+	set("BOREALIS_SITE_WORKER_MEMORY_LIMIT", "512m")
+	set("BOREALIS_SITE_WORKER_CPU_LIMIT", "1")
 	set("BOREALIS_K3S_PEER_CIDRS", "")
 	set("BOREALIS_CLUSTER_NODE_NAME", "wrong-founder")
 	get := func(ctx context.Context, path string, out any) error {
@@ -388,6 +394,18 @@ func TestClusterSSHPreparationSourceMemberProjection(t *testing.T) {
 		} else {
 			delete(data, k)
 		}
+	}
+	for key, invalid := range map[string]string{"TZ": "../UTC", "BOREALIS_WIREGUARD_TUNNEL_PIDS_LIMIT": "0", "BOREALIS_SITE_WORKER_PIDS_LIMIT": "0", "BOREALIS_SITE_WORKER_MEMORY_LIMIT": ""} {
+		prior := data[key]
+		set(key, invalid)
+		if _, err := read(); err == nil {
+			t.Fatal("unsafe renderer input", key)
+		}
+		delete(data, key)
+		if _, err := read(); err == nil {
+			t.Fatal("missing renderer input", key)
+		}
+		data[key] = prior
 	}
 	delete(data, "BOREALIS_DB_SSLMODE")
 	if _, err := read(); err == nil {

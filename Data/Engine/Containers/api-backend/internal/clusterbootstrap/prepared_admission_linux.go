@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 )
@@ -25,6 +26,60 @@ func (r PrejoinPreparationReceipt) VerifyRuntimeManifest(ctx context.Context, ro
 	}
 	return provePrejoinArtifactFile(ctx, root, prejoinImageManifest,
 		prejoinArtifactFile{mode: 0600, size: info.Size(), digest: r.RuntimeManifestSHA256})
+}
+
+// VerifyPreparedEnvironment consumes only the original target-specific publication.
+// The caller holds the settled journal and verifies the signed bootstrap manifest.
+// Nothing here reads a runtime Secret, writes the files or supplies authority.
+func (q PreparedAdmissionRequest) VerifyPreparedEnvironment(ctx context.Context, root *os.Root, archive string) error {
+	e, step := q.Expected, q.Receipt.Steps[0]
+	if !PreparingMemberCatalog(e.Source) || !digestPattern.MatchString(archive) || step.Step != "stage_source" || step.InputSHA256 != step.ResultSHA256 || ctx.Err() != nil {
+		return ErrPreparationConfig
+	}
+	const dir = "opt/Borealis/Engine/Deploy/"
+	const runtime = dir + "runtime.env"
+	if _, err := prejoinArtifactParents(root, runtime); err != nil {
+		return ErrPreparationConfig
+	}
+	raw, err := readCandidateFile(root, runtime, MaxPreparationConfigBytes)
+	if err != nil {
+		return ErrPreparationConfig
+	}
+	// Reconstruct the exact private input with the same serializer as the
+	// original publication. Network and node fields derive only from Expected.
+	values := map[string]string{}
+	for line := range strings.Lines(string(raw)) {
+		key, v, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "=")
+		if !ok {
+			return ErrPreparationConfig
+		}
+		values[key] = v
+	}
+	selected := map[string]string{}
+	for _, key := range PreparationRuntimeKeys(e.Source) {
+		if v, ok := values[key]; ok {
+			selected[key] = v
+		}
+	}
+	config, err := NewPreparationConfiguration(e, selected)
+	if err != nil {
+		return ErrPreparationConfig
+	}
+	got, err := config.publicationBinding(archive)
+	if err != nil || got != step.InputSHA256 {
+		return ErrPreparationConfig
+	}
+	exact, err := config.Environment()
+	if err != nil || !bytes.Equal(raw, exact) {
+		return ErrPreparationConfig
+	}
+	file := prejoinArtifactFile{mode: 0600, size: int64(len(raw)), digest: preparationReceiptHash(string(raw))}
+	for _, name := range []string{runtime, dir + "compose.env"} {
+		if provePrejoinArtifactFile(ctx, root, name, file) != nil {
+			return ErrPreparationConfig
+		}
+	}
+	return nil
 }
 
 // WithPreparedAdmissionJournal reads the existing complete journal under its
