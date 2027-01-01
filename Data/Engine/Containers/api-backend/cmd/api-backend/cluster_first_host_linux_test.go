@@ -354,6 +354,27 @@ func TestFirstHostArtifactStorage(t *testing.T) {
 	if firstArtifactStorage(get, bootstrapDigest("another")) == nil {
 		t.Fatal("wrong allocation")
 	}
+	node := "borealis-node-01"
+	rs := nodeWorkloadDeploymentName("api-backend", node) + "-95dfd4c295"
+	pod := rs + "-bcdef"
+	ms := clusterSSHStorageMap(st, "kubernetesStatus")
+	ms["workloadsStatus"] = []any{map[string]any{"podName": pod, "workloadName": rs, "workloadType": "ReplicaSet"}}
+	s["nodeID"], st["currentNodeID"], st["state"], st["robustness"] = node, node, "attached", "healthy"
+	f.objects["/api/v1/namespaces/borealis/pods/"+pod] = map[string]any{
+		"apiVersion": "v1", "kind": "Pod", "metadata": map[string]any{"name": pod, "namespace": "borealis", "uid": newClusterUUID(), "resourceVersion": "2", "ownerReferences": []any{map[string]any{"kind": "ReplicaSet", "apiVersion": "apps/v1", "controller": true, "uid": newClusterUUID(), "name": rs}}},
+		"spec": map[string]any{"nodeName": node}, "status": map[string]any{"phase": "Running"}}
+	if err := initialArtifactBinding(get, owner, node); err != nil {
+		t.Fatal("bound API", err)
+	}
+	if firstArtifactStorage(get, owner) == nil || initialArtifactBinding(get, owner, "another") == nil {
+		t.Fatal("installer or foreign node accepted active mount")
+	}
+	ms["workloadsStatus"] = append(anySlice(ms["workloadsStatus"]), map[string]any{"podName": "another"})
+	if initialArtifactBinding(get, owner, node) == nil {
+		t.Fatal("unexpected additional consumer")
+	}
+	delete(ms, "workloadsStatus")
+	s["nodeID"], st["state"], st["robustness"] = "", "detached", "unknown"
 	st["currentNodeID"] = "unexpected"
 	if firstArtifactStorage(get, owner) == nil {
 		t.Fatal("unresolved attachment")

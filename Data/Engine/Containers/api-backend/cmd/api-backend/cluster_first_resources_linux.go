@@ -29,7 +29,7 @@ func renderFirstHost(ctx context.Context, s clusterbootstrap.FirstHostSample, im
 	var resources firstResources
 	workloads := !p.Reached(initialWireGuard) || p.Reached(bootstrapRecordCR)
 	request := map[string]any{"Revision": s.Intent.Seed.SourceSHA, "Release": s.Intent.Release, "Installation": s.Intent.Seed.ClusterID,
-		"Node": s.Node.Hostname, "Address": s.Node.Address, "K3s": s.Node.K3sVersion, "Images": images, "Workloads": workloads}
+		"Node": s.Node.Hostname, "Address": s.Node.Address, "K3s": s.Node.K3sVersion, "Images": images, "Workloads": workloads, "Sealed": p.Reached(bootstrapSeal)}
 	raw, err := json.Marshal(request)
 	if err != nil {
 		return firstResources{}, errInitialNative
@@ -232,6 +232,9 @@ func firstControllerSpec(actual, want map[string]any) bool {
 		!clusterSSHStorageEmptyList(actual["initContainers"]) || actual["hostNetwork"] == true || actual["hostPID"] == true || actual["hostIPC"] == true {
 		return false
 	}
+	return firstContainerSpec(actual, want) && sourceJSONEqual(actual["securityContext"], want["securityContext"]) && sourceJSONEqual(actual["volumes"], want["volumes"]) && sourceJSONEqual(actual["affinity"], want["affinity"])
+}
+func firstContainerSpec(actual, want map[string]any) bool {
 	ca, cw := anySlice(actual["containers"]), anySlice(want["containers"])
 	if len(ca) != 1 || len(cw) != 1 {
 		return false
@@ -251,7 +254,13 @@ func firstControllerSpec(actual, want map[string]any) bool {
 		have, _ := x.(map[string]any)
 		expected, _ := declared[i].(map[string]any)
 		field := clusterSSHStorageMap(clusterSSHStorageMap(have, "valueFrom"), "fieldRef")
-		if field != nil && field["apiVersion"] == "v1" && clusterSSHStorageMap(clusterSSHStorageMap(expected, "valueFrom"), "fieldRef")["apiVersion"] == nil {
+		// EnvVar.value is omitempty. An explicit empty VIP in the recipe
+		// remains a named empty literal. Never accept a missing variable
+		// or an alternate source as that literal.
+		if expected["value"] == "" && len(expected) == 2 && len(have) == 1 && have["name"] == expected["name"] {
+			continue
+		}
+		if field != nil && len(have) == 2 && len(nestedMap(have, "valueFrom")) == 1 && len(field) == 2 && field["apiVersion"] == "v1" && clusterSSHStorageMap(clusterSSHStorageMap(expected, "valueFrom"), "fieldRef")["apiVersion"] == nil {
 			field = map[string]any{"fieldPath": field["fieldPath"]}
 			have = map[string]any{"name": have["name"], "valueFrom": map[string]any{"fieldRef": field}}
 		}
@@ -259,7 +268,7 @@ func firstControllerSpec(actual, want map[string]any) bool {
 			return false
 		}
 	}
-	return sourceJSONEqual(actual["securityContext"], want["securityContext"]) && sourceJSONEqual(actual["volumes"], want["volumes"]) && sourceJSONEqual(actual["affinity"], want["affinity"])
+	return true
 }
 
 func firstEnsure(ctx context.Context, k *kubernetesAPIClient, obj map[string]any, node, owner string, create bool, guard func(context.Context) error) error {
@@ -334,6 +343,12 @@ func (d firstResources) prepare(ctx context.Context, k *kubernetesAPIClient, p c
 // the shared artifact claim to its exact allocation, UID, CSI handle and
 // backing volume. No application may be consuming it at either boundary.
 func firstArtifactStorage(get initialGet, allocation string) error {
+	return initialArtifactBinding(get, allocation, "")
+}
+
+// A claimed controller may observe the original local RWX mount while
+// its API is serving. The pre-seal installer still requires full detachment.
+func initialArtifactBinding(get initialGet, allocation, node string) error {
 	claim, err := get(clusterSSHStorageClaimsPath + "/" + clusterSharedArtifactPVCName)
 	spec := clusterSSHStorageMap(claim, "spec")
 	meta := clusterSSHStorageMap(claim, "metadata")
@@ -353,8 +368,7 @@ func firstArtifactStorage(get initialGet, allocation string) error {
 	s := clusterSSHStorageMap(obj, "spec")
 	st := clusterSSHStorageMap(obj, "status")
 	vs := clusterSSHStorageMap(st, "kubernetesStatus")
-	if !clusterSSHStorageEmptyText(s["fromBackup"]) || s["accessMode"] != "rwx" || !clusterSSHStorageEmptyText(s["nodeID"]) ||
-		!clusterSSHStorageEmptyText(st["currentNodeID"]) || !clusterSSHStorageEmptyList(vs["workloadsStatus"]) {
+	if !clusterSSHStorageEmptyText(s["fromBackup"]) || s["accessMode"] != "rwx" {
 		return errInitialNative
 	}
 	if st["state"] == "creating" || st["state"] == "detaching" || vs["pvStatus"] == nil {
@@ -362,7 +376,31 @@ func firstArtifactStorage(get initialGet, allocation string) error {
 	}
 	v, err := inspectClusterVolumeBinding(claim, pv, obj)
 	if err != nil || v.Claim != clusterSharedArtifactPVCName || v.StorageClass != "borealis-longhorn" || v.Bytes != 4<<30 || v.Replicas != 1 ||
-		v.DataLocality != "disabled" || v.State != "detached" || !textInSet(v.Robustness, "unknown", "healthy") {
+		v.DataLocality != "disabled" || !textInSet(v.Robustness, "unknown", "healthy") {
+		return errInitialNative
+	}
+	if v.State == "detached" && clusterSSHStorageEmptyText(s["nodeID"]) && clusterSSHStorageEmptyText(st["currentNodeID"]) && clusterSSHStorageEmptyList(vs["workloadsStatus"]) {
+		return nil
+	}
+	if node == "" || v.State != "attached" || v.Robustness != "healthy" || s["nodeID"] != node || st["currentNodeID"] != node {
+		return errInitialNative
+	}
+	// Longhorn may still be updating the consumer list. Corroborate the
+	// assigned Pod against the same API ReplicaSet checked by placement.
+	consumers := anySlice(vs["workloadsStatus"])
+	if len(consumers) != 1 {
+		return errInitialProvisioning
+	}
+	w, _ := consumers[0].(map[string]any)
+	pod := clusterSSHStorageText(w, "podName")
+	if !clusterSSHStorageName(pod) || w["workloadType"] != "ReplicaSet" {
+		return errInitialNative
+	}
+	active, err := get("/api/v1/namespaces/borealis/pods/" + pod)
+	rs, owned := maintenanceArtifactReplicaSetOwner(active, nodeWorkloadDeploymentName("api-backend", node))
+	id, valid := clusterSSHStorageMetadata(active, "v1", "Pod", "borealis")
+	if err != nil || !owned || !valid || id.Name != pod || w["workloadName"] != rs.Name ||
+		nestedMap(active, "spec")["nodeName"] != node || initialCompletedPod(active) {
 		return errInitialNative
 	}
 	return nil
