@@ -391,6 +391,7 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 	for _, id := range e.Database.ReadyNodes {
 		ready[id] = true
 	}
+	var unavailable string
 	send, assigned := map[string]string{}, map[string]string{}
 	storage, addresses := map[string]bool{}, map[string]bool{}
 	for i, m := range members {
@@ -403,6 +404,7 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 		delete(enrolled, m.nodeID)
 		assigned[r.member], storage[r.storage], addresses[m.address] = m.address, true, true
 		if !ready[m.nodeID] {
+			unavailable = m.member
 			continue
 		}
 		if m.address == "" || r.system != f.System || r.timeline != g.primary.timeline ||
@@ -431,8 +433,17 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 		!g.protected || g.canary != g.lineup() || !w.appliedExpansion(o) {
 		return none, false
 	}
+	// The cold sample and the locked SQL/publication read are separate.
+	// Matching each other at the second read cannot transfer a synchronous
+	// renewal across a change of policy, placement or protection.
+	proof := e.renewal
+	if proof == nil || proof.drain != f || proof.owner != g.owner || proof.lineup != g.canary ||
+		proof.fence != g.canaryFence || proof.addresses != g.addresses || proof.policy != row.policy ||
+		proof.unavailable != unavailable || proof.stamp != expansionAnnotation(o.database, expansionReceiptKey) {
+		return none, false
+	}
 	eligible, ok := publishedExpansionStandbys(o.database, o.publication, f, g.primary.member, len(ready))
-	if !ok || !synchronousExpansion(row.policy, g.primary.member, eligible, assigned, send, senders, w.proof.flush) {
+	if !ok || eligible[unavailable] || !synchronousExpansion(row.policy, g.primary.member, eligible, assigned, send, senders, w.proof.flush) {
 		return none, false
 	}
 	return sample, true

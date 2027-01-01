@@ -115,6 +115,29 @@ func TestColdExpandedPlacements(t *testing.T) {
 	if err := apply(); err != nil {
 		t.Fatal("settled two replicas", err)
 	}
+	// A failed readiness probe also clears the container Ready bit.
+	// Continue to require a running, started container with exact image
+	// identity on the unavailable standby and a ready sender on the other.
+	other := sshPostgresContainer(f.pod(1), true)
+	down := sshPostgresContainer(f.pod(2), true)
+	down["ready"] = false
+	if err := apply(); err != nil {
+		t.Fatal("admitted standby failed readiness probe", err)
+	}
+	other["ready"] = false
+	if apply() == nil {
+		t.Fatal("unready synchronous peer")
+	}
+	other["ready"] = true
+	for _, field := range []string{"started", "state", "imageID", "ready"} {
+		original := down[field]
+		delete(down, field)
+		if apply() == nil {
+			t.Fatal("missing standby evidence", field)
+		}
+		down[field] = original
+	}
+	down["ready"] = true
 	ready(2, "True")
 	if apply() == nil {
 		t.Fatal("stale ready count")

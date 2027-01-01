@@ -103,6 +103,20 @@ func runtimeFixtureFor(s *expansionTrial, size, ready int) runtimeFixture {
 		g.canary = g.lineup()
 		s.published["status"] = map[string]any{"primary": g.primary.member, "method": "any", "standbyNumber": 1, "standbyNames": []any{members[1].member, members[2].member}}
 		row.policy = `ANY 1 ("borealis-postgres-2","borealis-postgres-3")`
+		var unavailable string
+		if ready == 2 {
+			unavailable = members[2].member
+			clusterSSHStorageMap(s.published, "status")["standbyNames"] = []any{members[1].member}
+			row.policy = `ANY 1 ("borealis-postgres-2")`
+		}
+		base, _ := s.origin.cycle(row.admission, g.sql)
+		g.canaryFence = base.transition(row.admission, true)
+		for i := range members {
+			g.addresses[i] = members[i].address
+		}
+		e.renewal = &renewalCanary{drain: g.sql, until: e.LeaseUntil, renewalProof: renewalProof{
+			unavailable: unavailable, owner: g.owner, fence: g.canaryFence, lineup: g.canary,
+			policy: row.policy, addresses: g.addresses, stamp: expansionAnnotation(s.db, expansionReceiptKey)}}
 	}
 	return runtimeFixture{e, expansionObservation{g, s.cr, s.db, s.published}, members, row, senders}
 }
@@ -404,6 +418,15 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 			t.Fatal(view)
 		}
 	}
+	// A concurrent policy reload can change both the publication and SQL
+	// between the lease observation and the final grant. Even if those two
+	// agree, neither can add the unavailable standby to this canary.
+	changed := runtimeFixtureFor(s, 3, 2)
+	changed.sql.policy = `ANY 1 ("borealis-postgres-2","borealis-postgres-3")`
+	clusterSSHStorageMap(changed.o.publication, "status")["standbyNames"] = []any{changed.m[1].member, changed.m[2].member}
+	if _, ok := changed.sample(w); ok {
+		t.Fatal("policy drift revived an unavailable standby under the prior canary")
+	}
 	// FQ excludes the primary even when the SQL sender list retains its
 	// name. A returning known peer in catchup does not establish durability.
 	unproved := runtimeFixtureFor(s, 3, 2)
@@ -416,6 +439,7 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 	recovering := runtimeFixtureFor(s, 3, 2)
 	recovering.sql.policy = `ANY 1 ("borealis-postgres-1", "borealis-postgres-2")`
 	clusterSSHStorageMap(recovering.o.publication, "status")["standbyNames"] = []any{recovering.m[1].member}
+	recovering.e.renewal.policy = recovering.sql.policy
 	recovering.senders = append(recovering.senders, expansionSender{name: recovering.m[2].member, address: recovering.m[2].address, state: "catchup", sync: "async"})
 	if _, ok := recovering.sample(w); !ok {
 		t.Fatal("known peer catchup blocks surviving quorum")
@@ -448,6 +472,13 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 		"stale observation": func(f *runtimeFixture) { f.e.ObservedAt = f.sql.now.Add(-time.Minute) },
 		"unknown effect":    func(f *runtimeFixture) { f.o.gate.settled = false },
 		"delayed close":     func(f *runtimeFixture) { f.o.gate.pending = &expansionMutation{} },
+		"missing renewal":   func(f *runtimeFixture) { f.e.renewal = nil },
+		"renewal owner":     func(f *runtimeFixture) { f.e.renewal.owner.Generation++ },
+		"renewal epoch":     func(f *runtimeFixture) { f.e.renewal.fence.Epoch += 2 },
+		"renewal role":      func(f *runtimeFixture) { f.e.renewal.unavailable = f.m[1].member },
+		"renewal policy":    func(f *runtimeFixture) { f.e.renewal.policy = "ANY 1 (other)" },
+		"renewal receipt":   func(f *runtimeFixture) { f.e.renewal.stamp = "" },
+		"renewal route":     func(f *runtimeFixture) { f.e.renewal.addresses[1] = "10.22.0.9" },
 		"canary absent":     func(f *runtimeFixture) { f.o.gate.canary = expansionLineup{} },
 	} {
 		f := runtimeFixtureFor(s, 3, 2)

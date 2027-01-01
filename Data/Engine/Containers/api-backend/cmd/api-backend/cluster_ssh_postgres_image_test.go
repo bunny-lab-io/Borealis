@@ -222,7 +222,7 @@ func TestClusterSSHVersionedPostgresOperand(t *testing.T) {
 		}
 	}
 	sshPostgresContainer(f.pod(0), true)["imageID"] = clusterSSHPostgresRepository + "@sha256:" + strings.Repeat("c", 64)
-	if _, ok := observeClusterSSHPostgresImage(spec, f.pod(0)); ok {
+	if _, ok := observeClusterSSHPostgresImage(spec, f.pod(0), false); ok {
 		t.Fatal("unverified child substituted for pinned index")
 	}
 }

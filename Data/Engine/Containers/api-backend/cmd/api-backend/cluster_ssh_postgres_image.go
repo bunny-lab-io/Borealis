@@ -41,11 +41,13 @@ func validClusterPostgresImageReferences(configured, resolved string) bool {
 	return ok && clusterSSHPostgresTagRE.MatchString(tag)
 }
 
-// Caller already proves Pod ownership, active member placement and readiness.
+// The caller proves Pod ownership, placement and Pod readiness. Only the
+// explicitly unavailable standby of a settled deployment may report a failed
+// readiness probe. Its running image and startup evidence are still required.
 // Require its one PostgreSQL container and running status to agree with the
 // explicit Cluster imageName. Sidecars/catalogs need their own inventory;
 // accepting them here would silently omit installed image demand.
-func observeClusterSSHPostgresImage(clusterSpec, pod map[string]any) (clusterSSHPostgresImage, bool) {
+func observeClusterSSHPostgresImage(clusterSpec, pod map[string]any, unavailable bool) (clusterSSHPostgresImage, bool) {
 	fail := func() (clusterSSHPostgresImage, bool) { return clusterSSHPostgresImage{}, false }
 	if !clusterSSHStorageEmptyMap(clusterSpec["imageCatalogRef"]) {
 		return fail()
@@ -64,7 +66,8 @@ func observeClusterSSHPostgresImage(clusterSpec, pod map[string]any) (clusterSSH
 		return fail()
 	}
 	runtime, ok := statuses[0].(map[string]any)
-	if !ok || runtime["name"] != "postgres" || runtime["ready"] != true || runtime["started"] != true {
+	ready, observed := runtime["ready"].(bool)
+	if !ok || runtime["name"] != "postgres" || !observed || (!ready && !unavailable) || runtime["started"] != true {
 		return fail()
 	}
 	state := clusterSSHStorageMap(runtime, "state")
