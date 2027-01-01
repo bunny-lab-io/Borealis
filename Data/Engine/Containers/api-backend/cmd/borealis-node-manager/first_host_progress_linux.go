@@ -41,7 +41,7 @@ func (m *manager) recordInitialProgress(q cb.InitialRequest, a cb.InitialAnswer)
 		return
 	}
 	p := firstProgress{Receipt: a.Receipt, Completed: a.Stage == cb.ReadyInitial && !a.AwaitingUnlock}
-	if a.Stage == cb.ClaimedInitial && a.AwaitingUnlock {
+	if (a.Stage == cb.ClaimedInitial || a.Stage == cb.FinalizingInitial) && a.AwaitingUnlock {
 		p.UnlockUntil = q.Expires
 	}
 	h.noteProgress(p)
@@ -146,7 +146,10 @@ func (h *firstHost) observeService(ctx context.Context, p *cb.InitialReceipt, pi
 		// A re-entering installer can race a completed takeover. Check
 		// the seal again and never start a manager for a runtime owner.
 		current, e := cb.InspectInitialReceipt(ctx, initialJournalPath)
-		if e == cb.ErrMutationBusy || e == nil && current.Reached(cb.InitialClaim) {
+		if e == cb.ErrMutationBusy {
+			return "manager checkpoint in progress", errFirstPending
+		}
+		if e == nil && current.Reached(cb.InitialClaim) {
 			*started = true
 			return "controller custody in progress", errFirstPending
 		}
@@ -185,16 +188,20 @@ func (h *firstHost) observeService(ctx context.Context, p *cb.InitialReceipt, pi
 }
 
 func (s firstProgress) handoff(p cb.InitialReceipt) (string, error) {
-	if s.Completed || s.UnlockUntil > time.Now().UnixMilli() && !p.Reached(cb.InitialReady) {
+	if s.Completed || s.UnlockUntil > time.Now().UnixMilli() {
 		raw, err := json.Marshal(p)
-		if err != nil || s.Receipt != fmt.Sprintf("sha256:%x", sha256.Sum256(raw)) || !p.Reached(cb.InitialClaim) ||
-			s.Completed != p.Reached(cb.InitialReady) || s.Completed && s.UnlockUntil != 0 {
-			return "completion binding rejected", cb.ErrSessionAuthority
-		}
+		matches := err == nil && s.Receipt == fmt.Sprintf("sha256:%x", sha256.Sum256(raw))
 		if s.Completed {
+			if !matches || !p.Reached(cb.InitialReady) || s.UnlockUntil != 0 {
+				return "completion binding rejected", cb.ErrSessionAuthority
+			}
 			return "controller handoff confirmed, operational health requires current evidence", nil
 		}
-		return "restricted setup available", fmt.Errorf("%w: awaiting authorized Aegis initialization or unlock in restricted setup, controller continues automatically", errFirstPending)
+		// A just-advanced slot supersedes an earlier unlock prompt. The
+		// final slot can itself need unlock before SQL can settle.
+		if matches && p.Reached(cb.InitialClaim) {
+			return "restricted setup available", fmt.Errorf("%w: awaiting authorized Aegis initialization or unlock in restricted setup, controller continues automatically", errFirstPending)
+		}
 	}
 	switch p.NativeStage() {
 	case cb.SealedInitial:
@@ -272,7 +279,7 @@ func readFirstProgress(ctx context.Context, c net.Conn) (firstProgress, error) {
 	if req.Write(c) != nil {
 		return none, errFirstPending
 	}
-	response, err := http.ReadResponse(bufio.NewReader(c), req)
+	response, err := http.ReadResponse(bufio.NewReader(io.LimitReader(c, 8<<10)), req)
 	if err != nil {
 		return none, errFirstPending
 	}

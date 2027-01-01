@@ -46,7 +46,15 @@ func TestFirstProgressReadback(t *testing.T) {
 	p.Sequence++
 	m.recordInitialProgress(req, a)
 	check(errFirstPending, "SQL")
-	a.Stage, a.Receipt, a.AwaitingUnlock = cb.ReadyInitial, q.Completion, false
+	a.Stage, a.Receipt = cb.FinalizingInitial, q.Completion
+	m.recordInitialProgress(req, a)
+	if _, err := m.installed.progress.handoff(p); !errors.Is(err, errFirstPending) || !strings.Contains(err.Error(), "Aegis") {
+		t.Fatal("final slot concealed lost unlock", err)
+	}
+	a.AwaitingUnlock = false
+	m.recordInitialProgress(req, a)
+	check(errFirstPending, "SQL")
+	a.Stage = cb.ReadyInitial
 	a.Challenge = "stale"
 	m.recordInitialProgress(req, a)
 	check(errFirstPending, "SQL")
