@@ -108,7 +108,8 @@ def render_longhorn_manager(manifest, manager_bounds, prepull_bounds):
     # Caller verifies the lock checksum. Edit only the two persistent containers
     # in the fixed DaemonSet; preserve all storage, privilege and rollout fields.
     documents = manifest.split("\n---\n")
-    identity = "  name: longhorn-manager\n  namespace: longhorn-system\nspec:\n"
+    # The first-host admission gate selects the producer by this exact label.
+    identity = "    app: longhorn-manager\n  name: longhorn-manager\n  namespace: longhorn-system\nspec:\n"
     matches = [i for i, document in enumerate(documents)
                if "kind: DaemonSet\nmetadata:\n" in document and identity in document]
     if len(matches) != 1:

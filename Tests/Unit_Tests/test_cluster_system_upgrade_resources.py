@@ -704,11 +704,16 @@ PROFILE_RANK=1 PROFILE_CLUSTER_SIZING_RANK="" ensure_profile_csi_resources
     def test_instance_policy_installation_gate(self):
         self.check_apply_path("instance-manager")
 
-    def check_apply_path(self, component):
+    def test_first_host_instance_admission(self):
+        self.check_apply_path("instance-manager", fresh=True)
+
+    def check_apply_path(self, component, fresh=False):
         dependency = "longhorn" if component in ("longhorn-manager", "pre-pull-share-manager-image", "longhorn-ui", "longhorn-driver-deployer", "wait-longhorn-manager", "instance-manager") else ("system-upgrade-controller" if component == "system-upgrade-controller" else "cert-manager")
         modes = ("valid", "canonical rewrite", "missing", "invalid", "caller drift", "download drift", "removed during download", "bad checksum", "template drift", "other missing", "other download drift", "UI download drift", "driver download drift", "wait download drift", "legacy caller", "legacy six-source caller", "legacy seven-source caller", "legacy eight-source caller", "legacy nine-source caller", "instance download drift")
         if component == "instance-manager":
             modes += ("policy failure", "probe delayed", "probe unbounded", "probe error", "probe malformed", "probe mismatch", "instance drift after policy", "instance drift after probe")
+        if fresh:
+            modes = ("valid", "access denied", "label drift", "probe error", "instance drift after probe")
         for mode in modes:
             with self.subTest(component=component, mode=mode), tempfile.TemporaryDirectory() as temp:
                 root = pathlib.Path(temp)
@@ -745,6 +750,8 @@ PROFILE_RANK=1 PROFILE_CLUSTER_SIZING_RANK="" ensure_profile_csi_resources
                 payload = template
                 if mode == "template drift":
                     payload = template.replace(f"  name: {component}\n", "  name: other\n") if dependency == "cert-manager" else template.replace("name:", "renamed:")
+                if mode == "label drift":
+                    payload = template.replace("app: longhorn-manager", "app: renamed")
                 manifest = root / "manifest.yaml"
                 manifest.write_text(payload)
                 digest = hashlib.sha256(payload.encode()).hexdigest() if mode != "bad checksum" else "0" * 64
@@ -776,14 +783,24 @@ args=sys.argv[1:]
 with open(os.environ['TEST_CALLS'],'a') as stream: stream.write(' '.join(args)+'\\n')
 mode=os.environ['TEST_MODE']
 source=pathlib.Path(os.environ['TEST_INSTANCE_SOURCE'])
+fresh=bool(os.environ.get('BOREALIS_FIRST_HOST_ALLOCATION'))
+access=source.parent/'prerequisites'
 if args[0]=='apply':
  data=pathlib.Path(args[args.index('-f')+1]).read_bytes()
  if 'instance-policy.json' in args[-1]:
   if mode=='policy failure': sys.exit(1)
   pathlib.Path(os.environ['TEST_POLICY']).write_bytes(data)
   if mode=='instance drift after policy': source.write_text('{}')
- else: pathlib.Path(os.environ['TEST_APPLIED']).write_bytes(data)
+ elif fresh and args[1:3]==['-l','app!=longhorn-manager']:
+  if mode=='access denied': sys.exit(1)
+  access.write_bytes(data)
+ else:
+  if fresh:
+   assert args[1:3]==['-l','app=longhorn-manager']
+   assert data==access.read_bytes()
+  pathlib.Path(os.environ['TEST_APPLIED']).write_bytes(data)
 elif 'create' in args:
+ if fresh and not access.exists(): sys.exit(1)
  assert '--dry-run=server' in args
  assert '--as=system:serviceaccount:longhorn-system:longhorn-service-account' in args
  assert '--request-timeout=5s' in args
@@ -823,6 +840,10 @@ elif 'create' in args:
                 if mode == "legacy nine-source caller": command = command[:11]
                 env = dict(os.environ, PATH=str(binaries) + os.pathsep + os.environ["PATH"], BOREALIS_KUBECTL_BIN=str(kubectl),
                            TEST_INSTANCE_SOURCE=str(instance_source), TEST_POLICY=str(root / "policy.json"), TEST_PROBES=str(root / "probes"), TEST_DOWNLOAD=str(root / "downloaded"), TEST_MANIFEST=str(manifest), TEST_SOURCE=str(source), TEST_OTHER_SOURCE=str(other_source), TEST_UI_SOURCE=str(ui_source), TEST_DRIVER_SOURCE=str(driver_source), TEST_WAIT_SOURCE=str(wait_source), TEST_MODE=mode, TEST_CALLS=str(calls), TEST_APPLIED=str(applied))
+                if fresh:
+                    env["BOREALIS_FIRST_HOST_ALLOCATION"] = "f" * 64
+                else:
+                    env.pop("BOREALIS_FIRST_HOST_ALLOCATION", None)
                 result = subprocess.run(command, env=env, capture_output=True, text=True)
                 valid = mode in ("valid", "canonical rewrite", "probe delayed")
                 self.assertEqual(result.returncode == 0, valid, result.stderr)
@@ -835,22 +856,29 @@ elif 'create' in args:
                     if dependency == "longhorn":
                         self.assertEqual(docs[3]["spec"]["template"]["spec"]["initContainers"][0].pop("resources"), WAIT_BOUNDS)
                     self.assertEqual(docs, list(yaml.safe_load_all(template)))
-                    self.assertEqual(calls.read_text().count('apply '), 2 if dependency == 'longhorn' else 1)
+                    self.assertEqual(calls.read_text().count('apply '), 2 + int(fresh) if dependency == 'longhorn' else 1)
                     if dependency == "longhorn":
                         entries = calls.read_text().splitlines()
                         self.assertTrue(entries[0].startswith('apply --server-side --field-manager=borealis-cluster-bootstrap -f '))
                         probe_index = next(i for i, line in enumerate(entries) if 'create --dry-run=server' in line)
-                        manifest_index = next(i for i, line in enumerate(entries) if line.startswith('apply -f '))
+                        if fresh:
+                            self.assertTrue(entries[1].startswith('apply -l app!=longhorn-manager -f '))
+                            self.assertLess(1, probe_index)
+                        prefix = 'apply -l app=longhorn-manager -f ' if fresh else 'apply -f '
+                        manifest_index = next(i for i, line in enumerate(entries) if line.startswith(prefix))
                         self.assertLess(probe_index, manifest_index)
                         policy = json.loads((root / 'policy.json').read_text())
                         self.assertEqual([item['kind'] for item in policy['items']], ['MutatingAdmissionPolicy', 'MutatingAdmissionPolicyBinding'])
                         self.assertIn('"memory": "80Mi"', policy['items'][0]['spec']['mutations'][0]['jsonPatch']['expression'])
                         self.assertEqual((root / 'probes').read_text(), '2' if mode == 'probe delayed' else '1')
                 else:
-                    gate_failure = mode.startswith("probe ") or mode.startswith("instance drift after") or mode == "policy failure"
+                    gate_failure = mode.startswith("probe ") or mode.startswith("instance drift after") or mode in ("policy failure", "access denied")
                     if gate_failure:
                         self.assertTrue(calls.exists(), result.stderr)
                         self.assertNotIn('apply -f ', calls.read_text())
+                        self.assertNotIn('apply -l app=longhorn-manager', calls.read_text())
+                        if mode == "access denied":
+                            self.assertNotIn('create --dry-run', calls.read_text())
                         if mode in ("probe unbounded", "probe error", "probe malformed", "probe mismatch"):
                             self.assertEqual((root / 'probes').read_text(), '15')
                     else:

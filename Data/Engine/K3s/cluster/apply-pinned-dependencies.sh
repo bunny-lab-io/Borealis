@@ -112,11 +112,21 @@ apply_manifest() {
       ;;
     longhorn)
       ${kubectl_bin} apply --server-side --field-manager=borealis-cluster-bootstrap -f "${download_dir}/instance-policy.json"
+      if [[ -n "${BOREALIS_FIRST_HOST_ALLOCATION-}" ]]; then
+        # Match Engine.sh fresh installation. The impersonated dry-run needs
+        # the pinned namespace, ServiceAccount and binding. Hold the only
+        # instance Pod producer until the frozen admission bounds are proven.
+        check_resource_sources
+        ${kubectl_bin} apply -l 'app!=longhorn-manager' -f "${target}"
+      fi
       verify_instance_admission
       check_resource_sources
-      # Standalone Engine already owns Longhorn through client-side apply.
-      # Preserve that ownership while converging to cluster-pinned manifest.
-      ${kubectl_bin} apply -f "${target}"
+      if [[ -n "${BOREALIS_FIRST_HOST_ALLOCATION-}" ]]; then
+        ${kubectl_bin} apply -l 'app=longhorn-manager' -f "${target}"
+      else
+        # Preserve client-side ownership when adopting an existing installation.
+        ${kubectl_bin} apply -f "${target}"
+      fi
       ;;
     *)
       ${kubectl_bin} apply --server-side --field-manager=borealis-cluster-bootstrap -f "${target}"
