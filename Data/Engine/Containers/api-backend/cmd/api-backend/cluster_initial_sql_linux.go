@@ -206,6 +206,9 @@ func decodeInitialSQLReply(raw []byte, q initialSQLRequest) (initialSQLReply, er
 		if r.Lease <= time.Now().Unix() || r.Lease > time.Now().Unix()+20 {
 			return initialSQLReply{}, errBootstrapPassive
 		}
+		if q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
+			expected.Member, expected.Schema, expected.Migration = observationPresent, observationPresent, q.migrationDigest()
+		}
 		expected.Lease = r.Lease
 		expected.Census = q.Serving != nil && r.Census
 	case initialSQLComplete:
@@ -248,13 +251,18 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 		return bad()
 	}
 	r := initialSQLReply{Request: initialDigest(q)}
-	if q.Action == initialSQLSchema || (q.Action == initialSQLInspect || q.Action == initialSQLSeed) && q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
+	if q.Action == initialSQLSchema || (q.Action == initialSQLInspect || q.Action == initialSQLSeed || q.Action == initialSQLTenure) && q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
 		var schema initialSQLReply
 		created, e := q.reconcileSchema(ctx, tx, &schema)
 		if e != nil || !current() || !q.valid(time.Now()) {
 			return bad()
 		}
-		if q.Action != initialSQLSeed {
+		if q.Action == initialSQLTenure {
+			if created || schema.Member != observationPresent || schema.Schema != observationPresent || schema.Migration != q.migrationDigest() {
+				return bad()
+			}
+			r.Member, r.Schema, r.Migration = schema.Member, schema.Schema, schema.Migration
+		} else if q.Action != initialSQLSeed {
 			schema.Request = r.Request
 			if !created {
 				return schema, tx.Rollback()

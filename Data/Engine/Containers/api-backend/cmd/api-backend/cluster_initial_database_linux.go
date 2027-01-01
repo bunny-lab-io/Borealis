@@ -99,6 +99,14 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 	if err != nil || ip == "" {
 		return errInitialNative
 	}
+	// After seal only the current controller can request a tenure check.
+	// Bind its one helper to this independently selected live primary. Do
+	// not report SQL, schema or role verification until that read returns.
+	if r.Actor == controller {
+		r.primaryIP = ip
+		o.Live = databaseObservation{Identity: storage, BoundClaimUID: storage.ClaimUID, PVHandle: storage.VolumeHandle, AttachedNodeID: storage.NodeID, SolePrimary: true, Retain: true, StrictLocal: true, Ready: true}
+		return ctx.Err()
+	}
 	q := newInitialSQL(initialSQLInspect, intent, m, storage)
 	q.Primary = ip
 	fixed := intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest()

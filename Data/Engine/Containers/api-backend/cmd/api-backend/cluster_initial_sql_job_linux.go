@@ -61,6 +61,14 @@ func (l initialSQLLauncher) job(req initialSQLRequest, credential clusterSSHStor
 			},
 		},
 	}
+	// Do not let a day of retained inspection history hide the small
+	// inventory of potentially mutating initializer Jobs. Missing labels
+	// (including all previously submitted work) remain in that inventory.
+	if textInSet(req.Action, initialSQLInspect, initialSQLTenure, initialSQLReadback, initialSQLMember) {
+		for _, obj := range []map[string]any{job, nestedMap(nestedMap(job, "spec"), "template")} {
+			clusterSSHStorageMap(obj, "metadata")["labels"].(map[string]string)["borealis.io/initial-read-only"] = "true"
+		}
+	}
 	return name, job, nil
 }
 

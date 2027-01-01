@@ -199,19 +199,9 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 	bound.verifyClaim = func(p initialReceipt) bool { return a.matches(p) && initialDigest(p) == answer.Receipt }
 
 	owner := native.owner(a.initialIntent, a.Namespace)
-	bound.PendingLease = func(call context.Context, r *initialRead) (time.Time, error) {
-		if verify(call) != nil || !initialLeaseEligible(*r, claimed, a.Deployment) || r.Bootstrap.First != a.Storage || verifyInitialProjection(call, k, *r, owner) != nil {
-			return time.Time{}, errBootstrapPassive
-		}
-		// No helper Job just to wait for Aegis. The independently running
-		// controller checks its own fresh SQL tenure on each restricted launch.
-		if claimed && initialRoleStep(*r) == initialUnlock {
-			answer.AwaitingUnlock = true
-			answer.Setup = map[string]string{"api-backend": r.Roles["api-backend"].UID}
-			return time.Time{}, nil
-		}
+	tenure := func(call context.Context, r *initialRead) (time.Time, error) {
 		req := newInitialSQL(initialSQLTenure, a.initialIntent, a.Member, a.Storage)
-		req.Authority, req.Controller = &a, &q
+		req.Authority, req.Controller, req.Primary = &a, &q, r.primaryIP
 		if claimed && r.WorkerInventory && r.Unlocked && r.Keys && r.Scheduler && r.Hosting && r.Edge {
 			req.Window, req.Serving = plan.workerWindow, &r.Serving
 		}
@@ -219,10 +209,59 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 		if err != nil || reply.Lease <= time.Now().Unix() {
 			return time.Time{}, errors.Join(errBootstrapPassive, err)
 		}
+		if r.primaryIP != "" {
+			if reply.Migration != req.migrationDigest() || reply.Member != observationPresent || reply.Schema != observationPresent {
+				return time.Time{}, errBootstrapPassive
+			}
+			r.SchemaCommitted = true
+			o := &r.Bootstrap
+			o.SQL, o.SQLSeed, o.SQLDatabaseUID = reply.Member, a.Seed, a.Storage.ClusterUID
+			o.Live.SchemaVerified, o.Live.RoleVerified, o.Live.Exclusive, o.Live.RWSystemID = true, true, true, a.Storage.SystemID
+		}
 		if req.Serving != nil && reply.Census {
 			r.census = initialDigest([]any{r.NodeName, r.Serving})
 		}
 		return time.Unix(reply.Lease, 0), nil
+	}
+
+	// Join physical placement, migration receipt, pending SQL ownership and
+	// optional Worker census in one authenticated transaction. Reuse only
+	// within this locked exchange and never beyond the observed SQL deadline.
+	var until time.Time
+	if plan.verifyRole != nil {
+		observe := bound.Read
+		bound.Read = func(call context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+			r, id, err := observe(call, actor)
+			if err != nil || r.primaryIP == "" || r.Bootstrap.Live.Identity != a.Storage || r.Bootstrap.Database.UID != a.Origin.Database ||
+				r.Bootstrap.Projection.UID != a.Origin.Projection || verify(call) != nil {
+				return initialRead{}, initialIdentity{}, errors.Join(errBootstrapPassive, err)
+			}
+			until, err = tenure(call, &r)
+			if err != nil {
+				return initialRead{}, initialIdentity{}, err
+			}
+			id.MigrationDigest = (initialSQLRequest{Intent: a.initialIntent, Member: a.Member, Storage: a.Storage}).migrationDigest()
+			return r, id, nil
+		}
+	}
+	bound.PendingLease = func(call context.Context, r *initialRead) (time.Time, error) {
+		if verify(call) != nil || !initialLeaseEligible(*r, claimed, a.Deployment) || r.Bootstrap.First != a.Storage || verifyInitialProjection(call, k, *r, owner) != nil {
+			return time.Time{}, errBootstrapPassive
+		}
+		// No repeated helper while waiting for Aegis. The independently running
+		// controller checks its own fresh SQL tenure on each restricted launch.
+		if claimed && initialRoleStep(*r) == initialUnlock {
+			answer.AwaitingUnlock = true
+			answer.Setup = map[string]string{"api-backend": r.Roles["api-backend"].UID}
+			return time.Time{}, nil
+		}
+		if plan.verifyRole != nil {
+			if !h.custody.Clock().Before(until) {
+				return time.Time{}, errBootstrapPassive
+			}
+			return until, nil
+		}
+		return tenure(call, r)
 	}
 	bound.Authorize = func(call context.Context, actor initialActor, r initialRead) error {
 		if actor != controller || !r.Exclusive || r.Owner.Holder != q.Holder || !h.custody.Clock().Before(r.LeaseUntil) || verify(call) != nil {
@@ -265,6 +304,14 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 			return bootstrapHold
 		}
 		step := initialStep(r, h.custody.Clock())
+		// The tenure Job can outlive the earlier unlock observation. Decide
+		// once under the same claim, after the helper and before selecting a
+		// protected effect. Failure still permits restricted API recovery.
+		if plan.probes == nil && step == initialRoles {
+			if unlocked, known := postSealState(ctx, r.apiPodIP); !unlocked || !known {
+				r.Unlocked, r.Keys, step = false, false, bootstrapHold
+			}
+		}
 		if claimed && r.SetupInputs.available(r.NodeName) && h.custody.Clock().Before(r.LeaseUntil) {
 			answer.Setup = map[string]string{}
 			for _, role := range []string{"api-backend", "borealis-operator", "job-scheduler"} {

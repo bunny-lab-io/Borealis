@@ -34,13 +34,13 @@ const (
 )
 
 type initialRead struct {
-	readyDigest, census                     string
-	apiServiceIP, apiPodIP, apiWitness      string
-	Bootstrap                               bootstrapObservation
-	Actor                                   initialActor
-	Signal                                  initialSignalProfile
-	WireGuard                               initialWireGuardBinding
-	Intent, Server, Dependencies, SchemaJob observedResource
+	readyDigest, census                           string
+	apiServiceIP, apiPodIP, apiWitness, primaryIP string
+	Bootstrap                                     bootstrapObservation
+	Actor                                         initialActor
+	Signal                                        initialSignalProfile
+	WireGuard                                     initialWireGuardBinding
+	Intent, Server, Dependencies, SchemaJob       observedResource
 	// Verified against the protected installation intent, actual server and
 	// local voting identity, dependency inventories and migration receipt.
 	ServerVerified, DependenciesReady, SchemaCommitted, SchemaJobOwned bool
