@@ -50,7 +50,11 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 	if borealisOperatorClientHealthcheckMode() && role == "borealis-operator" {
 		return runBorealisOperatorClientHealthcheck(ctx, cfg)
 	}
-	launch, err := readProtectedLaunch(ctx, role)
+	broker, err := newClusterSSHSourceBrokerClientWithTimeout(clusterControllerLeaseRenewInterval)
+	if err != nil {
+		return errBootstrapPassive
+	}
+	launch, err := broker.startupLaunch(ctx, role)
 	if err != nil {
 		return err
 	}
@@ -158,6 +162,26 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 	default:
 		serveApplicationAfterSetup(ctx, cfg, previous)
 		return nil
+	}
+}
+
+// A new Pod can start before its Deployment UID reaches the claimed
+// controller. Await passive evidence over the existing authenticated
+// transport instead of forcing a failed process and Kubernetes backoff.
+// Every read uses a new challenge. Health probes remain single-attempt.
+func (c *clusterSSHSourceBrokerClient) startupLaunch(ctx context.Context, role string) (protectedLaunchProof, error) {
+	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
+	defer cancel()
+	for delay := 500 * time.Millisecond; ; delay = min(2*delay, clusterControllerLeaseRenewInterval) {
+		o, err := c.protectedObservation(ctx, role)
+		if err == nil || explicitHealthcheckArgMode() || ctx.Err() != nil {
+			return o.Launch, errors.Join(err, ctx.Err())
+		}
+		select {
+		case <-ctx.Done():
+			return protectedLaunchProof{}, ctx.Err()
+		case <-time.After(delay):
+		}
 	}
 }
 

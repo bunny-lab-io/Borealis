@@ -35,6 +35,7 @@ const (
 
 type initialRead struct {
 	readyDigest, census                     string
+	apiServiceIP, apiPodIP, apiWitness      string
 	Bootstrap                               bootstrapObservation
 	Actor                                   initialActor
 	Signal                                  initialSignalProfile

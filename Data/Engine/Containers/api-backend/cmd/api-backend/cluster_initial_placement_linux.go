@@ -72,6 +72,7 @@ func (p initialControllerPlan) placement(ctx context.Context, kube *kubernetesAP
 		spec == nil || spec["unschedulable"] != nil && spec["unschedulable"] != false {
 		return fmt.Errorf("initial Node identity or readiness: %w", errBootstrapPassive)
 	}
+	r.SetupInputs.NodeReady, r.SetupInputs.Schedulable = true, true
 	r.SetupInputs.Labels = map[string]string{}
 	for _, key := range []string{"kubernetes.io/hostname", "borealis.io/engine-node", "borealis.io/edge-eligible", "borealis.io/application-state", "borealis.io/scheduler-eligible"} {
 		r.SetupInputs.Labels[key] = clusterSSHStorageText(labels, key)
@@ -89,9 +90,29 @@ func (p initialControllerPlan) placement(ctx context.Context, kube *kubernetesAP
 	if err != nil {
 		return err
 	}
+	// In the installed child, use the same complete lists for immutable
+	// recipe ownership, live rollout and placement. A missing list entry
+	// never suffices for creation, which rechecks the fixed name directly.
+	if p.verifyRole != nil {
+		r.Roles = make(map[string]initialRole, len(permanentRoles))
+	}
 	for _, role := range roles {
 		dep, pod := deployments[role], pods[role]
 		binding := r.Roles[role]
+		if p.verifyRole != nil {
+			got, err := p.verifyRole(role, dep)
+			if err != nil {
+				return err
+			}
+			if role == initialControllerRole {
+				if got.Read != observationPresent || !got.Owned || got.UID != p.deploymentUID {
+					return errBootstrapPassive
+				}
+			} else {
+				binding = got
+				r.Roles[role] = got
+			}
+		}
 		if role == initialControllerRole {
 			binding = initialRole{Read: observationPresent, UID: p.deploymentUID, Owned: true}
 		}
@@ -117,6 +138,13 @@ func (p initialControllerPlan) placement(ctx context.Context, kube *kubernetesAP
 	}
 	if claimed && r.Setup && r.Roles["api-backend"].Ready && r.Roles["webui-frontend"].Ready && r.Roles["traefik-edge"].Ready {
 		r.Setup, err = p.setupRoutes(get, pods)
+		if r.Setup && err == nil {
+			api := pods["api-backend"]
+			id := nestedMap(api, "metadata")
+			r.apiPodIP = clusterSSHStorageText(nestedMap(api, "status"), "podIP")
+			target := protectedLaunchTarget{clusterSSHStorageText(id, "name"), clusterSSHStorageText(id, "uid"), p.member.Name}
+			r.apiWitness = setupWitness(target, r.apiPodIP, r.WireGuard)
+		}
 		if err != nil {
 			return err
 		}

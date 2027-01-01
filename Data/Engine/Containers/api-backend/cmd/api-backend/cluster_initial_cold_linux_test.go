@@ -275,6 +275,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		if _, err := h.initialManager(ctx, foreign, native); err == nil {
 			t.Fatal("incomplete media admitted")
 		}
+		beforePassive := counts()
 		m, err := h.initialManager(ctx, media, native)
 		must(err)
 		facility.connect(t, m)
@@ -293,14 +294,14 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			}
 			cost := facility.takeCost()
 			t.Logf("fresh controller %s %+v tenure helpers=%d", mode, cost, counts()[initialSQLTenure]-beforeHelper)
-			if mode == "await-unlock" && beforeHelper != counts()[initialSQLTenure] {
+			if (mode == "await-unlock" || mode == "await-renew") && beforeHelper != counts()[initialSQLTenure] {
 				t.Fatal("idle setup created database Job")
 			}
 			if strings.HasPrefix(mode, "await-") {
 				// Observe, then confirm the native wait. A missing role or a new
 				// key report must trigger reconciliation on the very next tick.
 				want := 2
-				if mode != "await-unlock" {
+				if mode != "await-unlock" && mode != "await-renew" {
 					want++
 				}
 				if cost.jobs != want {
@@ -309,6 +310,9 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			}
 		}
 		run("passive")
+		if !maps.Equal(beforePassive, counts()) {
+			t.Fatal("passive native observation started a SQL helper")
+		}
 		var leased bool
 		must(db.QueryRowContext(ctx, "SELECT EXISTS(SELECT FROM engine.cluster_application_leases)").Scan(&leased))
 		if leased {
@@ -368,6 +372,7 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			custodySignal(t, root, role)
 		}
 		run("await-unlock")
+		run("await-renew")
 		facility.mu.Lock()
 		facility.omitSetupEdge = true
 		facility.mu.Unlock()
@@ -380,6 +385,26 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 		if !pending {
 			t.Fatal("completion without independent Kubernetes readback")
 		}
+		// Journal Ready precedes SQL commit. Drive a passive and a delayed
+		// request through the same action client and peer-checked manager.
+		late := func(action string) clusterbootstrap.InitialAnswer {
+			t.Helper()
+			plan := p
+			plan.podUID = uid
+			container, e := plan.callerContainer(ctx, k, holder, s.SourceSHA, false)
+			must(e)
+			q := clusterbootstrap.InitialRequest{Action: action, Nonce: newClusterUUID(), Binding: initialDigest(a),
+				Node: a.Member.Name, Deployment: p.deploymentUID, ControllerPod: uid, Holder: holder, Container: container,
+				Expires: time.Now().Add(10 * time.Second).UnixMilli()}
+			got, e := a.dispatch(ctx, k, q, p.images["api-backend"])
+			must(e)
+			return got
+		}
+		beforePassive = counts()
+		atJournal := late(clusterbootstrap.ObserveInitial)
+		if atJournal.Stage != clusterbootstrap.FinalizingInitial || len(atJournal.Setup) != 0 || !maps.Equal(beforePassive, counts()) {
+			t.Fatal("final native receipt escaped as completed or ran a helper")
+		}
 		run("lost-completion")
 		if counts()[initialSQLComplete] != 1 {
 			t.Fatal("duplicate completion")
@@ -388,6 +413,16 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			t.Fatal("completion restart", e)
 		}
 		must(a.completed(ctx, k, db))
+		beforePassive = counts()
+		atCommit := late(clusterbootstrap.ObserveInitial)
+		if atCommit.Stage != clusterbootstrap.FinalizingInitial || atCommit.Receipt != atJournal.Receipt || !maps.Equal(beforePassive, counts()) {
+			t.Fatal("passive read inferred SQL commit")
+		}
+		settled := late(clusterbootstrap.CompleteInitial)
+		if settled.Stage != clusterbootstrap.ReadyInitial || settled.Receipt != atJournal.Receipt || len(settled.Setup) != 0 ||
+			counts()[initialSQLTenure] != beforePassive[initialSQLTenure] || counts()[initialSQLComplete] != 1 || counts()[initialSQLReadback] != beforePassive[initialSQLReadback]+1 {
+			t.Fatal("delayed completion did not reconcile exact SQL and projection")
+		}
 		exerciseColdReadback(t, ctx, db, a)
 		beforeSQL := counts()[initialSQLTenure] + counts()[initialSQLReadback]
 		run("voter")
@@ -480,12 +515,30 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 	}
 	waiting := strings.HasPrefix(mode, "await-")
 	for i := 0; i < 4; i++ {
+		if mode == "await-renew" && i == 2 {
+			// Model a current locked report from the selected API. Validate
+			// SQL lease continuity with the real fixture database. The short
+			// previous action deadline forces renewal without a long sleep.
+			pods, e := initialKubeReader(ctx, s.kube).byRole(coldPods, "v1", "Pod", "app.kubernetes.io/name", setupRoles[:])
+			if e != nil {
+				t.Fatal(e)
+			}
+			api := pods["api-backend"]
+			m := nestedMap(api, "metadata")
+			q := protectedObservationRequest{KeyReported: true, Role: "api-backend", Revision: os.Getenv("BOREALIS_ENGINE_SOURCE_SHA"), Installation: os.Getenv("BOREALIS_INSTALLATION_ID"), Challenge: newClusterUUID(),
+				Target: protectedLaunchTarget{clusterSSHStorageText(m, "name"), clusterSSHStorageText(m, "uid"), os.Getenv("BOREALIS_ENGINE_NODE_NAME")}, Expires: time.Now().Add(clusterControllerLeaseRenewInterval).UnixMilli()}
+			s.apiStatus.record(q, clusterSSHStorageText(nestedMap(api, "status"), "podIP"))
+		}
 		if mode == "await-key" && i == 2 {
 			// A positive status can wake the manager but cannot grant an
 			// unlock. The independently observed native fixture stays locked.
 			s.apiStatus.record(protectedObservationRequest{KeyReported: true, Wire: initialWireGuardFixture(), Expires: time.Now().Add(time.Second * 5).UnixMilli()}, "10.10.0.8")
 		}
-		if waiting || mode == "passive" || mode == "lost-claim" || mode == "lost-readback" {
+		if mode == "await-renew" && i == 1 {
+			short, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewInterval)
+			err = c.runOnce(short)
+			cancel()
+		} else if waiting || mode == "passive" || mode == "lost-claim" || mode == "lost-readback" {
 			err = c.runOnce(ctx)
 		} else {
 			// Stop at the handoff. No ordinary controller duties are authorized.

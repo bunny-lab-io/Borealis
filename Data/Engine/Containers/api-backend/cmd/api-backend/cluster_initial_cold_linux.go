@@ -21,9 +21,9 @@ type coldInitialController struct {
 	last    atomic.Pointer[coldInitialReport]
 }
 type coldInitialReport struct {
-	container string
-	reply     clusterbootstrap.InitialAnswer
-	until     time.Time
+	container, apiWitness string
+	reply                 clusterbootstrap.InitialAnswer
+	until                 time.Time
 }
 
 // The trusted in-cluster API and actual RW route constrain the Downward API
@@ -101,7 +101,7 @@ func (b *coldInitialController) stage(ctx context.Context) (controllerStage, err
 	if r == nil || !time.Now().Before(r.until) {
 		return controllerStage{}, ctx.Err()
 	}
-	return controllerStage{sealed: r.reply.Stage != clusterbootstrap.BoundInitial, claimed: r.reply.Stage == clusterbootstrap.ClaimedInitial || r.reply.Stage == clusterbootstrap.ReadyInitial}, ctx.Err()
+	return controllerStage{sealed: r.reply.Stage != clusterbootstrap.BoundInitial, claimed: textInSet(r.reply.Stage, clusterbootstrap.ClaimedInitial, clusterbootstrap.FinalizingInitial, clusterbootstrap.ReadyInitial)}, ctx.Err()
 }
 
 func (a initialAuthority) pendingProjection(ctx context.Context, k *kubernetesAPIClient) error {
@@ -168,7 +168,7 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 		switch previous.reply.Stage {
 		case clusterbootstrap.SealedInitial:
 			action = clusterbootstrap.ClaimInitial
-		case clusterbootstrap.ClaimedInitial, clusterbootstrap.ReadyInitial:
+		case clusterbootstrap.ClaimedInitial, clusterbootstrap.FinalizingInitial, clusterbootstrap.ReadyInitial:
 			action = clusterbootstrap.CompleteInitial
 		}
 	}
@@ -177,14 +177,13 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 		return hold(nil)
 	}
 	if action == clusterbootstrap.CompleteInitial && previous.reply.AwaitingUnlock &&
-		previous.container == container && time.Until(previous.until) > clusterControllerLeaseRenewInterval &&
-		b.setupWaiting(ctx, s, previous) {
+		previous.container == container && b.setupWaiting(ctx, s, previous) {
 		return ctx.Err()
 	}
 	if action != clusterbootstrap.ObserveInitial {
 		// The original controller renews on its own SQL route only after an
 		// authenticated seal observation from this same running container.
-		if previous.container != container {
+		if previous.container != container || !time.Now().Before(previous.until) {
 			return hold(errBootstrapPassive)
 		}
 		if err := a.pendingProjection(ctx, s.kube); err != nil {
@@ -198,6 +197,11 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 	deadline, _ := ctx.Deadline()
 	q := clusterbootstrap.InitialRequest{Action: action, Nonce: newClusterUUID(), Binding: initialDigest(a), Node: a.Member.Name, Deployment: a.Deployment,
 		Container: container, ControllerPod: p.podUID, Holder: c.holder, Expires: deadline.UnixMilli()}
+	if action == clusterbootstrap.CompleteInitial {
+		if x := s.apiStatus.current(a, a.Seed.SourceSHA, time.Now()); x != nil {
+			q.APIWitness = setupWitness(x.q.Target, x.address, x.q.Wire)
+		}
+	}
 	answer, err := a.dispatch(ctx, s.kube, q, a.Images["api-backend"])
 	if err != nil {
 		return hold(err)
@@ -206,13 +210,13 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 		previous != nil && previous.reply.Stage == answer.Stage && previous.reply.Receipt != answer.Receipt {
 		return hold(errBootstrapPassive)
 	}
-	b.last.Store(&coldInitialReport{container, answer, deadline})
+	b.last.Store(&coldInitialReport{container: container, apiWitness: q.APIWitness, reply: answer, until: deadline})
 	return ctx.Err()
 }
 
-// A wait only suppresses work. Re-check current setup placement every tick
-// so a missing role, lost route or API unlock promptly reaches the native
-// reconciler. Neither the report deadline nor the SQL lease is renewed here.
+// An authenticated wait retains only the irreversible claim and the
+// restricted API target. Recheck current setup placement every tick. A
+// missing role, lost route or unlock wakes the native reconciler immediately.
 func (b *coldInitialController) setupWaiting(ctx context.Context, s *initialControllerStartup, previous *coldInitialReport) bool {
 	if s.apiStatus != nil {
 		if report := s.apiStatus.last.Load(); report != nil && report.q.Expires > time.Now().UnixMilli() && report.q.Wire.Bound() {
@@ -239,7 +243,50 @@ func (b *coldInitialController) setupWaiting(ctx context.Context, s *initialCont
 		return false
 	}
 	exp, err := a.pendingTenure(ctx, s.pendingDB, b.holder, false)
-	return err == nil && time.Until(exp) > clusterControllerLeaseRenewInterval && time.Until(previous.until) > clusterControllerLeaseRenewInterval && previous == b.last.Load()
+	if err != nil || previous != b.last.Load() || !time.Now().Before(previous.until) || !time.Now().Before(exp) {
+		return false
+	}
+	if time.Until(exp) > clusterControllerLeaseRenewInterval && time.Until(previous.until) > clusterControllerLeaseRenewInterval {
+		return true
+	}
+
+	// A locked API can wait indefinitely for a human. Renew only the
+	// existing pending SQL lease and only while this same controller,
+	// live restricted API and projection still agree. Never refresh a
+	// previous execution grant, reissue the native claim or run a Job
+	// to rediscover unchanged setup. Each API transaction checks SQL.
+	if !s.apiStatus.lockedSetup(pods["api-backend"], a, time.Now()) || a.pendingProjection(ctx, s.kube) != nil ||
+		!time.Now().Before(previous.until) || !time.Now().Before(exp) {
+		return false
+	}
+	renewed, err := a.pendingTenure(ctx, s.pendingDB, b.holder, true)
+	until, ok := ctx.Deadline()
+	if err != nil || !ok || !time.Now().Before(previous.until) || !time.Now().Before(exp) || !time.Now().Before(renewed) ||
+		!s.apiStatus.lockedSetup(pods["api-backend"], a, time.Now()) {
+		return false
+	}
+	if renewed.Before(until) {
+		until = renewed
+	}
+	return b.last.CompareAndSwap(previous, &coldInitialReport{container: previous.container, reply: clusterbootstrap.InitialAnswer{
+		Stage: previous.reply.Stage, Receipt: previous.reply.Receipt, Setup: map[string]string{"api-backend": previous.reply.Setup["api-backend"]}, AwaitingUnlock: true,
+	}, until: until})
+}
+
+func (s *coldAPIStatus) lockedSetup(pod map[string]any, a initialAuthority, now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	x := s.last.Load()
+	if x == nil {
+		return false
+	}
+	q := x.q
+	return q.KeyReported && q.Role == "api-backend" && q.Wire == (initialWireGuardBinding{}) &&
+		q.Installation == a.Seed.ClusterID && q.Revision == a.Seed.SourceSHA && q.Target.Node == a.Member.Name &&
+		q.Expires > now.UnixMilli() && q.Expires <= now.Add(clusterControllerLeaseRenewInterval).UnixMilli() &&
+		nestedMap(pod, "metadata")["uid"] == q.Target.PodUID && nestedMap(pod, "metadata")["name"] == q.Target.PodName &&
+		nestedMap(pod, "status")["podIP"] == x.address
 }
 
 func (b *coldInitialController) launch(ctx context.Context, c *clusterController, role string, target protectedLaunchTarget) (protectedLaunchProof, error) {
@@ -264,8 +311,17 @@ func (b *coldInitialController) launch(ctx context.Context, c *clusterController
 		return zero, err
 	}
 	exp, err := b.a.pendingTenure(ctx, c.startup.pendingDB, c.holder, false)
-	if err != nil || report != b.last.Load() || c.startup.completed() {
+	if err != nil || report != b.last.Load() || c.startup.completed() || !time.Now().Before(exp) || !time.Now().Before(report.until) {
 		return zero, errBootstrapPassive
+	}
+	if role != "api-backend" {
+		x := c.startup.apiStatus.current(b.a, b.a.Seed.SourceSHA, time.Now())
+		if x == nil || report.apiWitness == "" || report.apiWitness != setupWitness(x.q.Target, x.address, x.q.Wire) {
+			return zero, errBootstrapPassive
+		}
+		if until := time.UnixMilli(x.q.Expires); until.Before(exp) {
+			exp = until
+		}
 	}
 	if exp.After(report.until) {
 		exp = report.until

@@ -60,7 +60,7 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 	k := native.kube
 	p := h.controller
 	if !protectedBuild || k == nil || k.httpClient == nil || native.voter == nil || h.create == nil || h.custody.Workload != nil ||
-		h.custody.Clock == nil || p.probes == nil || h.custody.Read == nil || h.custody.Authorize == nil || !h.custody.Intent.Valid() ||
+		h.custody.Clock == nil || p.probes == nil && p.verifyRole == nil || h.custody.Read == nil || h.custody.Authorize == nil || !h.custody.Intent.Valid() ||
 		h.custody.Intent.ManifestDigest != p.manifestDigest || !clusterBootstrapDigestPattern.MatchString(h.clusterDigest) ||
 		p.workerWindow < 60 || p.workerWindow > 3600 || !vipScopeUUID(p.apiServiceUID) || !vipScopeUUID(p.webServiceUID) || p.apiServiceUID == p.webServiceUID {
 		return nil, errBootstrapPassive
@@ -99,11 +99,9 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 		if !a.matches(r) {
 			return errBootstrapPassive
 		}
-		req.Authority = &a
-		reply, err := native.initialize(ctx, req, j.Check)
-		if err != nil || reply.Enabled && (!r.reached(initialReady) || reply.Completion != initialDigest(r) || a.completedProjection(ctx, k, reply.Completion) != nil) {
-			return errors.Join(errBootstrapPassive, err)
-		}
+		// A passive request cannot run an initializer. The controller reads
+		// the exact SQL origin on its own connection. Each native mutation
+		// still requires the helper's independent check of that origin and tenure.
 		binding = initialDigest(a)
 		return j.Check(ctx)
 	})
@@ -140,12 +138,22 @@ func (h protectedFirstBootHost) initialManager(ctx context.Context, media initia
 func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernetesAPIClient, native initialNativePlan, plan initialControllerPlan,
 	a initialAuthority, q clusterbootstrap.InitialRequest, who clusterbootstrap.InitialCaller, verify func(context.Context) error) (clusterbootstrap.InitialAnswer, error) {
 	answer := clusterbootstrap.InitialAnswer{Caller: who, Challenge: q.Challenge()}
+	var confirmed string
 	read := func() error {
 		return h.custody.locked(ctx, false, func(j *clusterbootstrap.InitialJournal, p initialReceipt) error {
 			if !a.matches(p) || j.Check(ctx) != nil {
 				return errBootstrapPassive
 			}
 			answer.Stage, answer.Receipt = clusterbootstrap.InitialReceipt(p).NativeStage(), initialDigest(p)
+			// The irreversible receipt precedes projection and SQL publication.
+			// Never report a successful handoff for a pending or passive read.
+			if answer.Stage == clusterbootstrap.ReadyInitial {
+				if confirmed != answer.Receipt {
+					answer.Stage = clusterbootstrap.FinalizingInitial
+				} else {
+					answer.Setup = nil
+				}
+			}
 			return ctx.Err()
 		})
 	}
@@ -157,11 +165,36 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 	}
 	claimed := q.Action == clusterbootstrap.CompleteInitial
 	if !claimed && answer.Stage != clusterbootstrap.SealedInitial ||
-		claimed && answer.Stage != clusterbootstrap.ClaimedInitial && answer.Stage != clusterbootstrap.ReadyInitial {
+		claimed && answer.Stage != clusterbootstrap.ClaimedInitial && answer.Stage != clusterbootstrap.FinalizingInitial {
 		return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
+	}
+	confirm := func(call context.Context, reply initialSQLReply, receipt string) error {
+		if !reply.Enabled || reply.Completion != receipt || a.completedProjection(call, k, receipt) != nil || verify(call) != nil {
+			return errBootstrapPassive
+		}
+		confirmed = receipt
+		return call.Err()
+	}
+	if answer.Stage == clusterbootstrap.FinalizingInitial {
+		// A delayed Complete may arrive after another call committed SQL.
+		// Inspect the immutable outcome first. The pending host reader expects
+		// an unenabled installation and must never run on a settled result.
+		req := newInitialSQL(initialSQLReadback, a.initialIntent, a.Member, a.Storage)
+		req.Authority = &a
+		reply, err := native.initialize(ctx, req, verify)
+		if err != nil {
+			return clusterbootstrap.InitialAnswer{}, err
+		}
+		if reply.Enabled || reply.Completion != "" {
+			if confirm(ctx, reply, answer.Receipt) != nil || read() != nil || answer.Stage != clusterbootstrap.ReadyInitial {
+				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
+			}
+			return answer, ctx.Err()
+		}
 	}
 	// Re-read seal and holder under the original native journal lock. A
 	// racing successor or delayed request cannot operate on the next slot.
+	plan.apiWitness = q.APIWitness
 	bound := plan.pendingPlacement(h.custody, k, q.Holder, claimed, nil)
 	bound.verifyClaim = func(p initialReceipt) bool { return a.matches(p) && initialDigest(p) == answer.Receipt }
 
@@ -172,7 +205,7 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 		}
 		// No helper Job just to wait for Aegis. The independently running
 		// controller checks its own fresh SQL tenure on each restricted launch.
-		if claimed && answer.Stage == clusterbootstrap.ClaimedInitial && initialRoleStep(*r) == initialUnlock {
+		if claimed && initialRoleStep(*r) == initialUnlock {
 			answer.AwaitingUnlock = true
 			answer.Setup = map[string]string{"api-backend": r.Roles["api-backend"].UID}
 			return time.Time{}, nil
@@ -201,7 +234,13 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 		if !claimed || r.census == "" || r.census != initialDigest([]any{r.NodeName, r.Serving}) || !initialLeaseEligible(r, true, a.Deployment) || check(call) != nil {
 			return errBootstrapPassive
 		}
-		probes, err := plan.probes(call, a.Member)
+		var probes map[string]any
+		var err error
+		if plan.probes == nil {
+			probes, err = plan.postSealProbes(call, r)
+		} else {
+			probes, err = plan.probes(call, a.Member)
+		}
 		if err != nil || !clusterProbeSetHealthy(probes) || check(call) != nil {
 			return errors.Join(errBootstrapPassive, err)
 		}
@@ -215,8 +254,11 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 		if err := a.corroborate(call, k, r.readyDigest, check); err != nil {
 			return err
 		}
-		_, err = native.initialize(call, req, check)
-		return err
+		reply, err := native.initialize(call, req, check)
+		if err != nil {
+			return err
+		}
+		return confirm(call, reply, r.readyDigest)
 	}
 	err := bound.UnderOwnership(ctx, controller, func(r initialRead) bootstrapAction {
 		if r.Owner.Holder != q.Holder || r.Actor != controller || r.ControllerUID != a.Deployment || !initialLeaseEligible(r, claimed, a.Deployment) {

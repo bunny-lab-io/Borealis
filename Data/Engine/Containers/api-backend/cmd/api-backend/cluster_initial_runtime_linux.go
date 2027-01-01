@@ -13,6 +13,7 @@ import (
 // Supplied by the trusted host, under the same verified release as the
 // create-only executor. None of these inputs are accepted via HTTP or a flag.
 type initialControllerPlan struct {
+	verifyRole                   func(string, map[string]any) (initialRole, error)
 	probes                       func(context.Context, topologyMember) (map[string]any, error)
 	member                       topologyMember
 	clusterDigest                string
@@ -22,6 +23,7 @@ type initialControllerPlan struct {
 	apiServiceUID, webServiceUID string
 	images                       map[string]string
 	workerWindow                 int64
+	apiWitness                   string
 }
 
 // Join the sealed host journal to the controller's own pool, lease holder and
@@ -160,6 +162,11 @@ func (plan initialControllerPlan) pendingPlacement(host initialCustody, kube *ku
 			return initialRead{}, initialIdentity{}, err
 		}
 		r.Sites, r.Routes, r.census = nil, nil, ""
+		if plan.probes == nil && census == nil && claimed {
+			if err := plan.postSealSetup(ctx, initialKubeReader(ctx, kube), &r); err != nil {
+				return initialRead{}, initialIdentity{}, err
+			}
+		}
 		if census != nil {
 			if err := census(ctx, &r); err != nil {
 				return initialRead{}, initialIdentity{}, err
