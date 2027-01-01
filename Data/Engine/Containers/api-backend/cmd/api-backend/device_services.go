@@ -3,10 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -15,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"borealis/api-backend/internal/engineidentity"
 )
 
 const (
@@ -22,7 +21,6 @@ const (
 	serviceRefreshPeriod = 60
 )
 
-var internalTokenContext = []byte("borealis-job-scheduler-internal-v1")
 var serviceActionSocketGrace = 8 * time.Second
 var serviceActionSocketPoll = 500 * time.Millisecond
 
@@ -609,10 +607,5 @@ func workerInternalURL(route *agentWorkerRoute, path string) string {
 }
 
 func goInternalToken(secret []byte) string {
-	if len(secret) == 0 {
-		return ""
-	}
-	mac := hmac.New(sha256.New, secret)
-	mac.Write(internalTokenContext)
-	return hex.EncodeToString(mac.Sum(nil))
+	return engineidentity.WorkerToken(secret)
 }

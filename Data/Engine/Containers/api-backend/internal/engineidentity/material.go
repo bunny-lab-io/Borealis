@@ -5,6 +5,7 @@ package engineidentity
 import (
 	"bytes"
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -29,6 +30,17 @@ const (
 	ScriptKeyPath           = "Certificates/Code-Signing/borealis-script-ed25519.key"
 	ScriptPublicPath        = "Certificates/Code-Signing/borealis-script-ed25519.pub"
 )
+
+// WorkerToken derives the existing internal bearer value from the raw
+// session secret. The same bytes must reach the API, scheduler and Worker.
+func WorkerToken(secret []byte) string {
+	if len(secret) == 0 {
+		return ""
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write([]byte("borealis-job-scheduler-internal-v1"))
+	return hex.EncodeToString(mac.Sum(nil))
+}
 
 // NewSessionSecret is the API's existing session secret format. Creation
 // authority and publication stay with the caller.
@@ -167,6 +179,12 @@ func (m *Material) Digest() string {
 		hash.Write(raw)
 	}
 	return hex.EncodeToString(hash.Sum(nil))
+}
+
+// MatchesAPI binds the signers consumed by the API to the independently
+// verified, locked identity. No private bytes leave this comparison.
+func (m *Material) MatchesAPI(secret []byte, jwt, script ed25519.PrivateKey) bool {
+	return m.valid() && hmac.Equal([]byte(m.secret), secret) && hmac.Equal(m.jwt, jwt) && hmac.Equal(m.script, script)
 }
 
 func (m *Material) Equal(other *Material) bool {

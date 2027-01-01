@@ -47,6 +47,11 @@ func TestMaterialRoundTripPreservesExistingTrust(t *testing.T) {
 	if err != nil || !original.Equal(replica) {
 		t.Fatalf("identity round trip failed: %v", err)
 	}
+	secret := []byte(original.secret)
+	if !replica.MatchesAPI(secret, original.jwt, original.script) || replica.MatchesAPI(secret, original.script, original.jwt) ||
+		replica.MatchesAPI(nil, original.jwt, original.script) || replica.MatchesAPI(secret, original.jwt, nil) {
+		t.Fatal("API identity binding lost or accepted inconsistent material")
+	}
 	message := []byte("existing token or signed Agent work")
 	for name, keys := range map[string][2]ed25519.PrivateKey{
 		"agent JWT": {original.jwt, replica.jwt}, "script signing": {original.script, replica.script},
