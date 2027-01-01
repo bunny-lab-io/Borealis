@@ -158,13 +158,26 @@ assert len(v)==1
 functions={n.name:n for n in t.body if isinstance(n,ast.FunctionDef)}
 f=functions['render_node_manifest']
 params=[a.arg for a in f.args.args]
-for name,expected in [('reconcile_one','candidate'),('initial_node_layout','False')]:
-    caller=functions[name]
-    calls=[n for n in ast.walk(caller) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id==f.name]
-    assert len(calls)==1, name
-    args=dict(zip(params,calls[0].args))
-    assert ast.unparse(args['base'])=='base' and ast.unparse(args['candidate'])==expected, name
-    assert not any(isinstance(n,ast.Subscript) and isinstance(n.ctx,ast.Store) and isinstance(n.slice,ast.Constant) and n.slice.value=='replicas' for n in ast.walk(caller)), name
+def only_call(caller, callee):
+    calls=[n for n in ast.walk(caller) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id==callee]
+    assert len(calls)==1, caller.name
+    return calls[0]
+initial=functions['initial_node_layout']
+layout=functions['permanent_layout']
+# First-host rendering omits the keyword-only peer. Only a joining member
+# can select the candidate branch of the shared permanent layout.
+call=only_call(initial,layout.name)
+assert len(call.keywords)==1 and call.keywords[0].arg=='direct_ip'
+defaults=dict(zip((p.arg for p in layout.args.kwonlyargs),layout.args.kw_defaults))
+assert ast.literal_eval(defaults['peer']) is None
+writes=[n for n in ast.walk(layout) if isinstance(n,ast.Name) and n.id=='candidate' and isinstance(n.ctx,ast.Store)]
+assert len(writes)==1 and any(isinstance(n,ast.Assign) and n.targets==writes
+                              and ast.unparse(n.value)=='peer is not None' for n in layout.body)
+for caller in (functions['reconcile_one'],layout):
+    args=dict(zip(params,only_call(caller,f.name).args))
+    assert ast.unparse(args['base'])=='base' and ast.unparse(args['candidate'])=='candidate', caller.name
+for caller in (functions['reconcile_one'],initial,layout):
+    assert not any(isinstance(n,ast.Subscript) and isinstance(n.ctx,ast.Store) and isinstance(n.slice,ast.Constant) and n.slice.value=='replicas' for n in ast.walk(caller)), caller.name
 r=[n.value for n in f.body if isinstance(n,ast.Assign) and any(isinstance(x,ast.Subscript) and isinstance(x.value,ast.Name) and x.value.id=='spec' and isinstance(x.slice,ast.Constant) and x.slice.value=='replicas' for x in n.targets)]
 assert len(r)==1 and isinstance(r[0],ast.IfExp)
 assert ast.unparse(r[0].test)=='base in HOST_PORT_DEPLOYMENTS and candidate'
