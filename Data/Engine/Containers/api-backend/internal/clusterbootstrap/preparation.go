@@ -62,7 +62,7 @@ func (p *PreparationInputs) Verify(parent context.Context, expected PreparationE
 	if ctx.Err() != nil || check(ctx) != nil || ctx.Err() != nil {
 		return ErrSessionAuthority
 	}
-	if validatePreparationRuntime(p.configuration.wire.Runtime) != nil || p.bundle.verifyStagedPreparationBytes(ctx, expected.K3sVersion) != nil {
+	if validatePreparationRuntime(expected.Source, p.configuration.wire.Runtime) != nil || p.bundle.verifyStagedPreparationBytes(ctx, expected.K3sVersion) != nil {
 		return ErrPreparationConfig
 	}
 	if ctx.Err() != nil || check(ctx) != nil || ctx.Err() != nil {

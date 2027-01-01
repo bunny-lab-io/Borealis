@@ -49,7 +49,7 @@ func PreparationPlanProfileLimits(plan PreparationPlan, runtime map[string]strin
 // later exact claimed PreparationConfiguration and its complete wire bound.
 func PreparationPlanConfigurationDigest(plan PreparationPlan, runtime map[string]string) (string, error) {
 	if plan.Source.Validate() != nil || !digestPattern.MatchString(plan.PlanSHA256) || !nonzeroPreparationUUID(plan.KubeSystemUID) ||
-		plan.K3sVersion != K3sPins().Version || len(plan.TargetAddresses) < 1 || len(plan.TargetAddresses) > 2 || validatePreparationRuntime(runtime) != nil {
+		plan.K3sVersion != K3sPins().Version || len(plan.TargetAddresses) < 1 || len(plan.TargetAddresses) > 2 || validatePreparationRuntime(plan.Source, runtime) != nil {
 		return "", ErrPreparationConfig
 	}
 	if _, err := preparationSizingFromRuntime(runtime); err != nil {

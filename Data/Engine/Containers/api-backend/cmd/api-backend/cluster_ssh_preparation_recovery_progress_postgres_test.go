@@ -35,7 +35,7 @@ func sourceBoundPreparationFixture(t *testing.T, replacement bool, baseline clus
 	plan, _ := clusterSSHPreparationPlanDigest(authorization)
 	secret := sshPreparationConfigurationSecret()
 	secretRaw, _ := json.Marshal(secret)
-	originalSecret, err := clusterbootstrap.ParsePreparationRuntimeSecret(secretRaw)
+	originalSecret, err := clusterbootstrap.ParsePreparationRuntimeSecret(secretRaw, baseline)
 	if err != nil {
 		t.Fatal(err)
 	}

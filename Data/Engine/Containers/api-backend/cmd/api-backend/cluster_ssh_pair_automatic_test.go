@@ -14,7 +14,7 @@ func TestPairRestartConfiguration(t *testing.T) {
 	w := sshPreparationConfigurationFixture(t, false)
 	version := clusterbootstrap.K3sPins().Version
 	secret, _ := json.Marshal(sshPreparationConfigurationSecret())
-	sec, err := clusterbootstrap.ParsePreparationRuntimeSecret(secret)
+	sec, err := clusterbootstrap.ParsePreparationRuntimeSecret(secret, w.Baseline)
 	if err != nil {
 		t.Fatal(err)
 	}

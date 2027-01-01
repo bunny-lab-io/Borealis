@@ -325,7 +325,7 @@ func newClusterSSHPreparationCapacityStorageRead(snapshot clusterSSHPreparationA
 			if get(ctx, clusterSSHRuntimeSecretPath, &secretRaw) != nil {
 				return fail("Inherited runtime settings became unavailable during capacity observation; retry preparation.")
 			}
-			secret, secretErr := clusterbootstrap.ParsePreparationRuntimeSecret(secretRaw)
+			secret, secretErr := clusterbootstrap.ParsePreparationRuntimeSecret(secretRaw, work.Baseline)
 			clear(secretRaw)
 			if secretErr != nil || secret.ObservationSHA256() != profile.Secret {
 				return fail("Inherited runtime settings changed during capacity observation; inspect and retry the original proposal.")

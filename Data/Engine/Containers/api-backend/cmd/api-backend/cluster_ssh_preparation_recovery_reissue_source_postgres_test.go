@@ -61,7 +61,7 @@ func TestClusterSSHPreparationRecoveryReissueSourcePostgresCustody(t *testing.T)
 			f, original, claim, secret := recoveryReissuedSourceSQLFixture(t, strings.HasPrefix(mode, "replacement"), strings.HasSuffix(mode, "Q4"))
 			beforeEvents := f.events(t)
 			approvedSecret, _ := json.Marshal(secret)
-			expectedSecret, err := clusterbootstrap.ParsePreparationRuntimeSecret(approvedSecret)
+			expectedSecret, err := clusterbootstrap.ParsePreparationRuntimeSecret(approvedSecret, f.baseline)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,7 +76,7 @@ func TestClusterSSHPreparationRecoveryReissueSourcePostgresCustody(t *testing.T)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := clusterbootstrap.ParsePreparationRuntimeSecret(changed); err != nil {
+				if _, err := clusterbootstrap.ParsePreparationRuntimeSecret(changed, f.baseline); err != nil {
 					t.Fatal("runtime-byte drift must remain valid configuration", err)
 				}
 			case "excluded bytes":

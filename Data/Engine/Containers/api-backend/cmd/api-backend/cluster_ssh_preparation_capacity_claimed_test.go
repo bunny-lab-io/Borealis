@@ -42,7 +42,7 @@ func sshClaimedCapacityFixture(t *testing.T, replacement bool, nodeMode string) 
 		t.Fatal(err)
 	}
 	raw, _ := json.Marshal(f.storage.objects[clusterSSHRuntimeSecretPath])
-	secret, err := clusterbootstrap.ParsePreparationRuntimeSecret(raw)
+	secret, err := clusterbootstrap.ParsePreparationRuntimeSecret(raw, a.Baseline)
 	if err != nil {
 		t.Fatal(err)
 	}

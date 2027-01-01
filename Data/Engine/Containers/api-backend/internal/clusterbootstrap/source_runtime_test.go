@@ -12,12 +12,13 @@ import (
 )
 
 func TestPreparationRuntimeSourcePrivateOperatorURL(t *testing.T) {
+	e, _ := preparationFixture()
 	base, _ := json.Marshal(sourceRuntimeFixture())
-	baseline, err := ParsePreparationRuntimeSecret(base)
+	baseline, err := ParsePreparationRuntimeSecret(base, e.Source)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if slices.Contains(PreparationRuntimeKeys(), "BOREALIS_OPERATOR_BASE_URL") {
+	if slices.Contains(PreparationRuntimeKeys(e.Source), "BOREALIS_OPERATOR_BASE_URL") {
 		t.Fatal("private URL became bootstrap setting")
 	}
 	for _, mode := range []string{"valid", "absent", "null", "number", "bad base64", "newline", "non UTF8", "empty", "oversize"} {
@@ -45,7 +46,7 @@ func TestPreparationRuntimeSourcePrivateOperatorURL(t *testing.T) {
 				data["BOREALIS_OPERATOR_BASE_URL"] = strings.Repeat("YQ==", MaxPreparationConfigBytes)
 			}
 			raw, _ := json.Marshal(object)
-			secret, err := ParsePreparationRuntimeSecret(raw)
+			secret, err := ParsePreparationRuntimeSecret(raw, e.Source)
 			if err != nil || !reflect.DeepEqual(secret.Settings(), baseline.Settings()) {
 				t.Fatal("optional URL changed original parse/settings contract", err)
 			}
@@ -87,9 +88,10 @@ func sourceRuntimeFixture() map[string]any {
 }
 
 func TestPreparationRuntimeSourceRetainsPrivateReceiptAndLiteralSettings(t *testing.T) {
+	e, _ := preparationFixture()
 	object := sourceRuntimeFixture()
 	raw, _ := json.Marshal(object)
-	source, err := ParsePreparationRuntimeSecret(raw)
+	source, err := ParsePreparationRuntimeSecret(raw, e.Source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +110,7 @@ func TestPreparationRuntimeSourceRetainsPrivateReceiptAndLiteralSettings(t *test
 	if _, err := json.Marshal(source); err == nil || strings.Contains(fmt.Sprintf("%v %#v", source, source), "private-test") {
 		t.Fatal("private source serializes")
 	}
-	copy, err := ParsePreparationRuntimeSecret(raw)
+	copy, err := ParsePreparationRuntimeSecret(raw, e.Source)
 	if err != nil || !source.SameObservation(copy) {
 		t.Fatal("unchanged source rejected")
 	}
@@ -124,7 +126,7 @@ func TestPreparationRuntimeSourceRetainsPrivateReceiptAndLiteralSettings(t *test
 			object["data"].(map[string]any)[key] = base64.StdEncoding.EncodeToString([]byte("changed"))
 		}
 		changed, _ := json.Marshal(object)
-		other, err := ParsePreparationRuntimeSecret(changed)
+		other, err := ParsePreparationRuntimeSecret(changed, e.Source)
 		if err != nil || source.SameObservation(other) {
 			t.Fatalf("receipt failed to detect %s", mode)
 		}
@@ -132,6 +134,7 @@ func TestPreparationRuntimeSourceRetainsPrivateReceiptAndLiteralSettings(t *test
 }
 
 func TestPreparationRuntimeSourceRejectsWrongObjectAndMalformedData(t *testing.T) {
+	e, _ := preparationFixture()
 	for _, mode := range []string{"wrong name", "wrong namespace", "zero uid", "missing revision", "deleted", "wrong type", "stringData", "null data", "null secret", "bad base64", "newline base64", "non UTF8"} {
 		t.Run(mode, func(t *testing.T) {
 			object := sourceRuntimeFixture()
@@ -164,14 +167,14 @@ func TestPreparationRuntimeSourceRejectsWrongObjectAndMalformedData(t *testing.T
 				data["POSTGRES_PASSWORD"] = "/w=="
 			}
 			raw, _ := json.Marshal(object)
-			if _, err := ParsePreparationRuntimeSecret(raw); err == nil {
+			if _, err := ParsePreparationRuntimeSecret(raw, e.Source); err == nil {
 				t.Fatal("invalid source accepted")
 			}
 		})
 	}
 	raw, _ := json.Marshal(sourceRuntimeFixture())
 	bad := bytes.Replace(raw, []byte(`"POSTGRES_PASSWORD":`), []byte(`"postgres_password":"Yg==","POSTGRES_PASSWORD":`), 1)
-	if _, err := ParsePreparationRuntimeSecret(bad); err == nil {
+	if _, err := ParsePreparationRuntimeSecret(bad, e.Source); err == nil {
 		t.Fatal("case alias accepted")
 	}
 }

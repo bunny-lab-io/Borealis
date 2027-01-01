@@ -141,7 +141,7 @@ func (PreparationConfiguration) MarshalJSON() ([]byte, error) { return nil, ErrP
 // Do not pass an entire runtime Secret: host paths, download overrides, identity
 // material, login credentials and local process controls are not transferable.
 func NewPreparationConfiguration(expected PreparationExpected, runtime map[string]string) (*PreparationConfiguration, error) {
-	if expected.Validate() != nil || validatePreparationRuntime(runtime) != nil {
+	if expected.Validate() != nil || validatePreparationRuntime(expected.Source, runtime) != nil {
 		return nil, ErrPreparationConfig
 	}
 	expected.PeerAddresses = slices.Clone(expected.PeerAddresses)
@@ -236,13 +236,22 @@ func (c *PreparationConfiguration) Environment() ([]byte, error) {
 	return []byte(output.String()), nil
 }
 
+// Use the same selection as the authenticated private catalog transfer.
+// Neither the Secret nor the transferred configuration selects its audience.
+func preparationRequiredKeys(source Expected) []string {
+	keys := []string{"BOREALIS_PUBLIC_HOSTNAME", "BOREALIS_ENGINE_NETWORK_MODE", "BOREALIS_AGENT_ENGINE_CA_PEM_B64",
+		"BOREALIS_CLUSTER_SIZING_RANK", "BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "POSTGRES_DB", "POSTGRES_USER", "BOREALIS_OPERATOR_SECRET"}
+	if PreparingMemberCatalog(source) {
+		return append(keys, "BOREALIS_DB_SSLMODE")
+	}
+	return append(keys, "POSTGRES_PASSWORD", "BOREALIS_DATABASE_URL")
+}
+
 // PreparationRuntimeKeys is an explicit projection, not prefix acceptance.
 // Optional profile overrides retain source values; absent values continue to
 // derive from the mandatory inherited rank/reference-memory pair.
-func PreparationRuntimeKeys() []string {
-	keys := []string{"BOREALIS_PUBLIC_HOSTNAME", "BOREALIS_ENGINE_NETWORK_MODE", "BOREALIS_AGENT_ENGINE_CA_PEM_B64",
-		"BOREALIS_CLUSTER_SIZING_RANK", "BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD",
-		"BOREALIS_DATABASE_URL", "BOREALIS_OPERATOR_SECRET"}
+func PreparationRuntimeKeys(source Expected) []string {
+	keys := preparationRequiredKeys(source)
 	for key := range preparationTuning {
 		keys = append(keys, key)
 	}
@@ -268,11 +277,11 @@ var preparationTuning = map[string]string{
 	"BOREALIS_SITE_WORKER_ANSIBLE_CONCURRENCY": "integer",
 }
 
-func validatePreparationRuntime(runtime map[string]string) error {
-	if len(runtime) < 10 || len(runtime) > 100 {
+func validatePreparationRuntime(source Expected, runtime map[string]string) error {
+	if len(runtime) > 100 {
 		return ErrPreparationConfig
 	}
-	allowed := PreparationRuntimeKeys()
+	allowed := PreparationRuntimeKeys(source)
 	for key, value := range runtime {
 		if !slices.Contains(allowed, key) || len(value) > 24<<10 || !utf8.ValidString(value) || strings.ContainsAny(value, "\x00\r\n") {
 			return ErrPreparationConfig
@@ -298,7 +307,7 @@ func validatePreparationRuntime(runtime map[string]string) error {
 			return ErrPreparationConfig
 		}
 	}
-	for _, key := range []string{"BOREALIS_PUBLIC_HOSTNAME", "BOREALIS_ENGINE_NETWORK_MODE", "BOREALIS_AGENT_ENGINE_CA_PEM_B64", "BOREALIS_CLUSTER_SIZING_RANK", "BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "POSTGRES_DB", "POSTGRES_USER", "POSTGRES_PASSWORD", "BOREALIS_DATABASE_URL", "BOREALIS_OPERATOR_SECRET"} {
+	for _, key := range preparationRequiredKeys(source) {
 		if _, ok := runtime[key]; !ok {
 			return ErrPreparationConfig
 		}
@@ -332,13 +341,19 @@ func validatePreparationRuntime(runtime map[string]string) error {
 	if mib < minimum[rank[0]-'0'] {
 		return ErrPreparationConfig
 	}
-	if !preparationDBName.MatchString(runtime["POSTGRES_DB"]) || !preparationDBName.MatchString(runtime["POSTGRES_USER"]) {
+	if n := len(runtime["BOREALIS_OPERATOR_SECRET"]); n < 1 || n > 4096 {
 		return ErrPreparationConfig
 	}
-	for _, key := range []string{"POSTGRES_PASSWORD", "BOREALIS_OPERATOR_SECRET"} {
-		if len(runtime[key]) < 1 || len(runtime[key]) > 4096 {
+	if PreparingMemberCatalog(source) {
+		// The workload receives the SQL URI from its single-key CNPG projection.
+		if mode != "local" || runtime["BOREALIS_DB_SSLMODE"] != "require" || runtime["POSTGRES_DB"] != "borealis" || runtime["POSTGRES_USER"] != "borealis" {
 			return ErrPreparationConfig
 		}
+		return nil
+	}
+	if !preparationDBName.MatchString(runtime["POSTGRES_DB"]) || !preparationDBName.MatchString(runtime["POSTGRES_USER"]) ||
+		len(runtime["POSTGRES_PASSWORD"]) < 1 || len(runtime["POSTGRES_PASSWORD"]) > 4096 {
+		return ErrPreparationConfig
 	}
 	u, err := url.Parse(runtime["BOREALIS_DATABASE_URL"])
 	if err != nil || len(runtime["BOREALIS_DATABASE_URL"]) > 16<<10 || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.Opaque != "" || u.User == nil || u.Fragment != "" ||

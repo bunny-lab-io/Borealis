@@ -458,7 +458,7 @@ func (r *kubernetesClusterStepRunner) pairSourceSnapshot(ctx context.Context, a 
 	if get(ctx, clusterSSHRuntimeSecretPath, &raw) != nil {
 		return fail("inherited configuration")
 	}
-	secret, err := clusterbootstrap.ParsePreparationRuntimeSecret(raw)
+	secret, err := clusterbootstrap.ParsePreparationRuntimeSecret(raw, expected.Source)
 	clear(raw)
 	if err != nil {
 		return fail("inherited configuration")

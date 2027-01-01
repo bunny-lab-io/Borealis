@@ -213,7 +213,7 @@ func TestClusterSSHPreparationPrivateKubernetesHTTPBoundary(t *testing.T) {
 	if err := kube.getClusterSSHPreparationJSON(context.Background(), clusterSSHRuntimeSecretPath, &raw); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := clusterbootstrap.ParsePreparationRuntimeSecret(raw); err != nil {
+	if _, err := clusterbootstrap.ParsePreparationRuntimeSecret(raw, sshPreparationConfigurationFixture(t, false).Baseline); err != nil {
 		t.Fatal(err)
 	}
 	for _, bad := range []string{"redirect", "failure", "large"} {
@@ -272,4 +272,125 @@ func TestClusterSSHPreparationSourceWaitHonorsCancellation(t *testing.T) {
 	}
 	close(release)
 	<-done
+}
+
+// The same protected build reads the approved source and publishes both
+// joining hosts. Neither the founder Secret nor caller input selects the mode.
+func TestClusterSSHPreparationSourceMemberProjection(t *testing.T) {
+	cohort, source, lease, ordinary := sshPreparationFixture(t)
+	release, _, _ := prepareTestDevelopmentCatalog(t, true, ordinary.SourceSHA)
+	baseline := clusterBaselineExpected(release, ordinary.SourceSHA)
+	if baseline.Validate() != nil || baseline.Development == "" {
+		t.Fatal("missing development binding")
+	}
+	version := clusterbootstrap.K3sPins().Version
+	authority := func(context.Context) (clusterSSHPreparationAuthority, error) {
+		return clusterSSHPreparationAuthority{Cohort: cohort, Source: source, Lease: lease, Baseline: baseline, K3sVersion: version}, nil
+	}
+	object := sshPreparationConfigurationSecret()
+	data := object["data"].(map[string]string)
+	delete(data, "BOREALIS_DATABASE_URL")
+	delete(data, "POSTGRES_PASSWORD")
+	set := func(k, v string) { data[k] = base64.StdEncoding.EncodeToString([]byte(v)) }
+	set("BOREALIS_ENGINE_NETWORK_MODE", "local")
+	set("BOREALIS_AGENT_ENGINE_CA_PEM_B64", base64.StdEncoding.EncodeToString(newAegisTestCA(t, time.Now(), 1).pem))
+	set("BOREALIS_DB_SSLMODE", "require")
+	set("BOREALIS_CLUSTER_SIZING_RANK", "2")
+	set("BOREALIS_CLUSTER_SIZING_MEMORY_MIB", "32768")
+	set("BOREALIS_POSTGRES_DB_MEMORY_LIMIT", "12Gi")
+	set("BOREALIS_K3S_PEER_CIDRS", "")
+	set("BOREALIS_CLUSTER_NODE_NAME", "wrong-founder")
+	get := func(ctx context.Context, path string, out any) error {
+		var v any
+		switch path {
+		case "/api/v1/namespaces/kube-system":
+			v = map[string]any{"metadata": map[string]any{"uid": source.KubeSystemUID}}
+		case "/api/v1/nodes":
+			v = map[string]any{"items": []any{sshSourceKubernetesFixture(source.Members[0])}}
+		case clusterSSHRuntimeSecretPath:
+			v = object
+		default:
+			t.Fatal("unexpected private read")
+		}
+		raw, _ := json.Marshal(v)
+		return json.Unmarshal(raw, out)
+	}
+	network := func(ctx context.Context, m clusterSSHSourceMember) (clusterbootstrap.SourceNetwork, error) {
+		return sshSourceNetworkFixture(m, version), nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), clusterSSHSourceSnapshotTimeout)
+	defer cancel()
+	read := func() (clusterSSHPreparationSnapshot, error) {
+		return newClusterSSHPreparationSnapshotRead(authority, get, network)(ctx)
+	}
+	if !clusterbootstrap.PrivateInitialization || clusterbootstrap.IsPairExecutor() {
+		if _, err := read(); err == nil {
+			t.Fatal("ordinary build accepted protected runtime")
+		}
+		object = sshPreparationSecretFixture()
+		if _, err := read(); err != nil {
+			t.Fatal("ordinary development baseline rejected", err)
+		}
+		return
+	}
+	for _, target := range cohort.Targets {
+		lease.TargetID, lease.Generation = target.Binding.TargetID, target.Generation+1
+		v, err := read()
+		if err != nil {
+			t.Fatal("protected source rejected", err)
+		}
+		if _, err := clusterSSHPreparationConfigurationReceiptFromSettings(baseline, clusterSSHParentProof{Cohort: cohort, Source: source}, strings.Repeat("a", 64), version, v.Settings, v.Observation, v.Sources); err != nil {
+			t.Fatal("protected configuration plan rejected", err)
+		}
+		c, err := clusterbootstrap.NewPreparationConfiguration(v.Expected, v.Settings)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := c.Export()
+		if err != nil {
+			t.Fatal(err)
+		}
+		imported, err := clusterbootstrap.ImportPreparationConfiguration(wire, v.Expected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := imported.Environment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := map[string]string{}
+		for _, line := range strings.Split(strings.TrimSpace(string(env)), "\n") {
+			key, value, _ := strings.Cut(line, "=")
+			values[key] = value
+		}
+		if values["BOREALIS_CLUSTER_NODE_NAME"] != target.Report.Hostname || values["BOREALIS_K3S_PEER_CIDRS"] != strings.Join(v.Expected.PeerAddresses, "/32,")+"/32" ||
+			values["BOREALIS_K3S_INSTALL_VERSION"] != version || values["BOREALIS_K3S_CLUSTER_CIDR"] != v.Sources[0].PodCIDR || values["BOREALIS_K3S_SERVICE_CIDR"] != v.Sources[0].ServiceCIDR ||
+			values["BOREALIS_DB_SSLMODE"] != "require" || values["BOREALIS_OPERATOR_SECRET"] == "" {
+			t.Fatal("protected target settings changed")
+		}
+		for _, key := range []string{"POSTGRES_PASSWORD", "BOREALIS_DATABASE_URL", "PGPASSFILE", "BOREALIS_REPO_ROOT"} {
+			if _, present := values[key]; present {
+				t.Fatal("unexpected target setting", key)
+			}
+		}
+		if _, err := clusterbootstrap.NewPreparationConfiguration(v.Expected, sshPreparationRuntimeFixture()); err == nil {
+			t.Fatal("legacy settings accepted for protected target")
+		}
+	}
+	for _, k := range []string{"BOREALIS_DATABASE_URL", "BOREALIS_POSTGRES_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD", "PGSERVICE", "PGPASSFILE", "BOREALIS_DB_SSLMODE", "POSTGRES_USER", "POSTGRES_DB", "BOREALIS_ENGINE_NETWORK_MODE", "BOREALIS_AGENT_ENGINE_CA_PEM_B64"} {
+		prior, exists := data[k]
+		set(k, "private-invalid")
+		if _, err := read(); !errors.Is(err, clusterbootstrap.ErrPreparationConfig) {
+			t.Fatal("accepted changed", k)
+		}
+		if exists {
+			data[k] = prior
+		} else {
+			delete(data, k)
+		}
+	}
+	delete(data, "BOREALIS_DB_SSLMODE")
+	if _, err := read(); err == nil {
+		t.Fatal("missing TLS mode")
+	}
 }

@@ -208,7 +208,7 @@ func newClusterSSHPreparationConfigurationReadWithProjection(work clusterSSHPrep
 				return clusterbootstrap.PreparationRuntimeSecret{}, clusterbootstrap.ErrPreparationConfig
 			}
 			defer clear(raw)
-			return clusterbootstrap.ParsePreparationRuntimeSecret(raw)
+			return clusterbootstrap.ParsePreparationRuntimeSecret(raw, owned.Baseline)
 		}
 		if readSource() != nil {
 			return fail()

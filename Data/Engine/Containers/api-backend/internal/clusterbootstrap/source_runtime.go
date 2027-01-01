@@ -58,8 +58,11 @@ func (s PreparationRuntimeSecret) ObservationSHA256() string {
 	return fmt.Sprintf("%x", digest)
 }
 
-func ParsePreparationRuntimeSecret(raw []byte) (PreparationRuntimeSecret, error) {
+func ParsePreparationRuntimeSecret(raw []byte, source Expected) (PreparationRuntimeSecret, error) {
 	fail := func() (PreparationRuntimeSecret, error) { return PreparationRuntimeSecret{}, ErrPreparationConfig }
+	if source.Validate() != nil {
+		return fail()
+	}
 	object, err := sourceJSONObject(raw, 2<<20)
 	if err != nil {
 		return fail()
@@ -96,8 +99,16 @@ func ParsePreparationRuntimeSecret(raw []byte) (PreparationRuntimeSecret, error)
 	if err != nil {
 		return fail()
 	}
+	if PreparingMemberCatalog(source) {
+		// Reject mixed projections before decoding or forwarding any value.
+		for _, key := range []string{"BOREALIS_DATABASE_URL", "BOREALIS_POSTGRES_PASSWORD", "POSTGRES_PASSWORD", "PGPASSWORD", "PGSERVICE", "PGPASSFILE"} {
+			if _, present := data[key]; present {
+				return fail()
+			}
+		}
+	}
 	settings := map[string]string{}
-	for _, key := range PreparationRuntimeKeys() {
+	for _, key := range PreparationRuntimeKeys(source) {
 		value, exists := data[key]
 		if !exists {
 			continue

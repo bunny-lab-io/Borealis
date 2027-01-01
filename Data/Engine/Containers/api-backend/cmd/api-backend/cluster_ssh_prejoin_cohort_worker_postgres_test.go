@@ -55,7 +55,7 @@ func testPairedNativeTransfer(t *testing.T) {
 			if err != nil || len(work.Claims) != 2 {
 				t.Fatal("paired claim", err)
 			}
-			secret, err := clusterbootstrap.ParsePreparationRuntimeSecret(recoveryProgressMarshal(t, rawSecret))
+			secret, err := clusterbootstrap.ParsePreparationRuntimeSecret(recoveryProgressMarshal(t, rawSecret), work.Baseline)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -34,7 +34,7 @@ func sshWorkerInventorySecret(t *testing.T, endpoint string, mutate func(map[str
 		mutate(object)
 	}
 	raw, _ := json.Marshal(object)
-	secret, err := clusterbootstrap.ParsePreparationRuntimeSecret(raw)
+	secret, err := clusterbootstrap.ParsePreparationRuntimeSecret(raw, sshPreparationConfigurationFixture(t, false).Baseline)
 	if err != nil {
 		t.Fatal(err)
 	}

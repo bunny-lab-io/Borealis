@@ -144,7 +144,7 @@ func newClusterSSHPreparationSnapshotRead(authority clusterSSHPreparationAuthori
 			if getJSON(ctx, clusterSSHRuntimeSecretPath, &raw) != nil {
 				return clusterbootstrap.PreparationRuntimeSecret{}, clusterbootstrap.ErrPreparationConfig
 			}
-			return clusterbootstrap.ParsePreparationRuntimeSecret(raw)
+			return clusterbootstrap.ParsePreparationRuntimeSecret(raw, expected.Source)
 		}
 		secret, err := readSecret()
 		if err != nil {
