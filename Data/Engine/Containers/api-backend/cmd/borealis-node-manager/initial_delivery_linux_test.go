@@ -40,16 +40,22 @@ func TestInitialDeliveryTransport(t *testing.T) {
 	var calls atomic.Int32
 	var current, created atomic.Bool
 	current.Store(true)
-	executor := initialWorkloadExecutor(func(context.Context, clusterbootstrap.InitialWorkload) (clusterbootstrap.InitialRecipe, error) {
+	executor := clusterbootstrap.InitialWorkloadExecutor{Resolve: func(context.Context, clusterbootstrap.InitialWorkload) (clusterbootstrap.InitialRecipe, error) {
 		return recipe, nil
 	},
-		func(context.Context, clusterbootstrap.InitialRecipe) (bool, bool, error) {
-			return !created.Load(), created.Load(), nil
-		})
-	executor.Command = func(context.Context, string, []byte, string, ...string) ([]byte, error) {
+		Observe: func(context.Context, clusterbootstrap.InitialRecipe) (bool, string, error) {
+			if created.Load() {
+				return false, "30000000-0000-4000-8000-000000000001", nil
+			}
+			return true, "", nil
+		}}
+	executor.Submit = func(_ context.Context, r clusterbootstrap.InitialWorkload, digest string) (string, error) {
+		if r != recipe.Expected || digest != recipe.Digest {
+			return "", clusterbootstrap.ErrSessionAuthority
+		}
 		calls.Add(1)
 		created.Store(true)
-		return nil, context.DeadlineExceeded
+		return "", context.DeadlineExceeded
 	}
 	m := manager{nodeName: d.Workload.Node, secret: []byte(token), initial: &initialDeliveryAuthority{executor: executor, own: func(ctx context.Context, q clusterbootstrap.InitialDelivery, apply func(func(context.Context) error) error) error {
 		if q != d {

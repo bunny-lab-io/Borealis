@@ -239,13 +239,13 @@ func TestInitialProtectedControllerStartup(t *testing.T) {
 			t.Fatal("unbound recipe")
 			return clusterbootstrap.InitialRecipe{}, nil
 		},
-		Observe: func(context.Context, clusterbootstrap.InitialRecipe) (bool, bool, error) {
+		Observe: func(context.Context, clusterbootstrap.InitialRecipe) (bool, string, error) {
 			t.Fatal("unbound observe")
-			return false, false, nil
+			return false, "", nil
 		},
-		Command: func(context.Context, string, []byte, string, ...string) ([]byte, error) {
+		Submit: func(context.Context, clusterbootstrap.InitialWorkload, string) (string, error) {
 			t.Fatal("unbound mutation")
-			return nil, nil
+			return "", nil
 		},
 	}
 	if err := h.bindExecutor(exe); err != nil {

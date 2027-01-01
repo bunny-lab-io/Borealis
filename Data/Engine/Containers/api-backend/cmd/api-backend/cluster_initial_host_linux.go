@@ -324,7 +324,7 @@ type protectedFirstBootHost struct {
 }
 
 func (h *protectedFirstBootHost) bindExecutor(e clusterbootstrap.InitialWorkloadExecutor) error {
-	if e.Resolve == nil || e.Observe == nil || e.Command == nil || h.custody.Workload != nil || h.create != nil {
+	if e.Resolve == nil || e.Observe == nil || e.Submit == nil || h.custody.Workload != nil || h.create != nil {
 		return clusterbootstrap.ErrSessionAuthority
 	}
 	intent, plan := h.custody.Intent, h.controller

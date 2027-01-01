@@ -22,8 +22,10 @@ type InitialWorkloadExecutor struct {
 	Resolve func(context.Context, InitialWorkload) (InitialRecipe, error)
 	// Positive absence includes settlement of previous submissions. A match
 	// requires an observed UID, the same owner and all owned release fields.
-	Observe func(context.Context, InitialRecipe) (absent, match bool, err error)
-	Command func(context.Context, string, []byte, string, ...string) ([]byte, error)
+	Observe func(context.Context, InitialRecipe) (absent bool, uid string, err error)
+	// Only the fixed local resolver can produce content. Bind the submission
+	// to that recipe without accepting command arguments or caller bytes.
+	Submit func(context.Context, InitialWorkload, string) (uid string, err error)
 }
 
 func (p InitialRecipe) Valid() bool {
@@ -82,10 +84,10 @@ func (p InitialRecipe) Valid() bool {
 	return true
 }
 
-// Caller keeps the exclusive journal boundary for the synchronous child.
-// Do not apply, patch, replace or infer success from kubectl exit status.
+// Caller keeps the exclusive journal boundary through readback.
+// Do not apply, patch, replace or infer success from HTTP status.
 func (e InitialWorkloadExecutor) Create(ctx context.Context, r InitialWorkload, check func(context.Context) error) error {
-	if r.Validate() != nil || e.Resolve == nil || e.Observe == nil || check == nil || ctx.Err() != nil || check(ctx) != nil {
+	if r.Validate() != nil || e.Resolve == nil || e.Observe == nil || e.Submit == nil || check == nil || ctx.Err() != nil || check(ctx) != nil {
 		return ErrSessionAuthority
 	}
 	p, err := e.Resolve(ctx, r)
@@ -96,28 +98,27 @@ func (e InitialWorkloadExecutor) Create(ctx context.Context, r InitialWorkload, 
 	if !p.Valid() {
 		return ErrSessionAuthority
 	}
-	absent, match, err := e.Observe(ctx, p)
-	if err != nil || absent == match {
+	absent, uid, err := e.Observe(ctx, p)
+	if err != nil || absent != (uid == "") || !absent && !nonzeroPreparationUUID(uid) {
 		return ErrMutationUnknown
-	}
-	send := e.Command
-	if send == nil {
-		return ErrSessionAuthority
 	}
 	child, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if check(child) != nil || child.Err() != nil {
 		return ErrSessionAuthority
 	}
-	if match {
+	if !absent {
 		return nil
 	}
-	_, submitErr := send(child, "", p.Content, "k3s", "kubectl", "--namespace=borealis", "create", "-f", "-")
+	reported, submitErr := e.Submit(child, r, p.Digest)
 	if ctx.Err() != nil || check(ctx) != nil {
 		return ErrMutationUnknown
 	}
-	absent, match, err = e.Observe(ctx, p)
-	if err != nil || absent || !match || check(ctx) != nil {
+	absent, uid, err = e.Observe(ctx, p)
+	// A lost reply can be reconciled by a matching read. An observed success
+	// with a different UID or a conflicting response cannot be treated as loss.
+	if err != nil || absent || !nonzeroPreparationUUID(uid) || (submitErr == nil || reported != "") && reported != uid ||
+		submitErr == ErrSessionAuthority || check(ctx) != nil {
 		if submitErr != nil {
 			return fmt.Errorf("%w: %s create not acknowledged", ErrMutationUnknown, r.Role)
 		}

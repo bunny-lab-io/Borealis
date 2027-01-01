@@ -51,21 +51,24 @@ func TestInitialNativeWorkload(t *testing.T) {
 		req := recipe.Expected
 		calls := 0
 		settled, created, observed := true, false, true
-		exe := initialWorkloadExecutor(
-			func(context.Context, clusterbootstrap.InitialWorkload) (clusterbootstrap.InitialRecipe, error) {
+		exe := clusterbootstrap.InitialWorkloadExecutor{
+			Resolve: func(context.Context, clusterbootstrap.InitialWorkload) (clusterbootstrap.InitialRecipe, error) {
 				return recipe, nil
 			},
-			func(context.Context, clusterbootstrap.InitialRecipe) (bool, bool, error) {
-				return settled && !created, observed && created, nil
+			Observe: func(context.Context, clusterbootstrap.InitialRecipe) (bool, string, error) {
+				if observed && created {
+					return false, "30000000-0000-4000-8000-000000000001", nil
+				}
+				return settled && !created, "", nil
 			},
-		)
-		exe.Command = func(_ context.Context, dir string, stdin []byte, binary string, args ...string) ([]byte, error) {
-			if dir != "" || binary != "k3s" || strings.Join(args, " ") != "kubectl --namespace=borealis create -f -" || string(stdin) != string(recipe.Content) {
+		}
+		exe.Submit = func(_ context.Context, r clusterbootstrap.InitialWorkload, digest string) (string, error) {
+			if r != req || digest != recipe.Digest {
 				t.Fatal("unbounded delegation")
 			}
 			calls++
 			created = true
-			return nil, context.DeadlineExceeded
+			return "", context.DeadlineExceeded
 		}
 		ctx := context.Background()
 		permit := func(context.Context) error { return nil }
