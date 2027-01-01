@@ -133,6 +133,7 @@
       "TestClusterSSHSourceBrokerPostgresAuthorityAndPrivateTransfer",
       "TestClusterSSHWorkerPostgresRuntimeClaimsOnlyExplicitInspection",
       "TestClusterUpdatePreflightFailureEvent",
+      "TestColdPreparedVotersPostgres",
       "TestSchedulerPatchPolicyEnforcementPostgresRollback",
       "TestSchedulerPostgresMaintenanceAcknowledgementAtomic",
       "TestSchedulerPostgresOwnershipFences",

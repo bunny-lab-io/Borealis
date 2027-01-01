@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -58,10 +59,11 @@ func TestProtectedControllerLeaseRoute(t *testing.T) {
 type fixtureControllerLease struct {
 	tx             *sql.Tx
 	database, role string
+	paired         bool
 }
 
 func (f fixtureControllerLease) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
-	if len(args) != 17 || args[10] != "borealis" || args[11] != "borealis" {
+	if (f.paired && len(args) != 19) || (!f.paired && len(args) != 17) || args[10] != "borealis" || args[11] != "borealis" {
 		return nil, errBootstrapPassive
 	}
 	args[10], args[11] = f.database, f.role
@@ -132,6 +134,24 @@ func exerciseProtectedLease(t *testing.T, ctx context.Context, db *sql.DB, origi
 		}
 	}
 	count(1)
+	// The isolated server has no synchronous peers. Execute the actual
+	// paired renewal statement and require the mismatch to prevent any
+	// canary receipt. SQL-only failures must not break ordinary renewal.
+	reread()
+	var slot atomic.Pointer[renewalCanary]
+	closed := origin.transition(trialOperation, true)
+	stale := route
+	stale.canary = &renewalCanary{renewalProof: renewalProof{
+		owner: route.predecessor, policy: "ANY 1 (missing)", stamp: "stale", fence: closed,
+		addresses: [3]string{route.address}, lineup: expansionLineup{primary: expansionPrimary{system: origin.System, timeline: timeline}},
+	}, drain: closed, record: &slot, until: time.Unix(route.expires, 0)}
+	paired := actual
+	paired.paired = true
+	check(stale, paired, "current", false)
+	if slot.Load() != nil {
+		t.Fatal("asynchronous renewal armed a canary")
+	}
+	check(route, actual, "current", true)
 	for i, holder := range []string{"current", "successor"} {
 		if _, err := tx.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET expires_at=1 WHERE name=$1", clusterControllerLeaseName); err != nil {
 			t.Fatal(err)

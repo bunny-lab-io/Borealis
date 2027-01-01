@@ -202,3 +202,42 @@ func TestColdPairRenewalAndReplay(t *testing.T) {
 		t.Fatal("expired proof")
 	}
 }
+
+func TestColdPairServiceRoutes(t *testing.T) {
+	exercisePlacementObjects(t, []string{"all"}, func(t *testing.T, _ string, p initialControllerPlan, _ initialRead, objects map[string]map[string]any, _ map[string]protectedLaunchTarget) {
+		const path = "/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices"
+		nodes := []string{"first", "second", "third"}
+		pods := engineRoles{}
+		var last map[string]any
+		for _, raw := range anySlice(objects[path]["items"]) {
+			obj := raw.(map[string]any)
+			role := nestedMap(nestedMap(obj, "metadata"), "labels")["kubernetes.io/service-name"].(string)
+			ep := anySlice(obj["endpoints"])[0].(map[string]any)
+			items := []any{}
+			for i, node := range nodes {
+				if pods[node] == nil {
+					pods[node] = map[string]map[string]any{}
+				}
+				ip := fmt.Sprintf("10.22.%d.%d", len(items), len(pods[node])+1)
+				meta := map[string]any{"name": fmt.Sprintf("%s-%d", role, i), "uid": newClusterUUID(), "namespace": "borealis", "kind": "Pod"}
+				pods[node][role] = map[string]any{"metadata": meta, "status": map[string]any{"podIP": ip}}
+				last = map[string]any{"addresses": []any{ip}, "targetRef": copyMap(meta), "conditions": ep["conditions"], "nodeName": node}
+				items = append(items, last)
+			}
+			obj["endpoints"] = items
+		}
+		get := func(q string) (map[string]any, error) { return objects[strings.SplitN(q, "?", 2)[0]], nil }
+		if ok, err := p.setupFleetRoutes(get, pods); !ok || err != nil {
+			t.Fatal("complete routes", err)
+		}
+		last["nodeName"] = nodes[0]
+		if ok, _ := p.setupFleetRoutes(get, pods); ok {
+			t.Fatal("duplicate node")
+		}
+		last["nodeName"] = nodes[2]
+		last["targetRef"].(map[string]any)["uid"] = newClusterUUID()
+		if ok, _ := p.setupFleetRoutes(get, pods); ok {
+			t.Fatal("foreign peer endpoint")
+		}
+	})
+}
