@@ -32,6 +32,7 @@ type coldRuntime struct {
 // primary. It cannot describe a standby, prove a fork or certify a client
 // acknowledgement. It expires with the observation and never issues a grant.
 type coldPrimary struct {
+	recovery bool
 	expansionGate
 	flush string
 }

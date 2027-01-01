@@ -68,7 +68,7 @@ func composeColdController(ctx context.Context, cfg gatewayConfig, db *sql.DB, k
 	}
 	var status coldAPIStatus
 	runtime := &coldRuntime{a: a, controller: p, db: db, k: &local, api: &status, holder: pod, revision: rev}
-	w, err := (protectedExpansionEvidence{gate: runtime.locked}).writer(&local, a.Origin)
+	w, err := runtime.recoveryWriter()
 	if err != nil {
 		return nil, nil, err
 	}
