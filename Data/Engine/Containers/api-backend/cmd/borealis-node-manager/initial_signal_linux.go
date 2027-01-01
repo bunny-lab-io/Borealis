@@ -22,6 +22,12 @@ func initialSignalEvidence(parent context.Context, p clusterbootstrap.InitialRec
 	if !clusterbootstrap.PrivateInitialization || os.Geteuid() != 0 || !p.Valid(p.Identity.Intent) || !p.Reached(clusterbootstrap.InitialServer) || p.Reached(clusterbootstrap.BootstrapSeal) {
 		return errBootstrapSource
 	}
+	return observeInitialSignal(parent, p, profile)
+}
+
+// Reuse the same read-only kernel proof after sealing. Neither caller
+// can enter the profile installer through this reader.
+func observeInitialSignal(parent context.Context, p clusterbootstrap.InitialReceipt, profile *string) error {
 	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	defer cancel()
 	boot, err := readBootstrapSourceBoot()

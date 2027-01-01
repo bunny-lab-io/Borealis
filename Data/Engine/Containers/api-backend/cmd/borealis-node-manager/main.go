@@ -665,6 +665,7 @@ func loadManager(requireSecret bool) *manager {
 		root, err := os.OpenRoot("/")
 		if err == nil {
 			m.installed = installedFirstHost(root)
+			m.attachInitialControl()
 			root.Close()
 		}
 	}

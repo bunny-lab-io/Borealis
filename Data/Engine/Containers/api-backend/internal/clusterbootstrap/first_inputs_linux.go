@@ -27,18 +27,31 @@ type FirstHostInputs struct {
 	demand  PreparationScratchDemand
 }
 
-// Verify the source files actually run by the trusted launcher. Do not run
-// Git against the installed checkout, depend on its index or copy its config.
-func (c *DevelopmentCatalog) verifyFirstSource(ctx context.Context, parent string, m *Manifest) ([]byte, error) {
-	f, err := c.OpenAsset(parent, BundleName)
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	index, _, err := scanArchive(ctx, f, m)
-	if err != nil {
+// FirstSourceProof keeps only a verified archive index for one serialized
+// installation. Check each local recipe against it on every use. Never
+// cache a caller, authority, filesystem observation or mutable recipe.
+type FirstSourceProof struct {
+	asset assetIdentity
+	index *bootstrapArchiveIndex
+}
+
+func (proof *FirstSourceProof) Verify(ctx context.Context, c *DevelopmentCatalog, parent string, m *Manifest) ([]byte, error) {
+	if proof == nil || m == nil || c == nil || c.expected.SourceSHA != m.SourceSHA() || ctx.Err() != nil {
 		return nil, ErrPreparationConfig
 	}
+	if proof.index == nil || proof.asset != m.asset {
+		f, err := c.OpenAsset(parent, BundleName)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		index, _, err := scanArchive(ctx, f, m)
+		if err != nil {
+			return nil, ErrPreparationConfig
+		}
+		proof.index, proof.asset = index, m.asset
+	}
+	index := proof.index
 	root, err := imageInstallRoot("/opt/Borealis")
 	if err != nil {
 		return nil, err
@@ -92,7 +105,7 @@ func (c *DevelopmentCatalog) FirstInputs(ctx context.Context, m *Manifest, plan 
 	if err := c.VerifyFirstBoot(ctx, parent, plan); err != nil {
 		return nil, err
 	}
-	pins, err := c.verifyFirstSource(ctx, parent, m)
+	pins, err := new(FirstSourceProof).Verify(ctx, c, parent, m)
 	if err != nil {
 		return nil, err
 	}

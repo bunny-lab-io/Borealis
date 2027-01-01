@@ -209,38 +209,22 @@ func (h *firstHost) run(ctx context.Context, phase string, sample *cb.FirstHostS
 		if err != nil || p.Sequence != sample.Sequence || !p.Valid(h.intent) || p.Reached(cb.BootstrapSeal) {
 			return cb.ErrMutationJournal
 		}
-		fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+		closeCheck, err := firstCheckLink(ctx, cmd, func(call context.Context, signal bool) bool {
+			if h.check(call) != nil {
+				return false
+			}
+			if signal {
+				var observed string
+				return initialSignalEvidence(call, p, &observed) == nil && observed == sample.Signal
+			}
+			var live cb.FirstHostSample
+			return h.sampleVoter(call, p, &live) == nil && live.Node == sample.Node && live.Member == sample.Member &&
+				live.NodeUID == sample.NodeUID && live.VoterID == sample.VoterID && live.ClusterCA == sample.ClusterCA && live.KubeUID == sample.KubeUID
+		})
 		if err != nil {
 			return err
 		}
-		reader := os.NewFile(uintptr(fds[0]), "first-host-parent")
-		child := os.NewFile(uintptr(fds[1]), "first-host-child")
-		defer child.Close()
-		conn, err := net.FileConn(reader)
-		reader.Close()
-		if err != nil {
-			return err
-		}
-		childCtx, cancel := context.WithCancel(ctx)
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			defer conn.Close()
-			serveFirstChecks(childCtx, conn, func(call context.Context, signal bool) bool {
-				if h.check(call) != nil {
-					return false
-				}
-				if signal {
-					var observed string
-					return initialSignalEvidence(call, p, &observed) == nil && observed == sample.Signal
-				}
-				var live cb.FirstHostSample
-				return h.sampleVoter(call, p, &live) == nil && live.Node == sample.Node && live.Member == sample.Member &&
-					live.NodeUID == sample.NodeUID && live.VoterID == sample.VoterID && live.ClusterCA == sample.ClusterCA && live.KubeUID == sample.KubeUID
-			})
-		}()
-		defer func() { cancel(); conn.Close(); <-done }()
-		cmd.ExtraFiles = append(cmd.ExtraFiles, child)
+		defer closeCheck()
 	}
 	cmd.Stdout, cmd.Stderr = io.Discard, io.Discard
 	cmd.WaitDelay = 2 * time.Second
@@ -258,6 +242,35 @@ func (h *firstHost) run(ctx context.Context, phase string, sample *cb.FirstHostS
 		return fmt.Errorf("%s result uncertain after %s (%w)", phase, time.Since(start), err)
 	}
 	return h.check(ctx)
+}
+
+// Append one challenge channel after the allocation FD. Neither mode
+// has a command or path-bearing back channel. Parent loss ends authority.
+func firstCheckLink(ctx context.Context, cmd *exec.Cmd, current func(context.Context, bool) bool) (func(), error) {
+	if len(cmd.ExtraFiles) != 1 || current == nil {
+		return nil, cb.ErrSessionAuthority
+	}
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	reader := os.NewFile(uintptr(fds[0]), "first-host-parent")
+	child := os.NewFile(uintptr(fds[1]), "first-host-child")
+	conn, err := net.FileConn(reader)
+	reader.Close()
+	if err != nil {
+		child.Close()
+		return nil, err
+	}
+	childCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer conn.Close()
+		serveFirstChecks(childCtx, conn, current)
+	}()
+	cmd.ExtraFiles = append(cmd.ExtraFiles, child)
+	return func() { child.Close(); cancel(); conn.Close(); <-done }, nil
 }
 
 func serveFirstChecks(ctx context.Context, c net.Conn, current func(context.Context, bool) bool) {
