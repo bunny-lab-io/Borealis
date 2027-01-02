@@ -170,7 +170,9 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 // transport instead of forcing a failed process and Kubernetes backoff.
 // Every read uses a new challenge. Health probes remain single-attempt.
 func (c *clusterSSHSourceBrokerClient) startupLaunch(ctx context.Context, role string) (protectedLaunchProof, error) {
-	ctx, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewalGrace)
+	// A role may be created during one exchange and its live identity
+	// confirmed during the next. Only the passive wait spans both.
+	ctx, cancel := context.WithTimeout(ctx, 2*clusterControllerLeaseRenewalGrace)
 	defer cancel()
 	for delay := 500 * time.Millisecond; ; delay = min(2*delay, clusterControllerLeaseRenewInterval) {
 		o, err := c.protectedObservation(ctx, role)

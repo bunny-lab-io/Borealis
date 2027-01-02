@@ -7,6 +7,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -99,4 +100,31 @@ func TestInitialProcessAwaitsController(t *testing.T) {
 	if _, err = c.startupLaunch(blocked, p.Role); !errors.Is(err, context.Canceled) {
 		t.Fatal("startup ignored cancellation", err)
 	}
+}
+
+// A role can start as its create exchange completes. Its UID is published
+// during the next exchange. Waiting across that boundary must not extend
+// any challenge or authorize a role without a verified response.
+func TestInitialProcessWaitsForPlacementReadback(t *testing.T) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("isolated", 8))
+	c, err := newClusterSSHSourceBrokerClientFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var after bool
+		c.peers = func(ctx context.Context) ([]string, error) {
+			until, ok := ctx.Deadline()
+			if !ok || time.Until(until) > clusterControllerLeaseRenewInterval/2 {
+				t.Fatal("stale challenge budget")
+			}
+			after = after || time.Since(start) > clusterControllerLeaseRenewalGrace
+			return nil, errBootstrapPassive
+		}
+		got, err := c.startupLaunch(t.Context(), "job-scheduler")
+		if !after || !errors.Is(err, context.DeadlineExceeded) || got.PodUID != "" || time.Since(start) > 2*clusterControllerLeaseRenewalGrace {
+			t.Fatal("unconfirmed placement must stay passive through two bounded exchanges", time.Since(start), err)
+		}
+	})
 }
