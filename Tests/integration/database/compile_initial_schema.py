@@ -19,6 +19,7 @@ from Data.Engine.db import dbapi, get_database_manager
 ROOT = Path(__file__).resolve().parents[3]
 BOOT = ROOT / "Data/Engine/Containers/api-backend/internal/clusterbootstrap"
 TARGET = BOOT / "initial_schema.sql"
+API = BOOT.parents[1] / "cmd/api-backend"
 
 
 def build(database_url: str, progress: list[str]) -> str:
@@ -93,6 +94,15 @@ def build(database_url: str, progress: list[str]) -> str:
     finally:
         event.remove(manager.engine, "after_cursor_execute", schema)
     with manager.engine.connect() as connection:
+        # The ordinary Go API owns these definitions outside the Python
+        # initializer. Protected processes verify only, so include the same
+        # CREATE statements in the fixed plan and its independent catalog.
+        for source in ("cluster_onboarding.sql", "site_agent_install_links.sql"):
+            for sql in (API / source).read_text().removesuffix(";\n").split(";\n"):
+                if ";" in sql or not sql.startswith(("CREATE TABLE ", "CREATE INDEX ", "CREATE UNIQUE INDEX ")):
+                    raise RuntimeError(f"Unexpected fresh API statement in {source}")
+                connection.exec_driver_sql(sql, execution_options={"no_parameters": True})
+                ddl.append(" ".join(line.strip() for line in sql.splitlines()))
         connection.exec_driver_sql("SET LOCAL search_path=pg_catalog")
         state = connection.exec_driver_sql((BOOT / "initial_catalog.sql").read_text()).scalar_one()
     return (

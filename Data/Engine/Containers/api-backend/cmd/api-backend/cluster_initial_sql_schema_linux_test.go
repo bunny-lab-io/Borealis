@@ -125,6 +125,29 @@ func TestInitialSchemaPostgres(t *testing.T) {
 		t.Fatal("initialized member not observed")
 	}
 	run(create, false)
+	// A new controller must be able to check for outstanding work before
+	// its first runtime grant. No ordinary API bootstrap may fill in tables.
+	tx, err = db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := settledExpansionIntents(ctx, tx, q.Intent.Seed.ClusterID); err != nil {
+		t.Fatal("fresh administrative settlement", err)
+	}
+	if err := settledExpansionEffects(ctx, tx, q.Intent.Seed.ClusterID); err != nil {
+		t.Fatal("fresh runtime settlement", err)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT c.target_id, l.link_nonce
+		FROM engine.cluster_onboarding_credentials c, engine.site_agent_install_links l LIMIT 0`); err != nil {
+		t.Fatal("fresh API relations", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifySchedulerTables(ctx, db); err != nil {
+		t.Fatal("fresh scheduler relations", err)
+	}
 	if _, err = db.ExecContext(ctx, "ALTER TABLE engine.devices ADD COLUMN conflict INTEGER"); err != nil {
 		t.Fatal(err)
 	}
