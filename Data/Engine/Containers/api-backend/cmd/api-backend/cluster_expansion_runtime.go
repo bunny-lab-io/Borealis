@@ -67,6 +67,21 @@ func (s expansionSample) matches(row expansionSQL) bool {
 		row.now.Before(g.until) && row.now.Before(s.until)
 }
 
+// Followers can briefly lag a normal SQL renewal. Only an uninterrupted
+// singleton tenure can cover that interval. Test against the original grant
+// deadlines without updating the cached observation or issuing authority.
+func (s expansionSample) overlapsRenewal(row expansionSQL) bool {
+	const ttl = int64(clusterControllerLeaseTTL / time.Second)
+	if s.size != 1 || s.settlement || s.grant.owner.Generation < 1 || s.grant.owner.ID != "" || s.grant.owner.Attempt != 0 ||
+		s.renewal <= 0 || s.expiry-s.renewal != ttl || row.updated <= s.renewal ||
+		row.updated >= s.expiry || row.updated > row.now.Unix() || row.expires <= s.expiry ||
+		row.expires-row.updated != ttl {
+		return false
+	}
+	s.renewal, s.expiry = row.updated, row.expires
+	return s.matches(row)
+}
+
 // A successful refresh can overlap an in-flight transaction. Preserve only
 // its original deadline and only while all material evidence is continuous.
 // No overlap, holder change or revocation can be bridged by a later sample.
@@ -99,7 +114,16 @@ func (w expansionWriter) runtimeCheckOptions(ctx context.Context, tx *sql.Tx, gr
 		return errExpansionHeld
 	}
 	row, err := readExpansionSQLOptions(ctx, tx, w.origin, grant.lineup.primary, grant.owner.Holder, opts)
-	if err != nil || !s.matches(row) {
+	matched := err == nil && s.matches(row)
+	if err == nil && !matched && s.overlapsRenewal(row) {
+		// The holder name can be reused after expiry. Require the latest
+		// tenure event on this same transaction, including its generation.
+		var owner operationOwner
+		var expires time.Time
+		owner, expires, err = readTenure(ctx, tx, w.origin)
+		matched = err == nil && owner == grant.owner && expires.Unix() == row.expires
+	}
+	if !matched {
 		// A restored SQL value cannot revive an observation already disproved.
 		if err == nil || errors.Is(err, sql.ErrNoRows) {
 			w.runtime.latest.CompareAndSwap(s, &expansionSample{until: time.Now()})

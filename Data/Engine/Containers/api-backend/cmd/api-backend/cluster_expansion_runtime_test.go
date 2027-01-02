@@ -141,6 +141,18 @@ func exerciseSingleRuntime(t *testing.T, ctx context.Context, db *sql.DB, w expa
 	initial.g, initial.origin, initial.p, initial.now = s.g, s.origin, s.p, s.now
 	initial.g.protected = false
 	clusterSSHStorageMap(clusterSSHStorageMap(initial.cr, "metadata"), "annotations")[expansionClosureKey] = expansionWire(s.origin)
+	// Give the existing lease a real tenure event and a normal 20-second
+	// duration. Backdate the first sample so renewal needs no clock sleep.
+	if err := db.QueryRowContext(ctx, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+ VALUES ($1,'controller_tenure','succeeded','Isolated overlapping renewal.',
+ jsonb_build_object('holder',$2::text,'database',$3::text,'projection',$4::text)::text,$5)
+ RETURNING id`, initial.origin.Installation, initial.g.owner.Holder, initial.origin.Database, initial.origin.Projection, s.now.Unix()-3).Scan(&initial.g.owner.Generation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE engine.cluster_application_leases SET updated_at=updated_at-2, expires_at=updated_at+18 WHERE name=$1`, clusterControllerLeaseName); err != nil {
+		t.Fatal(err)
+	}
+	initial.g.until = time.Unix(s.now.Unix()+18, 0)
 	f := runtimeFixtureFor(initial, 1, 1)
 	if err := db.QueryRowContext(ctx, `SELECT host(inet_server_addr())`).Scan(&f.m[0].address); err != nil {
 		t.Fatal(err)
@@ -251,12 +263,56 @@ func exerciseSingleRuntime(t *testing.T, ctx context.Context, db *sql.DB, w expa
 	}
 	// A renewed lease under unchanged custody must not roll back a live
 	// application transaction when the controller refreshes its observations.
-	f.e.LeaseUntil = f.e.LeaseUntil.Add(time.Second)
-	f.o.gate.until = f.e.LeaseUntil
-	if _, err = db.ExecContext(ctx, `UPDATE engine.cluster_application_leases
- SET expires_at=$2,updated_at=floor(extract(epoch FROM clock_timestamp()))
- WHERE name=$1`, clusterControllerLeaseName, f.e.LeaseUntil.Unix()); err != nil {
+	beforeRenewal := w.runtime.latest.Load()
+	if err = db.QueryRowContext(ctx, `UPDATE engine.cluster_application_leases
+ SET updated_at=t.stamp,expires_at=t.stamp+20
+ FROM (SELECT floor(extract(epoch FROM clock_timestamp()))::bigint AS stamp) t
+ WHERE name=$1 RETURNING to_timestamp(expires_at)`, clusterControllerLeaseName).Scan(&f.e.LeaseUntil); err != nil {
 		t.Fatal(err)
+	}
+	f.o.gate.until = f.e.LeaseUntil
+	if err = w.write(ctx, db, grant, func(call context.Context, tx *sql.Tx) error {
+		_, err := tx.ExecContext(call, "SELECT 1")
+		return err
+	}); err != nil {
+		t.Fatal("continuous same-owner lease renewal before follower refresh", err)
+	}
+	if after := w.runtime.latest.Load(); after != beforeRenewal || after.grant != grant {
+		t.Fatal("renewal replaced the follower sample or extended its grant")
+	}
+	// Keep the SQL holder unchanged. Each follower sees a different
+	// contradiction inside its own isolated transaction.
+	for name, query := range map[string]string{
+		"missing tenure": `DELETE FROM engine.cluster_operation_events WHERE event_type='controller_tenure' AND cluster_id=$1`,
+		"new tenure": `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
+ SELECT cluster_id,event_type,state,message,details_json,created_at FROM engine.cluster_operation_events
+ WHERE event_type='controller_tenure' AND cluster_id=$1 ORDER BY id DESC LIMIT 1`,
+		"foreign database": `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{database}','"other"')::text
+ WHERE event_type='controller_tenure' AND cluster_id=$1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tx, err := w.begin(ctx, db, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			result, err := tx.ExecContext(ctx, query, w.origin.Installation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n, err := result.RowsAffected(); err != nil || n < 1 {
+				t.Fatal("missing tenure fixture", n, err)
+			}
+			follower := w
+			follower.runtime = new(expansionRuntime)
+			follower.runtime.latest.Store(beforeRenewal)
+			if err := follower.runtimeCheck(ctx, tx, grant); !errors.Is(err, errExpansionHeld) {
+				t.Fatal("disputed tenure accepted", err)
+			}
+			if _, err := follower.currentRuntimeGrant(); !errors.Is(err, errExpansionHeld) {
+				t.Fatal("disputed sample retained", err)
+			}
+		})
 	}
 	if err = refresh(); err != nil {
 		t.Fatal(err)
@@ -344,6 +400,43 @@ func exerciseSingleRuntime(t *testing.T, ctx context.Context, db *sql.DB, w expa
 	}
 	if _, err = db.ExecContext(ctx, "UPDATE engine.cluster_application_leases SET holder=$2 WHERE name=$1", clusterControllerLeaseName, s.g.owner.Holder); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestExpansionRuntimeOverlappingRenewal(t *testing.T) {
+	trial := newExpansionTrial()
+	trial.g.until = trial.now.Add(clusterControllerLeaseTTL)
+	fixture := runtimeFixtureFor(trial, 1, 1)
+	s, ok := fixture.sample(expansionWriter{origin: trial.origin})
+	if !ok {
+		t.Fatal("missing singleton observation")
+	}
+	row := fixture.sql
+	row.updated, row.expires = s.renewal+1, s.expiry+1
+	row.now = row.now.Add(time.Second)
+	if !s.overlapsRenewal(row) {
+		t.Fatalf("continuous renewal rejected, first lease %d..%d", s.renewal, s.expiry)
+	}
+	for name, alter := range map[string]func(*expansionSample, *expansionSQL){
+		"gap":             func(s *expansionSample, r *expansionSQL) { r.updated, r.expires = s.expiry, s.expiry+20 },
+		"shortened":       func(s *expansionSample, r *expansionSQL) { r.expires = s.expiry - 1 },
+		"longer duration": func(_ *expansionSample, r *expansionSQL) { r.expires++ },
+		"future":          func(_ *expansionSample, r *expansionSQL) { r.now = r.now.Add(-time.Second) },
+		"expired grant":   func(s *expansionSample, r *expansionSQL) { s.grant.until = r.now },
+		"closed":          func(_ *expansionSample, r *expansionSQL) { r.receipt = "" },
+		"operation":       func(_ *expansionSample, r *expansionSQL) { r.idle = false },
+		"settlement":      func(s *expansionSample, _ *expansionSQL) { s.settlement = true },
+		"policy":          func(_ *expansionSample, r *expansionSQL) { r.policy = "other" },
+		"route":           func(_ *expansionSample, r *expansionSQL) { r.address = "other" },
+		"paired": func(s *expansionSample, r *expansionSQL) {
+			s.size, r.active, r.desired, r.admission = 3, 3, 3, s.grant.fence.Operation
+		},
+	} {
+		other, changed := s, row
+		alter(&other, &changed)
+		if other.overlapsRenewal(changed) {
+			t.Errorf("accepted %s", name)
+		}
 	}
 }
 
