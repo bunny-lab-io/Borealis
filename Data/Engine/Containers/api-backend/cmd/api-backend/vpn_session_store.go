@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"sort"
 	"time"
 
@@ -73,6 +72,11 @@ type vpnSessionRow struct {
 }
 
 func (s *vpnTunnelService) ensurePersistentSessionStore(ctx context.Context) error {
+	if protectedWireGuard(s.auth) {
+		// The installer owns DDL. Persistent SQL operations fail on missing tables.
+		_, err := s.protectedPeerRuntime()
+		return err
+	}
 	s.mu.Lock()
 	ready := s.sessionStoreReady
 	s.mu.Unlock()
@@ -337,6 +341,11 @@ func (s *vpnTunnelService) savePersistentSession(ctx context.Context, session *v
 }
 
 func (s *vpnTunnelService) mutatePersistentSession(ctx context.Context, agentID string, mutate func(*vpnSession) bool) (*vpnSession, error) {
+	if protectedWireGuard(s.auth) {
+		if _, err := s.protectedPeerRuntime(); err != nil {
+			return nil, err
+		}
+	}
 	for attempt := 0; attempt < vpnSessionStoreRetryLimit; attempt++ {
 		session, err := s.loadPersistentSession(ctx, agentID)
 		if err != nil || session == nil {
@@ -505,10 +514,18 @@ func (s *vpnTunnelService) getOrCreatePersistentVirtualIP(ctx context.Context, a
 }
 
 func (s *vpnTunnelService) connectPersistent(ctx context.Context, request vpnConnectRequest) (map[string]any, error) {
-	agentID := cleanText(request.AgentID)
-	if err := s.ensurePersistentSessionStore(ctx); err != nil {
+	if protectedWireGuard(s.auth) {
+		w, err := s.verifyProtectedEdge(ctx, vpnDB(s.auth))
+		if err != nil {
+			return nil, err
+		}
+		if _, err := w.daemonReady(ctx); err != nil {
+			return nil, err
+		}
+	} else if err := s.ensurePersistentSessionStore(ctx); err != nil {
 		return nil, err
 	}
+	agentID := cleanText(request.AgentID)
 	keys, err := s.getOrCreatePersistentClientKeys(ctx, agentID)
 	if err != nil {
 		return nil, err
@@ -579,15 +596,19 @@ func (s *vpnTunnelService) connectPersistent(ctx context.Context, request vpnCon
 		}
 		session.Token = s.issueToken(agentID, session.TunnelID, session.ExpiresAt)
 		s.cachePersistentSession(session)
-		if err := s.upsertListenerPeer(session); err != nil {
-			_, _ = s.mutatePersistentSession(ctx, agentID, func(current *vpnSession) bool {
-				if current.TunnelID != session.TunnelID {
-					return false
-				}
-				current.State = "failed"
-				return true
-			})
-			return nil, err
+		// The API can serve on any Engine. Once committed, the elected edge
+		// reconciles the peer even if the API handling this request goes away.
+		if !clusterWireGuardAPI(s.auth) {
+			if err := s.upsertListenerPeer(session); err != nil {
+				_, _ = s.mutatePersistentSession(ctx, agentID, func(current *vpnSession) bool {
+					if current.TunnelID != session.TunnelID {
+						return false
+					}
+					current.State = "failed"
+					return true
+				})
+				return nil, err
+			}
 		}
 		payload := session.payload(true)
 		s.emitStart(ctx, payload, true)
@@ -597,7 +618,7 @@ func (s *vpnTunnelService) connectPersistent(ctx context.Context, request vpnCon
 }
 
 func (s *vpnTunnelService) sharedSession(ctx context.Context, agentID string) *vpnSession {
-	if s != nil && s.persistent && vpnDB(s.auth) != nil {
+	if s.persistentSessions() {
 		if err := s.ensurePersistentSessionStore(ctx); err != nil {
 			return nil
 		}
@@ -614,7 +635,7 @@ func (s *vpnTunnelService) sharedSession(ctx context.Context, agentID string) *v
 }
 
 func (s *vpnTunnelService) sharedSessions(ctx context.Context) []*vpnSession {
-	if s != nil && s.persistent && vpnDB(s.auth) != nil {
+	if s.persistentSessions() {
 		if err := s.ensurePersistentSessionStore(ctx); err == nil {
 			if sessions, loadErr := s.loadPersistentSessions(ctx); loadErr == nil {
 				for _, session := range sessions {
@@ -634,13 +655,12 @@ func (s *vpnTunnelService) sharedSessions(ctx context.Context) []*vpnSession {
 	return sessions
 }
 
-func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, agentIDs []string) error {
-	if len(agentIDs) == 0 {
+func confirmPersistentPeerHealth(ctx context.Context, db *sql.DB, peers []vpnPeerLease) error {
+	if len(peers) == 0 {
 		return nil
 	}
 	now := time.Now().UTC()
 	cutoff := now.Add(-15 * time.Second).Format(time.RFC3339Nano)
-	db := vpnDB(s.auth)
 	if db == nil {
 		return nil
 	}
@@ -649,15 +669,26 @@ func (s *vpnTunnelService) confirmPersistentPeerHealth(ctx context.Context, agen
 		return err
 	}
 	defer conn.Close()
-	_, err = conn.ExecContext(ctx, `UPDATE engine.device_vpn_sessions
-		SET last_transport_confirmed_at=$2,generation=generation+1,updated_at=$2
-		WHERE state='active' AND agent_id=ANY($1)
-		  AND (last_transport_confirmed_at IS NULL OR last_transport_confirmed_at<$3)`, pq.Array(agentIDs), now.Format(time.RFC3339Nano), cutoff)
+	ids := make([]string, len(peers))
+	agents := make([]string, len(peers))
+	addresses := make([]string, len(peers))
+	keys := make([]string, len(peers))
+	for i, peer := range peers {
+		ids[i], agents[i], addresses[i], keys[i] = peer.tunnelID, peer.agentID, peer.virtualIP, peer.publicKey
+	}
+	_, err = conn.ExecContext(ctx, `UPDATE engine.device_vpn_sessions s
+		SET last_transport_confirmed_at=$5,generation=s.generation+1,updated_at=$5
+		FROM unnest($1::text[],$2::text[],$3::text[],$4::text[]) seen(tunnel_id,agent_id,virtual_ip,public_key)
+		JOIN engine.device_vpn_ip_leases ip ON ip.agent_id=seen.agent_id AND ip.virtual_ip=seen.virtual_ip
+		JOIN engine.device_vpn_key_leases k ON k.agent_id=seen.agent_id AND k.client_public_key=seen.public_key
+		WHERE s.state='active' AND s.tunnel_id=seen.tunnel_id AND s.agent_id=seen.agent_id AND s.virtual_ip=seen.virtual_ip
+		  AND (s.last_transport_confirmed_at IS NULL OR s.last_transport_confirmed_at<$6)`,
+		pq.Array(ids), pq.Array(agents), pq.Array(addresses), pq.Array(keys), now.Format(time.RFC3339Nano), cutoff)
 	return err
 }
 
 func (s *vpnTunnelService) sharedOwnerTransportConfirmed(session *vpnSession, now time.Time) bool {
-	if s == nil || session == nil || !s.persistent || cleanText(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")) == "" || session.LastTransportConfirmedAt.IsZero() {
+	if s == nil || session == nil || !s.persistent || !clusterWireGuardAPI(s.auth) || session.LastTransportConfirmedAt.IsZero() {
 		return false
 	}
 	age := now.Sub(session.LastTransportConfirmedAt)

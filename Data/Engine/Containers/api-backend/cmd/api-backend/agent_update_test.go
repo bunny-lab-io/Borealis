@@ -384,6 +384,52 @@ func TestAgentInstallDownloadHandlerServesSignedPlatformArtifact(t *testing.T) {
 	}
 }
 
+func TestClusterPeerIssuesAndServesAgentInstallLink(t *testing.T) {
+	root := t.TempDir()
+	archive := configureTestAgentArtifact(t, root, "engine-fixture", 1700000300)
+	projected := filepath.Join(t.TempDir(), "agent_artifact.json")
+	if err := os.Rename(agentArtifactSettingsPath(), projected); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOREALIS_CLUSTER_AGENT_ARTIFACT_PATH", projected)
+	store := &agentUpdateTestStore{siteEnrollment: "CODE-1234", linkNow: 1700000000}
+	auth := &authService{verifier: &tokenVerifier{secret: []byte("fixture"), maxAge: time.Hour,
+		now: func() time.Time { return time.Unix(1700000000, 0) }}, store: store, timeout: time.Second}
+	site := map[string]any{"id": 7, "enrollment_code": store.siteEnrollment}
+	attachAgentInstallDownloads(nil, auth, map[string]any{}, []map[string]any{site})
+	links, ok := site["agent_install_downloads"].(map[string]any)
+	if !ok || len(links) != 2 {
+		t.Fatal("peer with the published archive did not issue both installer links")
+	}
+	for osName, platform := range map[string]string{"linux": "linux-amd64", "windows": "windows-amd64"} {
+		link := links[osName].(map[string]any)
+		request := httptest.NewRequest(http.MethodGet, cleanText(link["path"]), nil)
+		request.SetPathValue("platform", platform)
+		response := httptest.NewRecorder()
+		agentInstallDownloadHandler(auth)(response, request)
+		if response.Code != http.StatusOK || response.Body.String() != osName+"-agent" {
+			t.Fatalf("peer download failed for %s: HTTP %d", platform, response.Code)
+		}
+	}
+	body, err := os.ReadFile(archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body[len(body)-1] ^= 1
+	if err := os.WriteFile(archive, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ready := currentAgentInstallArtifactTarget(); ready {
+		t.Fatal("a different archive must not be advertised under the published digest")
+	}
+	if err := os.Rename(projected, agentArtifactSettingsPath()); err != nil {
+		t.Fatal(err)
+	}
+	if _, id, ready := currentAgentInstallArtifactTarget(); ready || id != "" {
+		t.Fatal("missing cluster metadata must not fall back to a host-local selection")
+	}
+}
+
 func TestAttachAgentInstallDownloadsAddsSignedSiteURLs(t *testing.T) {
 	root := t.TempDir()
 	artifactID := "engine-build"

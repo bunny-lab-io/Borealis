@@ -11,6 +11,7 @@ import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from Data.Engine.db import dbapi as sqlite3
+from .worker_admission import WorkerAdmission, admission_allows_prune, preserve_admission_metadata
 
 WORK_STATUS_QUEUED = "queued"
 WORK_STATUS_RUNNING = "running"
@@ -300,7 +301,8 @@ def _public_host_rule() -> str:
         seen.add(host)
     if not hosts:
         hosts = ["localhost"]
-    return "Host(" + ",".join(f"`{host}`" for host in hosts) + ")"
+    rules = [f"Host(`{host}`)" for host in hosts]
+    return rules[0] if len(rules) == 1 else "(" + " || ".join(rules) + ")"
 
 
 def _worker_route_config(route: Mapping[str, Any]) -> str:
@@ -340,7 +342,7 @@ def _worker_route_config(route: Mapping[str, Any]) -> str:
         f"    {route_name}:",
         "      entryPoints:",
         "        - websecure",
-        f"      rule: \"{host_rule} && PathPrefix(`{route_path_prefix}`)\"",
+        f"      rule: \"{host_rule} && (Path(`{route_path_prefix}`) || PathPrefix(`{route_path_prefix}/`))\"",
         "      middlewares:",
         f"        - {strip_name}",
         f"      service: {service_name}",
@@ -353,7 +355,7 @@ def _worker_route_config(route: Mapping[str, Any]) -> str:
                 f"    {guacamole_route_name}:",
                 "      entryPoints:",
                 "        - websecure",
-                f"      rule: \"{host_rule} && PathPrefix(`{guacamole_route_path}`)\"",
+                f"      rule: \"{host_rule} && (Path(`{guacamole_route_path}`) || PathPrefix(`{guacamole_route_path}/`))\"",
                 "      middlewares:",
                 f"        - {strip_name}",
                 f"      service: {guacamole_service_name}",
@@ -426,6 +428,7 @@ def _remove_worker_route_files(routes: Sequence[Mapping[str, Any]]) -> None:
 
 
 def ensure_job_scheduler_tables(conn: sqlite3.Connection) -> None:
+    """Initialize scheduler storage in the deployment schema job."""
     cache_key = _table_ensure_cache_key(conn)
     with _TABLE_ENSURE_LOCK:
         if cache_key in _TABLES_ENSURED_TARGETS:
@@ -555,7 +558,6 @@ def _insert_work_item(
     payload: Mapping[str, Any],
     priority: int = 0,
 ) -> int:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     if dedupe_key:
@@ -803,7 +805,6 @@ def claim_next_work_item(
     lease_seconds: int = 300,
     kinds: Optional[Sequence[str]] = None,
 ) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     lanes_norm = [str(lane or "").strip() for lane in lanes if str(lane or "").strip()]
     if not lanes_norm:
@@ -913,7 +914,6 @@ def claim_next_work_item(
 
 
 def complete_work_item(conn: sqlite3.Connection, *, work_id: int, status: str, error: str = "") -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized = status if status in {WORK_STATUS_SUCCEEDED, WORK_STATUS_FAILED, WORK_STATUS_CANCELLED} else WORK_STATUS_FAILED
     cur = conn.cursor()
@@ -933,7 +933,6 @@ def complete_work_item(conn: sqlite3.Connection, *, work_id: int, status: str, e
 
 
 def requeue_work_item(conn: sqlite3.Connection, *, work_id: int, delay_seconds: int = 0, error: str = "") -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     available_at = now + max(0, int(delay_seconds or 0))
     cur = conn.cursor()
@@ -1002,7 +1001,6 @@ def _release_worker_running_work_items(
 
 
 def heartbeat_work_item(conn: sqlite3.Connection, *, work_id: int, lease_owner: str, lease_seconds: int = 300) -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     cur.execute(
@@ -1018,7 +1016,6 @@ def heartbeat_work_item(conn: sqlite3.Connection, *, work_id: int, lease_owner: 
 
 
 def expire_stale_leases(conn: sqlite3.Connection) -> int:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     cur.execute(
@@ -1068,7 +1065,6 @@ def expire_stale_leases(conn: sqlite3.Connection) -> int:
 
 
 def release_worker_running_work_items(conn: sqlite3.Connection, *, worker_guid: str, reason: str = "") -> int:
-    ensure_job_scheduler_tables(conn)
     return _release_worker_running_work_items(
         conn,
         worker_guids=[str(worker_guid or "")],
@@ -1077,7 +1073,6 @@ def release_worker_running_work_items(conn: sqlite3.Connection, *, worker_guid: 
 
 
 def queued_site_ids(conn: sqlite3.Connection) -> List[int]:
-    ensure_job_scheduler_tables(conn)
     cur = conn.cursor()
     cur.execute(
         """
@@ -1121,11 +1116,36 @@ def _fetch_worker_route(conn: sqlite3.Connection, *, worker_guid: str) -> Option
     return _route_row_to_dict(row) if row else None
 
 
+def _lock_worker_routes(conn: sqlite3.Connection, guids: Sequence[str]) -> None:
+    if not guids or getattr(conn, "_dialect", "") == "sqlite":
+        return
+    placeholders = ",".join("?" for _ in guids)
+    cur = conn.execute(
+        f"SELECT worker_guid FROM job_scheduler_worker_routes WHERE site_id IN (SELECT site_id FROM job_scheduler_worker_routes WHERE worker_guid IN ({placeholders})) ORDER BY worker_guid FOR UPDATE",
+        tuple(guids),
+    )
+    try:
+        cur.fetchall()
+    finally:
+        cur.close()
+
+
+def _route_file_effect(write: bool, routes: Sequence[Mapping[str, Any]], deferred: Optional[list] = None) -> None:
+    if deferred is not None:
+        deferred.append((write, list(routes)))
+    elif write:
+        for route in routes:
+            _write_worker_route_file(route)
+    else:
+        _remove_worker_route_files(routes)
+
+
 def _retire_other_active_worker_routes_for_site(
     conn: sqlite3.Connection,
     *,
     site_id: int,
     keep_worker_guid: str,
+    _deferred_route_files: Optional[list] = None,
 ) -> int:
     normalized_guid = str(keep_worker_guid or "").strip()
     try:
@@ -1169,7 +1189,7 @@ def _retire_other_active_worker_routes_for_site(
             normalized_guid,
         ),
     )
-    _remove_worker_route_files(stale_routes)
+    _route_file_effect(False, stale_routes, _deferred_route_files)
     return max(0, int(getattr(cur, "rowcount", 0) or 0))
 
 
@@ -1184,8 +1204,8 @@ def upsert_worker_route(
     upstream_host: str = DEFAULT_SITE_WORKER_ROUTE_UPSTREAM_HOST,
     upstream_port: Optional[int] = None,
     metadata: Optional[Mapping[str, Any]] = None,
+    _deferred_route_files: Optional[list] = None,
 ) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     normalized_guid = str(worker_guid or "").strip()
     try:
         normalized_site_id = int(site_id)
@@ -1193,6 +1213,17 @@ def upsert_worker_route(
         normalized_site_id = 0
     if not normalized_guid or normalized_site_id <= 0:
         return None
+    # Match admission's route-before-worker order. Native reconciliation may
+    # replace placement, but worker registration must never supply that proof.
+    lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR UPDATE"
+    locked = conn.execute(
+        "SELECT worker_guid,metadata_json FROM job_scheduler_worker_routes WHERE site_id=? OR worker_guid=? ORDER BY worker_guid" + lock,
+        (normalized_site_id, normalized_guid),
+    )
+    try:
+        retained = {str(row[0]): row[1] for row in locked.fetchall()}
+    finally:
+        locked.close()
     route_fields = _site_worker_route_metadata(
         worker_guid=normalized_guid,
         upstream_scheme=upstream_scheme,
@@ -1200,7 +1231,7 @@ def upsert_worker_route(
         upstream_port=upstream_port,
     )
     route_status = _normalized_route_status(status)
-    route_metadata = dict(metadata or {})
+    route_metadata = preserve_admission_metadata(retained.get(normalized_guid, {}), dict(metadata or {}))
     route_metadata.update(
         {
             "lifecycle_owner": "job-scheduler",
@@ -1217,6 +1248,7 @@ def upsert_worker_route(
             conn,
             site_id=normalized_site_id,
             keep_worker_guid=normalized_guid,
+            _deferred_route_files=_deferred_route_files,
         )
     cur = conn.cursor()
     cur.execute(
@@ -1225,7 +1257,7 @@ def upsert_worker_route(
           FROM job_scheduler_worker_routes
          WHERE worker_guid=?
          LIMIT 1
-        """,
+        """ + lock,
         (normalized_guid,),
     )
     existing_row = cur.fetchone()
@@ -1237,6 +1269,7 @@ def upsert_worker_route(
                 route_file_path, upstream_scheme, upstream_host, upstream_port,
                 status, generation, metadata_json, created_at, updated_at, retired_at
             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            ON CONFLICT(worker_guid) DO NOTHING
             """,
             (
                 normalized_guid,
@@ -1256,12 +1289,21 @@ def upsert_worker_route(
                 retired_at,
             ),
         )
-        created_route = _fetch_worker_route(conn, worker_guid=normalized_guid)
-        if created_route:
-            _write_worker_route_file(created_route)
-        return created_route
+        if cur.rowcount == 1:
+            created_route = _fetch_worker_route(conn, worker_guid=normalized_guid)
+            if created_route:
+                _route_file_effect(True, [created_route], _deferred_route_files)
+            return created_route
+        # Native reconciliation may create this route after the initial
+        # cohort read. Lock its current row before merging reserved custody.
+        cur.execute(f"SELECT {WORKER_ROUTE_SELECT_COLUMNS} FROM job_scheduler_worker_routes WHERE worker_guid=?" + lock, (normalized_guid,))
+        existing_row = cur.fetchone()
+        if existing_row is None:
+            raise RuntimeError("worker route disappeared during registration")
 
     existing = _route_row_to_dict(existing_row)
+    route_metadata = preserve_admission_metadata(existing_row[11], route_metadata)
+    metadata_json = _json_dumps(route_metadata)
     desired = {
         "site_id": normalized_site_id,
         "container_name": normalized_container,
@@ -1287,6 +1329,10 @@ def upsert_worker_route(
         or _json_dumps(existing.get("metadata") or {}) != metadata_json
     )
     if changed:
+        # Python routing changes cannot renew native operator placement.
+        if "worker_placement" in route_metadata:
+            route_metadata["worker_placement"] = None
+            metadata_json = _json_dumps(route_metadata)
         cur.execute(
             """
             UPDATE job_scheduler_worker_routes
@@ -1325,9 +1371,9 @@ def upsert_worker_route(
     updated_route = _fetch_worker_route(conn, worker_guid=normalized_guid)
     if updated_route:
         if route_status == WORKER_ROUTE_STATUS_ACTIVE:
-            _write_worker_route_file(updated_route)
+            _route_file_effect(True, [updated_route], _deferred_route_files)
         else:
-            _remove_worker_route_files([updated_route])
+            _route_file_effect(False, [updated_route], _deferred_route_files)
     return updated_route
 
 
@@ -1336,8 +1382,8 @@ def retire_worker_routes(
     *,
     worker_guids: Sequence[str],
     status: str = WORKER_ROUTE_STATUS_RETIRED,
+    _deferred_route_files: Optional[list] = None,
 ) -> int:
-    ensure_job_scheduler_tables(conn)
     guids = [str(item or "").strip() for item in worker_guids or [] if str(item or "").strip()]
     if not guids:
         return 0
@@ -1367,17 +1413,15 @@ def retire_worker_routes(
         """,
         (route_status, now, now, *guids, route_status),
     )
-    _remove_worker_route_files(existing_routes)
+    _route_file_effect(False, existing_routes, _deferred_route_files)
     return max(0, int(getattr(cur, "rowcount", 0) or 0))
 
 
 def worker_route_for_worker(conn: sqlite3.Connection, *, worker_guid: str) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     return _fetch_worker_route(conn, worker_guid=worker_guid)
 
 
 def active_worker_route_for_site(conn: sqlite3.Connection, *, site_id: int) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cur = conn.cursor()
     cur.execute(
         f"""
@@ -1401,7 +1445,6 @@ def list_worker_routes(
     statuses: Optional[Sequence[str]] = None,
     include_retired_since: int = 86400,
 ) -> List[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     where: List[str] = []
     params: List[Any] = []
     if site_id is not None:
@@ -1441,7 +1484,6 @@ def register_worker(
     upstream_port: Optional[int] = None,
     route_metadata: Optional[Mapping[str, Any]] = None,
 ) -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized_guid = str(worker_guid or "").strip()
     normalized_container = str(container_name or "").strip()
@@ -1449,6 +1491,23 @@ def register_worker(
         normalized_site_id = int(site_id)
     except Exception:
         normalized_site_id = 0
+    if normalized_site_id > 0:
+        worker_status = str(status or WORKER_STATUS_STARTING).strip().lower()
+        route_status = WORKER_ROUTE_STATUS_ACTIVE
+        if worker_status == WORKER_STATUS_LOST:
+            route_status = WORKER_ROUTE_STATUS_LOST
+        elif worker_status == WORKER_STATUS_STOPPED:
+            route_status = WORKER_ROUTE_STATUS_RETIRED
+        upsert_worker_route(
+            conn,
+            worker_guid=normalized_guid,
+            container_name=normalized_container,
+            site_id=normalized_site_id,
+            status=route_status,
+            upstream_host=upstream_host,
+            upstream_port=upstream_port,
+            metadata=route_metadata,
+        )
     cur = conn.cursor()
     cur.execute(
         """
@@ -1483,25 +1542,6 @@ def register_worker(
             now,
         ),
     )
-    if normalized_site_id > 0:
-        worker_status = str(status or WORKER_STATUS_STARTING).strip().lower()
-        route_status = WORKER_ROUTE_STATUS_ACTIVE
-        if worker_status == WORKER_STATUS_LOST:
-            route_status = WORKER_ROUTE_STATUS_LOST
-        elif worker_status == WORKER_STATUS_STOPPED:
-            route_status = WORKER_ROUTE_STATUS_RETIRED
-        upsert_worker_route(
-            conn,
-            worker_guid=normalized_guid,
-            container_name=normalized_container,
-            site_id=normalized_site_id,
-            status=route_status,
-            upstream_host=upstream_host,
-            upstream_port=upstream_port,
-            metadata=route_metadata,
-        )
-
-
 def heartbeat_worker(
     conn: sqlite3.Connection,
     *,
@@ -1512,40 +1552,23 @@ def heartbeat_worker(
     idle_since: Optional[int] = None,
     claimed_count: Optional[int] = None,
     container_name: Optional[str] = None,
+    native_owner: Optional[WorkerAdmission] = None,
 ) -> bool:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized_guid = str(worker_guid or "").strip()
     expected_container = str(container_name or "").strip()
+    if native_owner is not None:
+        if native_owner.worker_guid != normalized_guid or not native_owner.owns_heartbeat(conn, expected_container):
+            return False
+    else:
+        _lock_worker_routes(conn, [normalized_guid])
     cur = conn.cursor()
-    sql = """
-        UPDATE job_scheduler_workers
-           SET status=?,
-               last_seen_at=?,
-               idle_since=?,
-               current_lanes_json=?,
-               task_links_json=?,
-               claimed_count=COALESCE(?, claimed_count),
-               updated_at=?
-         WHERE worker_guid=?
-    """
-    params: list[Any] = [
-        str(status or WORKER_STATUS_RUNNING),
-        now,
-        idle_since,
-        _json_dumps(list(lanes or [])),
-        _json_dumps(list(task_links or [])),
-        claimed_count,
-        now,
-        normalized_guid,
-    ]
-    if expected_container:
-        sql += " AND container_name=?"
-        params.append(expected_container)
-    cur.execute(sql, tuple(params))
-    if expected_container and int(getattr(cur, "rowcount", 0) or 0) <= 0:
-        return False
-    if expected_container:
+    deferred_route_files: list = []
+    legacy_route_recovery = expected_container and native_owner is None
+    if legacy_route_recovery:
+        # Route recovery precedes the worker lock. Roll back this helper's
+        # changes if a native replacement wins the container comparison.
+        cur.execute("SAVEPOINT worker_heartbeat_route")
         route = _fetch_worker_route(conn, worker_guid=normalized_guid)
         if (
             route
@@ -1562,7 +1585,44 @@ def heartbeat_worker(
                 upstream_host=str(route.get("upstream_host") or DEFAULT_SITE_WORKER_ROUTE_UPSTREAM_HOST),
                 upstream_port=int(route.get("upstream_port") or 0),
                 metadata=route.get("metadata") if isinstance(route.get("metadata"), Mapping) else {},
+                _deferred_route_files=deferred_route_files,
             )
+    sql = """
+        UPDATE job_scheduler_workers
+           SET status=?,
+               last_seen_at=?,
+               idle_since=?,
+               current_lanes_json=?,
+               task_links_json=?,
+               updated_at=?
+         WHERE worker_guid=?
+    """
+    params: list[Any] = [
+        str(status or WORKER_STATUS_RUNNING),
+        now,
+        idle_since,
+        _json_dumps(list(lanes or [])),
+        _json_dumps(list(task_links or [])),
+        now,
+        normalized_guid,
+    ]
+    if expected_container:
+        sql += " AND container_name=?"
+        params.append(expected_container)
+    if native_owner is not None:
+        sql += " AND site_id=?"
+        params.append(native_owner.site_id)
+    cur.execute(sql, tuple(params))
+    if native_owner is not None:
+        return cur.rowcount == 1
+    if legacy_route_recovery:
+        if int(getattr(cur, "rowcount", 0) or 0) <= 0:
+            cur.execute("ROLLBACK TO SAVEPOINT worker_heartbeat_route")
+            cur.execute("RELEASE SAVEPOINT worker_heartbeat_route")
+            return False
+        cur.execute("RELEASE SAVEPOINT worker_heartbeat_route")
+    for write, routes in deferred_route_files:
+        _route_file_effect(write, routes)
     return True
 
 
@@ -1573,11 +1633,16 @@ def stop_worker(
     status: str = WORKER_STATUS_STOPPED,
     container_name: Optional[str] = None,
 ) -> bool:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     normalized_guid = str(worker_guid or "").strip()
     expected_container = str(container_name or "").strip()
+    _lock_worker_routes(conn, [normalized_guid])
     cur = conn.cursor()
+    deferred_route_files: list = []
+    if expected_container:
+        cur.execute("SAVEPOINT worker_stop_route")
+    route_status = WORKER_ROUTE_STATUS_LOST if str(status or "").strip().lower() == WORKER_STATUS_LOST else WORKER_ROUTE_STATUS_RETIRED
+    retire_worker_routes(conn, worker_guids=[normalized_guid], status=route_status, _deferred_route_files=deferred_route_files)
     sql = """
         UPDATE job_scheduler_workers
            SET status=?,
@@ -1591,15 +1656,19 @@ def stop_worker(
         sql += " AND container_name=?"
         params.append(expected_container)
     cur.execute(sql, tuple(params))
-    if expected_container and int(getattr(cur, "rowcount", 0) or 0) <= 0:
-        return False
+    if expected_container:
+        if int(getattr(cur, "rowcount", 0) or 0) <= 0:
+            cur.execute("ROLLBACK TO SAVEPOINT worker_stop_route")
+            cur.execute("RELEASE SAVEPOINT worker_stop_route")
+            return False
+        cur.execute("RELEASE SAVEPOINT worker_stop_route")
+    for write, routes in deferred_route_files:
+        _route_file_effect(write, routes)
     _release_worker_running_work_items(
         conn,
         worker_guids=[normalized_guid],
         reason="requeued after site worker stopped before work completed",
     )
-    route_status = WORKER_ROUTE_STATUS_LOST if str(status or "").strip().lower() == WORKER_STATUS_LOST else WORKER_ROUTE_STATUS_RETIRED
-    retire_worker_routes(conn, worker_guids=[normalized_guid], status=route_status)
     return True
 
 
@@ -1610,7 +1679,6 @@ def update_worker_docker_state(
     docker_state: str,
     exit_code: Optional[int] = None,
 ) -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     cur.execute(
@@ -1626,7 +1694,6 @@ def update_worker_docker_state(
 
 
 def active_worker_for_site(conn: sqlite3.Connection, *, site_id: int, stale_after_seconds: int = 180) -> Optional[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(30, int(stale_after_seconds or 180))
     cur = conn.cursor()
     cur.execute(
@@ -1655,7 +1722,6 @@ def active_worker_for_site(conn: sqlite3.Connection, *, site_id: int, stale_afte
 
 
 def mark_lost_workers(conn: sqlite3.Connection, *, stale_after_seconds: int = 300) -> int:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(60, int(stale_after_seconds or 300))
     now = _now_ts()
     cur = conn.cursor()
@@ -1671,6 +1737,8 @@ def mark_lost_workers(conn: sqlite3.Connection, *, stale_after_seconds: int = 30
     lost_guids = [str(row[0] or "").strip() for row in cur.fetchall() or [] if row and str(row[0] or "").strip()]
     if not lost_guids:
         return 0
+    _lock_worker_routes(conn, lost_guids)
+    retire_worker_routes(conn, worker_guids=lost_guids, status=WORKER_ROUTE_STATUS_LOST)
     _release_worker_running_work_items(
         conn,
         worker_guids=lost_guids,
@@ -1688,12 +1756,10 @@ def mark_lost_workers(conn: sqlite3.Connection, *, stale_after_seconds: int = 30
         (WORKER_STATUS_LOST, now, now, *lost_guids),
     )
     updated = max(0, int(getattr(cur, "rowcount", 0) or 0))
-    retire_worker_routes(conn, worker_guids=lost_guids, status=WORKER_ROUTE_STATUS_LOST)
     return updated
 
 
 def mark_missing_workers_lost(conn: sqlite3.Connection, *, live_worker_guids: Sequence[str]) -> int:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     live = [str(item or "").strip() for item in live_worker_guids or [] if str(item or "").strip()]
     cur = conn.cursor()
@@ -1712,6 +1778,8 @@ def mark_missing_workers_lost(conn: sqlite3.Connection, *, live_worker_guids: Se
     missing_guids = [str(row[0] or "").strip() for row in cur.fetchall() or [] if row and str(row[0] or "").strip()]
     if not missing_guids:
         return 0
+    _lock_worker_routes(conn, missing_guids)
+    retire_worker_routes(conn, worker_guids=missing_guids, status=WORKER_ROUTE_STATUS_LOST)
     _release_worker_running_work_items(
         conn,
         worker_guids=missing_guids,
@@ -1731,69 +1799,55 @@ def mark_missing_workers_lost(conn: sqlite3.Connection, *, live_worker_guids: Se
         (WORKER_STATUS_LOST, "missing", now, now, *missing_guids),
     )
     updated = max(0, int(getattr(cur, "rowcount", 0) or 0))
-    retire_worker_routes(conn, worker_guids=missing_guids, status=WORKER_ROUTE_STATUS_LOST)
     return updated
 
 
 def prune_worker_history(conn: sqlite3.Connection, *, retention_seconds: int = 300) -> int:
-    ensure_job_scheduler_tables(conn)
-    now = _now_ts()
-    cutoff = now - max(0, int(retention_seconds or 300))
-    cur = conn.cursor()
-    cur.execute(
-        """
-        UPDATE job_scheduler_workers
-           SET stopped_at=COALESCE(stopped_at, last_seen_at, updated_at, ?),
-               updated_at=?
-         WHERE status IN (?, ?)
-           AND stopped_at IS NULL
-        """,
-        (now, now, *WORKER_TERMINAL_STATUSES),
-    )
-    cur.execute(
-        """
-        DELETE FROM job_scheduler_workers
-         WHERE COALESCE(site_id, 0)>0
-           AND status IN (?, ?)
-           AND COALESCE(stopped_at, last_seen_at, updated_at, started_at, created_at, 0) < ?
-        """,
-        (*WORKER_TERMINAL_STATUSES, cutoff),
-    )
-    deleted_workers = max(0, int(getattr(cur, "rowcount", 0) or 0))
-    cur.execute(
-        f"""
-        SELECT {WORKER_ROUTE_SELECT_COLUMNS}
-          FROM job_scheduler_worker_routes
-         WHERE status IN (?, ?)
-           AND COALESCE(retired_at, updated_at, created_at, 0) < ?
-        """,
-        (*WORKER_ROUTE_TERMINAL_STATUSES, cutoff),
-    )
-    stale_routes = [_route_row_to_dict(row) for row in cur.fetchall() or []]
-    cur.execute(
-        """
-        UPDATE job_scheduler_worker_routes
-           SET retired_at=COALESCE(retired_at, updated_at, created_at, ?),
-               updated_at=?
-         WHERE status IN (?, ?)
-           AND retired_at IS NULL
-        """,
-        (now, now, *WORKER_ROUTE_TERMINAL_STATUSES),
-    )
-    cur.execute(
-        """
-        DELETE FROM job_scheduler_worker_routes
-         WHERE status IN (?, ?)
-           AND COALESCE(retired_at, updated_at, created_at, 0) < ?
-        """,
-        (*WORKER_ROUTE_TERMINAL_STATUSES, cutoff),
-    )
+    cutoff = _now_ts() - max(0, int(retention_seconds or 300))
+    lock = "" if getattr(conn, "_dialect", "") == "sqlite" else " FOR UPDATE"
+    cur = conn.execute("SELECT worker_guid FROM job_scheduler_workers WHERE status IN (?,?) UNION SELECT worker_guid FROM job_scheduler_worker_routes WHERE status IN (?,?) ORDER BY worker_guid", (*WORKER_TERMINAL_STATUSES, *WORKER_ROUTE_TERMINAL_STATUSES))
+    try:
+        guids = [str(row[0]) for row in cur.fetchall()]
+    finally:
+        cur.close()
+    _lock_worker_routes(conn, guids)
+    locked_routes = {}
+    if guids:
+        placeholders = ",".join("?" for _ in guids)
+        cur = conn.execute(f"SELECT {WORKER_ROUTE_SELECT_COLUMNS} FROM job_scheduler_worker_routes WHERE worker_guid IN ({placeholders}) ORDER BY worker_guid" + lock, tuple(guids))
+        try:
+            locked_routes = {str(row[0]): row for row in cur.fetchall()}
+        finally:
+            cur.close()
+    deleted_workers = 0
+    stale_routes = []
+    for guid in guids:
+        row = locked_routes.get(guid)
+        route = _route_row_to_dict(row) if row else None
+        cur = conn.execute("SELECT status,claimed_count,COALESCE(stopped_at,last_seen_at,updated_at,started_at,created_at,0) FROM job_scheduler_workers WHERE worker_guid=?" + lock, (guid,))
+        try:
+            worker = cur.fetchone()
+        finally:
+            cur.close()
+        # Read raw metadata: malformed JSON must retain evidence, not become {}.
+        raw_metadata = row[11] if row else {}
+        count = worker[1] if worker else 0
+        if not admission_allows_prune(raw_metadata, count):
+            continue
+        if route and route.get("status") not in WORKER_ROUTE_TERMINAL_STATUSES:
+            continue
+        if worker and worker[0] in WORKER_TERMINAL_STATUSES and int(worker[2] or 0) < cutoff:
+            changed = conn.execute("DELETE FROM job_scheduler_workers WHERE worker_guid=?", (guid,))
+            deleted_workers += max(0, int(changed.rowcount or 0))
+            changed.close()
+        if route and int(route.get("retired_at") or route.get("updated_at") or route.get("created_at") or 0) < cutoff:
+            conn.execute("DELETE FROM job_scheduler_worker_routes WHERE worker_guid=?", (guid,)).close()
+            stale_routes.append(route)
     _remove_worker_route_files(stale_routes)
     return deleted_workers
 
 
 def list_worker_snapshots(conn: sqlite3.Connection, *, include_stopped_since: int = 86400) -> List[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(0, int(include_stopped_since or 0))
     cur = conn.cursor()
     cur.execute(
@@ -1832,7 +1886,6 @@ def list_worker_snapshots(conn: sqlite3.Connection, *, include_stopped_since: in
 
 
 def list_active_work_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cur = conn.cursor()
     cur.execute(
         """
@@ -1873,7 +1926,6 @@ def list_active_work_items(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
 
 
 def list_recent_work_items(conn: sqlite3.Connection, *, history_seconds: int = 600) -> List[Dict[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cutoff = now - max(0, int(history_seconds or 600))
     cur = conn.cursor()
@@ -1930,7 +1982,6 @@ def list_recent_work_items(conn: sqlite3.Connection, *, history_seconds: int = 6
 
 
 def replace_service_snapshots(conn: sqlite3.Connection, snapshots: Sequence[Mapping[str, Any]]) -> None:
-    ensure_job_scheduler_tables(conn)
     now = _now_ts()
     cur = conn.cursor()
     for snapshot in snapshots or []:
@@ -1950,7 +2001,6 @@ def replace_service_snapshots(conn: sqlite3.Connection, snapshots: Sequence[Mapp
 
 
 def list_service_snapshots(conn: sqlite3.Connection, *, max_age_seconds: int = 120) -> Dict[str, Mapping[str, Any]]:
-    ensure_job_scheduler_tables(conn)
     cutoff = _now_ts() - max(10, int(max_age_seconds or 120))
     cur = conn.cursor()
     cur.execute(

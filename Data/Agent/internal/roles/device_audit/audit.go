@@ -286,15 +286,23 @@ func collectStorage(ctx context.Context) ([]map[string]any, error) {
 	case "windows":
 		const script = `
 $ErrorActionPreference='SilentlyContinue'
+[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false)
+# Emit one complete capacity observation before querying optional storage providers.
+$volumes=@(Get-CimInstance Win32_LogicalDisk -ErrorAction Stop | Where-Object { $_.DriveType -in 2,3,5 } | Select-Object DeviceID,VolumeName,DriveType,Size,FreeSpace)
+[Console]::Out.WriteLine((ConvertTo-Json -InputObject $volumes -Compress -Depth 4))
+[Console]::Out.Flush()
+$letters=@($volumes | Where-Object { $_.DriveType -in 2,3 -and $_.DeviceID -match '^[a-z]:$' } | ForEach-Object { $_.DeviceID[0] })
+$partitions=@()
+if($letters.Count){ $partitions=@(Get-Partition -DriveLetter $letters -ErrorAction SilentlyContinue) }
+$physicalDisks=$null
 $rows=@()
-Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -in 2,3,5 } | ForEach-Object {
-  $logical=$_
+foreach($logical in $volumes){
   $letter=($logical.DeviceID -replace ':','')
   $mediaType=''
   $busType=''
   $diskName=''
   if($logical.DriveType -in 2,3 -and -not [string]::IsNullOrWhiteSpace($letter)){
-    $partition=Get-Partition -DriveLetter $letter -ErrorAction SilentlyContinue | Select-Object -First 1
+    $partition=$partitions | Where-Object { [string]$_.DriveLetter -eq $letter } | Select-Object -First 1
     if($partition){
       $disk=Get-Disk -Number $partition.DiskNumber -ErrorAction SilentlyContinue
       if($disk){
@@ -302,7 +310,8 @@ Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -in 2,3,5 } | Fo
         $busType=[string]$disk.BusType
         $diskName=[string]$disk.FriendlyName
         if([string]::IsNullOrWhiteSpace($mediaType) -or $mediaType -eq 'Unspecified'){
-          $physical=Get-PhysicalDisk -ErrorAction SilentlyContinue | Where-Object { $_.DeviceId -eq $disk.Number -or $_.FriendlyName -eq $disk.FriendlyName } | Select-Object -First 1
+          if($null -eq $physicalDisks){ $physicalDisks=@(Get-PhysicalDisk -ErrorAction SilentlyContinue) }
+          $physical=$physicalDisks | Where-Object { $_.DeviceId -eq $disk.Number -or $_.FriendlyName -eq $disk.FriendlyName } | Select-Object -First 1
           if($physical){ $mediaType=[string]$physical.MediaType }
         }
       }
@@ -310,13 +319,14 @@ Get-CimInstance Win32_LogicalDisk | Where-Object { $_.DriveType -in 2,3,5 } | Fo
   }
   $rows += [pscustomobject]@{ DeviceID=$logical.DeviceID; VolumeName=$logical.VolumeName; DriveType=$logical.DriveType; Size=$logical.Size; FreeSpace=$logical.FreeSpace; MediaType=$mediaType; BusType=$busType; DiskName=$diskName }
 }
-$rows | ConvertTo-Json -Compress -Depth 4`
+ConvertTo-Json -InputObject $rows -Compress -Depth 4`
 		out, err := commandOutput(ctx, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script)
-		if err != nil {
+		items, err := windowsStorageRows(out, err)
+		if items == nil {
 			return nil, err
 		}
 		disks := []map[string]any{}
-		for _, item := range jsonObjects(out) {
+		for _, item := range items {
 			driveType := asInt(item["DriveType"])
 			total := asInt64(item["Size"])
 			free := asInt64(item["FreeSpace"])
@@ -351,7 +361,7 @@ $rows | ConvertTo-Json -Compress -Depth 4`
 			}
 			disks = append(disks, cleanMap(entry))
 		}
-		return disks, nil
+		return disks, err
 	case "linux":
 		out, err := commandOutput(ctx, "df", "-B1", "-P", "-T")
 		if err != nil {
@@ -361,6 +371,27 @@ $rows | ConvertTo-Json -Compress -Depth 4`
 	default:
 		return nil, nil
 	}
+}
+
+// The first JSON record is the complete logical inventory. The second adds
+// optional device details. Report a partial audit if that stage is interrupted.
+func windowsStorageRows(output string, runErr error) ([]map[string]any, error) {
+	logical, enriched, _ := strings.Cut(output, "\n")
+	var volumes []map[string]any
+	if json.Unmarshal([]byte(logical), &volumes) != nil || volumes == nil {
+		if runErr != nil {
+			return nil, fmt.Errorf("Windows logical drive inventory: %w", runErr)
+		}
+		return nil, fmt.Errorf("invalid Windows logical drive inventory")
+	}
+	if runErr != nil {
+		return volumes, fmt.Errorf("Windows storage details: %w", runErr)
+	}
+	var rows []map[string]any
+	if json.Unmarshal([]byte(enriched), &rows) != nil || rows == nil || len(rows) != len(volumes) {
+		return volumes, fmt.Errorf("incomplete Windows storage details")
+	}
+	return rows, nil
 }
 
 func collectNetwork(ctx context.Context) []map[string]any {
@@ -895,13 +926,14 @@ func commandOutput(ctx context.Context, name string, args ...string) (string, er
 	defer cancel()
 	cmd := exec.CommandContext(cmdCtx, name, args...)
 	output, err := cmd.Output()
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
 	if cmdCtx.Err() == context.DeadlineExceeded {
-		return "", fmt.Errorf("%s timed out", name)
+		err = fmt.Errorf("%s timed out", name)
 	}
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(output)), nil
+	// Only Windows storage can use a completed record preceding a failure.
+	return strings.TrimSpace(string(output)), err
 }
 
 func parseProcCPUInfo(text string) map[string]any {

@@ -1254,6 +1254,7 @@ export default function RemoteDesktopPage({ device: providedDevice = null }) {
   const viewfinderCanvasRefs = useRef(new Map());
   const agentIdRef = useRef("");
   const sessionIdRef = useRef("");
+  const sessionAgentIdRef = useRef("");
   const sessionStateRef = useRef(sessionState);
   const loadingRef = useRef(loading);
   const performancePreferenceRef = useRef(performancePreference);
@@ -1442,6 +1443,8 @@ export default function RemoteDesktopPage({ device: providedDevice = null }) {
     const nextDisplayVirtualBounds = normalizeDisplayBounds(
       data?.display_virtual_bounds || nextSession?.display_virtual_bounds
     );
+    // The initial device selector may be a GUID. Refresh by the broker's Agent ID.
+    sessionAgentIdRef.current = normalizeText(nextSession?.agent_id);
     setSessionId(nextSessionId);
     setParticipantId(nextParticipantId);
     setDisplayTopology((previous) =>
@@ -2770,18 +2773,22 @@ export default function RemoteDesktopPage({ device: providedDevice = null }) {
     void runVncConnect();
   }, [runVncConnect]);
 
-  const refreshSessionDetails = useCallback(async () => {
+  const refreshSessionDetails = useCallback(async (signal) => {
     if (remoteProtocolRef.current === REMOTE_DESKTOP_PROTOCOL_RDP) return;
     const currentSessionId = sessionIdRef.current;
-    if (!currentSessionId) return;
+    const currentAgentId = sessionAgentIdRef.current;
+    const attempt = connectAttemptRef.current;
+    if (!currentSessionId || !currentAgentId) return;
     try {
-      const resp = await fetch(`/api/vnc/sessions?session_id=${encodeURIComponent(currentSessionId)}`, {
-        credentials: "include",
-      });
+      const query = new URLSearchParams({ session_id: currentSessionId, agent_id: currentAgentId });
+      const resp = await fetch(`/api/vnc/sessions?${query}`, { credentials: "include", signal });
       if (!resp.ok) return;
-      const data = await resp.json().catch(() => ({}));
-      const nextSession = Array.isArray(data?.sessions) ? data.sessions[0] || null : null;
-      if (!nextSession) {
+      const data = await resp.json();
+      // An old request can outlive a rapid reconnect or protocol change.
+      if (signal.aborted || attempt !== connectAttemptRef.current ||
+          sessionIdRef.current !== currentSessionId || sessionAgentIdRef.current !== currentAgentId ||
+          remoteProtocolRef.current === REMOTE_DESKTOP_PROTOCOL_RDP || !Array.isArray(data?.sessions)) return;
+      if (data.sessions.length === 0) {
         teardownDisplay();
         setSessionState("idle");
         setVncStage("disconnected");
@@ -2790,16 +2797,21 @@ export default function RemoteDesktopPage({ device: providedDevice = null }) {
         resetDisconnectedViewState();
         return;
       }
+      const nextSession = data.sessions[0];
+      if (nextSession?.session_id !== currentSessionId || nextSession.agent_id !== currentAgentId) return;
       const nextDisplayTopology = normalizeDisplayTopology(nextSession.display_topology);
       if (nextDisplayTopology.length) {
         setDisplayTopology((previous) =>
           equalDisplayTopology(previous, nextDisplayTopology) ? previous : nextDisplayTopology
         );
       }
-      const nextDisplayVirtualBounds = normalizeDisplayBounds(nextSession.display_virtual_bounds);
-      setDisplayVirtualBounds((previous) =>
-        equalDisplayBounds(previous, nextDisplayVirtualBounds) ? previous : nextDisplayVirtualBounds
-      );
+      // The owning Worker can confirm the viewer without the API replica’s topology.
+      if (nextSession.display_virtual_bounds) {
+        const nextDisplayVirtualBounds = normalizeDisplayBounds(nextSession.display_virtual_bounds);
+        setDisplayVirtualBounds((previous) =>
+          equalDisplayBounds(previous, nextDisplayVirtualBounds) ? previous : nextDisplayVirtualBounds
+        );
+      }
       setParticipantId((previous) => normalizeText(nextSession.current_participant_id) || previous);
     } catch {
       // ignore background session refresh failures
@@ -2808,11 +2820,21 @@ export default function RemoteDesktopPage({ device: providedDevice = null }) {
 
   useEffect(() => {
     if (!sessionId) return undefined;
-    refreshSessionDetails();
-    const intervalId = window.setInterval(() => {
-      refreshSessionDetails();
-    }, 4000);
+    const controller = new AbortController();
+    let pending = false;
+    const refresh = async () => {
+      if (pending) return;
+      pending = true;
+      try {
+        await refreshSessionDetails(controller.signal);
+      } finally {
+        pending = false;
+      }
+    };
+    void refresh();
+    const intervalId = window.setInterval(refresh, 4000);
     return () => {
+      controller.abort();
       window.clearInterval(intervalId);
     };
   }, [refreshSessionDetails, sessionId]);

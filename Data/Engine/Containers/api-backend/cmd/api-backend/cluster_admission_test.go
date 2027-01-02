@@ -15,6 +15,11 @@ import (
 
 func clusterAdmissionFixture(t *testing.T) (*postgresOperatorStore, context.Context, string, func(string) (map[string]any, map[string]any)) {
 	t.Helper()
+	return clusterAdmissionFixtureWithTimeout(t, 15*time.Second)
+}
+
+func clusterAdmissionFixtureWithTimeout(t *testing.T, timeout time.Duration) (*postgresOperatorStore, context.Context, string, func(string) (map[string]any, map[string]any)) {
+	t.Helper()
 	dsn := os.Getenv("BOREALIS_TEST_DATABASE_URL")
 	if dsn == "" {
 		t.Skip("BOREALIS_TEST_DATABASE_URL not configured")
@@ -24,7 +29,7 @@ func clusterAdmissionFixture(t *testing.T) (*postgresOperatorStore, context.Cont
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	t.Cleanup(cancel)
 	store := &postgresOperatorStore{db: db}
 	if err := store.ensureClusterSchema(ctx); err != nil {

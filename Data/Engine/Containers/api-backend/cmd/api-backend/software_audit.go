@@ -336,7 +336,7 @@ func softwareUninstallCapability(name string, version string, source string, met
 		return unsupportedSoftwareUninstall("Borealis has not received the device platform yet.")
 	}
 	if !strings.Contains(osText, "windows") {
-		return unsupportedSoftwareUninstall("Windows uninstall support ships first. Linux support comes next.")
+		return unsupportedSoftwareUninstall("Software uninstall requires a Windows device.")
 	}
 	entry := softwareUninstallEntry(name, version, source, metadata)
 	if normalizeSoftwareSource(source) == "windows_store" {

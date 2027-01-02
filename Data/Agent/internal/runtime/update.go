@@ -15,11 +15,21 @@ import (
 var startLocalUpdaterForRequest = startLocalUpdater
 
 func (a *Agent) handleUpdateRequest(ctx context.Context, payload any) (any, error) {
+	return a.prepareUpdate(payload, "")
+}
+
+func (a *Agent) prepareUpdate(payload any, binding string) (any, error) {
 	if a == nil {
 		return map[string]any{"status": "error", "detail": "agent unavailable"}, nil
 	}
+	a.updateMu.Lock()
+	defer a.updateMu.Unlock()
 	body, _ := payload.(map[string]any)
-	if current, err := agentconfig.Load(a.configPath); err == nil && updateOperationActive(current.Agent.Update) {
+	current, err := agentconfig.Load(a.configPath)
+	if err != nil {
+		return map[string]any{"status": "error", "detail": "cannot verify current update"}, nil
+	}
+	if updateOperationActive(current.Agent.Update) || (binding != "" && current.Agent.Update.OperationID == stringFromPayload(body, "operation_id")) {
 		return map[string]any{
 			"status":       "active",
 			"operation_id": current.Agent.Update.OperationID,
@@ -35,7 +45,11 @@ func (a *Agent) handleUpdateRequest(ctx context.Context, payload any) (any, erro
 		operation.Source = "operator_initiated"
 	}
 	operation.RequestedBy = stringFromPayload(body, "requested_by")
-	operation.ScheduledJobID = int64FromPayload(body, "scheduled_job_id", "job_id")
+	operation.WorkerBinding = binding
+	operation.ScheduledJobID = int64FromPayload(body, "scheduled_job_id")
+	if binding == "" && operation.ScheduledJobID == 0 {
+		operation.ScheduledJobID = int64FromPayload(body, "job_id")
+	}
 	operation.ScheduledJobRunID = int64FromPayload(body, "scheduled_job_run_id", "run_id")
 	stored, err := a.authClient.StoreAgentUpdateOperationDetails(operation)
 	if err != nil {
@@ -44,6 +58,12 @@ func (a *Agent) handleUpdateRequest(ctx context.Context, payload any) (any, erro
 	response := map[string]any{
 		"status":       "ok",
 		"operation_id": stored.OperationID,
+	}
+	if binding != "" {
+		persisted, readErr := agentconfig.Load(a.configPath)
+		if readErr != nil || persisted.Agent.Update.WorkerBinding != binding || persisted.Agent.Update.OperationID != stored.OperationID {
+			return nil, errWorkerOperation
+		}
 	}
 	return a.responseWithUpdateAfterAck(response, stored, "update request"), nil
 }
@@ -57,7 +77,7 @@ func (a *Agent) responseWithUpdateAfterAck(response map[string]any, operation ag
 		return response
 	}
 	return agenttransport.NewAfterAckResponse(response, func() {
-		a.startLocalUpdaterAsync(operation, reason)
+		a.startLocalUpdaterAfterAck(operation, reason)
 	})
 }
 
@@ -76,25 +96,30 @@ func (a *Agent) previewUpdateOperation(operationID string, kind string) agentcon
 	}
 }
 
-func (a *Agent) startLocalUpdaterAsync(operation agentconfig.AgentUpdateSection, reason string) {
+// The transport already runs AfterAck asynchronously. Keep updater execution
+// and its persisted result inside that callback's lifetime.
+func (a *Agent) startLocalUpdaterAfterAck(operation agentconfig.AgentUpdateSection, reason string) {
 	if a == nil {
 		return
 	}
 	configPath := a.configPath
+	current, loadErr := agentconfig.Load(configPath)
+	if loadErr != nil || current.Agent.Update.OperationID != operation.OperationID ||
+		current.Agent.Update.WorkerBinding != operation.WorkerBinding || current.Agent.Update.Status != "requested" {
+		return
+	}
 	logger := a.logger
-	go func() {
+	if logger != nil {
+		logger.Printf("update operation starting after %s ack operation_id=%s", reason, operation.OperationID)
+	}
+	if err := startLocalUpdaterForRequest(configPath); err != nil {
+		markUpdateOperationStatus(configPath, operation, "failed", err.Error())
 		if logger != nil {
-			logger.Printf("update operation starting after %s ack operation_id=%s", reason, operation.OperationID)
+			logger.Printf("local updater start failed after %s: %v", reason, err)
 		}
-		if err := startLocalUpdaterForRequest(configPath); err != nil {
-			markUpdateOperationStatus(configPath, "failed", err.Error())
-			if logger != nil {
-				logger.Printf("local updater start failed after %s: %v", reason, err)
-			}
-			return
-		}
-		markUpdateOperationStatus(configPath, "updater_started", "")
-	}()
+		return
+	}
+	markUpdateOperationStatus(configPath, operation, "updater_started", "")
 }
 
 func int64FromPayload(payload map[string]any, keys ...string) int64 {
@@ -156,23 +181,16 @@ func writeInstalledBuildID(configPath string, buildID string) error {
 	if buildID == "" || strings.EqualFold(buildID, "dev") {
 		return nil
 	}
-	cfg, err := agentconfig.LoadOrCreate(configPath)
-	if err != nil {
-		return err
-	}
-	cfg.Agent.InstalledBuildID = buildID
-	if updateOperationCanEnterHealthGate(cfg.Agent.Update) {
-		now := time.Now().Unix()
-		cfg.Agent.Update.Status = "awaiting_health"
-		cfg.Agent.Update.UpdatedAt = now
-		cfg.Agent.Update.CompletedAt = 0
-		cfg.Agent.Update.LastError = ""
-		cfg.Agent.Update.InstalledBuildAfter = buildID
-	}
-	if err := agentconfig.Save(configPath, &cfg); err != nil {
-		return err
-	}
-	return nil
+	return agentconfig.UpdateWithWriter(configPath, "runtime:installed_build", func(cfg *agentconfig.AgentConfig) {
+		cfg.Agent.InstalledBuildID = buildID
+		if updateOperationCanEnterHealthGate(cfg.Agent.Update) {
+			cfg.Agent.Update.Status = "awaiting_health"
+			cfg.Agent.Update.UpdatedAt = time.Now().Unix()
+			cfg.Agent.Update.CompletedAt = 0
+			cfg.Agent.Update.LastError = ""
+			cfg.Agent.Update.InstalledBuildAfter = buildID
+		}
+	})
 }
 
 func updateOperationCanEnterHealthGate(update agentconfig.AgentUpdateSection) bool {
@@ -187,13 +205,16 @@ func updateOperationCanEnterHealthGate(update agentconfig.AgentUpdateSection) bo
 	}
 }
 
-func markUpdateOperationStatus(configPath string, status string, detail string) {
+func markUpdateOperationStatus(configPath string, operation agentconfig.AgentUpdateSection, status string, detail string) {
 	status = strings.ToLower(strings.TrimSpace(status))
 	if status == "" {
 		return
 	}
 	_ = agentconfig.UpdateWithWriter(configPath, "runtime:update_operation", func(cfg *agentconfig.AgentConfig) {
-		if strings.TrimSpace(cfg.Agent.Update.OperationID) == "" {
+		// A completed or superseding updater can win the race with the
+		// launcher returning. Never regress the newer health checkpoint.
+		current := cfg.Agent.Update
+		if current.OperationID == "" || current.OperationID != operation.OperationID || current.WorkerBinding != operation.WorkerBinding || current.Status != "requested" {
 			return
 		}
 		now := time.Now().Unix()

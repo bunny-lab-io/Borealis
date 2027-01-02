@@ -1,6 +1,7 @@
 package main
 
 import (
+	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,11 @@ import (
 var version = "dev"
 
 type gatewayConfig struct {
+	// Private native composition only. Never populated from process arguments,
+	// environment, API input or an inferred topology.
+	protected        *expansionWriter
+	bootstrap        *privateControllerPlan
+	initialWireGuard initialWireGuardBinding
 	ListenHost       string
 	ListenPort       string
 	DatabaseURL      string
@@ -32,7 +38,7 @@ type gatewayConfig struct {
 	ShutdownTimeout  time.Duration
 }
 
-func main() {
+func runAPICommand() {
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
 	cfg, err := loadConfig()
@@ -40,8 +46,36 @@ func main() {
 		log.Fatalf("configuration error: %v", err)
 	}
 
+	// A private binary without the trusted host composition has no
+	// fallback to the public startup or credential creation paths.
 	rootCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	if protectedBuild {
+		if err := runPrivateProcess(rootCtx, cfg); err != nil && rootCtx.Err() == nil {
+			log.Fatal(errBootstrapPassive)
+		}
+		return
+	}
+
+	if clusterbootstrap.IsPairExecutor() {
+		if len(os.Args) == 2 && os.Args[1] == "pair-recovery-check" {
+			ctx, cancel := context.WithTimeout(rootCtx, 10*time.Second)
+			defer cancel()
+			if err := checkPairRecoveryDeployment(ctx, cfg, os.Stdout); err != nil {
+				log.Fatalf("stopped pair proof rejected: %v", err)
+			}
+			return
+		}
+		if len(os.Args) == 2 && os.Args[1] == "pair-recovery-worker" {
+			if err := runPairRecoveryWorker(rootCtx, cfg, os.Stdin); err != nil {
+				log.Fatalf("pair recovery worker: %v", err)
+			}
+			return
+		}
+		if !clusterControllerMode() {
+			log.Fatal("pair executor requires recovery worker or original controller mode")
+		}
+	}
 
 	if apiHealthcheckMode() {
 		if err := runGoAPIHealthcheck(rootCtx, cfg); err != nil {
@@ -52,6 +86,9 @@ func main() {
 	}
 
 	if apiDBHealthcheckMode() {
+		if err := holdProcessIdentityConsumer(cfg); err != nil {
+			log.Fatalf("identity consumer startup blocked: %v", err)
+		}
 		if err := runGoAPIDBHealthcheck(rootCtx, cfg); err != nil {
 			log.Printf("Go api-backend DB healthcheck failed: %v", err)
 			os.Exit(1)
@@ -94,6 +131,11 @@ func main() {
 		return
 	}
 
+	// Both API and scheduler can retain session/signing keys. Acquire before
+	// their first key read; controller/operator and HTTP-only probes do not.
+	if err := holdProcessIdentityConsumer(cfg); err != nil {
+		log.Fatalf("identity consumer startup blocked: %v", err)
+	}
 	if schedulerManagerMode() {
 		if err := runGoJobSchedulerManager(rootCtx, cfg); err != nil {
 			log.Fatalf("Go job-scheduler manager exited: %v", err)
@@ -101,11 +143,26 @@ func main() {
 		return
 	}
 
+	serveApplication(rootCtx, cfg)
+}
+
+func serveApplication(rootCtx context.Context, cfg gatewayConfig) {
+	serveApplicationAfterSetup(rootCtx, cfg, nil)
+}
+
+func serveApplicationAfterSetup(rootCtx context.Context, cfg gatewayConfig, setup *goAegisService) {
 	auth, closeAuth, err := newAuthService(cfg)
 	if err != nil {
 		log.Fatalf("failed to initialise Go auth service: %v", err)
 	}
 	defer closeAuth()
+	if cfg.protected != nil {
+		a, _ := auth.aegis.(*goAegisService)
+		defer observeAPIKey(cfg, a)()
+	}
+	if setup != nil && resumeSetupKey(rootCtx, auth, setup) != nil {
+		log.Fatal(errBootstrapPassive)
+	}
 	aegisClusterServer, aegisClusterExited, err := startAegisClusterKeyServer(auth)
 	if err != nil {
 		log.Fatalf("failed to initialise Aegis cluster key listener: %v", err)
@@ -119,15 +176,13 @@ func main() {
 	rdpRuntime := newRDPRuntime(auth, vpnRuntime)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", healthHandler(cfg))
-	mux.HandleFunc("/startup", apiStartupHandler())
-	mux.HandleFunc("/live", apiLivenessHandler())
-	mux.HandleFunc("/ready", apiReadinessHandler(auth))
+	registerAPIProbes(mux, auth)
 	mux.HandleFunc("/api/system/go-backend/status", statusHandler(cfg))
 	registerRealtimeRoutes(mux, auth, operatorRealtime)
 	registerAuthRoutes(mux, auth, fallback)
 	registerAegisRoutes(mux, auth)
 	registerBackupRoutes(mux, auth)
-	if err := registerAgentTokenRoutes(mux, auth, operatorRealtime); err != nil {
+	if err := registerAgentTokenRoutes(mux, auth, operatorRealtime, cfg.EngineSecretPath); err != nil {
 		log.Fatalf("failed to initialise Agent token routes: %v", err)
 	}
 	if err := registerAgentVPNRuntimeRoutes(mux, auth, vpnRuntime, vncRuntime); err != nil {
@@ -173,17 +228,31 @@ func main() {
 	registerInternalSchedulerRoutes(mux, auth, vpnRuntime, fallback)
 	registerActivityRoutes(mux, auth)
 	mux.Handle("/", fallback)
+	stopSSHInspections := func() {}
+	stopSSHIdentityRecovery := func() {}
+	stopExistingIdentityInspection := func() {}
+	stopExistingIdentityRecovery := func() {}
 	if apiBackgroundLoopsEnabled() {
-		vpnRuntime.startClusterPeerReconciler(rootCtx)
+		if err := vpnRuntime.startClusterPeerReconciler(rootCtx, cfg); err != nil {
+			log.Fatal("cluster WireGuard peer database configuration is unavailable")
+		}
+	}
+	// Background administrative jobs need their own operation receipts.
+	// Never run them solely because the API won an ordinary transaction.
+	if apiBackgroundLoopsEnabled() && cfg.protected == nil {
 		startGoWatchdogRuntime(rootCtx, auth, operatorRealtime)
 		startServerLogRetentionRuntime(rootCtx)
+		stopSSHInspections = startClusterSSHInspectionRuntime(rootCtx, auth)
+		stopSSHIdentityRecovery = startClusterSSHIdentityRecoveryRuntime(rootCtx, auth)
+		stopExistingIdentityInspection = startClusterExistingIdentityInspectionRuntime(rootCtx, auth)
+		stopExistingIdentityRecovery = startClusterExistingIdentityRecoveryRuntime(rootCtx, auth)
 	} else {
-		log.Printf("Go api-backend background loops disabled")
+		log.Printf("Go api-backend administrative background loops disabled")
 	}
 
 	server := &http.Server{
 		Addr:              net.JoinHostPort(cfg.ListenHost, cfg.ListenPort),
-		Handler:           withRequestHeaders(withPublicInputValidation(mux)),
+		Handler:           withRequestHeaders(withPublicInputValidation(runtimeAdmission(cfg, auth, mux))),
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       2 * time.Minute,
 		WriteTimeout:      2 * time.Minute,
@@ -221,6 +290,11 @@ func main() {
 		}
 	}
 
+	// Cancel and join SSH work before Aegis listeners or database pool close.
+	stopExistingIdentityRecovery()
+	stopExistingIdentityInspection()
+	stopSSHIdentityRecovery()
+	stopSSHInspections()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
@@ -522,6 +596,11 @@ func withRequestHeaders(next http.Handler) http.Handler {
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload map[string]any) {
+	// Removing a Pod from the Service does not retire Traefik's open socket.
+	// Return the failure once and let the next request select a ready backend.
+	if status == http.StatusBadGateway && strings.TrimSpace(os.Getenv("BOREALIS_CLUSTER_EDGE_VIP")) != "" {
+		w.Header().Set("Connection", "close")
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
@@ -540,4 +619,10 @@ func proxyFallbackOrMethodNotAllowed(w http.ResponseWriter, r *http.Request, fal
 		return
 	}
 	writeMethodNotAllowed(w, allowed)
+}
+
+func registerAPIProbes(mux *http.ServeMux, auth *authService) {
+	mux.HandleFunc("/startup", apiStartupHandler())
+	mux.HandleFunc("/live", apiLivenessHandler())
+	mux.HandleFunc("/ready", apiReadinessHandler(auth))
 }

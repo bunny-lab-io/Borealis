@@ -5,7 +5,6 @@ import (
 	"compress/zlib"
 	"context"
 	"crypto/hmac"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
@@ -24,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"borealis/api-backend/internal/engineidentity"
 	_ "github.com/lib/pq"
 )
 
@@ -76,14 +76,16 @@ type postgresOperatorStore struct {
 }
 
 type authService struct {
-	verifier      *tokenVerifier
-	store         operatorStore
-	bootstrapGate operatorAuthGate
-	aegis         authSecretService
-	aegisTLSMu    sync.Mutex
-	aegisTLS      *aegisClusterTLSReloader
-	devMode       *goDevModeManager
-	timeout       time.Duration
+	initialWireGuard      initialWireGuardBinding
+	workerInventorySigner *agentJWTSigner
+	verifier              *tokenVerifier
+	store                 operatorStore
+	bootstrapGate         operatorAuthGate
+	aegis                 authSecretService
+	aegisTLSMu            sync.Mutex
+	aegisTLS              *aegisClusterTLSReloader
+	devMode               *goDevModeManager
+	timeout               time.Duration
 }
 
 type operatorAuthGate interface {
@@ -115,8 +117,41 @@ func (f authFailure) write(w http.ResponseWriter) {
 	writeJSON(w, f.status, f.body)
 }
 
+// Private API and scheduler share the same already-projected identity.
+// An unavailable projection never authorizes replacement, chmod or creation.
+func protectedEngineSecret(cfg gatewayConfig) (string, error) {
+	if cfg.protected == nil {
+		return "", errBootstrapPassive
+	}
+	if _, err := cfg.protected.observedGrant(true); err != nil {
+		return "", err
+	}
+	return mountedEngineSecret(cfg)
+}
+
+func mountedEngineSecret(cfg gatewayConfig) (string, error) {
+	if cfg.protected == nil || os.Getenv("SECRET_KEY") != "" {
+		return "", errBootstrapPassive
+	}
+	secret, err := processIdentityConsumer.SessionSecret(cfg.EngineSecretPath)
+	if err != nil {
+		return "", errBootstrapPassive
+	}
+	return secret, nil
+}
+
 func newAuthService(cfg gatewayConfig) (*authService, func(), error) {
-	secret, err := loadOrCreateEngineSecret(cfg.EngineSecretPath)
+	var secret string
+	var err error
+	if cfg.protected != nil {
+		// The private API consumes only an existing secret and verified projection.
+		if !initialWireGuardMounted(cfg.initialWireGuard) {
+			return nil, nil, errBootstrapPassive
+		}
+		secret, err = protectedEngineSecret(cfg)
+	} else {
+		secret, err = loadOrCreateEngineSecret(cfg.EngineSecretPath)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -132,6 +167,7 @@ func newAuthService(cfg gatewayConfig) (*authService, func(), error) {
 	}
 
 	return &authService{
+		initialWireGuard: cfg.initialWireGuard,
 		verifier: &tokenVerifier{
 			secret: []byte(secret),
 			maxAge: cfg.AuthTokenTTL,
@@ -149,16 +185,54 @@ func newAuthService(cfg gatewayConfig) (*authService, func(), error) {
 }
 
 func openOperatorStore(cfg gatewayConfig) (operatorStore, func(), error) {
+	return openPostgresOperatorStore(cfg, false)
+}
+
+func openControlOperatorStore(cfg gatewayConfig) (operatorStore, func(), error) {
+	return openPostgresOperatorStore(cfg, true)
+}
+
+func openPostgresPool(cfg gatewayConfig, control bool) (*sql.DB, error) {
 	if strings.TrimSpace(cfg.DatabaseURL) == "" {
-		return nil, func() {}, fmt.Errorf("BOREALIS_DATABASE_URL is required")
+		return nil, fmt.Errorf("BOREALIS_DATABASE_URL is required")
 	}
-	db, err := sql.Open("postgres", normalizePostgresDriverURL(cfg))
-	if err != nil {
-		return nil, func() {}, err
+	var db *sql.DB
+	if control {
+		db = sql.OpenDB(&postgresControlConnector{dsn: normalizePostgresDriverURL(cfg)})
+	} else {
+		var err error
+		db, err = sql.Open("postgres", normalizePostgresDriverURL(cfg))
+		if err != nil {
+			return nil, err
+		}
+	}
+	if cfg.protected != nil {
+		// One layer owns idle connection reuse. The outer pool pins a connection
+		// for a complete caller session, including advisory locks.
+		db.SetMaxIdleConns(0)
+		db = sql.OpenDB(protectedConnector{pool: db, writer: *cfg.protected, own: true})
 	}
 	db.SetMaxOpenConns(cfg.DBMaxOpenConns)
 	db.SetMaxIdleConns(cfg.DBMaxIdleConns)
 	db.SetConnMaxIdleTime(5 * time.Minute)
+	return db, nil
+}
+
+func openPostgresOperatorStore(cfg gatewayConfig, control bool) (operatorStore, func(), error) {
+	if cfg.protected != nil {
+		// Only verified bootstrap and upgrade own DDL in the private build.
+		db, err := openPostgresPool(cfg, control)
+		if err != nil {
+			return nil, func() {}, err
+		}
+		return &postgresOperatorStore{db: db}, func() { _ = db.Close() }, nil
+	}
+	// Bootstrap DDL can wait longer than an ownership transaction. Finish it
+	// through the ordinary pool before exposing a bounded controller store.
+	db, err := openPostgresPool(cfg, false)
+	if err != nil {
+		return nil, func() {}, err
+	}
 	store := &postgresOperatorStore{db: db}
 	bootstrapTimeout := cfg.DBConnectTimeout + 15*time.Second
 	if bootstrapTimeout < 15*time.Second {
@@ -177,6 +251,16 @@ func openOperatorStore(cfg gatewayConfig) (operatorStore, func(), error) {
 	if err := store.ensureClusterSchema(ctx); err != nil {
 		_ = db.Close()
 		return nil, func() {}, fmt.Errorf("failed to ensure cluster control tables: %w", err)
+	}
+	if control {
+		bounded, err := openPostgresPool(cfg, true)
+		if err != nil {
+			_ = db.Close()
+			return nil, func() {}, err
+		}
+		_ = db.Close()
+		db = bounded
+		store.db = bounded
 	}
 	return store, func() { _ = db.Close() }, nil
 }
@@ -665,11 +749,10 @@ func loadOrCreateEngineSecret(secretPath string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
-	randomBytes := make([]byte, 64)
-	if _, err := rand.Read(randomBytes); err != nil {
+	secret, err := engineidentity.NewSessionSecret()
+	if err != nil {
 		return "", err
 	}
-	secret := base64.RawURLEncoding.EncodeToString(randomBytes)
 	if err := os.WriteFile(path, []byte(secret+"\n"), 0o600); err != nil {
 		return "", err
 	}

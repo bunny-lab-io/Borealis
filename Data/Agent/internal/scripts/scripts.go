@@ -268,7 +268,32 @@ func decodeCliXMLString(text string) string {
 	})
 }
 
+type executionGrantKey struct{}
+type launchCheckKey struct{}
+
+// WithLaunchCheck binds a protected journal proof without changing the
+// service lifetime of a command that has already started.
+func WithLaunchCheck(route context.Context, check func(context.Context) bool) context.Context {
+	return context.WithValue(route, launchCheckKey{}, check)
+}
+
+func LaunchAllowed(route context.Context) bool {
+	check, bound := route.Value(launchCheckKey{}).(func(context.Context) bool)
+	return !bound || (check != nil && check(route))
+}
+
+// WithExecutionGrant binds a journaled SYSTEM script to the Agent lifetime.
+// The route still gates launch. Once started, only shutdown or the job's
+// own deadline may cancel it. A replacement socket can deliver its receipt.
+func WithExecutionGrant(route, service context.Context) context.Context {
+	return context.WithValue(route, executionGrantKey{}, service)
+}
+
 func runCommand(ctx context.Context, timeoutSeconds int, envMap map[string]string, name string, args ...string) Result {
+	route := ctx
+	if service, granted := route.Value(executionGrantKey{}).(context.Context); granted {
+		ctx = service
+	}
 	if timeoutSeconds > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
@@ -285,6 +310,12 @@ func runCommand(ctx context.Context, timeoutSeconds int, envMap map[string]strin
 	var stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	if err := route.Err(); err != nil {
+		return Result{ReturnCode: -1, Stderr: "Script not started: " + err.Error()}
+	}
+	if !LaunchAllowed(route) {
+		return Result{ReturnCode: -1, Stderr: "Script not started: dispatch authority unavailable."}
+	}
 	err := cmd.Run()
 	if ctx.Err() == context.DeadlineExceeded {
 		return Result{

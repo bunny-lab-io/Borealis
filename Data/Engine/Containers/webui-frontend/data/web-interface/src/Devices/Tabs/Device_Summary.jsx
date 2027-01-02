@@ -47,6 +47,7 @@ import HelpOutlineRoundedIcon from "@mui/icons-material/HelpOutlineRounded";
 import { ClearDeviceActivityDialog } from "../../Dialogs.jsx";
 import { AgGridReact } from "ag-grid-react";
 import ActivityHistoryTab from "./Activity_History.jsx";
+import { isWindowsAgent } from "./devicePlatform.js";
 import InstalledSoftwareTab from "./Installed_Software.jsx";
 import PatchManagementTab from "./Patch_Management.jsx";
 import DeviceWatchdogsTab from "./Device_Watchdogs.jsx";
@@ -644,7 +645,7 @@ function normalizeDeviceSummarySnapshot(detailData, { device = {}, deviceId = ""
   };
 }
 
-async function fetchDeviceSummarySnapshot({ request, device, deviceId, includeAgents = true, progress = null } = {}) {
+async function fetchDeviceSummarySnapshot({ request, device, deviceId, includeAgents = true, progress = null, requireMatch = false } = {}) {
   const guid =
     device?.agent_guid || device?.guid || device?.agentGuid || device?.summary?.agent_guid || deviceId || "";
   const hostname = device?.hostname || device?.summary?.hostname || deviceId || "";
@@ -686,6 +687,15 @@ async function fetchDeviceSummarySnapshot({ request, device, deviceId, includeAg
     throw lastError || new Error("Unable to load device details.");
   }
 
+  if (requireMatch) {
+    const summary = detailPayload.summary || detailPayload.details?.summary;
+    const guid = detailPayload.agent_guid || summary?.agent_guid;
+    const host = detailPayload.hostname || summary?.hostname;
+    if (!guid || (guid !== deviceId && host !== deviceId)) {
+      throw new Error("Device identity does not match the requested target.");
+    }
+  }
+
   const agentsData = await agentsPromise;
   const agentRecord =
     agentId && agentsData && typeof agentsData === "object" ? agentsData[agentId] || null : null;
@@ -695,6 +705,13 @@ async function fetchDeviceSummarySnapshot({ request, device, deviceId, includeAg
     deviceId,
     agentRecord,
   });
+}
+
+export async function loadDesktopDevice(deviceId, signal) {
+  const { agent, details, meta } = await fetchDeviceSummarySnapshot({
+    deviceId, request: { signal }, includeAgents: false, requireMatch: true,
+  });
+  return { ...agent, summary: details.summary, site_id: meta.siteId };
 }
 
 export async function loadDeviceSummaryPageData(request, routeDeviceId) {
@@ -2582,13 +2599,16 @@ export default function DeviceSummary() {
     <InstalledSoftwareTab
       softwareRows={softwareRows}
       hostname={activityHostname}
-      operatingSystem={summary.operating_system || meta.operatingSystem || ""}
+      key={JSON.stringify([deviceId, activityHostname, windows])}
+      windows={windows}
       onSoftwareDataRefresh={requestSoftwareDataRefresh}
     />
   );
 
   const renderPatches = () => (
-    <PatchManagementTab hostname={activityHostname} />
+    windows ? <PatchManagementTab hostname={activityHostname} /> : (
+      <Alert severity="info">Patch Management requires a Windows Agent.</Alert>
+    )
   );
 
   const renderServicesTab = () => (
@@ -3526,6 +3546,7 @@ export default function DeviceSummary() {
     device?.summary?.operating_system,
     device?.summary?.agent_operating_system
   );
+  const windows = isWindowsAgent(deviceOperatingSystem);
   const DeviceSummaryPageIcon = useMemo(
     () =>
       function DeviceSummaryPageIcon(props) {
@@ -3661,9 +3682,9 @@ export default function DeviceSummary() {
 
   const renderDeviceNavigationSidebar = () => {
     const openRemoteDesktop = () => {
-      if (!deviceId) return;
+      if (!deviceId || !windows) return;
       navigate(APP_PATHS.deviceRemoteDesktop(deviceId), {
-        state: { initialDevice: tunnelDevice },
+        state: { initialDevice: { ...tunnelDevice, agent_operating_system: deviceOperatingSystem } },
       });
     };
     const activeView = (workspaceKey, viewKey = "") =>
@@ -3715,6 +3736,7 @@ export default function DeviceSummary() {
             <SidebarNavRow
               icon={<SystemUpdateAltRoundedIcon fontSize="small" />}
               label="Patch Management"
+              disabled={!windows}
               active={activeView("inventory", "patches")}
               onClick={() => setActiveWorkspace("inventory", "patches")}
             />
@@ -3724,7 +3746,7 @@ export default function DeviceSummary() {
             <SidebarNavRow
               icon={<DesktopWindowsRoundedIcon fontSize="small" />}
               label="Remote Desktop"
-              disabled={!deviceId}
+              disabled={!deviceId || !windows}
               onClick={openRemoteDesktop}
             />
             <SidebarNavRow
@@ -3743,6 +3765,7 @@ export default function DeviceSummary() {
             <SidebarNavRow
               icon={<AccountTreeRoundedIcon fontSize="small" />}
               label="Registry"
+              disabled={!windows}
               active={activeView("remote_ops", "registry")}
               onClick={() => setActiveWorkspace("remote_ops", "registry")}
             />
@@ -3859,7 +3882,9 @@ export default function DeviceSummary() {
               )
             : view === "registry"
               ? (
-                <RemoteRegistryEditorTab device={tunnelDevice || device} />
+                windows ? <RemoteRegistryEditorTab device={tunnelDevice || device} /> : (
+                  <Alert severity="info">Registry Management requires a Windows Agent.</Alert>
+                )
               )
               : view === "processes"
                 ? renderProcessManagementTab()
@@ -4089,7 +4114,9 @@ export default function DeviceSummary() {
         <DialogTitle>Update Agent now?</DialogTitle>
         <DialogContent>
           <Typography sx={{ color: MAGIC_UI.textMuted, maxWidth: 560 }}>
-            Update may restart Borealis Agent, UltraVNC, and WireGuard managed services. Native Windows RDP restarts only when unhealthy. Agent identity, enrollment, trust, and Engine association remain preserved.
+            Update may restart the Borealis Agent and managed WireGuard services.
+            {windows && " UltraVNC may restart. Native Windows RDP restarts only when unhealthy."}
+            {" "}Agent identity, enrollment, trust, and Engine association remain preserved.
           </Typography>
         </DialogContent>
         <DialogActions>

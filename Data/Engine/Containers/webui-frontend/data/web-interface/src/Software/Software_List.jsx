@@ -59,6 +59,7 @@ const SOURCE_FILTER_OPTIONS = [
   { key: "windows_store", label: "Windows Store" },
   { key: "dpkg", label: "DPKG" },
   { key: "rpm", label: "RPM" },
+  { key: "pacman", label: "pacman" },
 ];
 
 const FILTER_LABEL_SX = {
@@ -298,13 +299,12 @@ function compareSoftwareRowsByName(left = {}, right = {}) {
   );
 }
 
-function sourceFilterCategory(source = "") {
+export function sourceFilterCategory(source = "") {
   const normalized = text(source).toLowerCase();
   if (["windows_store", "appx", "ms_store", "store"].includes(normalized)) {
     return "windows_store";
   }
-  if (normalized === "dpkg") return "dpkg";
-  if (normalized === "rpm") return "rpm";
+  if (SOURCE_FILTER_OPTIONS.some(({ key }) => key === normalized)) return normalized;
   return "locally_installed";
 }
 
@@ -343,7 +343,7 @@ function isSteam(row = {}) {
 }
 
 function isUninstallSupported(row = {}) {
-  if (isSteam(row)) return false;
+  if (row.platform !== "windows" || isSteam(row)) return false;
   return Boolean(row?.uninstall?.supported);
 }
 
@@ -424,14 +424,16 @@ function buildExactDisplayRows(rows = []) {
   });
 }
 
-function buildDisplayRows(rows = [], dedupeEnabled = false) {
+export function buildDisplayRows(rows = [], dedupeEnabled = false) {
   if (!dedupeEnabled) {
     return buildExactDisplayRows(rows);
   }
 
   const groups = new Map();
   (Array.isArray(rows) ? rows : []).forEach((row) => {
-    const key = dedupeNameKey(row.name) || text(row.name).toLowerCase() || `software-${row.id || groups.size}`;
+    // A shared display name never authorizes a cross-platform bulk action.
+    const name = dedupeNameKey(row.name) || text(row.name).toLowerCase() || `software-${row.id || groups.size}`;
+    const key = JSON.stringify([row.platform, name]);
     const group = groups.get(key) || [];
     group.push(row);
     groups.set(key, group);
@@ -440,6 +442,7 @@ function buildDisplayRows(rows = [], dedupeEnabled = false) {
   return [...groups.values()].map((rowsInGroup, index) => {
     const devices = uniqueDevices(rowsInGroup);
     const name = canonicalName(rowsInGroup);
+    const supported = rowsInGroup.some(isUninstallSupported);
     const canonicalRows = rowsInGroup.filter((row) => text(row.name) === name);
     const representative =
       canonicalRows.find((row) => iconHash(row)) ||
@@ -458,9 +461,9 @@ function buildDisplayRows(rows = [], dedupeEnabled = false) {
       installedOn: devices.length,
       deduped: true,
       uninstall: {
-        supported: rowsInGroup.some((row) => isUninstallSupported(row)),
+        supported,
         reason: "",
-        summary: "Dedupe group contains uninstall-capable rows.",
+        summary: supported ? "Dedupe group contains uninstall-capable rows." : "",
       },
     };
   });
@@ -776,7 +779,7 @@ export default function SoftwareList() {
   const openDialog = useCallback((kind, rowOverride = null) => {
     const row = rowOverride || contextMenu.row;
     closeContextMenu();
-    if (!row) return;
+    if (row?.platform !== "windows") return;
     const candidates = suggestedIconCandidates(row);
     const uninstallState = buildUninstallOverrideDialogState(
       (Array.isArray(row.childRows) && row.childRows.length ? row.childRows : [row])[0] || row
@@ -883,7 +886,7 @@ export default function SoftwareList() {
 
   const confirmUninstall = useCallback(async () => {
     const row = confirmRow;
-    if (!row) return;
+    if (!row || !isUninstallSupported(row)) return;
     setBusyKey(String(row.id || ""));
     try {
       const response = await fetch("/api/software/uninstall", {
@@ -1093,7 +1096,7 @@ export default function SoftwareList() {
         description: "Remove matching global uninstall block rules for this software.",
         onClick: () => openDialog("uninstall_unblock", contextMenu.row),
       },
-    ];
+    ].filter((item) => item.id === "export-device-list" || contextMenu.row?.platform === "windows");
   }, [contextMenu.row, exportSoftwareDeviceList, openDialog]);
   const groupedMenuActions = useMemo(
     () =>

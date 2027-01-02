@@ -18,14 +18,14 @@ Use this section for daily Borealis work: sites, inventory, approvals, filters, 
 
 ## Operations
 
-- [Remote Desktop](remote-desktop.md) - launch shared browser VNC sessions.
+- [Remote Desktop](remote-desktop.md) - share a Windows console through UltraVNC or open a Windows RDP session.
 - [Remote Shell](remote-shell.md) - open WireGuard-backed PowerShell or shell sessions.
 - [File Management](file-management.md) - browse, transfer, edit, rename, move, and delete files.
 - [Registry Editor](registry-editor.md) - browse and edit Windows registry keys and values.
 - [Process Management](process-management.md) - inspect live processes and end tasks.
 - [Service Management](service-management.md) - inspect services and send start, stop, or restart actions.
-- [Software Management](software-management.md) - audit installed software, refresh inventory, and run supported uninstall actions.
-- [Patch Management](patch-management.md) - audit Windows patch inventory, manage Windows patch policies, and track Linux/MacOS patch surfaces as they mature.
+- [Software Management](software-management.md) - audit installed software, refresh Windows and Linux inventories, and run supported Windows uninstall actions.
+- [Patch Management](patch-management.md) - audit Windows patch inventory, manage Windows patch policies and schedule supported Windows updates. Other platform tabs are placeholders.
 
 ## Automation
 

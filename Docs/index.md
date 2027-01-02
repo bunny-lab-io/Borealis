@@ -19,16 +19,17 @@ Status means productized support in current Borealis codebase and docs, not long
 
     | Feature | What it Does | Windows | Linux | macOS |
     | --- | --- | --- | --- | --- |
-    | Agent Runtime | Script-staged Python Agent with role loading, enrollment, telemetry, and remote-operation roles. | Full | Full | - |
+    | Agent Runtime | The Engine builds a native Go Agent for enrollment, telemetry and remote management. | Full | Full | - |
     | Inventory Collection | Collect hardware, OS, software, services, sessions, status, and health payloads from endpoint. | Full | Full | - |
     | WireGuard Tunnel | Maintain outbound WireGuard transport for remote operations and Engine-side automation reachability. | Full | Full | - |
     | Remote Shell Host | Expose interactive shell over managed WireGuard tunnel. | Full | Full | - |
-    | Remote Desktop | Run endpoint-side remote desktop service used by Apache Guacamole browser sessions. | Full | - | - |
+    | Remote Desktop | Share an UltraVNC desktop or open a separate Windows RDP session in the browser over managed WireGuard. | Full | Unsupported | - |
     | File Operations | Browse, upload, folder-upload, download, cancel transfers, copy, cut, paste, rename, move, delete, create folders, create text files, and edit text files remotely. | Full | Full | - |
-    | Registry Operations | Browse and edit Windows registry keys and values from Device Summary. | Full | - | - |
+    | Registry Operations | Browse and edit Windows registry keys and values from Device Summary. | Full | Not applicable | - |
     | Process Operations | Report live process data and accept process-control actions such as End Task. | Full | Full | - |
     | Service Operations | Report service inventory and accept start, stop, and restart actions. | Full | Full | - |
-    | Software Operations | Report installed software, refresh inventory, and support software-management actions. | Full | Full | - |
+    | Software Operations | Report installed software and refresh inventory on both platforms. Run supported uninstall actions on Windows. | Full | Inventory and refresh only | - |
+    | Patch Management | Review applicable Windows updates, manage policies and schedule installations. | Full | Unsupported | - |
     | Signed Script Execution | Validate signed payloads and run scripts in supported contexts. | Full | Full | - |
     | Watchdog Inputs and Remediation | Provide endpoint telemetry used by watchdogs and execute remediation assemblies when dispatched. | Full | Full | - |
     | Device Identity and Tunnel Trust | Use Ed25519 device identity, short-lived tunnel tokens, and public CA/hostname validation. | Full | Full | - |
@@ -40,7 +41,7 @@ Status means productized support in current Borealis codebase and docs, not long
     | Device Inventory Store | Store device inventory, status, health, software, services, sessions, and activity history in PostgreSQL. |
     | Sites, Agent Approvals, and RBAC | Scope devices by site, approve agent enrollments, and restrict operators by site. |
     | Device Filters | Build typed filters, preview matches, scope automations by site, and save per-operator device-list views. |
-    | Remote Operations API and UI | Provide operator-facing APIs and UI for shell, desktop, files, processes, services, and software actions. |
+    | Remote Operations API and UI | Manage shell and desktop sessions, files, Windows registry entries, processes, services and software. |
     | Scheduled and Quick Jobs | Dispatch signed scripts, workflows, and Engine-side Ansible playbook runs with target history. |
     | Workflow Editor | Build and run graph-based automation from web UI. |
     | Watchdogs and Auto-Remediation | Preview watchdog matches, track incidents, suppress noise, and dispatch remediation automations. |
@@ -54,7 +55,7 @@ Status means productized support in current Borealis codebase and docs, not long
     | Reporting | Track device activity history, scheduled job run history, alerts, and ansible recap data. |
 
 ## Getting Started
-Deploy the Borealis Engine to a Linux host via the [Engine Deployment](Engine/deploying-the-engine.md) documentation.
+Deploy the Borealis Engine to a Linux host with [Deploying the Engine](Engine/deploying-the-engine.md). To expand to three Engines, follow [Managing Engine Clusters](Engine/managing-engine-clusters.md#webui-cluster-deployment).
 
 ??? example "Detailed Codex Breakdown"
 
@@ -64,7 +65,7 @@ Deploy the Borealis Engine to a Linux host via the [Engine Deployment](Engine/de
 
     - Engine package shim and tests: `Data/Engine/`.
     - Engine public API source code: `Data/Engine/Containers/api-backend/cmd/api-backend/`; retained Python worker support: `Data/Engine/Containers/site-worker/data/`.
-    - Agent source code: `Data/Agent/`.
+    - [Agent runtime](Reference/Core%20Runtimes/agent-runtime.md) and [Remote Desktop](Using%20the%20Platform/remote-desktop.md) cover the compiled Agent roles, Site Worker sessions and Windows prerequisites. Source lives in `Data/Agent/`.
     - Web UI source: `Data/Engine/Containers/webui-frontend/data/web-interface/src/`.
     - Runtime copies: `Engine/` and `Agent/`; do not edit directly.
     - Logs: `Engine/Services/api-backend/logs/` and `Agent/Logs/`.
@@ -78,7 +79,9 @@ Deploy the Borealis Engine to a Linux host via the [Engine Deployment](Engine/de
     - Document UI and backend components together when both change.
     - Follow `Docs/Engine/deploying-the-engine.md` for page shape: short opening explanation, clear requirements, normal path first, optional paths collapsed, and Codex detail hidden.
     - Do not add visible `Purpose`, `API Endpoints`, `Related Documentation`, source map, or implementation-note sections. Put that material inside final `??? example "Detailed Codex Breakdown"` sections.
-    - Keep screenshots on [Screenshots](screenshots.md) by default. Use one high-signal screenshot per topic page when it helps orient operators.
+    - Use tabs for mutually exclusive choices and sizing tables. Provide one complete command path with short comments before alternatives. Put the WebUI first where available.
+    - Indent admonition contents by four spaces per level. Use `!!! tip` for suggestions, `!!! warning` for risk, `!!! danger` for irreversible or wider effects, `!!! info` for context, `!!! success` for expected results, `!!! question` for decisions, `!!! bug` with a mitigation and `!!! example` with safe placeholders. Collapse optional commands and recovery variants with `??? note`. Use descriptive subheadings inside the final breakdown.
+    - Keep screenshots on [Screenshots](screenshots.md) by default. A landing page can use one helpful orientation image. Place an image on a topic page only by explicit operator choice.
     - Put Codex-only guidance at the end of each page in `??? example "Detailed Codex Breakdown"`.
     - Use GitHub issues labeled `Technical Debt` for workarounds, non-standard build steps, or dev/prod drift.
 

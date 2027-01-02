@@ -2967,7 +2967,7 @@ func TestSiteWorkerSettingsHandlerRequiresAdmin(t *testing.T) {
 
 func TestSiteWorkerSettingsHandlerReturnsProfileManagedPayload(t *testing.T) {
 	t.Setenv("BOREALIS_SITE_WORKER_SCHEDULED_CONCURRENCY", "45")
-	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE", "MSP / Production")
+	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE", "Enterprise Clustered")
 	t.Setenv("BOREALIS_DEPLOYMENT_PROFILE_RANK", "4")
 	t.Setenv("BOREALIS_DEPLOYMENT_CPU_RANK", "3")
 	t.Setenv("BOREALIS_DEPLOYMENT_MEMORY_RANK", "2")
@@ -3004,7 +3004,7 @@ func TestSiteWorkerSettingsHandlerReturnsProfileManagedPayload(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected deployment profile map, got %#v", payload["deployment_profile"])
 	}
-	if got := profile["name"]; got != "MSP / Production" {
+	if got := profile["name"]; got != "Enterprise Clustered" {
 		t.Fatalf("expected profile name, got %#v", got)
 	}
 	if got := profile["host_vcpu"]; got != float64(16) {

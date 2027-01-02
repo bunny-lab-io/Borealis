@@ -762,3 +762,50 @@ func TestNormalizeVNCImageCodec(t *testing.T) {
 		}
 	}
 }
+
+func TestVNCRemoteSessionObservation(t *testing.T) {
+	// The browser can refresh on an API replica other than the one that
+	// admitted its session. Only the original Worker can confirm this viewer.
+	auth, store := testAuthServiceWithStore(operatorProfile{ID: 7, Username: "operator", Role: "Admin"})
+	const agent = "LAB-OPERATOR-01_SYSTEM"
+	const id = "1234567890abcdef1234567890abcdef"
+	const viewer = "22222222222222222222222222222222"
+	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		if r.URL.Path != "/remote-desktop/vnc/participant" || r.Method != http.MethodPost ||
+			r.Header.Get(internalTokenHeader) != goInternalToken([]byte("test-secret")) ||
+			json.NewDecoder(r.Body).Decode(&body) != nil || body["session_id"] != id ||
+			body["agent_id"] != agent || body["operator_id"] != "operator" || body["worker_guid"] != "worker-1" || body["route_generation"] != float64(1) {
+			t.Error("invalid private observation")
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"participant_id": viewer, "password": "must-not-proxy"})
+	}))
+	defer worker.Close()
+	site := int64(1)
+	store.remoteOpsResult = remoteOpsSessionResult{Device: remoteOpsSessionDevice{AgentID: agent, GUID: "00000000-0000-4000-8000-000000000123", SiteID: &site}, Route: routeForTestWorker(t, worker.URL)}
+	replica := &vncRuntime{}
+	get := func(query string) string {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/vnc/sessions?"+query, nil)
+		req.Header.Set("Authorization", "Bearer "+testAuthToken)
+		vncSessionsHandler(auth, replica)(rec, req)
+		if rec.Code != 200 || strings.Contains(rec.Body.String(), "must-not-proxy") {
+			t.Fatal("incorrect session filter")
+		}
+		return rec.Body.String()
+	}
+	query := "agent_id=" + agent + "&session_id=" + id
+	if !strings.Contains(get(query), viewer) {
+		t.Fatal("a valid viewer disappeared on a second API replica")
+	}
+	if len(replica.byID) > 0 || strings.Contains(get("agent_id="+agent), viewer) || strings.Contains(get(query+"0"), viewer) {
+		t.Fatal("unexpected session discovery")
+	}
+	store.remoteOpsErr = context.Canceled
+	store.remoteOpsStatus = http.StatusForbidden
+	if strings.Contains(get(query), viewer) {
+		t.Fatal("returned a viewer outside current device scope")
+	}
+}

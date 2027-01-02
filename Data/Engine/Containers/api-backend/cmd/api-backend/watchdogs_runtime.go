@@ -964,6 +964,13 @@ func (s *postgresOperatorStore) watchdogAnsibleRoute(ctx context.Context, siteID
 		}
 		return nil, fmt.Errorf("No active site-worker route is available for site %d.", *siteID)
 	}
+	if clusterWorkerRoutesEnabled() {
+		route, err := servingWorkerRoute(ctx, conn, nil)
+		if err == nil && route == nil {
+			return nil, errors.New("No active site-worker route is available for Engine-side Ansible execution.")
+		}
+		return route, err
+	}
 	var route agentWorkerRoute
 	err = conn.QueryRowContext(ctx, `
 		SELECT worker_guid, site_id, route_path_prefix, upstream_scheme, upstream_host, upstream_port, generation
@@ -1005,7 +1012,7 @@ func postWatchdogWorkerJSON(ctx context.Context, auth *authService, route *agent
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := sendApplicationRequest(http.DefaultClient, req, auth, route)
 	if err != nil {
 		return nil, map[string]any{"error": "site_worker_unavailable", "message": err.Error()}
 	}

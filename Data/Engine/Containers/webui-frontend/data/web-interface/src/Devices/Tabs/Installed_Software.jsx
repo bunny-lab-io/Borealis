@@ -1150,6 +1150,7 @@ function ActionCell({ data, hostname, busyKey, onRequestUninstall }) {
 
 export default function InstalledSoftwareTab({
   softwareRows = [],
+  windows = false,
   hostname = "",
   onSoftwareDataRefresh = null,
 }) {
@@ -1668,10 +1669,10 @@ export default function InstalledSoftwareTab({
 
   const filteredSoftwareRows = useMemo(
     () =>
-      softwareFilterMode
+      windows && softwareFilterMode
         ? softwareRows.filter((row) => resolveSoftwareFilterCategory(row?.source) === softwareFilterMode)
         : softwareRows,
-    [softwareFilterMode, softwareRows]
+    [windows, softwareFilterMode, softwareRows]
   );
 
   const softwareGridRefreshSignature = useMemo(
@@ -1916,8 +1917,8 @@ export default function InstalledSoftwareTab({
   ]);
 
   useEffect(() => {
-    void loadTrackedUninstallsFromHistory();
-  }, [loadTrackedUninstallsFromHistory]);
+    if (windows) void loadTrackedUninstallsFromHistory();
+  }, [windows, loadTrackedUninstallsFromHistory]);
 
   useEffect(() => {
     const activeJobIds = trackedUninstalls
@@ -1937,7 +1938,7 @@ export default function InstalledSoftwareTab({
 
   useEffect(() => {
     const socket = typeof window !== "undefined" ? window.BorealisSocket : null;
-    if (!socket || !normalizedHostname) return undefined;
+    if (!windows || !socket || !normalizedHostname) return undefined;
     const expectedHost = normalizedHostname.toLowerCase();
     const handleActivityChanged = (payload = {}) => {
       const payloadHost = String(payload?.hostname || "").trim().toLowerCase();
@@ -1952,7 +1953,7 @@ export default function InstalledSoftwareTab({
     return () => {
       socket.off("device_activity_changed", handleActivityChanged);
     };
-  }, [loadTrackedUninstallStatus, loadTrackedUninstallsFromHistory, normalizedHostname]);
+  }, [windows, loadTrackedUninstallStatus, loadTrackedUninstallsFromHistory, normalizedHostname]);
 
   useEffect(() => {
     if (!trackedUninstallsLoaded) return;
@@ -2054,31 +2055,33 @@ export default function InstalledSoftwareTab({
         valueGetter: (params) => getSoftwareSourceMeta(params.data?.source).label,
         cellRenderer: (params) => <SoftwareSourceCell row={params.data} />,
       },
-      {
-        field: "action",
-        headerName: "Action",
-        width: 170,
-        minWidth: 150,
-        sortable: false,
-        filter: false,
-        suppressHeaderMenuButton: true,
-        cellStyle: {
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
+      ...(windows ? [
+        {
+          field: "action",
+          headerName: "Action",
+          width: 170,
+          minWidth: 150,
+          sortable: false,
+          filter: false,
+          suppressHeaderMenuButton: true,
+          cellStyle: {
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+          },
+          cellRenderer: (params) => (
+            <ActionCell
+              data={params.data}
+              hostname={hostname}
+              busyKey={busyActionKey}
+              onRequestUninstall={requestUninstall}
+            />
+          ),
         },
-        cellRenderer: (params) => (
-          <ActionCell
-            data={params.data}
-            hostname={hostname}
-            busyKey={busyActionKey}
-            onRequestUninstall={requestUninstall}
-          />
-        ),
-      },
-      buildRowContextMenuColumnDef(handleOpenSoftwareActionMenu, { tooltip: "Software Actions" }),
+        buildRowContextMenuColumnDef(handleOpenSoftwareActionMenu, { tooltip: "Software Actions" }),
+      ] : []),
     ],
-    [busyActionKey, handleOpenSoftwareActionMenu, hostname, requestUninstall]
+    [windows, busyActionKey, handleOpenSoftwareActionMenu, hostname, requestUninstall]
   );
 
   const getSoftwareRowId = useCallback(
@@ -2152,12 +2155,16 @@ export default function InstalledSoftwareTab({
           flexWrap: "wrap",
         }}
       >
-        <CountSliderGroup
-          options={SOFTWARE_FILTER_OPTIONS}
-          activeKey={softwareFilterMode}
-          counts={softwareFilterCounts}
-          onChange={setSoftwareFilterMode}
-        />
+        {windows ? (
+          <CountSliderGroup
+            options={SOFTWARE_FILTER_OPTIONS}
+            activeKey={softwareFilterMode}
+            counts={softwareFilterCounts}
+            onChange={setSoftwareFilterMode}
+          />
+        ) : (
+          <Typography variant="body2">Inventory only. Software actions require Windows.</Typography>
+        )}
         <Button
           onClick={() => {
             void handleQuerySoftwareUpdates();
@@ -2203,7 +2210,7 @@ export default function InstalledSoftwareTab({
           paginationPageSizeSelector={[20, 50, 100]}
           animateRows
           getRowId={getSoftwareRowId}
-          onCellContextMenu={handleSoftwareCellContextMenu}
+          onCellContextMenu={windows ? handleSoftwareCellContextMenu : undefined}
           theme={DEVICE_DETAILS_GRID_THEME}
         />
       </GridShell>

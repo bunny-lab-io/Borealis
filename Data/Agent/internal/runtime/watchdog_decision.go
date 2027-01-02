@@ -67,6 +67,11 @@ func decideWatchdogRecovery(input watchdogDecisionInput) watchdogDecision {
 			if socketConnectedRecently(input, watchdogSocketStaleAfter) {
 				return watchdogDecision{Action: "check_liveness", Outcome: "healthy", Reason: fmt.Sprintf("age=%s heartbeat_stale_age=%s socket_alive", age.Round(time.Second), heartbeatAge.Round(time.Second))}
 			}
+			// A drained Engine cannot acknowledge heartbeats. Keep the existing
+			// reconnect loops only while both are still making local progress.
+			if retryingEngineConnection(input, socketState) {
+				return watchdogDecision{Action: "check_liveness", Outcome: "recovering", Reason: "engine_reconnect_in_progress"}
+			}
 			return restartWatchdogDecision(input, fmt.Sprintf("stale_heartbeat_success_age=%s", heartbeatAge.Round(time.Second)))
 		}
 	} else if input.LastHeartbeatAttemptAt > 0 {
@@ -79,6 +84,17 @@ func decideWatchdogRecovery(input watchdogDecisionInput) watchdogDecision {
 		}
 	}
 	return watchdogDecision{Action: "check_liveness", Outcome: "healthy", Reason: fmt.Sprintf("age=%s", age.Round(time.Second))}
+}
+
+// The caller has already rejected stale local ticks and stale socket activity.
+func retryingEngineConnection(input watchdogDecisionInput, state string) bool {
+	if (state != "disconnected" && state != "connecting") || !uint32PIDMatchesInt(input.ServicePID, input.LivenessPID) {
+		return false
+	}
+	lastAttempt := input.LastHeartbeatAttemptAt
+	return input.LastHeartbeatError != "" && lastAttempt > input.LastHeartbeatSuccessAt &&
+		lastAttempt <= input.Now.Unix() && input.Now.Sub(time.Unix(lastAttempt, 0)) <= watchdogHeartbeatStaleAfter &&
+		input.LastSocketStateAt > input.LastHeartbeatSuccessAt && input.LastSocketStateAt <= input.Now.Unix()
 }
 
 func socketConnectedRecently(input watchdogDecisionInput, maxAge time.Duration) bool {

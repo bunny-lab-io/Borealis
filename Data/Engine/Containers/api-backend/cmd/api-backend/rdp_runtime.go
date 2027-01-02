@@ -432,6 +432,9 @@ func (r *rdpRuntime) disconnect(ctx context.Context, profile operatorProfile, ag
 		return map[string]any{"error": "site_worker_unavailable"}, http.StatusConflict
 	}
 	_, workerStatus, workerErr := remoteFilePostWorkerJSON(ctx, r.auth, result.Route, "/remote-desktop/vnc/disconnect", map[string]any{
+		"agent_id":       result.Device.AgentID,
+		"operator_id":    profile.Username,
+		"protocol":       "rdp",
 		"session_id":     sessionID,
 		"participant_id": participantID,
 		"reason":         firstText(cleanText(reason), "operator_disconnect"),

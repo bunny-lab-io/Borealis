@@ -198,6 +198,38 @@ func (m *Manager) Stop(ctx context.Context) {
 	}
 }
 
+// A VNC control owns only its foreground reconciliation. The always-on
+// service and each browser transport have their own independent lifetimes.
+type foregroundKey struct{}
+type foregroundWork struct{ unknown bool }
+
+func (m *Manager) TrackCommand(handle func(context.Context, any) (any, error)) func(context.Context, any, func(error)) (any, error) {
+	return func(ctx context.Context, payload any, complete func(error)) (any, error) {
+		if complete == nil {
+			return handle(ctx, payload)
+		}
+		data := asMap(payload)
+		if !m.supported || cleanText(data["agent_id"]) == "" || !m.payloadForThisAgent(data) {
+			complete(fmt.Errorf("vnc_target_unavailable"))
+			return map[string]any{"status": "error", "error": "vnc_target_unavailable"}, nil
+		}
+		work := &foregroundWork{}
+		response, err := handle(context.WithValue(ctx, foregroundKey{}, work), payload)
+		if work.unknown {
+			return map[string]any{"status": "pending", "error": "vnc_completion_unconfirmed"}, nil
+		}
+		// The synchronous handler has joined every foreground child. Do not
+		// copy the credential response or native errors into the durable journal.
+		body, _ := response.(map[string]any)
+		if err != nil || body["status"] != "ok" || body["ready"] == false {
+			complete(fmt.Errorf("vnc_control_failed"))
+		} else {
+			complete(nil)
+		}
+		return response, err
+	}
+}
+
 func (m *Manager) HandleStart(ctx context.Context, payload any) (any, error) {
 	data := asMap(payload)
 	if !m.payloadForThisAgent(data) {
@@ -259,7 +291,9 @@ func (m *Manager) HandleStop(ctx context.Context, payload any) (any, error) {
 	m.mu.Lock()
 	m.activeSessionID = ""
 	m.mu.Unlock()
-	_ = m.ensureAlwaysOn(ctx, reason)
+	if err := m.ensureAlwaysOn(ctx, reason); err != nil {
+		return map[string]any{"status": "error", "error": "vnc_reconciliation_failed"}, nil
+	}
 	return map[string]any{"status": "ok", "reason": reason}, nil
 }
 
@@ -356,21 +390,25 @@ func (m *Manager) Health() RoleHealth {
 	}
 	if started {
 		serviceState = m.queryServiceState(context.Background(), service)
-		ready = m.listenerReady(port)
-		serviceReady := ready && isServiceRunning(serviceState)
+		listening := m.listenerReady(port)
 		listenerState = "not_listening"
-		if ready {
+		if listening {
 			listenerState = "listening"
 		}
 		m.mu.Lock()
-		m.lastReady = serviceReady
+		// Passive probes can invalidate readiness, never establish it. A
+		// surviving listener can answer while a new service is starting.
+		ready = m.lastReady && listening && isServiceRunning(serviceState)
+		if m.lastReady && !ready {
+			m.lastReconcileAt = 0
+		}
+		m.lastReady = ready
 		m.lastServiceState = serviceState
 		m.lastListenerState = listenerState
-		if serviceReady {
-			lastReadyAt = time.Now().Unix()
-			m.lastReadyAt = lastReadyAt
-			m.lastError = ""
+		if ready {
+			m.lastReadyAt = time.Now().Unix()
 		}
+		lastReadyAt, lastError = m.lastReadyAt, m.lastError
 		m.mu.Unlock()
 	}
 	displayTopology, displayVirtualBounds := m.displaySnapshot()
@@ -413,7 +451,7 @@ func (m *Manager) Health() RoleHealth {
 			Details:    details,
 		}
 	}
-	if m.recentlyReady(lastReadyAt) && isServiceRunning(serviceState) {
+	if lastError == "" && m.recentlyReady(lastReadyAt) && isServiceRunning(serviceState) {
 		details["listener_state"] = "recently_listening"
 		return RoleHealth{
 			Status:     "healthy",
@@ -524,7 +562,7 @@ func (m *Manager) ensureAlwaysOn(ctx context.Context, reason string) error {
 		return nil
 	}
 	lockStarted := time.Now()
-	locked, err := m.acquireEnsure(ctx, isCoalescibleEnsureReason(reason))
+	locked, err := m.acquireEnsure(ctx, ctx.Value(foregroundKey{}) == nil && isCoalescibleEnsureReason(reason))
 	if err != nil {
 		return err
 	}
@@ -597,6 +635,12 @@ func (m *Manager) ensureAlwaysOn(ctx context.Context, reason string) error {
 	}
 	reloadReason := ""
 	if configChanged {
+		// A file write does not establish that the service consumed the
+		// new settings. Preserve the reload obligation across failed starts.
+		m.mu.Lock()
+		m.serviceConfigLoaded = false
+		m.lastReady = false
+		m.mu.Unlock()
 		reloadReason = "config_changed"
 	} else if !serviceConfigLoaded {
 		reloadReason = "initial_config_sync"
@@ -801,6 +845,17 @@ func (m *Manager) stabilizeServiceState(ctx context.Context, service string, sta
 }
 
 func (m *Manager) startService(ctx context.Context, service string) error {
+	// A previous service child can outlive its parent. Check only at a
+	// start boundary, before a new RUNNING state obscures the conflict.
+	// SCM may also have started the service independently.
+	if port := m.currentPort(); port > 0 && m.listenerReady(port) {
+		if state := m.queryServiceState(ctx, service); !isServiceRunning(state) {
+			return fmt.Errorf("TCP port %d already accepts connections while %s is %s. Check the listener owner before retrying", port, service, displayServiceState(state))
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	result, err := m.runner(ctx, 30*time.Second, "sc.exe", "start", service)
 	output := strings.TrimSpace(result.Stdout + "\n" + result.Stderr)
 	alreadyRunning := isServiceAlreadyRunning(result, output, err)
@@ -847,7 +902,12 @@ func (m *Manager) restartService(ctx context.Context, service string, reason str
 			m.logf("VNC service stop requested service=%s exit_code=%d output=%s", service, result.ExitCode, compactLogText(output))
 		}
 	}
-	m.waitForServiceNotRunning(ctx, service, 10*time.Second)
+	if !m.waitForServiceNotRunning(ctx, service, 10*time.Second) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return fmt.Errorf("cannot confirm %s stopped for configuration reload", service)
+	}
 	return m.startService(ctx, service)
 }
 
@@ -855,7 +915,7 @@ func (m *Manager) waitForServiceNotRunning(ctx context.Context, service string, 
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		state := m.queryServiceState(ctx, service)
-		if !isServiceRunning(state) && !isServicePending(state) {
+		if state == "STOPPED" {
 			return true
 		}
 		if !sleepRemaining(ctx, deadline, 250*time.Millisecond) {
@@ -863,7 +923,7 @@ func (m *Manager) waitForServiceNotRunning(ctx context.Context, service string, 
 		}
 	}
 	state := m.queryServiceState(ctx, service)
-	return !isServiceRunning(state) && !isServicePending(state)
+	return state == "STOPPED"
 }
 
 func (m *Manager) waitForServiceStable(ctx context.Context, service string, timeout time.Duration) string {
@@ -1035,8 +1095,7 @@ func (m *Manager) listenerReady(port int) bool {
 	if err != nil {
 		return false
 	}
-	_ = conn.Close()
-	return true
+	return conn.Close() == nil
 }
 
 func (m *Manager) waitForListener(ctx context.Context, port int, timeout time.Duration) bool {
@@ -1293,7 +1352,14 @@ func runCommand(ctx context.Context, timeout time.Duration, name string, args ..
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(commandCtx, name, args...)
+	work, _ := ctx.Value(foregroundKey{}).(*foregroundWork)
+	if work != nil && work.unknown {
+		return commandResult{}, fmt.Errorf("vnc_completion_unconfirmed")
+	}
 	output, err := cmd.CombinedOutput()
+	if work != nil && cmd.Process != nil && cmd.ProcessState == nil {
+		work.unknown = true
+	}
 	result := commandResult{Stdout: string(output)}
 	if cmd.ProcessState != nil {
 		result.ExitCode = cmd.ProcessState.ExitCode()

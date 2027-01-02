@@ -155,6 +155,21 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Interrupt a blocked read when the Engine withdraws this assignment.
+	stopCancellation := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopCancellation()
+	registrationCtx, cancelRegistration := context.WithCancel(ctx)
+	var registration sync.WaitGroup
+	startRegistration := func() {
+		if c.onConnected == nil || c.isConnected() {
+			return
+		}
+		registration.Add(1)
+		go func() {
+			defer registration.Done()
+			c.runConnectedCallback(registrationCtx)
+		}()
+	}
 	c.resetConnected()
 	c.resetAsyncError()
 	c.writeMu.Lock()
@@ -166,8 +181,10 @@ func (c *Client) Connect(ctx context.Context) error {
 			c.conn = nil
 		}
 		c.writeMu.Unlock()
+		cancelRegistration()
 		c.failPendingAcks(fmt.Errorf("socket disconnected"))
 		_ = conn.Close()
+		registration.Wait()
 	}()
 	connectTimeout := c.connectTimeout()
 	deadlineActive := false
@@ -191,7 +208,7 @@ func (c *Client) Connect(ctx context.Context) error {
 			}
 			return err
 		}
-		if err := c.handleMessage(ctx, string(message)); err != nil {
+		if err := c.handleMessage(ctx, string(message), startRegistration); err != nil {
 			return err
 		}
 		c.recordActivity()
@@ -257,7 +274,7 @@ func (c *Client) write(message string) error {
 	return c.conn.WriteMessage(websocket.TextMessage, []byte(message))
 }
 
-func (c *Client) handleMessage(ctx context.Context, message string) error {
+func (c *Client) handleMessage(ctx context.Context, message string, startRegistration func()) error {
 	if message == "" {
 		return nil
 	}
@@ -267,22 +284,20 @@ func (c *Client) handleMessage(ctx context.Context, message string) error {
 	case '2':
 		return c.write("3")
 	case '4':
-		return c.handleSocketPacket(ctx, message[1:])
+		return c.handleSocketPacket(ctx, message[1:], startRegistration)
 	default:
 		return nil
 	}
 }
 
-func (c *Client) handleSocketPacket(ctx context.Context, packet string) error {
+func (c *Client) handleSocketPacket(ctx context.Context, packet string, startRegistration func()) error {
 	if packet == "" {
 		return nil
 	}
 	switch packet[0] {
 	case '0':
+		startRegistration()
 		c.markConnected()
-		if c.onConnected != nil {
-			go c.runConnectedCallback(ctx)
-		}
 	case '2':
 		eventName, payload, ackID, err := parseEventPacket(packet[1:])
 		if err != nil {

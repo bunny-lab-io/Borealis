@@ -255,3 +255,17 @@ func TestAgentStatusHandlerBroadcastsAndCoalescesDuplicates(t *testing.T) {
 		t.Fatalf("expected coalesced response, body=%s", second.Body.String())
 	}
 }
+
+func TestAgentUpdateSummaryUsesHeartbeatSource(t *testing.T) {
+	for _, tt := range []struct{ source, legacy, want string }{
+		{"hourly_update_checker", "", "hourly_update_checker"},
+		{"operator_initiated", "hourly_update_checker", "operator_initiated"},
+		{"", "operator_initiated", "operator_initiated"},
+	} {
+		summary := map[string]any{}
+		applyAgentUpdateStatusSummary(summary, map[string]any{"source": tt.source, "last_source": tt.legacy, "state": "failed"})
+		if summary["agent_update_source"] != tt.want || summary["agent_update_state"] != "failed" {
+			t.Fatalf("incorrect maintenance attribution: %#v", summary)
+		}
+	}
+}

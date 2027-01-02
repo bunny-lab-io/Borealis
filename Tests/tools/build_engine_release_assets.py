@@ -11,7 +11,7 @@ import shutil
 from pathlib import Path
 
 
-STABLE_RELEASE = re.compile(r"^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(?:\.[0-9]+)?$")
+RELEASE_TAG = re.compile(r"^[0-9]{4}\.[0-9]{1,2}\.[0-9]+(?:\.[0-9]+)?(?:-rc\.[1-9][0-9]*)?$")
 COMMIT_SHA = re.compile(r"^[0-9a-f]{40}$")
 REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 SUPPORTED_PLATFORMS = ("linux-amd64", "linux-arm64")
@@ -43,8 +43,8 @@ def build_assets(
     bootstrap_script: Path,
     output_dir: Path,
 ) -> dict[str, object]:
-    if not STABLE_RELEASE.fullmatch(release):
-        raise ValueError("release must use YYYY.MM.REVISION[.HOTFIX]")
+    if not RELEASE_TAG.fullmatch(release):
+        raise ValueError("release must use YYYY.MM.REVISION[.HOTFIX][-rc.N]")
     if not REPOSITORY.fullmatch(repository):
         raise ValueError("repository must use owner/name form")
     if not COMMIT_SHA.fullmatch(source_sha):

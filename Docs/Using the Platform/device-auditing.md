@@ -18,13 +18,14 @@ Device Auditing is the normal starting point for understanding a managed endpoin
 
 ## Read Device Summary
 
-Device Summary collects the last-known inventory and action tabs for one endpoint.
+Device Summary shows the last reported inventory and available actions for one endpoint. Check the hostname, operating system, Site, Agent health and last contact before acting. A cached inventory can outlive a connection.
 
 - `Device Summary` shows high-level identity, OS, hardware, network, current user, uptime, and description.
+- If **Device Auditor** reports a Windows storage timeout, check whether the logical drive inventory completed. Capacity and free space can be current even when disk model or media details are missing. If the drive inventory itself timed out, the previous values can remain visible. Check Agent Health again after the next scheduled audit before relying on the data.
 - Storage usage warnings ignore `CD-ROM` drives so optical media does not count as disk pressure.
-- `Installed Software` shows software inventory and software actions.
-- `Patch Management` shows pending and installed Windows patch inventory and can open Scheduled Job drafts for ad-hoc Windows update installs.
-- `Services`, `Processes`, `File Management`, `Registry`, `Remote Shell`, and `Remote Desktop` are live operations tabs.
+- `Installed Software` lists installed software and lets you request a fresh inventory on Windows and Linux. Software actions require Windows.
+- `Patch Management` shows pending and installed Windows patch inventory and can open Scheduled Job drafts for ad-hoc Windows update installs. It is unavailable on Linux.
+- `Services`, `Processes`, `File Management` and `Remote Shell` work on both platforms. `Remote Desktop` requires Windows. Linux has no Windows Registry.
 - `Agent Updates` under Backend Tools starts install-equivalent Agent repair and shows live or historical update timeline, status, duration, failure detail, and Scheduled Job links beside full-height history grid.
 - `Activity History` shows quick job and automation output tied to the device, with scheduled-job activity names linking back to the job history and task timelines showing start, finish, and compact duration.
 - `Watchdogs` shows active incidents, effective watchdog assignments, and device-level suppressions.
@@ -50,11 +51,15 @@ Device Summary collects the last-known inventory and action tabs for one endpoin
 - Software, patch, service, or process data stale: use the tab refresh action or wait for the next agent poll.
 - Current-user automation unavailable: hover `Execution Context: Current User` under Agent Health and check session inventory.
 
+!!! info "Activity needed by running work"
+
+    Clearing activity history, deleting related scheduled history, or purging a device stops if a tracked site-worker operation still lacks its committed completion receipt. The whole deletion rolls back. Wait for completion and retry; a timeout or a displayed success status alone does not release this protection. Do not remove database rows to clear an uncertain operation.
+
 ## Update Agent
 
 1. Open `Backend Tools > Agent Updates` from Device Summary.
 2. Select `Update Now`.
-3. Confirm service interruption. Borealis may restart Agent, UltraVNC, and WireGuard managed services. Native Windows RDP remains running unless its health path requires recovery.
+3. Confirm service interruption. Borealis may restart the Agent and its WireGuard services. On Windows it may also restart UltraVNC. Native RDP stays running unless it needs recovery.
 4. Keep Agent Updates open to follow live progress. Selecting historical row loads its timeline; Scheduled Job link opens authoritative run history.
 
 Operator-requested updates perform install-equivalent repair even when installed binary already matches Engine artifact. Device identity, enrollment, trust, and Engine association stay preserved. Hourly checks remain non-disruptive when no newer artifact exists.
@@ -105,11 +110,18 @@ Operator-requested updates perform install-equivalent repair even when installed
 
     ### Runtime behavior
 
+    - Windows storage collection runs under the existing 15-second command deadline. PowerShell writes a complete logical-drive array before querying partition and media metadata. It queries partitions for the relevant drive letters together and requests physical disks at most once. A failed second stage preserves the first record and reports partial health. A missing or malformed first record cannot replace existing capacity information. The runtime shares one inventory collection across overlapping periodic and WireGuard heartbeats. A cancelled waiter can leave independently. If the collecting heartbeat expires, the next live caller can collect immediately. A completed audit, including a partial result with a storage warning, remains visible for the normal five-minute cache interval.
+
+    - Device Summary uses the selected Agent OS to enable Windows tools. A direct registry or patch link on another platform renders an explanation without mounting the tool. Desktop navigation reuses a matching device selection. A direct link resolves the target before the viewer reads sessions or credentials. These presentation checks do not grant access or replace Site and execution ownership checks.
+
+    - `worker_operation_activity_deletion.go` locks the exact targeted activity IDs before validating private execution custody. Device history clearing, scheduled activity deletion and device purge share this guard; unresolved or malformed bindings roll back the caller transaction. Valid committed receipt tombstones may be deleted. A lost Agent commit acknowledgement followed by explicit terminal-history deletion can leave its local receipt pending because missing history cannot prove the original digest; it never authorizes re-execution. `parseActivityMetadata` excludes private worker correlation from public activity payloads.
+
     - Device List status is derived from `devices.last_seen` plus the site-worker Agent socket registry exposed through `/api/devices` as `agent_socket`.
     - Bulk `Update Agent` posts selected Agent GUIDs to `/api/devices/agent-maintenance` with `action=update_now`, which creates `agent_maintenance` scheduled-job history and site-worker work items.
+    - The Site Worker sends `agent_maintenance_request` with the original operation ID, device GUID and job/run IDs. The request uses the same durable Agent update lifecycle after restart. An update already in progress must not start again. Check the [Agent runtime](../Reference/Core%20Runtimes/agent-runtime.md) for terminal custody and [Sites](sites.md) for the matched enrollment artifact.
     - Canonical Agent Updates URL is `?tab=remote_ops&view=agent_updates`; `operation_id` deep-links one operation and is removed when operator leaves that workspace.
     - Agent update progress emits `agent_update_progress_changed` through Go SSE. UI refetches on matching device events and retains active/idle polling fallback.
-    - `GET /api/devices` enriches device rows by fetching each visible site worker's `/agents` snapshot once, then matching system sockets by hostname, Agent ID, or GUID.
+    - `GET /api/devices` enriches device rows by fetching each visible site worker's `/agents` snapshot once with an Engine-signed, ten-second inventory token for that site and worker. Clustered requests also name the published Pod UID. The Engine checks the returned site and worker before matching system sockets by hostname, Agent ID, or GUID.
     - Site List drilldowns use `/devices?site=<site_id>&status=<connected|disconnected|offline>`; Device List normalizes those status tokens to `Connected`, `Disconnected`, or `Offline`.
     - Heartbeat-only online state without a confirmed Agent socket renders as `Disconnected`, not `Connected`.
     - Device Summary Agent Health merges the Agent-reported Engine Socket role into `API Websocket Connection` and the Agent-reported WireGuard role into `Secure Tunnel`; those two signals do not repeat under `Roles`.
@@ -119,4 +131,5 @@ Operator-requested updates perform install-equivalent repair even when installed
     - Software data is stored both in `devices.software` for UI detail and `device_software_inventory` for reliable filter matching.
     - Patch data is normalized into `device_patch_inventory`; non-patch details payloads preserve existing patch rows.
     - Device-level patch install actions open Scheduled Job drafts with `job_kind=patch_install`; the scheduler handles target history, execution, stdout/stderr capture, and timeout state.
+    - Shell and Remote Desktop activity must retain the hostname spelling from authenticated Agent registration. The Site Worker uses a lowercase key for socket routing and inventory. Writing that key to `activity_history` instead can hide sessions from the exact hostname query. Compare the activity ID and stored hostname with the enrolled device before diagnosing missing execution or retrying. Earlier records keep their original spelling.
     - Scheduled activity rows carry `metadata.scheduled_job_id`; the activity API enriches rows with `scheduled_job_name`, and `Activity_History.jsx` links those rows to `/jobs/<job_id>?tab=job_history`. The Activity column sizes from the widest activity name within a 220-360px bound, row-spans adjacent rows from the same scheduled job occurrence, and reserves a compact 64px lane for Borealis-blue bezier connectors from the rendered activity label edge. Full labels remain available through the Activity tooltip, and the final output column absorbs spare grid width. Activity History regroups AG Grid's sorted row nodes by `activity_group_key` after active column sorting so one activity remains one contiguous row-spanned block. The timeline renderer hides queue lane noise and combines started, finished, and compact duration data into one live-updating column for running activity. While running rows are visible, Activity History polls periodically to reconcile terminal or deleted rows that are changed from another page. Deleting a scheduled job or clearing/redeploying scheduled run records removes the linked `engine.activity_history` rows so stale running timers leave the device Activity History page.

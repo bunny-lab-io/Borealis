@@ -127,12 +127,88 @@ def validate_probe_conformance_contract() -> None:
             fail(f"conformance record consumer {relative} does not require guarded multi-trial contract")
 
 
+def validate_cluster_scratch(pod: dict, container: dict) -> None:
+    path = "/var/tmp/borealis-cluster"
+    volumes = [v for v in pod.get("volumes", []) if v.get("name") == "cluster-scratch"]
+    mounts = [m for m in container.get("volumeMounts", []) if m.get("name") == "cluster-scratch" or m.get("mountPath") == path]
+    settings = [e for e in container.get("env", []) if e.get("name") == "BOREALIS_CLUSTER_SCRATCH_DIR"]
+    if volumes != [{"name": "cluster-scratch", "emptyDir": {}}]:
+        fail("cluster artifacts require a Pod-local disk emptyDir")
+    if mounts != [{"name": "cluster-scratch", "mountPath": path}]:
+        fail("cluster artifacts require a writable dedicated scratch mount")
+    if settings != [{"name": "BOREALIS_CLUSTER_SCRATCH_DIR", "value": path}]:
+        fail("cluster scratch setting must point to the disk volume")
+
+
+def validate_worker_identity_review() -> None:
+    path = ROOT / "Data/Engine/K3s/cluster/worker-identity-review.yaml"
+    role, binding, observer, assignment = yaml.safe_load_all(path.read_text(encoding="utf-8"))
+    name = "borealis-worker-identity-review"
+    rule = {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]}
+    subject = {"kind": "ServiceAccount", "name": "borealis-operator", "namespace": "borealis"}
+    role_ref = {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": name}
+    if (role["kind"] != "ClusterRole" or role["metadata"] != {"name": name} or role.get("rules") != [rule]
+            or role.get("aggregationRule") is not None or binding["kind"] != "ClusterRoleBinding"
+            or binding["metadata"] != {"name": name} or binding.get("roleRef") != role_ref
+            or binding.get("subjects") != [subject]):
+        fail("worker identity review must grant only TokenReview creation to the Borealis Operator")
+    observer_name = "borealis-worker-placement-observer"
+    if (observer != {**role, "metadata": {"name": observer_name},
+                     "rules": [{"apiGroups": ["", "metrics.k8s.io"], "resources": ["nodes"], "verbs": ["list"]}]}
+            or assignment != {**binding, "metadata": {"name": observer_name}, "roleRef": {**role_ref, "name": observer_name}}):
+        fail("only the Operator may list Nodes and NodeMetrics for placement")
+
+
+
+def validate_replica_retirement_access(objects: list) -> None:
+    # This standalone manifest is also installed on upgrades. Verify it
+    # independently so bootstrap permissions cannot mask a missing grant.
+    replicas = ["borealis-postgres-1", "borealis-postgres-2", "borealis-postgres-3"]
+    grants = [
+        ("borealis-retain-removed-replica", "borealis", [
+            {"apiGroups": [""], "resources": ["persistentvolumeclaims"], "resourceNames": replicas, "verbs": ["patch", "delete"]},
+            {"apiGroups": [""], "resources": ["pods"], "resourceNames": replicas, "verbs": ["delete"]},
+            {"apiGroups": ["snapshot.storage.k8s.io"], "resources": ["volumesnapshots"], "verbs": ["get", "list"]},
+        ]),
+        ("borealis-retired-replica-attachments", None, [
+            {"apiGroups": ["storage.k8s.io"], "resources": ["volumeattachments"], "verbs": ["list"]},
+            {"apiGroups": ["snapshot.storage.k8s.io"], "resources": ["volumesnapshotcontents"], "verbs": ["get"]},
+        ]),
+        ("borealis-retired-replica-tickets", "longhorn-system", [
+            {"apiGroups": ["longhorn.io"], "resources": ["volumeattachments", "snapshots", "engines"], "verbs": ["get"]},
+        ]),
+    ]
+    subject = {"kind": "ServiceAccount", "name": "borealis-cluster-controller", "namespace": "borealis"}
+    if len(objects) != 2 * len(grants):
+        fail("replica retirement requires exactly three scoped roles and bindings")
+    for name, namespace, rules in grants:
+        kind = "Role" if namespace else "ClusterRole"
+        metadata = {"name": name}
+        if namespace:
+            metadata["namespace"] = namespace
+        base = {"apiVersion": "rbac.authorization.k8s.io/v1", "metadata": metadata}
+        ref = {"apiGroup": "rbac.authorization.k8s.io", "kind": kind, "name": name}
+        if {**base, "kind": kind, "rules": rules} not in objects:
+            fail(f"unexpected replica retirement permissions for {name}")
+        if {**base, "kind": kind + "Binding", "roleRef": ref, "subjects": [subject]} not in objects:
+            fail(f"{name} must bind only the Borealis cluster controller")
+
+
 def validate_cluster_controller_contract() -> None:
     path = ROOT / "Data/Engine/K3s/cluster/controller.yaml"
     try:
         objects = [item for item in yaml.safe_load_all(path.read_text(encoding="utf-8")) if item]
+        retirement_objects = list(yaml.safe_load_all(path.with_name("removed-replica.yaml").read_text(encoding="utf-8")))
+        validate_replica_retirement_access(retirement_objects)
     except (OSError, yaml.YAMLError) as exc:
         fail(f"cannot parse cluster controller manifest: {exc}")
+    # This grant belongs only to the private preparation overlay. Ensure
+    # that ordinary controller roles do not already confer it via another rule.
+    for item in objects + retirement_objects:
+        for rule in (item or {}).get("rules", []):
+            if (set(rule.get("apiGroups", [])) & {"postgresql.cnpg.io", "*"}
+                    and set(rule.get("resources", [])) & {"failoverquorums", "*"}):
+                fail("ordinary controller manifests may not grant protected quorum access")
     deployments = [
         item
         for item in objects
@@ -149,6 +225,7 @@ def validate_cluster_controller_contract() -> None:
     containers = pod.get("containers") or []
     if len(containers) != 1:
         fail("cluster controller must contain one controller container")
+    validate_cluster_scratch(pod, containers[0])
     security = containers[0].get("securityContext") or {}
     expected_security = {
         "allowPrivilegeEscalation": False,
@@ -182,9 +259,112 @@ def validate_cluster_controller_contract() -> None:
         if item.get("kind") == "ClusterRole"
         and (item.get("metadata") or {}).get("name") == "borealis-cluster-controller"
     ]
-    if len(roles) != 1:
+    if len(roles) != 1 or roles[0].get("metadata") != {"name": "borealis-cluster-controller"}:
         fail("cluster controller manifest must contain one dedicated ClusterRole")
+    cluster_roles = [item for item in objects if item.get("kind") == "ClusterRole"]
+    if len(cluster_roles) != 2 or any("aggregationRule" in role for role in cluster_roles):
+        fail("controller must retain only two explicit ClusterRoles without aggregated permissions")
     rules = (roles[0].get("rules") or [])
+    namespace_rules = [rule for rule in rules if "namespaces" in (rule.get("resources") or [])]
+    if namespace_rules != [{"apiGroups": [""], "resources": ["namespaces"], "resourceNames": ["kube-system", "borealis"], "verbs": ["get"]}]:
+        fail("cluster controller namespace reads must stay limited to kube-system and borealis identity")
+    if any(set(rule.get("resources") or []) & {"secrets", "configmaps", "pods/log", "services", "daemonsets", "replicasets", "instancemanagers", "mutatingadmissionpolicies", "mutatingadmissionpolicybindings", "*"} or (any(api_group == "longhorn.io" for api_group in rule.get("apiGroups", []) if isinstance(api_group, str)) and "nodes" in rule.get("resources", [])) for rule in rules):
+        fail("cluster controller must not gain broad private configuration, owner or admission policy access")
+    source_roles = [item for item in objects if item.get("kind") == "Role" and (item.get("metadata") or {}).get("name") == "borealis-cluster-source-settings"]
+    expected_source_rule = {"apiGroups": [""], "resources": ["secrets"], "resourceNames": ["borealis-api-backend-runtime-env", "borealis-job-scheduler-runtime-env"], "verbs": ["get"]}
+    if len(source_roles) != 1 or source_roles[0].get("metadata") != {"name": "borealis-cluster-source-settings", "namespace": "borealis"} or source_roles[0].get("rules") != [expected_source_rule]:
+        fail("cluster source settings Role must permit only named runtime Secret get in borealis")
+    source_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-source-settings"]
+    if len(source_bindings) != 1:
+        fail("cluster source settings requires one namespaced RoleBinding")
+    binding = source_bindings[0]
+    if binding.get("metadata") != {"name": "borealis-cluster-source-settings", "namespace": "borealis"} or binding.get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-source-settings"} or binding.get("subjects") != [{"kind": "ServiceAccount", "name": "borealis-cluster-controller", "namespace": "borealis"}]:
+        fail("cluster source settings must bind only existing controller ServiceAccount")
+    cluster_bindings = [item for item in objects if item.get("kind") == "ClusterRoleBinding"]
+    controller_bindings = [item for item in cluster_bindings if (item.get("metadata") or {}).get("name") == "borealis-cluster-controller"]
+    if len(cluster_bindings) != 2 or len(controller_bindings) != 1 or controller_bindings[0].get("metadata") != {"name": "borealis-cluster-controller"} or controller_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "borealis-cluster-controller"} or controller_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("controller must retain only its two fixed ClusterRoleBindings to the existing ServiceAccount")
+    storage_roles = [item for item in objects if item.get("kind") == "Role" and (item.get("metadata") or {}).get("name") == "borealis-cluster-storage-policy"]
+    storage_settings = [
+        "current-longhorn-version", "default-data-path", "create-default-disk-labeled-nodes",
+        "storage-reserved-percentage-for-default-disk", "storage-minimal-available-percentage", "storage-over-provisioning-percentage",
+        "default-replica-count", "replica-soft-anti-affinity", "replica-zone-soft-anti-affinity", "replica-disk-soft-anti-affinity",
+        "allow-empty-node-selector-volume", "allow-empty-disk-selector-volume", "disable-scheduling-on-cordoned-node", "replica-auto-balance",
+        "default-engine-image", "support-bundle-manager-image", "guaranteed-instance-manager-cpu",
+    ]
+    storage_rule = {"apiGroups": ["longhorn.io"], "resources": ["settings"], "resourceNames": storage_settings, "verbs": ["get"]}
+    manager_rule = {"apiGroups": ["apps"], "resources": ["daemonsets"], "resourceNames": ["longhorn-manager", "longhorn-csi-plugin"], "verbs": ["get"]}
+    ui_owner_rule = {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"]}
+    instance_rule = {"apiGroups": ["longhorn.io"], "resources": ["instancemanagers", "nodes"], "verbs": ["get"]}
+    if len(storage_roles) != 1 or storage_roles[0].get("metadata") != {"name": "borealis-cluster-storage-policy", "namespace": "longhorn-system"} or storage_roles[0].get("rules") != [storage_rule, manager_rule, ui_owner_rule, instance_rule]:
+        fail("storage policy Role must allow only fixed Longhorn setting/manager/plugin GETs and namespaced ReplicaSet/InstanceManager/Node GETs")
+    storage_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-storage-policy"]
+    if len(storage_bindings) != 1 or storage_bindings[0].get("metadata") != {"name": "borealis-cluster-storage-policy", "namespace": "longhorn-system"} or storage_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-storage-policy"} or storage_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("storage policy RoleBinding must bind only controller ServiceAccount")
+    instance_role_name = "borealis-cluster-instance-manager-policy"
+    instance_policy_roles = [item for item in objects if item.get("kind") == "ClusterRole" and (item.get("metadata") or {}).get("name") == instance_role_name]
+    instance_policy_rule = {"apiGroups": ["admissionregistration.k8s.io"], "resources": ["mutatingadmissionpolicies", "mutatingadmissionpolicybindings"], "resourceNames": ["borealis-longhorn-instance-manager-bounds"], "verbs": ["get"]}
+    if len(instance_policy_roles) != 1 or instance_policy_roles[0].get("metadata") != {"name": instance_role_name} or instance_policy_roles[0].get("rules") != [instance_policy_rule]:
+        fail("instance-manager protection requires only fixed-name policy/binding GET")
+    instance_policy_bindings = [item for item in objects if item.get("kind") == "ClusterRoleBinding" and (item.get("metadata") or {}).get("name") == instance_role_name]
+    if len(instance_policy_bindings) != 1 or instance_policy_bindings[0].get("metadata") != {"name": instance_role_name} or instance_policy_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": instance_role_name} or instance_policy_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("instance-manager policy reads must bind only existing controller ServiceAccount")
+    upgrade_roles = [item for item in objects if item.get("kind") == "Role" and (item.get("metadata") or {}).get("name") == "borealis-cluster-upgrade-settings"]
+    upgrade_rule = {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["default-controller-env"], "verbs": ["get"]}
+    if len(upgrade_roles) != 1 or upgrade_roles[0].get("metadata") != {"name": "borealis-cluster-upgrade-settings", "namespace": "system-upgrade"} or upgrade_roles[0].get("rules") != [upgrade_rule, {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"]}]:
+        fail("upgrade settings Role must allow only named default-controller-env ConfigMap GET and namespace ReplicaSet GET")
+    upgrade_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-upgrade-settings"]
+    if len(upgrade_bindings) != 1 or upgrade_bindings[0].get("metadata") != {"name": "borealis-cluster-upgrade-settings", "namespace": "system-upgrade"} or upgrade_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-upgrade-settings"} or upgrade_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("upgrade settings RoleBinding must bind only controller ServiceAccount")
+    cnpg_roles = [item for item in objects if item.get("kind") == "Role" and (item.get("metadata") or {}).get("name") == "borealis-cluster-cnpg-settings"]
+    cnpg_rule = {"apiGroups": [""], "resources": ["configmaps", "secrets"], "resourceNames": ["cnpg-controller-manager-config"], "verbs": ["get"]}
+    if len(cnpg_roles) != 1 or cnpg_roles[0].get("metadata") != {"name": "borealis-cluster-cnpg-settings", "namespace": "cnpg-system"} or cnpg_roles[0].get("rules") != [cnpg_rule, {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"]}]:
+        fail("CNPG settings Role must allow only named controller configuration ConfigMap/Secret GETs and namespace ReplicaSet GET")
+    cnpg_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-cnpg-settings"]
+    if len(cnpg_bindings) != 1 or cnpg_bindings[0].get("metadata") != {"name": "borealis-cluster-cnpg-settings", "namespace": "cnpg-system"} or cnpg_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-cnpg-settings"} or cnpg_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("CNPG settings RoleBinding must bind only controller ServiceAccount")
+    vip_roles = [item for item in objects if item.get("kind") == "Role" and (item.get("metadata") or {}).get("name") == "borealis-cluster-kube-vip-source"]
+    vip_rule = {"apiGroups": ["apps"], "resources": ["daemonsets"], "resourceNames": ["kube-vip-borealis-cluster"], "verbs": ["get"]}
+    if len(vip_roles) != 1 or vip_roles[0].get("metadata") != {"name": "borealis-cluster-kube-vip-source", "namespace": "kube-system"} or vip_roles[0].get("rules") != [vip_rule]:
+        fail("kube-vip source Role must allow only named kube-vip DaemonSet GET")
+    vip_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-kube-vip-source"]
+    if len(vip_bindings) != 1 or vip_bindings[0].get("metadata") != {"name": "borealis-cluster-kube-vip-source", "namespace": "kube-system"} or vip_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-kube-vip-source"} or vip_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("kube-vip source RoleBinding must bind only controller ServiceAccount")
+    snapshot_roles = [item for item in objects if item.get("kind") == "Role" and (item.get("metadata") or {}).get("name") == "borealis-cluster-snapshot-source"]
+    if len(snapshot_roles) != 1 or snapshot_roles[0].get("metadata") != {"name": "borealis-cluster-snapshot-source", "namespace": "kube-system"} or snapshot_roles[0].get("rules") != [{"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"]}]:
+        fail("snapshot source Role must allow only namespace ReplicaSet GET")
+    snapshot_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-snapshot-source"]
+    if len(snapshot_bindings) != 1 or snapshot_bindings[0].get("metadata") != {"name": "borealis-cluster-snapshot-source", "namespace": "kube-system"} or snapshot_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-snapshot-source"} or snapshot_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("snapshot source RoleBinding must bind only controller ServiceAccount")
+    cert_manager_roles = [item for item in objects if item.get("kind") == "Role" and (item.get("metadata") or {}).get("name") == "borealis-cluster-cert-manager-source"]
+    if len(cert_manager_roles) != 1 or cert_manager_roles[0].get("metadata") != {"name": "borealis-cluster-cert-manager-source", "namespace": "cert-manager"} or cert_manager_roles[0].get("rules") != [{"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"]}]:
+        fail("cert-manager source Role must allow only namespace ReplicaSet GET")
+    cert_manager_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-cert-manager-source"]
+    if len(cert_manager_bindings) != 1 or cert_manager_bindings[0].get("metadata") != {"name": "borealis-cluster-cert-manager-source", "namespace": "cert-manager"} or cert_manager_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-cert-manager-source"} or cert_manager_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("cert-manager source RoleBinding must bind only controller ServiceAccount")
+    application_roles = [item for item in objects if item.get("kind") == "Role" and (item.get("metadata") or {}).get("name") == "borealis-cluster-application-health"]
+    application_rules = [
+        {"apiGroups": [""], "resources": ["services"], "resourceNames": ["api-backend"], "verbs": ["get"]},
+        {"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"]},
+    ]
+    if len(application_roles) != 1 or application_roles[0].get("metadata") != {"name": "borealis-cluster-application-health", "namespace": "borealis"} or application_roles[0].get("rules") != application_rules:
+        fail("application health Role must allow only named api-backend Service GET and borealis ReplicaSet GET")
+    application_bindings = [item for item in objects if item.get("kind") == "RoleBinding" and (item.get("metadata") or {}).get("name") == "borealis-cluster-application-health"]
+    if len(application_bindings) != 1 or application_bindings[0].get("metadata") != {"name": "borealis-cluster-application-health", "namespace": "borealis"} or application_bindings[0].get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "borealis-cluster-application-health"} or application_bindings[0].get("subjects") != binding.get("subjects"):
+        fail("application health RoleBinding must bind only controller ServiceAccount")
+    if sum(item.get("kind") == "Role" for item in objects) != 8 or sum(item.get("kind") == "RoleBinding" for item in objects) != 8:
+        fail("controller bootstrap must not gain additional namespaced permissions")
+    storage_class_rules = [rule for rule in rules if "storageclasses" in (rule.get("resources") or [])]
+    if storage_class_rules != [{"apiGroups": ["storage.k8s.io"], "resources": ["storageclasses"], "verbs": ["get"]}]:
+        fail("controller StorageClass access must remain GET-only")
+    source_services = [item for item in objects if item.get("kind") == "Service"]
+    expected_source_service = {
+        "type": "ClusterIP", "clusterIP": "None",
+        "selector": {"app.kubernetes.io/name": "borealis-cluster-controller"},
+        "ports": [{"name": "source", "port": 8090, "targetPort": "health", "protocol": "TCP"}],
+    }
+    if len(source_services) != 1 or source_services[0].get("spec") != expected_source_service or (source_services[0].get("metadata") or {}).get("name") != "borealis-cluster-source" or (source_services[0].get("metadata") or {}).get("namespace") != "borealis":
+        fail("source broker discovery must remain fixed headless internal controller Service")
     lease_rule = next(
         (
             rule
@@ -436,13 +616,13 @@ def validate_pinned_dependency_adoption_contract() -> None:
         fail("cluster bootstrap must restart CNPG after installing snapshot CRDs")
     if 'k3s crictl inspecti "${api_image}"' not in workflow or "k3s ctr images list -q" in workflow:
         fail("cluster redeploy must resolve normalized image references through CRI")
-    operator_stop = workflow.find("for deployment in api-backend borealis-operator job-scheduler borealis-cluster-controller")
-    worker_stop = workflow.find("# Site workers are intentionally bare")
-    database_dump = workflow.find("pg_dump -Fc")
-    if min(operator_stop, worker_stop, database_dump) < 0 or not operator_stop < worker_stop < database_dump:
-        fail("cluster database migration must stop operator and drain site workers before dump")
-    if 'wait --for=condition=Ready "${worker}"' not in workflow:
-        fail("cluster database migration must wait for drained site workers to return after cutover")
+    guard = (ROOT / "Data/Engine/K3s/cluster/conversion_writers.py").read_text(encoding="utf-8")
+    if not (0 <= workflow.find("trap restore_cluster_services EXIT") < workflow.find("writer_guard drain")
+            < workflow.find("pg_dump -Fc") < workflow.find("writer_guard switch")):
+        fail("cluster conversion must arm recovery and drain before dump and routing switch")
+    if not (0 <= guard.find("for name in WRITERS:") < guard.find('stop_workers(state["workers"])')
+            and "wait_stopped(NAME +" in guard and 'wait_for(lambda: workers_ready(' in guard):
+        fail("cluster conversion must drain writers, then Workers, and verify their restoration")
     if "get endpointslice" not in workflow or "get endpoints borealis-postgres-rw" in workflow:
         fail("cluster database migration must resolve ready PostgreSQL primary through EndpointSlice")
     if 'pg_restore --clean --if-exists --no-owner -h 127.0.0.1' not in workflow:
@@ -594,6 +774,9 @@ def validate_kube_vip_contract() -> None:
             fail(f"{name} must contain one kube-vip container")
         container = containers[0]
         env = {entry.get("name"): entry.get("value") for entry in container.get("env") or []}
+        if (pod.get("hostNetwork") is not True or env.get("KUBERNETES_SERVICE_HOST") != "127.0.0.1"
+                or env.get("KUBERNETES_SERVICE_PORT") != "6443"):
+            fail(f"{name} must renew the existing lease through its local K3s API")
         if "vip_address" in env:
             fail(f"{name} uses deprecated vip_address instead of kube-vip v1.1 address")
         if "health_check_port" in env:
@@ -645,9 +828,9 @@ def validate_cluster_workload_handoff_contract() -> None:
     except OSError as exc:
         fail(f"cannot read cluster workload reconciler: {exc}")
     required = {
-        "stopped_generic_host_workloads": "standalone host-port handoff tracking",
-        'kubectl("-n", NAMESPACE, "scale", f"deployment/{base}", "--replicas=0")': "standalone host-port withdrawal",
-        "for base, replicas in reversed(stopped_generic_host_workloads)": "failed initialization restoration",
+        "stopped[base] = original": "standalone host-port handoff tracking",
+        'guard.scale("deployment/" + base, original, 0)': "standalone host-port withdrawal",
+        "for base, original in reversed(stopped.items())": "failed initialization restoration",
         'kubectl("-n", NAMESPACE, "scale", f"deployment/{candidate_name}", "--replicas=0")': "candidate host-port withdrawal before promotion",
         "existing_selector = promotion_selector(base, node, candidate, active)": "first member candidate promotion without prior active workload",
         "if active:": "immutable existing Deployment selector preservation",
@@ -919,6 +1102,8 @@ def validate_workload(obj: dict, source: Path) -> None:
     spec = pod_spec(obj)
     if spec is None:
         return
+    if name == "api-backend":
+        validate_cluster_scratch(spec, spec["containers"][0])
     operator = name == "borealis-operator"
     expected_automount = True if operator else False
     if spec.get("automountServiceAccountToken") is not expected_automount:
@@ -995,6 +1180,23 @@ def validate_postgres(objects: list[tuple[Path, dict]]) -> None:
         fail("postgres-db PVC lost Borealis Longhorn StorageClass")
 
 
+def validate_scheduler_credential_key(objects: list[tuple[Path, dict]]) -> None:
+    key = "BOREALIS_OPERATOR_SECRET"
+    secrets = {obj["metadata"]["name"]: obj.get("data", {}) for _, obj in objects if obj.get("kind") == "Secret"}
+    expected = secrets.get("borealis-operator-auth", {}).get(key)
+    worker = secrets.get("borealis-site-worker-runtime-env")
+    if not expected or worker is None or key in worker:
+        fail("scheduler credential proof key must exist on the operator and stay out of the Site Worker runtime Secret")
+    for _, obj in objects:
+        name = obj["metadata"]["name"]
+        if obj.get("kind") != "Deployment" or name not in {"job-scheduler", "api-backend"}:
+            continue
+        container = next((item for item in pod_spec(obj)["containers"] if item["name"] == name), {})
+        sources = [item.get("secretRef", {}).get("name") for item in container.get("envFrom", [])]
+        if not any(secrets.get(source, {}).get(key) == expected for source in sources):
+            fail(f"{name} must receive the Engine key for scheduler credential lookups")
+
+
 def validate_cluster_schema_job(objects: list[tuple[Path, dict]]) -> None:
     jobs = [
         obj
@@ -1037,6 +1239,7 @@ def main() -> int:
 def validate(objects: list[tuple[Path, dict]]) -> None:
     validate_probe_conformance_contract()
     validate_cluster_controller_contract()
+    validate_worker_identity_review()
     validate_node_manager_service_contract()
     validate_longhorn_host_dependency_contract()
     validate_pinned_dependency_adoption_contract()
@@ -1074,6 +1277,7 @@ def validate(objects: list[tuple[Path, dict]]) -> None:
     if seen_workloads != required:
         fail(f"rendered workload set drifted: missing={sorted(required - seen_workloads)}, extra={sorted(seen_workloads - required)}")
     validate_postgres(objects)
+    validate_scheduler_credential_key(objects)
     validate_cluster_schema_job(objects)
     print(f"K3S POLICY PASS: {len(objects)} rendered objects satisfy namespace, RBAC, token, privilege, hostPath, network, Service, probe, and storage policies")
 

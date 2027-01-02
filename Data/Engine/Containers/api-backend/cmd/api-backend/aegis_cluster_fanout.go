@@ -29,6 +29,9 @@ type aegisClusterKeyInstaller interface {
 }
 
 func startAegisClusterKeyServer(auth *authService) (*http.Server, <-chan error, error) {
+	return startScopedAegisServer(auth, nil)
+}
+func startScopedAegisServer(auth *authService, setup func(context.Context) bool) (*http.Server, <-chan error, error) {
 	if !aegisClusterFanoutEnabled() {
 		return nil, nil, nil
 	}
@@ -46,7 +49,7 @@ func startAegisClusterKeyServer(auth *authService) (*http.Server, <-chan error, 
 		return nil, nil, fmt.Errorf("listen for Aegis cluster key fanout: %w", err)
 	}
 	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+aegisClusterKeyPath, aegisClusterKeyHandler(service))
+	mux.HandleFunc("POST "+aegisClusterKeyPath, aegisClusterKeyHandler(scopedInstaller{service, auth, setup}))
 	server := &http.Server{
 		Addr:              listener.Addr().String(),
 		Handler:           mux,
@@ -124,9 +127,31 @@ func fanoutAegisClusterKey(ctx context.Context, auth *authService) (int, error) 
 	defer cancelFanout()
 	host := envDefault("BOREALIS_AEGIS_CLUSTER_PEER_HOST", "api-backend-aegis.borealis.svc")
 	port := envDefault("BOREALIS_AEGIS_CLUSTER_PORT", "9444")
+	// Only the restricted singleton API can accept a key before a
+	// runtime grant. A scheduler may already be Ready for launch but
+	// cannot start its key listener until that grant. Retain the same
+	// authenticated peer name, trust checks and mTLS listener for self.
+	// Maintenance and ordinary operation use the full peer Service.
+	destination := host
+	if _, pending := ctx.Value(pendingFanoutKey{}).(func(context.Context) bool); protectedBuild && pending {
+		if service.db == nil || verifyKeyFanout(ctx, auth) != nil {
+			return 0, errBootstrapPassive
+		}
+		// In the installed process the restricted pool also verifies
+		// the exact member, lease and database on this transaction.
+		var self bool
+		if err := service.db.QueryRowContext(ctx, `SELECT active_operation_id IS NULL
+ FROM engine.cluster_state WHERE id=1 AND active_size=1 AND desired_size=1
+ AND (SELECT count(*) FROM engine.cluster_nodes WHERE membership_state IN ('Pending Quorum','Active'))=1`).Scan(&self); err != nil {
+			return 0, errBootstrapPassive
+		}
+		if self {
+			destination = "127.0.0.1"
+		}
+	}
 	lookupCtx, cancel := context.WithTimeout(fanoutCtx, 3*time.Second)
 	defer cancel()
-	addresses, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	addresses, err := net.DefaultResolver.LookupIPAddr(lookupCtx, destination)
 	if err != nil {
 		return 0, fmt.Errorf("resolve Aegis API peers: %w", err)
 	}
@@ -169,6 +194,10 @@ func fanoutAegisClusterKey(ctx context.Context, auth *authService) (int, error) 
 			request, err := http.NewRequestWithContext(fanoutCtx, http.MethodPost, "https://"+net.JoinHostPort(peer, port)+aegisClusterKeyPath, bytes.NewReader(raw))
 			if err == nil {
 				request.Header.Set("Content-Type", "application/json")
+				if e := verifyKeyFanout(request.Context(), auth); e != nil {
+					results <- fanoutResult{peer: peer, err: e}
+					return
+				}
 				response, requestErr := client.Do(request)
 				err = requestErr
 				if response != nil {

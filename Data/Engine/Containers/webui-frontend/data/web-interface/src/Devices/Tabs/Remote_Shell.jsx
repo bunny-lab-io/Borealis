@@ -81,7 +81,7 @@ const emitAsync = (socket, event, payload, timeoutMs = 4000) =>
     });
   });
 
-const waitForSocketConnect = (socket, timeoutMs = 10000) =>
+const waitForSocketConnect = (socket, timeoutMs = 15000) =>
   new Promise((resolve) => {
     if (!socket) {
       resolve({ error: "socket_missing" });
@@ -97,6 +97,7 @@ const waitForSocketConnect = (socket, timeoutMs = 10000) =>
       socket.off("connect", handleConnect);
       socket.off("connect_error", handleConnectError);
       socket.off("disconnect", handleDisconnect);
+      socket.io.off("reconnect_failed", handleExhausted);
       clearTimeout(timer);
     };
     const finish = (payload) => {
@@ -106,11 +107,14 @@ const waitForSocketConnect = (socket, timeoutMs = 10000) =>
       resolve(payload || {});
     };
     const handleConnect = () => finish({ status: "ok" });
-    const handleConnectError = (err) =>
-      finish({ error: "worker_socket_connect_failed", detail: normalizeText(err?.message || err) });
+    const handleExhausted = () => finish({ error: "worker_socket_connect_failed" });
+    const handleConnectError = () => {
+      if (!socket.active) handleExhausted();
+    };
     const handleDisconnect = () => finish({ error: "worker_socket_disconnected" });
     const timer = setTimeout(() => finish({ error: "worker_socket_connect_timeout" }), timeoutMs);
 
+    socket.io.on("reconnect_failed", handleExhausted);
     socket.on("connect", handleConnect);
     socket.on("connect_error", handleConnectError);
     socket.on("disconnect", handleDisconnect);
@@ -137,14 +141,6 @@ function shellSocketConfig(remoteOpsSession) {
   } catch {
     return null;
   }
-}
-
-function shellTunnelPayload(data) {
-  const payload = { ...(data || {}) };
-  delete payload.remote_ops_session;
-  delete payload.agent_socket;
-  delete payload.status;
-  return payload;
 }
 
 export default function ReverseTunnelRemoteShell({ device }) {
@@ -330,6 +326,10 @@ export default function ReverseTunnelRemoteShell({ device }) {
         transports: ["polling", "websocket"],
         tryAllTransports: true,
         forceNew: true,
+        timeout: 3500,
+        reconnectionAttempts: 2,
+        reconnectionDelay: 500,
+        reconnectionDelayMax: 1000,
       });
       socketRef.current = socket;
       localSocketRef.current = true;
@@ -427,10 +427,10 @@ export default function ReverseTunnelRemoteShell({ device }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ agent_id: requestedAgentId }),
       });
+      const data = await resp.json().catch(() => ({}));
       if (connectAttemptRef.current !== connectAttempt) {
         return;
       }
-      const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
         if (data?.error === "agent_socket_missing") {
           await handleAgentOnboarding();
@@ -438,9 +438,6 @@ export default function ReverseTunnelRemoteShell({ device }) {
         }
         const detail = data?.detail ? `: ${data.detail}` : "";
         throw new Error(`${data?.error || `HTTP ${resp.status}`}${detail}`);
-      }
-      if (data?.agent_socket === false) {
-        setStatusMessage("Agent socket is offline; attempting direct shell tunnel...");
       }
       const resolvedAgentId = normalizeText(data?.agent_id) || requestedAgentId;
       activeAgentIdRef.current = resolvedAgentId;
@@ -451,12 +448,14 @@ export default function ReverseTunnelRemoteShell({ device }) {
         throw new Error("Site-worker shell session token was not returned.");
       }
       const socket = replaceShellSocket(remoteOpsSession);
-      setStatusMessage("Connecting to shell worker...");
-      const connected = await waitForSocketConnect(socket, 10000);
+      setStatusMessage(data?.agent_socket === false ? "Connecting to Site Worker. Agent registration is pending." : "Connecting to shell worker...");
+      const connected = await waitForSocketConnect(socket);
+      if (connectAttemptRef.current !== connectAttempt) return;
       if (connected?.error) {
-        const detail = connected.detail ? `: ${connected.detail}` : "";
-        throw new Error(`${connected.error}${detail}`);
+        throw new Error("Could not connect to the Site Worker. Check the site’s worker status, then open the shell again.");
       }
+      // An established shell belongs to this socket. A new connection needs a fresh session.
+      socket.io.reconnection(false);
       setStatusMessage("Waiting for shell session...");
       const opened = await emitAsync(
         socket,
@@ -464,8 +463,6 @@ export default function ReverseTunnelRemoteShell({ device }) {
         {
           agent_id: resolvedAgentId,
           operation_token: remoteOpsSession.token,
-          shell_port: data?.shell_port,
-          tunnel: shellTunnelPayload(data),
         },
         35000
       );
@@ -476,12 +473,13 @@ export default function ReverseTunnelRemoteShell({ device }) {
         return;
       }
       if (opened.error === "agent_socket_missing") {
+        disposeShellSocket();
         await handleAgentOnboarding();
         return;
       }
       if (opened.error) {
         if (opened.error === "shell_connect_failed") {
-          throw new Error("Agent shell service did not accept a WireGuard connection.");
+          throw new Error("The Site Worker connected, but could not open the Agent shell over WireGuard.");
         }
         if (opened.error === "timeout") {
           throw new Error("Shell open request timed out while waiting for the agent tunnel.");
@@ -498,6 +496,8 @@ export default function ReverseTunnelRemoteShell({ device }) {
       }
       activeSessionIdRef.current = "";
       activeAgentIdRef.current = "";
+      disposeShellSocket();
+      setTunnel(null);
       setSessionState("error");
       setShellState("closed");
       setStatusMessage(String(err?.message || err || "shell_connect_failed"));
@@ -506,7 +506,7 @@ export default function ReverseTunnelRemoteShell({ device }) {
         setLoading(false);
       }
     }
-  }, [agentId, handleAgentOnboarding, replaceShellSocket]);
+  }, [agentId, disposeShellSocket, handleAgentOnboarding, replaceShellSocket]);
 
   const handleSend = useCallback(
     async (text) => {

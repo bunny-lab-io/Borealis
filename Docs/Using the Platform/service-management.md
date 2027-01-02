@@ -1,6 +1,6 @@
 # Service Management
 
-Service Management shows cached service inventory for one device and lets operators send start, stop, or restart actions.
+Service Management shows cached service inventory from Windows Service Control Manager or Linux systemd and lets operators send start, stop, or restart actions.
 
 <figure class="bo-screenshot">
   <img src="../Reference/images/repo_screenshots/Device_Service_List.png" alt="Borealis Device Service List" loading="lazy">

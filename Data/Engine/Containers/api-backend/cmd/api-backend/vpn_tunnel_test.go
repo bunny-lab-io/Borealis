@@ -1,6 +1,14 @@
 package main
 
 import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -231,6 +239,7 @@ func TestWireGuardRuntimeCreatesGroupWritableKeys(t *testing.T) {
 
 func TestWireGuardRuntimeCreatesGroupWritableConfig(t *testing.T) {
 	runtime := testWireGuardRuntime(t)
+	runtime.interfaceName = "test-edge"
 	runtime.serverPrivate = "test-private-key"
 	runtime.commandRunner = func(args []string) (int, string, string) {
 		if len(args) >= 3 && filepath.Base(args[0]) == "wg" && args[1] == "show" {
@@ -247,7 +256,7 @@ func TestWireGuardRuntimeCreatesGroupWritableConfig(t *testing.T) {
 	}
 
 	assertFileMode(t, runtime.configRoot, 0o770)
-	assertFileMode(t, filepath.Join(runtime.configRoot, defaultWireGuardConfigName+".conf"), 0o640)
+	assertFileMode(t, filepath.Join(runtime.configRoot, runtime.interfaceName+".conf"), 0o640)
 }
 
 func TestWireGuardRuntimeRepairsSharedConfigModeBeforeExistingListener(t *testing.T) {
@@ -330,4 +339,273 @@ func containsCommandSuffix(calls [][]string, expected []string) bool {
 		}
 	}
 	return false
+}
+
+func TestClusterWireGuardUsesOwnerListener(t *testing.T) {
+	t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "192.168.3.10")
+	w := testWireGuardRuntime(t)
+	// No API-side creation is possible underneath an ordinary file.
+	w.configRoot = filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(w.configRoot, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		out         string
+		code        int
+		ready, fail bool
+	}{
+		{"standby", 0, false, false}, {"interface: " + w.interfaceName + "\n  public key: fixture", 0, true, false},
+		{"standby", 1, false, true}, {"", 0, false, true},
+	} {
+		socket := filepath.Join(t.TempDir(), "wg.sock")
+		l, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("BOREALIS_WIREGUARD_CONTROL_SOCKET", socket)
+		handled := make(chan error, 1)
+		go func() {
+			c, err := l.Accept()
+			if err != nil {
+				handled <- err
+				return
+			}
+			defer c.Close()
+			var request map[string]any
+			if err = json.NewDecoder(c).Decode(&request); err == nil && request["command"] != "status" {
+				err = fmt.Errorf("unexpected command %v", request["command"])
+			}
+			if err == nil {
+				err = json.NewEncoder(c).Encode(map[string]any{"returncode": tc.code, "stdout": tc.out})
+			}
+			handled <- err
+		}()
+		ready, err := w.peerListenerReadyLocked()
+		l.Close()
+		if h := <-handled; h != nil {
+			t.Fatal(h)
+		}
+		if ready != tc.ready || (err != nil) != tc.fail {
+			t.Errorf("status %q exit %d: ready=%v err=%v", tc.out, tc.code, ready, err)
+		}
+	}
+}
+
+func TestClusterWireGuardRejectsVolatileSession(t *testing.T) {
+	t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "192.168.3.10")
+	service := &vpnTunnelService{}
+	if _, err := service.connect(context.Background(), vpnConnectRequest{AgentID: "endpoint"}); err == nil {
+		t.Fatal("accepted cluster tunnel without a shared session store")
+	}
+}
+
+func TestWireGuardReconciliationRetriesUnknownInventoryAndFailedRemoval(t *testing.T) {
+	w := testWireGuardRuntime(t)
+	keys, err := generateWireGuardKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.managedPeers["old"] = map[string]any{"public_key": keys.Public}
+	mode := "list failure"
+	removes := 0
+	w.commandRunner = func(a []string) (int, string, string) {
+		if len(a) == 4 && a[1] == "show" && a[3] == "peers" {
+			if mode == "list failure" {
+				return 1, "", "read failed"
+			}
+			return 0, keys.Public, ""
+		}
+		if len(a) == 6 && a[5] == "remove" {
+			removes++
+			if mode == "remove failure" {
+				return 1, "", "failed"
+			}
+		}
+		return 0, "", ""
+	}
+	for _, step := range []string{"list failure", "remove failure", "success"} {
+		mode = step
+		err := w.reconcilePeers(nil)
+		if (err != nil) != (step != "success") {
+			t.Fatalf("%s: %v", step, err)
+		}
+		if _, ok := w.managedPeers["old"]; ok != (step != "success") {
+			t.Fatalf("lost removal state at %s", step)
+		}
+	}
+	if removes != 2 {
+		t.Fatalf("expected failed removal followed by retry, got %d", removes)
+	}
+}
+
+func protectedPeerFixture(t *testing.T, pool *sql.DB) (*vpnTunnelService, string) {
+	t.Helper()
+	home := t.TempDir()
+	root := filepath.Join(home, "wireguard-tunnel")
+	keys, socket := filepath.Join(root, "secrets"), filepath.Join(root, "run", "control.sock")
+	t.Setenv("BOREALIS_ENGINE_CERT_ROOT", home)
+	t.Setenv("BOREALIS_WIREGUARD_KEY_ROOT", keys)
+	t.Setenv("BOREALIS_WIREGUARD_CONFIG_ROOT", filepath.Join(root, "config"))
+	t.Setenv("BOREALIS_WIREGUARD_CONTROL_SOCKET", socket)
+	t.Setenv("BOREALIS_WIREGUARD_PERSISTENT", "true")
+	t.Setenv("BOREALIS_WIREGUARD_SERVER_PUBLIC_KEY", "")
+	t.Setenv("BOREALIS_CLUSTER_EDGE_VIP", "")
+	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
+	pair, err := generateWireGuardKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := initialWireGuardBinding{Read: observationPresent, UID: newClusterUUID(), PublicDigest: initialWireGuardDigest(pair)}
+	auth := &authService{store: &postgresOperatorStore{db: pool}, initialWireGuard: b}
+	for _, dir := range []string{keys, filepath.Dir(socket)} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, v := range map[string]string{"server_private.key": pair.Private, "server_public.key": pair.Public} {
+		if err := os.WriteFile(filepath.Join(keys, name), []byte(v+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	service := newVPNTunnelService(auth)
+	w, err := service.protectedPeerRuntime()
+	if err != nil || w.serverPublic != pair.Public || w.serverPrivate != "" || !clusterWireGuardAPI(auth) {
+		t.Fatal("direct edge did not use projected identity", err)
+	}
+	return service, socket
+}
+
+// Exercise the actual installed SQL shape under the current singleton grant.
+func testProtectedPeerAuthority(t *testing.T, source, pool *sql.DB) {
+	t.Helper()
+	s, _ := protectedPeerFixture(t, pool)
+	// Deliberately split the SQL addresses after an otherwise valid Direct grant.
+	ctx := t.Context()
+	if _, err := source.ExecContext(ctx, "UPDATE engine.cluster_state SET control_plane_vip='192.168.90.248' WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := source.ExecContext(ctx, "UPDATE engine.cluster_state SET control_plane_vip=NULL WHERE id=1"); err != nil {
+			t.Error(err)
+		}
+	}()
+	if _, err := s.verifyProtectedEdge(ctx, pool); !errors.Is(err, errProtectedWireGuard) {
+		t.Fatal("split VIP accepted", err)
+	}
+	tx, err := pool.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	check := func(vip string, want bool) {
+		var got bool
+		if err := tx.QueryRowContext(ctx, protectedEdgeSQL, vip).Scan(&got); err != nil || got != want {
+			t.Fatal("edge binding", got, err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE engine.cluster_state SET control_plane_vip=NULL,edge_vip=NULL WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	check("", true)
+	const retained = "192.168.90.248"
+	check(retained, false)
+	if _, err := tx.ExecContext(ctx, "UPDATE engine.cluster_state SET control_plane_vip=$1,edge_vip=$1 WHERE id=1", retained); err != nil {
+		t.Fatal(err)
+	}
+	check(retained, true)
+	check("", false)
+}
+
+func TestWGDirect(t *testing.T) {
+	pool := sql.OpenDB(protectedConnector{})
+	defer pool.Close()
+	s, socket := protectedPeerFixture(t, pool)
+	w := s.wg.(*wireGuardRuntime)
+	w.commandRunner = func([]string) (int, string, string) { t.Fatal("local command"); return 1, "", "" }
+	if w.ensureListenerLocked() == nil {
+		t.Fatal("API owns listener")
+	}
+	if _, err := os.Stat(w.configRoot); !os.IsNotExist(err) {
+		t.Fatal("local listener configuration")
+	}
+	if _, err := s.connect(t.Context(), vpnConnectRequest{AgentID: "fixture"}); !errors.Is(err, errExpansionHeld) {
+		t.Fatal("unavailable SQL fell through to local session", err)
+	}
+	if err := s.startClusterPeerReconciler(t.Context(), gatewayConfig{}); err == nil {
+		t.Fatal("unguarded peer observer")
+	}
+	if !s.sharedOwnerTransportConfirmed(&vpnSession{LastTransportConfirmedAt: time.Now()}, time.Now()) {
+		t.Fatal("direct edge confirmation")
+	}
+	// Verifies route selection before request validation. No Agent connection.
+	probe := func(want int) {
+		rec := httptest.NewRecorder()
+		edgeShellHandler(s.auth, nil, s).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/", nil))
+		if rec.Code != want {
+			t.Fatalf("shell route %d, want %d", rec.Code, want)
+		}
+	}
+	probe(400)
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	peer := vpnPeerLease{publicKey: "agent-key", virtualIP: "10.255.0.8/32"}
+	status := "interface: " + w.interfaceName + "\n  public key: " + w.serverPublic + "\npeer: " + peer.publicKey + "\n  allowed ips: " + peer.virtualIP
+	for _, body := range []string{status, strings.Replace(status, w.serverPublic, "foreign", 1), "standby"} {
+		done := make(chan error, 1)
+		go func() {
+			for range 2 {
+				conn, e := ln.Accept()
+				if e != nil {
+					done <- e
+					return
+				}
+				var req map[string]any
+				e = json.NewDecoder(conn).Decode(&req)
+				if e == nil && req["command"] != "status" {
+					e = errors.New("unexpected daemon mutation")
+				}
+				if e == nil {
+					e = json.NewEncoder(conn).Encode(map[string]any{"returncode": 0, "stdout": body})
+				}
+				conn.Close()
+				if e != nil {
+					done <- e
+					return
+				}
+			}
+			done <- nil
+		}()
+		ready, err := w.peerListenerReadyLocked()
+		route := edgeShellPeerPresent(t.Context(), peer, w)
+		if ready != (status == body) || (err == nil) != ready || route != ready {
+			t.Fatal("listener identity or ownership")
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("BOREALIS_WIREGUARD_CONTROL_SOCKET", "")
+	probe(503)
+	if code, _, _ := w.runCommand([]string{"wg", "show", w.interfaceName}); code == 0 {
+		t.Fatal("missing socket")
+	}
+	t.Setenv("BOREALIS_WIREGUARD_CONTROL_SOCKET", socket)
+	s.persistent = false
+	s.sessionsByAgent["fixture"] = &vpnSession{AgentID: "fixture", State: "active"}
+	if s.sharedSession(t.Context(), "fixture") != nil || s.requestAgentStart(t.Context(), "fixture", true, "", nil) != nil || s.disconnect(t.Context(), "fixture", "", true) {
+		t.Fatal("volatile peer used")
+	}
+	if err := os.Remove(w.privateKeyPath); err != nil {
+		t.Fatal(err)
+	}
+	s.auth.initialWireGuard = initialWireGuardBinding{}
+	if v := newVPNTunnelService(s.auth).wg.(*wireGuardRuntime); !v.protected || v.serverPublic != "" || v.serverPrivate != "" {
+		t.Fatal("missing key fallback")
+	}
+	if _, err := os.Stat(w.privateKeyPath); !os.IsNotExist(err) {
+		t.Fatal("regenerated local keys")
+	}
 }

@@ -4,12 +4,19 @@ import (
 	"context"
 	"crypto/rand"
 	"database/sql"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 )
+
+// The fresh initializer shares the table and indexes. Only ordinary
+// bootstrap retains the legacy column repairs between these statements.
+//
+//go:embed site_agent_install_links.sql
+var agentInstallLinkSchema string
 
 type agentInstallLinkRecord struct {
 	ID               int64
@@ -40,6 +47,24 @@ func (s *postgresOperatorStore) ensureAgentInstallLinkSchema(ctx context.Context
 		return errors.Join(errOperatorStoreDown, err)
 	}
 	defer conn.Close()
+	// The protected application has no schema ownership. Verify the actual
+	// columns and active-link uniqueness before reusing the bootstrap result.
+	if _, protected := s.db.Driver().(protectedDriver); protected {
+		var ready bool
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(
+  SELECT 1 FROM pg_catalog.pg_index i
+  WHERE i.indrelid='engine.site_agent_install_links'::regclass
+  AND i.indexrelid='engine.idx_site_agent_install_links_active'::regclass
+  AND i.indisvalid AND i.indisunique AND i.indisready
+  AND pg_get_indexdef(i.indexrelid,1,true)='site_id' AND pg_get_indexdef(i.indexrelid,2,true)='platform'
+  AND i.indnkeyatts=2 AND pg_get_expr(i.indpred,i.indrelid)='(revoked_at = 0)')
+  AND NOT EXISTS(SELECT id,site_id,platform,artifact_id,link_nonce,issued_at,expires_at,revoked_at,download_count,last_downloaded_at
+    FROM engine.site_agent_install_links WHERE false)`).Scan(&ready); err != nil || !ready {
+			return errAgentInstallLinkSchemaPending
+		}
+		s.agentInstallLinkSchemaOK = true
+		return nil
+	}
 	if _, err := conn.ExecContext(ctx, `CREATE SCHEMA IF NOT EXISTS engine`); err != nil {
 		return err
 	}
@@ -57,19 +82,9 @@ func (s *postgresOperatorStore) ensureAgentInstallLinkSchema(ctx context.Context
 	if !sitesReady {
 		return errAgentInstallLinkSchemaPending
 	}
+	create := strings.Split(strings.Trim(agentInstallLinkSchema, ";\r\n"), ";")
 	statements := []string{
-		`CREATE TABLE IF NOT EXISTS engine.site_agent_install_links (
-			id BIGSERIAL PRIMARY KEY,
-			site_id BIGINT NOT NULL REFERENCES engine.sites(id) ON DELETE CASCADE,
-			platform TEXT NOT NULL,
-			artifact_id TEXT NOT NULL,
-			link_nonce TEXT NOT NULL,
-			issued_at BIGINT NOT NULL DEFAULT 0,
-			expires_at BIGINT NOT NULL DEFAULT 0,
-			revoked_at BIGINT NOT NULL DEFAULT 0,
-			download_count BIGINT NOT NULL DEFAULT 0,
-			last_downloaded_at BIGINT NOT NULL DEFAULT 0
-		)`,
+		create[0],
 		`ALTER TABLE engine.site_agent_install_links ADD COLUMN IF NOT EXISTS site_id BIGINT REFERENCES engine.sites(id) ON DELETE CASCADE`,
 		`ALTER TABLE engine.site_agent_install_links ADD COLUMN IF NOT EXISTS platform TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE engine.site_agent_install_links ADD COLUMN IF NOT EXISTS artifact_id TEXT NOT NULL DEFAULT ''`,
@@ -79,9 +94,8 @@ func (s *postgresOperatorStore) ensureAgentInstallLinkSchema(ctx context.Context
 		`ALTER TABLE engine.site_agent_install_links ADD COLUMN IF NOT EXISTS revoked_at BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE engine.site_agent_install_links ADD COLUMN IF NOT EXISTS download_count BIGINT NOT NULL DEFAULT 0`,
 		`ALTER TABLE engine.site_agent_install_links ADD COLUMN IF NOT EXISTS last_downloaded_at BIGINT NOT NULL DEFAULT 0`,
-		`CREATE INDEX IF NOT EXISTS idx_site_agent_install_links_site ON engine.site_agent_install_links(site_id, platform, artifact_id)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_site_agent_install_links_active ON engine.site_agent_install_links(site_id, platform) WHERE revoked_at = 0`,
 	}
+	statements = append(statements, create[1:]...)
 	for _, statement := range statements {
 		if _, err := conn.ExecContext(ctx, statement); err != nil {
 			return err

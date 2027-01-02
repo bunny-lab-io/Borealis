@@ -58,6 +58,11 @@ type AgentStateSection struct {
 }
 
 type AgentUpdateSection struct {
+	// Keep the local record across explicit enrollment without importing a
+	// former installation's finished hourly job into a new Engine.
+	PreviousEnrollment bool `json:"previous_enrollment,omitempty"`
+	// Correlate the local updater across a restart without copying its grant.
+	WorkerBinding        string             `json:"worker_binding,omitempty"`
 	OperationID          string             `json:"operation_id,omitempty"`
 	Kind                 string             `json:"kind,omitempty"`
 	Source               string             `json:"source,omitempty"`
@@ -75,6 +80,21 @@ type AgentUpdateSection struct {
 	LastError            string             `json:"last_error,omitempty"`
 	RecoveryAttempts     int                `json:"recovery_attempts,omitempty"`
 	Events               []AgentUpdateEvent `json:"events,omitempty"`
+}
+
+func (u AgentUpdateSection) completedHourlyCheck() bool {
+	if u.Source != "hourly_update_checker" || u.WorkerBinding != "" || u.CompletedAt <= 0 {
+		return false
+	}
+	switch u.Status {
+	case "success", "failed", "timed_out":
+		return true
+	}
+	return false
+}
+
+func (u AgentUpdateSection) ReportInHeartbeat() bool {
+	return strings.TrimSpace(u.OperationID) != "" && !(u.PreviousEnrollment && u.completedHourlyCheck())
 }
 
 type AgentUpdateEvent struct {
@@ -122,15 +142,16 @@ type TrustSection struct {
 }
 
 type RemoteOpsSection struct {
-	Available       bool   `json:"available"`
-	SiteID          int    `json:"site_id,omitempty"`
-	WorkerGUID      string `json:"worker_guid,omitempty"`
-	RouteGeneration int64  `json:"route_generation,omitempty"`
-	RoutePathPrefix string `json:"route_path_prefix,omitempty"`
-	BaseURL         string `json:"base_url,omitempty"`
-	SocketURL       string `json:"socket_url,omitempty"`
-	Reason          string `json:"reason,omitempty"`
-	UpdatedAt       int64  `json:"updated_at,omitempty"`
+	Available             bool   `json:"available"`
+	RequireWorkerRouteAck bool   `json:"require_worker_route_ack,omitempty"`
+	SiteID                int    `json:"site_id,omitempty"`
+	WorkerGUID            string `json:"worker_guid,omitempty"`
+	RouteGeneration       int64  `json:"route_generation,omitempty"`
+	RoutePathPrefix       string `json:"route_path_prefix,omitempty"`
+	BaseURL               string `json:"base_url,omitempty"`
+	SocketURL             string `json:"socket_url,omitempty"`
+	Reason                string `json:"reason,omitempty"`
+	UpdatedAt             int64  `json:"updated_at,omitempty"`
 }
 
 type DependencyStateSection struct {
@@ -273,7 +294,7 @@ func NormalizeDependencyName(value string) string {
 
 func Load(path string) (AgentConfig, error) {
 	var cfg AgentConfig
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfg = Default()
@@ -317,7 +338,7 @@ func SaveWithWriter(path string, writer string, cfg *AgentConfig) error {
 		if cfg != nil {
 			if current, err := loadUnlocked(path); err == nil {
 				mergeNewerLiveness(&cfg.Agent.Liveness, current.Agent.Liveness)
-				mergeNewerUpdateState(&cfg.Agent.Update, current.Agent.Update)
+				mergeNewerUpdateState(&cfg.Agent, &current.Agent)
 				mergeNewerDependencyState(&cfg.Agent.DependencyState, current.Agent.DependencyState)
 				if current.Agent.State.Revision > cfg.Agent.State.Revision {
 					cfg.Agent.State.Revision = current.Agent.State.Revision
@@ -423,7 +444,7 @@ func saveUnlocked(path string, cfg *AgentConfig, writer string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := replaceConfigFile(tmpPath, path); err != nil {
 		return err
 	}
 	return RestrictFile(path)
@@ -450,7 +471,7 @@ func UpdateWithWriter(path string, writer string, update func(*AgentConfig)) err
 
 func loadUnlocked(path string) (AgentConfig, error) {
 	var cfg AgentConfig
-	data, err := os.ReadFile(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			cfg = Default()
@@ -561,12 +582,21 @@ func mergeNewerDependencyState(target *map[string]DependencyStateSection, curren
 	}
 }
 
-func mergeNewerUpdateState(target *AgentUpdateSection, current AgentUpdateSection) {
-	if target == nil {
-		return
+func mergeNewerUpdateState(target, current *AgentSection) {
+	disk, pending := &current.Update, &target.Update
+	same := disk.OperationID != "" && disk.OperationID == pending.OperationID
+	historical := same && (disk.PreviousEnrollment || pending.PreviousEnrollment)
+	// A startup snapshot can predate several progress writes in one Unix
+	// second. Break ties within one operation using the serialized revision.
+	stale := same && current.State.Revision > target.State.Revision
+	if disk.UpdatedAt > pending.UpdatedAt || (stale && disk.UpdatedAt == pending.UpdatedAt) {
+		*pending = *disk
+		if stale && current.InstalledBuildID != "" && current.InstalledBuildID == disk.InstalledBuildAfter {
+			target.InstalledBuildID = current.InstalledBuildID
+		}
 	}
-	if current.UpdatedAt > target.UpdatedAt {
-		*target = current
+	if historical {
+		pending.PreviousEnrollment = true
 	}
 }
 
@@ -604,6 +634,9 @@ func (c *AgentConfig) ApplyDefaults() {
 }
 
 func (c *AgentConfig) ResetAuthForEnrollment() {
+	if strings.TrimSpace(c.EnrollmentCode) != "" && c.Agent.Update.OperationID != "" && c.Agent.Update.completedHourlyCheck() {
+		c.Agent.Update.PreviousEnrollment = true
+	}
 	c.Tokens = TokenSection{}
 	c.RemoteOps = RemoteOpsSection{}
 }

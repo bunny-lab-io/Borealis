@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/x509"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -366,7 +367,7 @@ func TestDeviceServiceActionRetriesTransientSocketGap(t *testing.T) {
 		}
 		eventAttempts++
 		if eventAttempts == 1 {
-			_ = json.NewEncoder(w).Encode(map[string]any{"emitted": false})
+			_ = json.NewEncoder(w).Encode(map[string]any{"emitted": false, "queued": false})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"emitted": true})
@@ -801,6 +802,31 @@ func TestDeviceSoftwareUninstallQueuesSignedQuickJob(t *testing.T) {
 	}
 	if response["status"] != "queued" || response["job_id"].(float64) != 4242 || response["script_name"] != "Uninstall - Contoso Agent" {
 		t.Fatalf("unexpected response %#v", response)
+	}
+}
+
+func TestLinuxSoftwareAuditAndDispatchStayInventoryOnly(t *testing.T) {
+	for _, tc := range []struct{ os, source string }{
+		{"Ubuntu 24.04 LTS", "dpkg"}, {"Fedora Linux", "rpm"}, {"CachyOS", "pacman"},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			field := func(value string) sql.NullString { return sql.NullString{String: value, Valid: true} }
+			row := softwareAuditPayload(softwareAuditRow{
+				Name: field("example"), Version: field("1:2.3-4"), Source: field(tc.source),
+				OperatingSystem: field(tc.os), MetadataJSON: field(`{"quiet_uninstall_string":"example"}`),
+			})
+			if row["name"] != "example" || row["version"] != "1:2.3-4" || row["source"] != tc.source ||
+				row["platform"] != "linux" || row["uninstall"].(map[string]any)["supported"] != false {
+				t.Fatalf("unexpected inventory: %#v", row)
+			}
+			// Even stale Windows metadata must not create activity or reach a worker.
+			snapshot := softwareOverrideContext{Hostname: "linux-fixture", OperatingSystem: tc.os}
+			entry := map[string]any{"name": "example", "source": "local_installed", "metadata": map[string]any{"quiet_uninstall_string": "example"}}
+			_, status, failure := queueSoftwareUninstall(context.Background(), nil, nil, operatorProfile{}, snapshot, entry, "")
+			if status != http.StatusBadRequest || failure["error"] != "unsupported_platform" {
+				t.Fatalf("wrong platform disposition: %d %#v", status, failure)
+			}
+		})
 	}
 }
 

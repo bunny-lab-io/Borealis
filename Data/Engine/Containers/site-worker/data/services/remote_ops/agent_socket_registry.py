@@ -97,7 +97,9 @@ class AgentSocketRegistry:
                     self._sid_by_host_mode.pop(route, None)
             self._sid_by_agent[agent_id] = sid
             self._agent_by_sid[sid] = agent_id
-            host_key = normalize_host_key(hostname or infer_hostname_from_agent_id(agent_id))
+            # Routing folds case. Activity History uses the registered device name verbatim.
+            registered_hostname = hostname or infer_hostname_from_agent_id(agent_id)
+            host_key = normalize_host_key(registered_hostname)
             mode_key = normalize_service_mode(service_mode)
             previous_route = self._host_mode_by_sid.pop(sid, None)
             if previous_route and self._sid_by_host_mode.get(previous_route) == sid:
@@ -112,9 +114,17 @@ class AgentSocketRegistry:
             self._meta_by_sid[sid] = {
                 "guid": str(guid or infer_guid_from_agent_id(agent_id)).strip().upper(),
                 "hostname": host_key,
+                "registered_hostname": registered_hostname,
                 "service_mode": mode_key,
                 "helper_contexts": normalize_helper_contexts(helper_contexts),
             }
+
+    def owns_connection(self, agent_id: str, sid: str, guid: str, hostname: str) -> bool:
+        """Match one live socket without copying the entire Site's inventory."""
+        with self._lock:
+            meta = self._meta_by_sid.get(sid, {})
+            return (self._sid_by_agent.get(agent_id) == sid
+                    and meta.get("guid") == guid and meta.get("hostname") == hostname)
 
     def snapshot(self) -> Dict[str, Dict[str, Any]]:
         with self._lock:
@@ -128,6 +138,7 @@ class AgentSocketRegistry:
                 "sid": str(sid),
                 "guid": str(meta.get("guid") or ""),
                 "hostname": str(meta.get("hostname") or ""),
+                "registered_hostname": str(meta.get("registered_hostname") or ""),
                 "service_mode": str(meta.get("service_mode") or ""),
                 "helper_contexts": list(normalize_helper_contexts(meta.get("helper_contexts"))),
             }
@@ -198,9 +209,9 @@ class AgentSocketRegistry:
             self.logger.debug("Failed to call %s for agent_id=%s", event, agent_id, exc_info=True)
             return None
 
-    def emit_to_host(self, hostname: str, service_mode: str, event: str, payload: Any) -> bool:
+    def emit_to_host(self, hostname: str, service_mode: str, event: str, payload: Any, *, expected_sid: str | None = None) -> bool:
         sid = self._resolve_sid_for_host_mode(hostname, service_mode)
-        if not sid:
+        if not sid or (expected_sid is not None and sid != expected_sid):
             return False
         try:
             self.socketio.emit(event, payload, to=sid)
@@ -215,9 +226,10 @@ class AgentSocketRegistry:
             )
             return False
 
-    def call_to_host(self, hostname: str, service_mode: str, event: str, payload: Any, *, timeout: float = 30.0) -> Any:
+    def call_to_host(self, hostname: str, service_mode: str, event: str, payload: Any, *, timeout: float = 30.0,
+                     expected_sid: str | None = None) -> Any:
         sid = self._resolve_sid_for_host_mode(hostname, service_mode)
-        if not sid or not hasattr(self.socketio, "call"):
+        if not sid or (expected_sid is not None and sid != expected_sid) or not hasattr(self.socketio, "call"):
             return None
         try:
             return self.socketio.call(event, payload, to=sid, timeout=timeout)

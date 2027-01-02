@@ -2,6 +2,10 @@ package deviceaudit
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -181,5 +185,54 @@ func TestAuditorCollectProducesShape(t *testing.T) {
 	}
 	if snapshot.Health.StatusCode == "" {
 		t.Fatalf("health missing: %#v", snapshot.Health)
+	}
+}
+
+const logicalFixture = `[{"DeviceID":"C:","Size":256,"FreeSpace":128},{"DeviceID":"D:","Size":512,"FreeSpace":384}]`
+
+func TestWindowsStorageInventoryRecords(t *testing.T) {
+	const details = `[{"DeviceID":"C:","MediaType":"SSD","Size":256,"FreeSpace":128},{"DeviceID":"D:","MediaType":"HDD","Size":512,"FreeSpace":384}]`
+	full, err := windowsStorageRows(logicalFixture+"\r\n"+details, nil)
+	if err != nil || len(full) != 2 || full[0]["MediaType"] != "SSD" || full[1]["MediaType"] != "HDD" {
+		t.Fatalf("lost disk details: %v %v", full, err)
+	}
+	for _, tc := range []struct {
+		out    string
+		runErr error
+	}{
+		{logicalFixture, context.DeadlineExceeded},
+		{logicalFixture + "\n" + details[:13], context.DeadlineExceeded},
+		{logicalFixture + "\n" + details[:13], nil},
+		{logicalFixture + "\n[]", nil},
+	} {
+		rows, err := windowsStorageRows(tc.out, tc.runErr)
+		if err == nil || len(rows) != 2 || rows[0]["DeviceID"] != "C:" || asInt64(rows[1]["FreeSpace"]) != 384 || rows[1]["MediaType"] != nil {
+			t.Fatalf("lost capacity or concealed partial result: %v %v", rows, err)
+		}
+		if tc.runErr != nil && !errors.Is(err, tc.runErr) {
+			t.Fatal("lost timeout cause")
+		}
+	}
+	for _, bad := range []string{"", "null", "[{\"DeviceID\":", logicalFixture[:13] + "\n" + details} {
+		if rows, err := windowsStorageRows(bad, context.DeadlineExceeded); rows != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("accepted incomplete logical inventory: %v %v", rows, err)
+		}
+	}
+}
+
+func TestWindowsStorageInterruptedAfterCapacity(t *testing.T) {
+	if os.Getenv("BOREALIS_TEST_STORAGE_OUTPUT") == "fixture" {
+		fmt.Println(logicalFixture)
+		fmt.Print("[{")
+		os.Exit(3)
+	}
+	t.Setenv("BOREALIS_TEST_STORAGE_OUTPUT", "fixture")
+	out, err := commandOutput(context.Background(), os.Args[0], "-test.run=^TestWindowsStorageInterruptedAfterCapacity$")
+	if err == nil {
+		t.Fatal("expected failed enrichment")
+	}
+	rows, detail := windowsStorageRows(out, err)
+	if len(rows) != 2 || !errors.Is(detail, err) || !strings.Contains(detail.Error(), "storage details") {
+		t.Fatalf("expected partial audit after interrupted command, got %v %v", rows, detail)
 	}
 }

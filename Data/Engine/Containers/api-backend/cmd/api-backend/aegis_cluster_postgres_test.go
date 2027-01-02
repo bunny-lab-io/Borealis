@@ -99,6 +99,42 @@ func TestAegisClusterPostgresRenewedHolderUnlocksJoiningReplica(t *testing.T) {
 	if db.Stats().InUse != 0 {
 		t.Fatal("key verification leaked a database connection")
 	}
+	// A storage remount replaces every API process. Only the scheduler
+	// retains the verified key. Exercise both directions over real mTLS.
+	t.Setenv("BOREALIS_SCHEDULER_LEADERSHIP_ELIGIBLE", "true")
+	scheduler := schedulerAegisPeer(db)
+	scheduler.aegisTLS = joiningTLS.loader
+	t.Setenv("BOREALIS_AEGIS_CLUSTER_PORT", "0")
+	listener, stopped, err := startAegisClusterKeyServer(scheduler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		listener.Close()
+		if err := <-stopped; err != nil {
+			t.Error(err)
+		}
+	}()
+	_, schedulerPort, err := net.SplitHostPort(listener.Addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOREALIS_AEGIS_CLUSTER_PORT", schedulerPort)
+	if n, err := fanoutAegisClusterKey(ctx, source); err != nil || n != 1 {
+		t.Fatal("scheduler did not receive key", n, err)
+	}
+	holder.clearActiveKey()
+	joining.clearActiveKey()
+	t.Setenv("BOREALIS_AEGIS_CLUSTER_PORT", port)
+	if n, err := fanoutAegisClusterKey(ctx, scheduler); err != nil || n != 1 {
+		t.Fatal("scheduler did not restore API", n, err)
+	}
+	restored, err := joining.activeKey()
+	if err != nil || !bytes.Equal(restored, key) {
+		t.Fatal("API did not recover original key", err)
+	}
+	zeroBytes(restored)
+	scheduler.aegis.(*goAegisService).clearActiveKey()
 	// TLS authentication alone cannot install a key failing database verification.
 	joining.setActiveKey(nil)
 	holder.setActiveKey(bytes.Repeat([]byte{7}, aegisKeyLength))

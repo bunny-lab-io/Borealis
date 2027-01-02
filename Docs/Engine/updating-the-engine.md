@@ -1,32 +1,31 @@
 # Updating the Engine
-Use this page when moving an existing standalone Borealis Engine host to exact stable release.
+Use this page to update a standalone Engine installed from the first clustering release or a compatible later stable release.
+
+!!! warning "Check the original installation first"
+    Earlier standalone releases, including `2026.08.7`, have no supported in-place upgrade to the clustering generation. Keep the original installation, data and recovery material intact. [Install a new Engine](deploying-the-engine.md) on a clean host with independent storage and trust. Do not point the new installer at the old database, copy the old checkout over it or use restore as a migration procedure.
+
+Back up the database and recovery material off the host. Record an existing device or Site for verification. Use the original installation directory and network mode for a compatible update. If the launcher cannot determine membership or database ownership, stop and recover access to the original installation. Changing directories or removing an existing volume is unsafe.
 
 !!! warning "Clustered Engines"
     Do not run host-by-host `git pull` or direct production deploy on clustered Engine. Use **Admin > Cluster Management > Updates** so Borealis pins immutable release SHA, drains one node, transfers roles, validates candidate, and restores service before moving to next node. See [Managing Engine Clusters](managing-engine-clusters.md).
 
+After a clustered update changes the Site Worker software, a worker finishes its current work before Borealis replaces it. Agents reconnect to the new worker automatically. You can follow the move on the **Nodes** tab in **Cluster Management**.
+
 !!! info "Expected path"
     Run these commands from Engine host. Choose release version explicitly and keep same network mode used during install. Standalone bootstrap verifies selected identity but does not choose version for operator; Cluster Management separately limits cluster choices to compatible same-or-newer releases.
+
+Review the installer for your selected release before running the update command.
 
 === "Public"
 
     ```sh
-    BOREALIS_RELEASE="YYYY.MM.REVISION"
-    curl --fail --location --proto '=https' --tlsv1.2 \
-      --output Install-Engine.sh \
-      "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh"
-    less Install-Engine.sh
-    sudo bash Install-Engine.sh --release "${BOREALIS_RELEASE}" --network-mode public
+    BOREALIS_RELEASE="YYYY.MM.REVISION" && curl --fail --location --proto '=https' --tlsv1.2 --output Install-Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh" && sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode public
     ```
 
 === "Local"
 
     ```sh
-    BOREALIS_RELEASE="YYYY.MM.REVISION"
-    curl --fail --location --proto '=https' --tlsv1.2 \
-      --output Install-Engine.sh \
-      "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh"
-    less Install-Engine.sh
-    sudo bash Install-Engine.sh --release "${BOREALIS_RELEASE}" --network-mode local
+    BOREALIS_RELEASE="YYYY.MM.REVISION" && curl --fail --location --proto '=https' --tlsv1.2 --output Install-Engine.sh "https://github.com/bunny-lab-io/Borealis/releases/download/${BOREALIS_RELEASE}/Install-Engine.sh" && sudo bash Install-Engine.sh --release "$BOREALIS_RELEASE" --network-mode local
     ```
 
 Installer requires stable `YYYY.MM.REVISION` or `YYYY.MM.REVISION.HOTFIX` tag backed by published, non-prerelease, immutable GitHub release. It verifies release assets and exact tag commit before replacing checked-out source. No stable update command resolves `latest` or falls back to `main`.
@@ -62,6 +61,10 @@ When only Agent source changed, use `bash Engine.sh --redeploy-agent-binaries` f
         sudo bash Engine.sh --network-mode local deploy dev
         ```
 
+## Verify the update
+
+Sign in with your existing administrator account. Verify the installed version, the device or Site you recorded and Agent connectivity. For a supported move from standalone to clustered operation, follow [Managing Engine Clusters](managing-engine-clusters.md) after the standalone checks pass.
+
 ??? example "Detailed Codex Breakdown"
 
     ### Related documentation
@@ -80,6 +83,10 @@ When only Agent source changed, use `bash Engine.sh --redeploy-agent-binaries` f
 
     ### Runtime behavior
 
+    - A clustered update pins the action image at submission. The starting image must support the applicable startup recovery behavior. A replacement node manager can briefly leave a Job with an unusable single-file socket mount. For `InspectCandidateHealth` only, a failed Unix dial to the default socket before dispatch (access denied, refused or absent) exits 128. The existing update Job allows one new Pod to remount the socket. A failed health response, ambiguous request or mutation does not use this retry.
+    - For a halted candidate soak, compare Job exit status and timestamps with the node-manager service journal. Check the socket type and owner after restart. Preserve the drain and operation identity. Use the authenticated operation retry only after the cause has cleared and the serving management route is available. Never substitute a candidate endpoint, change socket permissions or force promotion.
+
+    - The verified launcher runs the membership gate from `main` before bootstrap, sync and ownership changes. An empty cluster-state table on the original K3s-owned database permits current-generation standalone redeployment. A failed query never authorizes a deployment. The read-only legacy probe distinguishes a known earlier schema for diagnostics only. A missing owner, retained claim or ambiguous host blocks eligibility. Keep the managed cluster path and schema phases separate.
     - Stable update starts from exact `Install-Engine.sh` release asset. Bootstrap requires immutable, published, non-prerelease GitHub release; verifies GitHub asset digests plus manifest release, repository, Linux platform, artifact URLs, sizes, and hashes; resolves tag commit SHA; then calls `Engine.sh --release VERSION --release-sha COMMIT_SHA`.
     - Stable `Engine.sh` sync fetches exact tag and refuses missing, malformed, or mismatched release/SHA identity. It never resolves latest tag and never falls back to mutable branch.
     - Development repo sync requires explicit `--release-channel unstable`; ref defaults to `main` when developer does not provide `--repo-branch`.

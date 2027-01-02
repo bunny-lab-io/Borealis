@@ -453,7 +453,7 @@ func (s *postgresOperatorStore) updateAgentHeartbeat(ctx context.Context, device
 		updates["agent_update_target_build_id"] = cleanText(updateStatus["target_build_id"])
 		updates["agent_update_state"] = cleanText(updateStatus["state"])
 		updates["agent_update_error"] = cleanText(updateStatus["last_error"])
-		updates["agent_update_source"] = cleanText(updateStatus["last_source"])
+		updates["agent_update_source"] = agentUpdateStatusSource(updateStatus)
 	}
 	incomingRoleHealth, hasRoleHealth := payload["agent_role_health"]
 	incomingMetadataFields, hasMetadataFields := payload["metadata_fields"]
@@ -512,6 +512,13 @@ func (s *postgresOperatorStore) updateAgentHeartbeat(ctx context.Context, device
 	if err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
+	var assignment map[string]any
+	if clusterWorkerRoutesEnabled() && siteID != nil {
+		assignment, err = heartbeatWorkerAssignment(ctx, tx, *siteID)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, http.StatusInternalServerError, err
 	}
@@ -534,7 +541,20 @@ func (s *postgresOperatorStore) updateAgentHeartbeat(ctx context.Context, device
 		"metadata_field_acks":         metadataSync["acks"],
 		agentUpdateProgressChangedKey: updateProgressChanged,
 	}
+	if assignment != nil {
+		response["worker_assignment"] = assignment
+	}
 	return response, http.StatusOK, nil
+}
+
+// Renew only the single native placement on a serving member. A heartbeat
+// from the Agent is still recorded when its Site Worker has been withdrawn.
+func heartbeatWorkerAssignment(ctx context.Context, db clusterAutomaticRecoveryReader, site int64) (map[string]any, error) {
+	route, err := servingWorkerRoute(ctx, db, &site)
+	if err != nil || route == nil {
+		return nil, err
+	}
+	return map[string]any{"worker_guid": route.WorkerGUID, "site_id": site, "route_generation": route.Generation}, nil
 }
 
 func (s *postgresOperatorStore) updateAgentStatus(ctx context.Context, deviceCtx deviceBearerAuthContext, payload map[string]any) (agentStatusUpdateResult, int, error) {

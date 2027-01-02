@@ -558,3 +558,73 @@ func TestUnixPermissions(t *testing.T) {
 		t.Fatalf("dir mode = %o, want 700", got)
 	}
 }
+
+func TestEnrollmentSeparatesSettledHourlyUpdateWithoutErasingHistory(t *testing.T) {
+	for _, status := range []string{"success", "failed", "timed_out"} {
+		t.Run(status, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), FileName)
+			cfg := Default()
+			cfg.Agent.Update = AgentUpdateSection{
+				OperationID: "prior", Source: "hourly_update_checker", Status: status, StartedAt: 100, UpdatedAt: 102, CompletedAt: 102,
+				Events: []AgentUpdateEvent{{PhaseID: "finished", AgentTimestamp: 102, TerminalStatus: status}},
+			}
+			if err := Save(path, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			stale := cfg
+			if !cfg.Agent.Update.ReportInHeartbeat() {
+				t.Fatal("ordinary reconnect must replay progress")
+			}
+			cfg.EnrollmentCode = "fixture"
+			cfg.ResetAuthForEnrollment()
+			if err := Save(path, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			// A writer still holding the former update cannot revive its receipt.
+			mergeNewerUpdateState(&stale.Agent, &cfg.Agent)
+			if stale.Agent.Update.ReportInHeartbeat() {
+				t.Fatal("stale writer resurrected historical activity")
+			}
+			loaded, err := Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			u := loaded.Agent.Update
+			if u.ReportInHeartbeat() {
+				t.Fatal("re-enrollment replayed old update")
+			}
+			if u.OperationID != "prior" || len(u.Events) != 1 || u.Events[0].TerminalStatus != status {
+				t.Fatal("lost previous evidence")
+			}
+			if !(AgentUpdateSection{OperationID: "next", Source: "hourly_update_checker", Status: "success", CompletedAt: 105}).ReportInHeartbeat() {
+				t.Fatal("new update did not report")
+			}
+		})
+	}
+}
+
+func TestEnrollmentPreservesOutstandingAndOwnedUpdateProgress(t *testing.T) {
+	for _, op := range []AgentUpdateSection{
+		{OperationID: "operator", Status: "success", Source: "operator_initiated", CompletedAt: 11},
+		{OperationID: "bound", WorkerBinding: "fixture", Status: "failed", Source: "hourly_update_checker", CompletedAt: 11},
+		{OperationID: "unknown", Status: "awaiting_health", Source: "hourly_update_checker"},
+		{OperationID: "partial", Status: "failed", Source: "hourly_update_checker"},
+	} {
+		cfg := Default()
+		cfg.Agent.Update = op
+		cfg.EnrollmentCode = "fixture"
+		cfg.ResetAuthForEnrollment()
+		if !cfg.Agent.Update.ReportInHeartbeat() {
+			t.Fatalf("suppressed %s", op.OperationID)
+		}
+	}
+}
+
+func TestStaleConfigurationRevisionDoesNotRejectNewUpdateRequest(t *testing.T) {
+	disk := AgentSection{State: AgentStateSection{Revision: 42}, Update: AgentUpdateSection{OperationID: "prior", UpdatedAt: 500, Status: "success", PreviousEnrollment: true}}
+	next := AgentSection{State: AgentStateSection{Revision: 41}, Update: AgentUpdateSection{OperationID: "next", UpdatedAt: 500, Status: "requested"}}
+	mergeNewerUpdateState(&next, &disk)
+	if next.Update.OperationID != "next" || next.Update.Status != "requested" || next.Update.PreviousEnrollment {
+		t.Fatal("previous operation overwrote new request")
+	}
+}

@@ -48,6 +48,7 @@ export function inferShellKind(device) {
     fingerprint.includes("rhel") ||
     fingerprint.includes("fedora") ||
     fingerprint.includes("suse") ||
+    fingerprint.includes("cachyos") ||
     fingerprint.includes("alpine")
   ) {
     return "bash";

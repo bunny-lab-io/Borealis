@@ -20,6 +20,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"borealis/api-backend/internal/engineidentity"
 )
 
 const (
@@ -57,6 +59,7 @@ type agentTokenRefreshResult struct {
 }
 
 type agentWorkerRoute struct {
+	podUID          string
 	WorkerGUID      string
 	SiteID          int64
 	RoutePathPrefix string
@@ -78,12 +81,39 @@ type dpopVerifier struct {
 	now     func() time.Time
 }
 
-func registerAgentTokenRoutes(mux *http.ServeMux, auth *authService, broadcaster agentStatusBroadcaster) error {
+func registerAgentTokenRoutes(mux *http.ServeMux, auth *authService, broadcaster agentStatusBroadcaster, engineSecretPath string) error {
+	var identity *engineidentity.Material
+	if protectedBuild {
+		root := filepath.Dir(engineSecretPath)
+		tokenPath, e1 := agentJWTKeyPath()
+		scriptPath, e2 := scriptSigningKeyPath()
+		if e1 != nil || e2 != nil || tokenPath != filepath.Join(root, engineidentity.AgentJWTPath) ||
+			scriptPath != filepath.Join(root, engineidentity.ScriptKeyPath) || engineSecretPath != filepath.Join(root, engineidentity.EngineSecretPath) {
+			return errBootstrapPassive
+		}
+		var err error
+		identity, err = processIdentityConsumer.LoadFrom(root)
+		if err != nil {
+			return errBootstrapPassive
+		}
+	}
 	signer, err := loadOrCreateAgentJWTSigner()
 	if err != nil {
 		return fmt.Errorf("failed to initialise agent JWT signer: %w", err)
 	}
-	scriptSigner, _ := loadOrCreateScriptSigner()
+	check := publishWorkerCredentials
+	if protectedBuild {
+		check = verifyExistingWorkerCredentials
+	}
+	if err := check(filepath.Dir(engineSecretPath), signer, auth.verifier.secret); err != nil {
+		return fmt.Errorf("Site Worker credential check failed: %w", err)
+	}
+	scriptSigner, err := loadOrCreateScriptSigner()
+	if protectedBuild && (err != nil || scriptSigner == nil || !identity.MatchesAPI(auth.verifier.secret, signer.privateKey, scriptSigner.privateKey)) {
+		return errBootstrapPassive
+	}
+	auth.workerInventorySigner = signer
+	registerRecoveryArtifactRead(mux, auth, signer)
 	verifier := &dpopVerifier{seenJTI: map[string]time.Time{}}
 	mux.HandleFunc("POST "+agentTokenRefreshRoutePath, agentTokenRefreshHandler(auth, signer, verifier))
 	registerAgentEnrollmentRoutes(mux, auth, signer, scriptSigner)
@@ -319,7 +349,10 @@ func (s *postgresOperatorStore) refreshAgentToken(ctx context.Context, request a
 	}, http.StatusOK, nil
 }
 
-func fetchAgentWorkerRoute(ctx context.Context, conn *sql.Conn, siteID int64) (*agentWorkerRoute, error) {
+func fetchAgentWorkerRoute(ctx context.Context, conn clusterAutomaticRecoveryReader, siteID int64) (*agentWorkerRoute, error) {
+	if clusterWorkerRoutesEnabled() {
+		return servingWorkerRoute(ctx, conn, &siteID)
+	}
 	var route agentWorkerRoute
 	err := conn.QueryRowContext(
 		ctx,
@@ -389,9 +422,10 @@ func buildAgentRemoteOpsRoutePayload(r *http.Request, siteID *int64, route *agen
 			reason = "site_worker_unavailable"
 		}
 		return map[string]any{
-			"available": false,
-			"site_id":   siteValue,
-			"reason":    reason,
+			"available":                false,
+			"require_worker_route_ack": clusterWorkerRoutesEnabled(),
+			"site_id":                  siteValue,
+			"reason":                   reason,
 		}
 	}
 	routeSiteID := route.SiteID
@@ -404,14 +438,15 @@ func buildAgentRemoteOpsRoutePayload(r *http.Request, siteID *int64, route *agen
 		"socket_io": joinURL(workerBase, "/socket.io/"),
 	}
 	return map[string]any{
-		"available":         true,
-		"site_id":           routeSiteID,
-		"worker_guid":       strings.TrimSpace(route.WorkerGUID),
-		"route_generation":  route.Generation,
-		"route_path_prefix": strings.TrimSpace(route.RoutePathPrefix),
-		"base_url":          urls["base"],
-		"socket_url":        urls["socket_io"],
-		"urls":              urls,
+		"available":                true,
+		"require_worker_route_ack": clusterWorkerRoutesEnabled(),
+		"site_id":                  routeSiteID,
+		"worker_guid":              strings.TrimSpace(route.WorkerGUID),
+		"route_generation":         route.Generation,
+		"route_path_prefix":        strings.TrimSpace(route.RoutePathPrefix),
+		"base_url":                 urls["base"],
+		"socket_url":               urls["socket_io"],
+		"urls":                     urls,
 	}
 }
 
@@ -468,20 +503,10 @@ func loadOrCreateAgentJWTSigner() (*agentJWTSigner, error) {
 	if err != nil {
 		return nil, err
 	}
-	if existing, err := os.ReadFile(keyPath); err == nil && len(existing) > 0 {
-		block, _ := pem.Decode(existing)
-		if block == nil {
-			return nil, fmt.Errorf("invalid PEM in %s", keyPath)
-		}
-		keyAny, err := x509.ParsePKCS8PrivateKey(block.Bytes)
-		if err != nil {
-			return nil, err
-		}
-		key, ok := keyAny.(ed25519.PrivateKey)
-		if !ok {
-			return nil, fmt.Errorf("agent JWT key is %T, expected Ed25519 private key", keyAny)
-		}
-		return newAgentJWTSignerFromKey(key)
+	if signer, err := readAgentJWTSigner(keyPath); err == nil {
+		return signer, nil
+	} else if protectedBuild || !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 
 	_, privateKey, err := ed25519.GenerateKey(rand.Reader)
@@ -496,11 +521,34 @@ func loadOrCreateAgentJWTSigner() (*agentJWTSigner, error) {
 		return nil, err
 	}
 	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+	if err := publishTokenFile(keyPath, pemBytes, true); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			// Another Engine process completed first use. Read its complete key.
+			return readAgentJWTSigner(keyPath)
+		}
 		return nil, err
 	}
-	_ = os.Chmod(keyPath, 0o600)
 	return newAgentJWTSignerFromKey(privateKey)
+}
+
+func readAgentJWTSigner(keyPath string) (*agentJWTSigner, error) {
+	existing, err := os.ReadFile(keyPath)
+	if err != nil {
+		return nil, err
+	}
+	block, _ := pem.Decode(existing)
+	if block == nil {
+		return nil, fmt.Errorf("invalid PEM in %s", keyPath)
+	}
+	keyAny, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	if err != nil {
+		return nil, err
+	}
+	key, ok := keyAny.(ed25519.PrivateKey)
+	if !ok {
+		return nil, fmt.Errorf("agent JWT key is %T, expected Ed25519 private key", keyAny)
+	}
+	return newAgentJWTSignerFromKey(key)
 }
 
 func agentJWTKeyPath() (string, error) {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -376,7 +377,8 @@ func TestWorkflowStartEditorResolveAndTriggerRoutes(t *testing.T) {
 	}
 }
 
-func TestInternalWorkflowStartRouteUsesInternalToken(t *testing.T) {
+func TestInternalWorkflowStartRouteRequiresEngineProof(t *testing.T) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge")
 	store := &fakeWorkflowStore{}
 	auth := testWorkflowAuth(store)
 	mux := http.NewServeMux()
@@ -388,7 +390,9 @@ func TestInternalWorkflowStartRouteUsesInternalToken(t *testing.T) {
 		t.Fatalf("expected 401, got %d", unauthorized.Code)
 	}
 
-	request := httptest.NewRequest(http.MethodPost, "/api/internal/job-scheduler/workflow/start", strings.NewReader(`{"workflow_guid":"flow-2","source_type":"scheduled_job","source_metadata":{"scheduled_job_run_id":7}}`))
+	body := `{"workflow_guid":"flow-2","source_type":"scheduled_job","source_metadata":{"scheduled_job_run_id":7}}`
+	request := httptest.NewRequest(http.MethodPost, "/api/internal/job-scheduler/workflow/start", strings.NewReader(body))
+	request.Header.Set(schedulerCredentialHeader, schedulerEngineProof(request, strconv.FormatInt(time.Now().Add(schedulerCredentialLifetime).Unix(), 10), []byte(body)))
 	request.Header.Set(internalTokenHeader, goInternalToken(auth.verifier.secret))
 	recorder := httptest.NewRecorder()
 	mux.ServeHTTP(recorder, request)

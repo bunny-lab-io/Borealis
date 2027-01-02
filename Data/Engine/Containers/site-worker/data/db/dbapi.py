@@ -407,7 +407,7 @@ class Connection:
         return row
 
 
-def connect(database: str, timeout: int = 15, **_kwargs: Any) -> Connection:
+def connect(database: str, timeout: int = 15, *, sslmode: str = "prefer", **_kwargs: Any) -> Connection:
     """Create a DB-API compatibility connection backed by the shared PostgreSQL engine."""
 
     database_text = str(database or "").strip()
@@ -416,5 +416,5 @@ def connect(database: str, timeout: int = 15, **_kwargs: Any) -> Connection:
             database_text = database_text[len("sqlite:///") :]
         raw = _stdlib_sqlite3.connect(database_text, timeout=timeout)
         return Connection(raw, dialect="sqlite")
-    manager = get_database_manager(database, connect_timeout=timeout)
+    manager = get_database_manager(database, connect_timeout=timeout, sslmode=sslmode)
     return Connection(manager.raw_connection(), dialect="postgresql")

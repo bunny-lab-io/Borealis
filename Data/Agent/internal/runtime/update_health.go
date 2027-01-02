@@ -20,6 +20,11 @@ func reconcileUpdateWithRoleHealth(configPath string, roleHealth map[string]any,
 		if !updateOperationAwaitingHealth(cfg.Agent.Update) {
 			return
 		}
+		running := agentconfig.NormalizeBuildID(buildID)
+		if target := cfg.Agent.Update.TargetBuildID; target != "" && target != running {
+			// A heartbeat from the outgoing process cannot attest to its successor.
+			return
+		}
 		now := time.Now().Unix()
 		appendAgentUpdateEvent(&cfg.Agent.Update, agentconfig.AgentUpdateEvent{
 			PhaseID:        "waiting_agent_reconnection",
@@ -73,6 +78,10 @@ func reconcileUpdateWithRoleHealth(configPath string, roleHealth map[string]any,
 		}
 		cfg.Agent.Update.UpdatedAt = now
 		cfg.Agent.Update.InstalledBuildAfter = agentconfig.NormalizeBuildID(firstNonEmpty(buildID, cfg.Agent.InstalledBuildID))
+		if cfg.Agent.Update.DeadlineAt > 0 && now > cfg.Agent.Update.DeadlineAt {
+			timeOutUpdateHealth(&cfg.Agent.Update, now)
+			return
+		}
 		if allHealthy {
 			cfg.Agent.Update.Status = "success"
 			cfg.Agent.Update.CompletedAt = now
@@ -94,21 +103,22 @@ func reconcileUpdateWithRoleHealth(configPath string, roleHealth map[string]any,
 			})
 			return
 		}
-		if cfg.Agent.Update.DeadlineAt > 0 && now > cfg.Agent.Update.DeadlineAt {
-			cfg.Agent.Update.Status = "timed_out"
-			cfg.Agent.Update.CompletedAt = now
-			cfg.Agent.Update.LastError = "Required Agent roles did not become healthy before update deadline."
-			appendAgentUpdateEvent(&cfg.Agent.Update, agentconfig.AgentUpdateEvent{
-				PhaseID:        "update_completed",
-				State:          "timed_out",
-				AgentTimestamp: now,
-				Summary:        "Update Timed Out",
-				Detail:         cfg.Agent.Update.LastError,
-				TerminalStatus: "timed_out",
-			})
-			return
-		}
 		cfg.Agent.Update.Status = "awaiting_health"
+	})
+}
+
+func timeOutUpdateHealth(update *agentconfig.AgentUpdateSection, now int64) {
+	update.UpdatedAt = now
+	update.Status = "timed_out"
+	update.CompletedAt = now
+	update.LastError = "Required Agent roles did not become healthy before update deadline."
+	appendAgentUpdateEvent(update, agentconfig.AgentUpdateEvent{
+		PhaseID:        "update_completed",
+		State:          "timed_out",
+		AgentTimestamp: now,
+		Summary:        "Update Timed Out",
+		Detail:         update.LastError,
+		TerminalStatus: "timed_out",
 	})
 }
 

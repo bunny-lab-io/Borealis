@@ -52,6 +52,9 @@ spec:
           imagePullPolicy: IfNotPresent
           args: [manager]
           env:
+            # Each eligible Engine runs a local API server backed by the same etcd quorum.
+            - {name: KUBERNETES_SERVICE_HOST, value: "127.0.0.1"}
+            - {name: KUBERNETES_SERVICE_PORT, value: "6443"}
             - {name: vip_arp, value: "true"}
             - {name: port, value: "6443"}
             - name: vip_nodename
