@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
 )
@@ -230,6 +231,17 @@ func (o nativeJobObservation) persist(ctx context.Context, db *sql.DB, owner ope
  WHERE s.id=1 AND s.cluster_id=$3 AND o.id=$4 AND o.attempt=$5 AND o.current_step=$6 AND o.state='running'
  FOR UPDATE OF o FOR SHARE OF l`, clusterControllerLeaseName, owner.Holder, c.Cluster, c.Owner.ID, c.Owner.Attempt, c.Phase).Scan(&now); err != nil {
 		return errors.Join(errExpansionHeld, err)
+	}
+	// The same process can reacquire an expired lease. Bind a private
+	// callback to its actual tenure while the lease and operation are locked.
+	if u, private := ctx.Value(privateUpdateKey{}).(*privateUpdate); private {
+		if u == nil || u.observing || owner != u.owner || c.Cluster != u.writer.origin.Installation || c.Phase != u.step {
+			return errExpansionHeld
+		}
+		live, until, err := readTenure(ctx, tx, u.writer.origin)
+		if err != nil || live != owner || !time.Now().Before(until) {
+			return errors.Join(errExpansionHeld, err)
+		}
 	}
 	jobs, err := readNativeJobs(ctx, tx, c.Cluster, c.Owner.ID, c.Job)
 	if err != nil {

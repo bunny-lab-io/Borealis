@@ -421,7 +421,7 @@ func (u privateUpdate) sourceMaintenance() bool {
 }
 
 func (u privateUpdate) verifyDrain(ctx context.Context, tx *sql.Tx, op clusterControllerOperation, e topologyEvidence, issuing bool) error {
-	if issuing && u.enteringDrain() {
+	if issuing && (u.enteringDrain() || e.ServingSHA == u.sha) {
 		return errExpansionHeld
 	}
 	jobs, err := readNativeJobs(ctx, tx, u.writer.origin.Installation, op.ID, "")
@@ -452,9 +452,22 @@ func (u privateUpdate) drainEvidence(op clusterControllerOperation, e topologyEv
 	if err != nil {
 		return false
 	}
-	matched := false
+	// Promotion replaces its own controller before the original Job can
+	// acknowledge completion. The selected target may read that exact charge,
+	// never submit it. updateJob also binds the reconstructed request body.
+	takeover := e.ServingSHA == u.sha
+	if takeover && !u.promotionStep() {
+		return false
+	}
+	matched, promotion := false, false
 	for _, o := range jobs {
 		c := o.Charge
+		if takeover && c.Phase == u.step {
+			if promotion || c.Step != u.step || c.Action != "PromoteCandidate" || c.Cluster != u.writer.origin.Installation || c.Node != u.node || c.NodeUID != u.nodeUID || c.Approval != digest || !c.permits(u.owner) || c.Owner.Generation >= u.owner.Generation {
+				return false
+			}
+			promotion = true
+		}
 		if c.Phase != phase {
 			continue
 		}
@@ -467,20 +480,22 @@ func (u privateUpdate) drainEvidence(op clusterControllerOperation, e topologyEv
 		}
 		matched = true
 	}
-	return matched
+	return matched && (!takeover || promotion)
 }
+
+func (u privateUpdate) promotionStep() bool { return u.step == "node:"+u.node+":promote_candidate" }
 
 func (u *privateUpdate) eligible(e topologyEvidence, now time.Time, complete bool) bool {
 	v := projectTopology(e, now)
 	s := e.State
 	// Missing live keys can only reach a passive candidate check or the
 	// separately locked predecessor drain receipt check in verify.
-	if (u.preDrain() || !u.observing && u.sourceMaintenance()) && e.ServingSHA != u.source.SHA {
+	if (u.preDrain() || !u.observing && u.sourceMaintenance() && !u.promotionStep()) && e.ServingSHA != u.source.SHA {
 		return false
 	}
 	if !e.KeysVerified || !e.Unlocked {
-		predecessor := e.ServingSHA == u.source.SHA && e.ServingRelease == u.source.Release && u.state == "running" && (u.enteringDrain() || u.sourceMaintenance())
-		if complete || !(u.observing && (u.maintenanceStep() || u.preDrain()) || !u.observing && predecessor) {
+		reconciling := u.state == "running" && (u.enteringDrain() || u.sourceMaintenance())
+		if complete || !(u.observing && (u.maintenanceStep() || u.preDrain()) || !u.observing && reconciling) {
 			return false
 		}
 	}

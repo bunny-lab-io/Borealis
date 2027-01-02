@@ -111,10 +111,27 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 		runner := kubernetesClusterStepRunner{db: db, namespace: "borealis", controllerHolder: u.holder, kube: k, protected: &w}
 		phase := op
 		phase.Payload = copyMap(op.Payload)
-		phase.Payload["schema_phase"] = "expand"
-		return runner.nodeActionJobOnce(context.WithValue(ctx, privateUpdateKey{}, &u), phase, clusterControllerStep{Name: op.CurrentStep, NodeID: m.NodeID}, clusterControllerNode{ID: m.NodeID, Name: m.Name}, "RunSchemaPhase")
+		verb := "PromoteCandidate"
+		if op.CurrentStep == "expand_schema" {
+			verb = "RunSchemaPhase"
+			phase.Payload["schema_phase"] = "expand"
+		}
+		return runner.nodeActionJobOnce(context.WithValue(ctx, privateUpdateKey{}, &u), phase, clusterControllerStep{Name: op.CurrentStep, NodeID: m.NodeID}, clusterControllerNode{ID: m.NodeID, Name: m.Name}, verb)
 	}
 	e.Database.initial = exercisePrivateBackup(t, ctx, db, op, b, f, e, x.o)
+	bindTenure := func(record bool) {
+		tx, err := db.BeginTx(ctx, nil)
+		must(err)
+		defer tx.Rollback()
+		if record {
+			must(insertClusterEvent(ctx, tx, op.ID, "", f.Installation, "controller_tenure", "succeeded", "fixture", map[string]any{"holder": e.CurrentOwner.Holder, "database": f.Database, "projection": f.Projection}, time.Now().Unix()))
+		}
+		owner, _, err := readTenure(ctx, tx, f)
+		must(err)
+		must(tx.Commit())
+		e.CurrentOwner, e.ExpectedOwner, x.o.gate.owner = owner, owner, owner
+	}
+	bindTenure(false)
 	// Exercise the real SQL receipt parser and the release boundary before
 	// using the committed drain in the interrupted schema action below.
 	t.Run("drained source", func(t *testing.T) {
@@ -157,7 +174,7 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 		if err != nil {
 			t.Fatal(err)
 		}
-		o := nativeJobObservation{Charge: nativeJobCharge{Cluster: f.Installation, Phase: phase, Step: phase, Node: m.NodeID, NodeUID: m.UID, Owner: operationOwner{ID: id, Holder: holder, Attempt: 1, Generation: 9}, Job: clusterActionJobName(id, "attempt:1:"+phase), Action: "EnterApplicationDrain", Request: strings.Repeat("a", 64), Submission: newClusterUUID(), Approval: digest}}
+		o := nativeJobObservation{Charge: nativeJobCharge{Cluster: f.Installation, Phase: phase, Step: phase, Node: m.NodeID, NodeUID: m.UID, Owner: e.CurrentOwner, Job: clusterActionJobName(id, "attempt:1:"+phase), Action: "EnterApplicationDrain", Request: strings.Repeat("a", 64), Submission: newClusterUUID(), Approval: digest}}
 		if err := o.event(ctx, tx, "private_job_submission", o.Charge.Owner, 1); err != nil {
 			t.Fatal(err)
 		}
@@ -251,9 +268,7 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 	if err := invoke(); !errors.Is(err, errExpansionHeld) || posts != 1 {
 		t.Fatal("same-generation continuation", err)
 	}
-	e.CurrentOwner.Generation++
-	e.ExpectedOwner = e.CurrentOwner
-	x.o.gate.owner = e.CurrentOwner
+	bindTenure(true)
 	must(invoke())
 	// No terminal step advancement yet. Drop all Job and Pod history.
 	hidden = true
@@ -269,6 +284,50 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 		t.Fatal("missing unique, attributed native terminal observation")
 	}
 	checkAttempt()
+	// The very next operation tested here replaces the controller.
+	// Restart the target with empty process state and only durable evidence.
+	op.CurrentStep = "node:" + m.NodeID + ":promote_candidate"
+	e.Operation = op
+	_, err = db.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step=$2 WHERE id=$1`, id, op.CurrentStep)
+	must(err)
+	posts, job, hidden = 0, nil, false
+	e.ServingSHA, e.ServingRelease = op.TargetSHA, op.TargetRelease
+	e.KeysVerified, e.Unlocked = false, false
+	if invoke() == nil || posts != 0 {
+		t.Fatal("target issued an uncharged promotion")
+	}
+	e.ServingSHA, e.ServingRelease = b.SHA, b.Release
+	if invoke() == nil || posts != 1 {
+		t.Fatal("expected lost promotion acknowledgement", posts)
+	}
+	oldOwner := e.CurrentOwner
+	e.ServingSHA, e.ServingRelease = op.TargetSHA, op.TargetRelease
+	if invoke() == nil {
+		t.Fatal("accepted old generation")
+	}
+	bindTenure(true)
+	stale := privateUpdate{owner: oldOwner, writer: expansionWriter{origin: f}, step: op.CurrentStep}
+	staleTx, err := db.BeginTx(ctx, nil)
+	must(err)
+	charges, err := readNativeJobs(ctx, staleTx, f.Installation, op.ID, "")
+	must(err)
+	must(staleTx.Rollback())
+	old := charges[cleanText(nestedMap(job, "metadata")["name"])]
+	old.JobUID = cleanText(nestedMap(job, "metadata")["uid"])
+	if !old.Charge.valid() || !vipScopeUUID(old.JobUID) || old.persist(context.WithValue(ctx, privateUpdateKey{}, &stale), db, oldOwner) == nil {
+		t.Fatal("stale native receipt")
+	}
+	hidden = true
+	if invoke() == nil || posts != 1 {
+		t.Fatal("missing promotion replayed")
+	}
+	hidden = false
+	must(invoke())
+	hidden, before = true, queries
+	must(invoke())
+	if queries != before || posts != 1 {
+		t.Fatal("settled promotion repeated")
+	}
 	// Reconstruct the settled operation after the original controller and Job
 	// have gone. Distort this isolated transaction only, never the live journal.
 	tx, err = db.BeginTx(ctx, nil)
@@ -291,7 +350,7 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 		"other target":           `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{node_id}',to_jsonb(operation_id))::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
 		"other request":          `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{native,Charge,Request}',to_jsonb(repeat('f',64)))::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
 		"failed":                 `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{native,Result}','"failed"')::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
-		"expired generation":     `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{generation}','9')::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
+		"expired generation":     `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{generation}','0')::text WHERE operation_id=$1 AND event_type='native_job_outcome'`,
 	} {
 		_, err = tx.ExecContext(ctx, "SAVEPOINT predecessor")
 		must(err)
