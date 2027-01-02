@@ -136,6 +136,7 @@ func (f runtimeFixture) sample(w expansionWriter) (expansionSample, bool) {
 }
 
 func exerciseSingleRuntime(t *testing.T, ctx context.Context, db *sql.DB, w expansionWriter, s *expansionTrial) {
+	t.Run("controller_reacquisition_probe", func(t *testing.T) { testResumedProbe(t, ctx, db) })
 	t.Helper()
 	initial := newExpansionTrial()
 	initial.g, initial.origin, initial.p, initial.now = s.g, s.origin, s.p, s.now

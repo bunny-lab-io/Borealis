@@ -15,7 +15,8 @@ import (
 // lease issuer. There is no persistent local grant. Replacing the pointer
 // invalidates concurrent refreshes, including one delayed across a close.
 type expansionRuntime struct {
-	latest atomic.Pointer[expansionSample]
+	latest  atomic.Pointer[expansionSample]
+	passive atomic.Pointer[protectedLaunchProof]
 }
 type expansionSample struct {
 	policyStamp             string

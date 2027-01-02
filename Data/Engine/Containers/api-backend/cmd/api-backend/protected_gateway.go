@@ -99,24 +99,43 @@ func runtimeAdmission(cfg gatewayConfig, auth *authService, next http.Handler) h
 				return
 			}
 			if store, ok := auth.store.(*postgresOperatorStore); ok && store != nil && store.db != nil {
-				// The only route eligible during receipt-only recovery has its
-				// own bearer, Pod, assignment, token, digest and queue validation.
-				if r.Method == "POST" && r.URL.Path == "/api/internal/job-scheduler/agent-result" && r.URL.RawPath == "" && r.URL.RawQuery == "" {
-					if d, ok := store.db.Driver().(protectedDriver); ok && d.runtime != nil && d.runtime == cfg.protected.runtime {
+				d, bound := store.db.Driver().(protectedDriver)
+				if bound && d.runtime != nil && d.runtime == cfg.protected.runtime {
+					// Settlement has separate bearer, Pod, assignment, digest and queue checks.
+					if r.Method == "POST" && r.URL.Path == "/api/internal/job-scheduler/agent-result" && r.URL.RawPath == "" && r.URL.RawQuery == "" {
 						if _, err := cfg.protected.observedGrant(true); err == nil {
 							schedulerAgentResultHandler(auth)(w, r.WithContext(settlementContext(r.Context())))
 							return
 						}
 					}
-				}
-				grant, err := cfg.protected.currentRuntimeGrant()
-				request := r.WithContext(context.WithValue(r.Context(), protectedRequestGrantKey{}, grant))
-				if d, bound := store.db.Driver().(protectedDriver); err == nil && bound && d.runtime != nil && d.runtime == cfg.protected.runtime && verifyProtectedEffect(request.Context(), auth) == nil {
-					next.ServeHTTP(w, request)
-					return
+					if grant, err := cfg.protected.currentRuntimeGrant(); err == nil {
+						request := r.WithContext(context.WithValue(r.Context(), protectedRequestGrantKey{}, grant))
+						if verifyProtectedEffect(request.Context(), auth) == nil {
+							next.ServeHTTP(w, request)
+							return
+						}
+					} else if r.Method == http.MethodGet && r.URL.Path == "/ready" && r.URL.RawPath == "" && r.URL.RawQuery == "" && !r.URL.ForceQuery && cfg.resumeProbe(r.Context(), auth) {
+						writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mode": "restricted", "admitted": false})
+						return
+					}
 				}
 			}
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "operation_authority_unavailable"})
 	})
+}
+
+// A replacement controller needs a Ready API endpoint to issue an ordinary
+// grant. The existing authenticated resume proof can restore that endpoint,
+// never dispatch to the application mux or report ordinary serving health.
+func (cfg gatewayConfig) resumeProbe(ctx context.Context, auth *authService) bool {
+	last := &cfg.protected.runtime.passive
+	p := last.Load()
+	if p == nil || !p.Resume || p.Maintenance != nil || p.Origin != cfg.protected.origin || p.WireGuard != cfg.initialWireGuard ||
+		!p.pendingValid() || apiReadinessProblem(ctx, auth) != "" {
+		return false
+	}
+	key := protectedAPIKey.Load()
+	return key != nil && key.a == auth.aegis && key.wire == p.WireGuard && key.unlocked() &&
+		!apiDraining.Load() && ctx.Err() == nil && last.Load() == p && time.Now().Before(p.Until)
 }

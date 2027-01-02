@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"borealis/api-backend/internal/clusterbootstrap"
@@ -88,11 +87,11 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 		defer observeAPIKey(cfg, previous)()
 	}
 	done := make(chan error, 1)
-	var last atomic.Pointer[protectedLaunchProof]
+	last := &w.runtime.passive
 	if launch.Maintenance != nil {
 		last.Store(&launch)
 	}
-	go func() { done <- w.followProtectedController(ctx, launch, &last) }()
+	go func() { done <- w.followProtectedController(ctx, launch) }()
 	var ready chan struct{}
 	var drain <-chan error
 	if role == "api-backend" && launch.Maintenance != nil && !launch.Resume {
@@ -113,7 +112,7 @@ func runPrivateProcess(ctx context.Context, cfg gatewayConfig) error {
 		ready = make(chan struct{})
 		exit := make(chan error, 1)
 		drain = exit
-		go func() { exit <- serveMaintenance(ctx, cfg, &last, ready) }()
+		go func() { exit <- serveMaintenance(ctx, cfg, last, ready) }()
 	}
 
 	if role == "borealis-operator" {

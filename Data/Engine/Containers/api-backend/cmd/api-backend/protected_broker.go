@@ -53,6 +53,12 @@ type localAPIKey struct {
 
 var protectedAPIKey atomic.Pointer[localAPIKey]
 
+func (k *localAPIKey) unlocked() bool {
+	k.a.mu.RLock()
+	defer k.a.mu.RUnlock()
+	return len(k.a.key) == aegisKeyLength
+}
+
 func observeAPIKey(cfg gatewayConfig, a *goAegisService) func() {
 	if cfg.protected == nil || a == nil {
 		return func() {}
@@ -215,10 +221,7 @@ func (c *clusterSSHSourceBrokerClient) protectedObservation(ctx context.Context,
 	if role == "api-backend" {
 		if current := protectedAPIKey.Load(); current != nil && current.wire.Bound() {
 			q.KeyReported = true
-			current.a.mu.RLock()
-			ready := len(current.a.key) == aegisKeyLength
-			current.a.mu.RUnlock()
-			if ready {
+			if current.unlocked() {
 				q.Wire = current.wire
 			}
 		}
@@ -272,11 +275,31 @@ func (c *clusterSSHSourceBrokerClient) protectedObservation(ctx context.Context,
 	return none, errBootstrapPassive
 }
 
-func (w *expansionWriter) followProtectedController(ctx context.Context, launch protectedLaunchProof, last *atomic.Pointer[protectedLaunchProof]) error {
+func (w *expansionWriter) followReply(ctx context.Context, launch protectedLaunchProof, previous *expansionSample, o protectedObservation, err error) {
+	last := &w.runtime.passive
+	valid := err == nil && ctx.Err() == nil && launch.sameProcess(o.Launch)
+	// A restarted controller can establish passive readiness independently of
+	// a serving grant. Retain only this process's authenticated, unlocked
+	// report and the corresponding unexpired singleton resume response.
+	maintenance := launch.Maintenance != nil && sameMaintenance(launch.Maintenance, o.Launch.Maintenance)
+	resume := o.Launch.Resume && o.Launch.Maintenance == nil && o.Launch.pendingValid() &&
+		o.Request.KeyReported && o.Request.Wire == launch.WireGuard && o.Request.valid(o.Launch, time.Now())
+	if valid && (maintenance || resume) {
+		last.Store(&o.Launch)
+	} else {
+		last.Store(nil)
+	}
+	if !valid || o.adopt(w, previous, time.Now()) != nil {
+		w.runtime.latest.CompareAndSwap(previous, &expansionSample{until: time.Now()})
+	}
+}
+
+func (w *expansionWriter) followProtectedController(ctx context.Context, launch protectedLaunchProof) error {
 	if w == nil || w.runtime == nil {
 		return errExpansionHeld
 	}
 	defer w.runtime.revoke()
+	defer w.runtime.passive.Store(nil)
 	c, err := newClusterSSHSourceBrokerClientWithTimeout(clusterControllerLeaseRenewInterval)
 	if err != nil {
 		return errBootstrapPassive
@@ -286,15 +309,7 @@ func (w *expansionWriter) followProtectedController(ctx context.Context, launch 
 	for ctx.Err() == nil {
 		previous := w.runtime.latest.Load()
 		o, err := c.protectedObservation(ctx, launch.Role)
-		valid := err == nil && ctx.Err() == nil && launch.sameProcess(o.Launch)
-		if valid && launch.Maintenance != nil && o.Launch.Maintenance != nil && *launch.Maintenance == *o.Launch.Maintenance {
-			last.Store(&o.Launch)
-		} else {
-			last.Store(nil)
-		}
-		if !valid || o.adopt(w, previous, time.Now()) != nil {
-			w.runtime.latest.CompareAndSwap(previous, &expansionSample{until: time.Now()})
-		}
+		w.followReply(ctx, launch, previous, o, err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

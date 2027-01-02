@@ -3,6 +3,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,7 +44,8 @@ const observationChildKey = "BOREALIS_BROKER_TEST_CHILD"
 func TestProtectedObservationProcess(t *testing.T) {
 	src, p := testLaunchObservation(t)
 	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("isolated", 8))
-	if mode := os.Getenv(observationChildKey); mode == "normal" || mode == "maintenance" {
+	if mode := os.Getenv(observationChildKey); mode == "normal" || mode == "maintenance" || mode == "resume" {
+		p.Resume = mode == "resume"
 		if mode == "maintenance" {
 			p.Maintenance = &maintenanceProof{Operation: "aaaaaaaa-aaaa-4aaa-baaa-aaaaaaaaaaaa", Attempt: 2,
 				Predecessor: "dev-" + strings.Repeat("a", 64), SourceSHA: strings.Repeat("a", 40),
@@ -147,4 +150,97 @@ func startObservationChild(t *testing.T, ctx context.Context, p protectedLaunchP
 	}
 	c.peers = func(context.Context) ([]string, error) { return []string{strings.TrimSpace(line)}, nil }
 	return c, closeChild
+}
+
+// Use the ordinary handler after unlock, a new authenticated broker process
+// and the barrier fixture's real PostgreSQL pool. Kubernetes placement is
+// supplied by the child. A passive response cannot reach the ordinary mux.
+func testResumedProbe(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("isolated", 8))
+	w, p := testLaunchObservation(t)
+	pool := sql.OpenDB(protectedConnector{pool: db, writer: *w})
+	defer pool.Close()
+	a := new(goAegisService)
+	a.setActiveKey(make([]byte, aegisKeyLength))
+	defer a.clearActiveKey()
+	auth := &authService{store: &postgresOperatorStore{db: pool}, aegis: a}
+	cfg := gatewayConfig{protected: w, initialWireGuard: p.WireGuard}
+	defer observeAPIKey(cfg, a)()
+	guard := runtimeAdmission(cfg, auth, http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("passive path entered ordinary mux") }))
+	check := func(method, path string, status int) {
+		t.Helper()
+		rw := httptest.NewRecorder()
+		guard.ServeHTTP(rw, httptest.NewRequest(method, path, nil))
+		if rw.Code != status {
+			t.Fatalf("%s %s: expected %d, got %d", method, path, status, rw.Code)
+		}
+		if status == 200 && (!strings.Contains(rw.Body.String(), `"admitted":false`) || strings.Contains(rw.Body.String(), `"phase":"ready"`)) {
+			t.Fatal("ordinary readiness without grant")
+		}
+	}
+	w.runtime.revoke()
+	for range 2 {
+		check("GET", "/ready", 503)
+	}
+	c, closeChild := startObservationChild(t, ctx, p, "resume")
+	o, err := c.protectedObservation(ctx, p.Role)
+	closeChild()
+	if err != nil || !o.Launch.Resume || !p.sameProcess(o.Launch) || o.Request.Wire != p.WireGuard {
+		t.Fatal("missing authenticated resume proof", err)
+	}
+	previous := w.runtime.latest.Load()
+	w.followReply(ctx, p, previous, o, nil)
+	check("GET", "/ready", 200)
+	check("GET", "/api/bootstrap/state", 503)
+	check("GET", "/ready?scope=other", 503)
+	check("GET", "/r%65ady", 503)
+	check("POST", "/ready", 503)
+	if _, err := pool.ExecContext(ctx, "SELECT 1"); !errors.Is(err, errExpansionHeld) {
+		t.Fatal("unrestricted SQL", err)
+	}
+	if _, err := w.observedGrant(true); err == nil {
+		t.Fatal("passive grant")
+	}
+	// A probe has no fallback when withdrawn, locked, draining or foreign.
+	func() {
+		old := apiDraining.Swap(true)
+		defer apiDraining.Store(old)
+		check("GET", "/ready", 503)
+	}()
+	a.clearActiveKey()
+	check("GET", "/ready", 503)
+	a.setActiveKey(make([]byte, aegisKeyLength))
+	for _, damage := range []func(*protectedObservation){
+		func(x *protectedObservation) { x.Request.KeyReported = false },
+		func(x *protectedObservation) { x.Request.Wire = initialWireGuardBinding{} },
+		func(x *protectedObservation) { x.Launch.DeploymentUID = x.Launch.NodeID },
+		func(x *protectedObservation) { x.Launch.Until = time.Now() },
+		func(x *protectedObservation) { x.Launch.Maintenance = &maintenanceProof{} },
+		func(x *protectedObservation) { x.Launch.Generation = 0 },
+	} {
+		other := o
+		damage(&other)
+		w.followReply(ctx, p, w.runtime.latest.Load(), other, nil)
+		check("GET", "/ready", 503)
+	}
+	c, closeChild = startObservationChild(t, ctx, p, "resume")
+	o, err = c.protectedObservation(ctx, p.Role)
+	closeChild()
+	w.followReply(ctx, p, w.runtime.latest.Load(), o, err)
+	check("GET", "/ready", 200)
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	check("GET", "/ready", 503)
+	w.followReply(ctx, p, w.runtime.latest.Load(), o, context.Canceled)
+	if w.runtime.passive.Load() != nil {
+		t.Fatal("failed observation retained")
+	}
+	c, closeChild = startObservationChild(t, ctx, p, "normal")
+	o, err = c.protectedObservation(ctx, p.Role)
+	closeChild()
+	w.followReply(ctx, p, w.runtime.latest.Load(), o, err)
+	if _, err := w.currentRuntimeGrant(); err != nil || w.runtime.passive.Load() != nil {
+		t.Fatal("fresh serving proof required", err)
+	}
 }
