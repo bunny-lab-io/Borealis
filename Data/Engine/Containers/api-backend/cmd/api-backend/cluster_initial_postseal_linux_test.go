@@ -73,8 +73,9 @@ func TestInitialPostSealWitnessIdentity(t *testing.T) {
 	}
 }
 
-// A real authenticated controller test process, with the first DNS
-// lookup held unavailable until the Pod can be selected.
+// Two real authenticated controller test processes, with the first DNS
+// lookup held unavailable until the Pod can be selected. The old process
+// still has one ordinary singleton response before restricted recovery.
 func TestInitialProcessAwaitsController(t *testing.T) {
 	_, p := testLaunchObservation(t)
 	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("isolated", 8))
@@ -82,6 +83,8 @@ func TestInitialProcessAwaitsController(t *testing.T) {
 	defer cancel()
 	c, closeChild := startObservationChild(t, ctx, p, "normal")
 	defer closeChild()
+	successor, closeSuccessor := startObservationChild(t, ctx, p, "resume")
+	defer closeSuccessor()
 	actual := c.peers
 	n := 0
 	c.peers = func(ctx context.Context) ([]string, error) {
@@ -89,10 +92,13 @@ func TestInitialProcessAwaitsController(t *testing.T) {
 		if n == 1 {
 			return nil, errBootstrapPassive
 		}
-		return actual(ctx)
+		if n == 2 {
+			return actual(ctx)
+		}
+		return successor.peers(ctx)
 	}
 	got, err := c.startupLaunch(ctx, p.Role)
-	if err != nil || n != 2 || got.PodUID != p.PodUID || got.Holder != p.Holder {
+	if err != nil || n != 3 || !got.Resume || got.PodUID != p.PodUID || got.Holder != p.Holder {
 		t.Fatal("startup did not recover", err, n)
 	}
 	blocked, stop := context.WithCancel(ctx)

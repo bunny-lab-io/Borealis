@@ -150,17 +150,45 @@ func TestProtectedResumeSurface(t *testing.T) {
 	}
 }
 
+// Deliver a real cancellation at the first check after publication.
+// Checking context between adoption and handoff used to strand the grant.
+type cancelAfterAdoption struct {
+	context.Context
+	cancel  context.CancelFunc
+	runtime *expansionRuntime
+}
+
+func (c cancelAfterAdoption) Err() error {
+	if c.runtime.latest.Load() != nil {
+		c.cancel()
+	}
+	return c.Context.Err()
+}
+
 func TestProtectedColdTenure(t *testing.T) {
-	_, p := testLaunchObservation(t)
+	source, p := testLaunchObservation(t)
 	p.Resume = true
 	last := p
-	observe, _, done := setupObserver(p, func(context.Context, string) (protectedLaunchProof, error) { return last, nil })
+	writer := &expansionWriter{origin: p.Origin, runtime: new(expansionRuntime)}
+	var interrupt context.CancelFunc
+	read := func(ctx context.Context, role string) (protectedObservation, error) {
+		o := protectedObservation{Launch: last, Request: protectedObservationRequest{Role: role, Revision: p.Revision, Installation: p.Origin.Installation,
+			Target: protectedLaunchTarget{"backend-1", p.PodUID, "borealis-node-01"}, Challenge: newClusterUUID(), Expires: last.Until.UnixMilli()}}
+		if !last.Resume {
+			o.bind(source.runtime.latest.Load())
+		}
+		if interrupt != nil {
+			interrupt()
+		}
+		return o, nil
+	}
+	observe, _, done := setupObserver(p, writer, read)
 	ctx := context.Background()
 	if _, err := observe(ctx); err != nil {
 		t.Fatal(err)
 	}
 	p.Until = time.Now()
-	observe, _, done = setupObserver(p, func(context.Context, string) (protectedLaunchProof, error) { return last, nil })
+	observe, _, done = setupObserver(p, writer, read)
 	last.DeploymentUID = newClusterUUID()
 	if _, err := observe(ctx); err == nil {
 		t.Fatal("foreign Deployment")
@@ -173,11 +201,31 @@ func TestProtectedColdTenure(t *testing.T) {
 	last = p
 	last.Resume = false
 	last.Until = time.Now().Add(time.Second)
-	if _, err := observe(ctx); err == nil {
+	// Cancel the HTTP probe with a valid normal observation in flight.
+	// The next independent report must still be able to publish its grant.
+	probe, cancel := context.WithCancel(ctx)
+	defer cancel()
+	interrupt = cancel
+	if _, err := observe(probe); err == nil || probe.Err() == nil || writer.runtime.latest.Load() != nil {
+		t.Fatal("canceled sampler stranded the first grant")
+	}
+	select {
+	case <-done:
+		t.Fatal("released on canceled observation")
+	default:
+	}
+	interrupt = nil
+	retry, stop := context.WithCancel(ctx)
+	defer stop()
+	report := cancelAfterAdoption{retry, stop, writer.runtime}
+	if _, err := observe(report); err == nil || report.Err() != context.Canceled {
 		t.Fatal("ordinary launch retained restricted mux")
 	}
 	select {
 	case <-done:
+		if _, err := writer.currentRuntimeGrant(); err != nil {
+			t.Fatal("handoff without usable fresh grant", err)
+		}
 	default:
 		t.Fatal("missed handoff")
 	}

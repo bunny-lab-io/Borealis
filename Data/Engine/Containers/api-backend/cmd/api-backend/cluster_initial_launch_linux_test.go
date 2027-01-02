@@ -48,7 +48,18 @@ func TestInitialLaunchBoundaries(t *testing.T) {
 	// A local request may reuse the launch proof between reports. Each
 	// periodic report must still reflect a changed controller outcome.
 	live.Until = time.Now().Add(clusterControllerLeaseRenewInterval)
-	read, refresh, ready := setupObserver(live, controller.protectedLaunch)
+	writer := &expansionWriter{origin: origin, runtime: new(expansionRuntime)}
+	read, refresh, ready := setupObserver(live, writer, func(ctx context.Context, role string) (protectedObservation, error) {
+		p, err := controller.protectedLaunch(ctx, role)
+		o := protectedObservation{Launch: p}
+		if err == nil && !p.Setup && !p.Resume {
+			src, _ := testLaunchObservation(t)
+			o.bind(src.runtime.latest.Load())
+			o.Fence, o.Owner.Holder, o.Owner.Generation = p.Origin, p.Holder, p.Generation
+			o.Request = protectedObservationRequest{Challenge: newClusterUUID(), Target: target, Role: role, Revision: p.Revision, Installation: origin.Installation, Expires: p.Until.UnixMilli()}
+		}
+		return o, err
+	})
 	live.Origin.System++
 	if _, err := read(ctx); err != nil {
 		t.Fatal("local proof unnecessarily refreshed", err)

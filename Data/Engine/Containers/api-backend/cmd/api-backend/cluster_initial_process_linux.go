@@ -173,9 +173,14 @@ func (c *clusterSSHSourceBrokerClient) startupLaunch(ctx context.Context, role s
 	// confirmed during the next. Only the passive wait spans both.
 	ctx, cancel := context.WithTimeout(ctx, 2*clusterControllerLeaseRenewalGrace)
 	defer cancel()
+	probe := explicitHealthcheckArgMode()
 	for delay := 500 * time.Millisecond; ; delay = min(2*delay, clusterControllerLeaseRenewInterval) {
 		o, err := c.protectedObservation(ctx, role)
-		if err == nil || explicitHealthcheckArgMode() || ctx.Err() != nil {
+		// An old singleton sample or a reply racing withdrawal can arrive first.
+		// A cold process has no key to renew it. Wait for authenticated
+		// Resume rather than starting the grant loop without an unlock mux.
+		stale := role == "api-backend" && !o.Request.KeyReported && o.Size != 3 && !o.Launch.Setup && !o.Launch.Resume && o.Launch.Maintenance == nil
+		if probe || ctx.Err() != nil || (err == nil && !stale) {
 			return o.Launch, errors.Join(err, ctx.Err())
 		}
 		select {
@@ -189,7 +194,7 @@ func (c *clusterSSHSourceBrokerClient) startupLaunch(ctx context.Context, role s
 // Never cache an expired proof or cross Pod, install, wire identity, or
 // revision boundaries. The current member lease is also checked on the
 // transaction connection at BEGIN and before COMMIT.
-func setupObserver(initial protectedLaunchProof, read func(context.Context, string) (protectedLaunchProof, error)) (pendingSetupProof, pendingSetupProof, <-chan struct{}) {
+func setupObserver(initial protectedLaunchProof, writer *expansionWriter, read func(context.Context, string) (protectedObservation, error)) (pendingSetupProof, pendingSetupProof, <-chan struct{}) {
 	var mu sync.Mutex
 	last := initial
 	resumed := initial.Resume
@@ -208,7 +213,8 @@ func setupObserver(initial protectedLaunchProof, read func(context.Context, stri
 		if !refresh && last.pendingValid() && time.Until(last.Until) > clusterControllerLeaseRenewInterval/2 {
 			return last, nil
 		}
-		p, err := read(ctx, "api-backend")
+		o, err := read(ctx, "api-backend")
+		p := o.Launch
 		last = protectedLaunchProof{}
 		if err != nil || ctx.Err() != nil || !initial.sameProcess(p) || !time.Now().Before(p.Until) {
 			return last, errBootstrapPassive
@@ -227,6 +233,12 @@ func setupObserver(initial protectedLaunchProof, read func(context.Context, stri
 			return last, errBootstrapPassive
 		}
 		if !p.Setup {
+			// Publish and signal under the same lock, after all setup checks.
+			// A canceled probe must never strand a sample in the empty slot
+			// required for the first grant, with the setup listener still open.
+			if o.Settlement || o.adopt(writer, nil, time.Now()) != nil {
+				return last, errBootstrapPassive
+			}
 			close(normal)
 			return last, errBootstrapPassive
 		}
@@ -256,19 +268,7 @@ func runClaimedAPI(ctx context.Context, cfg gatewayConfig, launch protectedLaunc
 	if err != nil {
 		return nil, err
 	}
-	observe, refresh, normal := setupObserver(launch, func(ctx context.Context, role string) (protectedLaunchProof, error) {
-		o, err := client.protectedObservation(ctx, role)
-		p := o.Launch
-		if err == nil && !p.Setup && !p.Resume && p.Maintenance == nil {
-			// Retain the authenticated sample before letting go of the
-			// listener. The controller may need its readiness to renew.
-			if !launch.sameProcess(p) || o.Settlement || ctx.Err() != nil {
-				return protectedLaunchProof{}, errBootstrapPassive
-			}
-			err = o.adopt(cfg.protected, nil, time.Now())
-		}
-		return p, err
-	})
+	observe, refresh, normal := setupObserver(launch, cfg.protected, client.protectedObservation)
 	current := func(ctx context.Context) bool { _, err := observe(ctx); return err == nil }
 	inner := sql.OpenDB(&postgresControlConnector{dsn: normalizePostgresDriverURL(cfg)})
 	inner.SetMaxIdleConns(0)
