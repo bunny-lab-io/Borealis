@@ -27,20 +27,27 @@ func (p initialControllerPlan) launchPlacement(get initialGet, role, revision st
 	if err != nil || !ok || pid.Name != target.PodName || pid.UID != target.PodUID {
 		return "", errBootstrapPassive
 	}
-	status := clusterSSHStorageMap(pod, "status")
-	states := anySlice(status["containerStatuses"])
-	if len(states) != 1 || status["phase"] != "Running" {
-		return "", errBootstrapPassive
-	}
-	container, _ := states[0].(map[string]any)
-	live := clusterSSHStorageMap(container, "state")
-	if _, err := time.Parse(time.RFC3339Nano, clusterSSHStorageText(clusterSSHStorageMap(live, "running"), "startedAt")); err != nil || len(live) != 1 {
+	if !liveInitialProcess(pod) {
 		return "", errBootstrapPassive
 	}
 	if current, err := p.roleOnTarget(get, role, revision, dep, pod, false); err != nil || !current {
 		return "", errBootstrapPassive
 	}
 	return did.UID, nil
+}
+
+func liveInitialProcess(pod map[string]any) bool {
+	status := clusterSSHStorageMap(pod, "status")
+	states := anySlice(status["containerStatuses"])
+	if len(states) != 1 || status["phase"] != "Running" {
+		return false
+	}
+	container, _ := states[0].(map[string]any)
+	live := clusterSSHStorageMap(container, "state")
+	if _, err := time.Parse(time.RFC3339Nano, clusterSSHStorageText(clusterSSHStorageMap(live, "running"), "startedAt")); err != nil || len(live) != 1 {
+		return false
+	}
+	return true
 }
 
 type initialLaunchState struct {

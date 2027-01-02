@@ -444,15 +444,17 @@ func (u *privateUpdate) updateJob(ctx context.Context, op clusterControllerOpera
 	if node.Name != u.name || node.ID != u.node || u.startup == nil || u.startup.pendingDB == nil || !u.matches(op) {
 		return nativeJobObservation{}, errExpansionHeld
 	}
-	// Hash the approved target and full original payload, excluding only the
-	// verified recovery point that this same operation fills in later.
-	payload := copyMap(op.Payload)
-	delete(payload, "verified_recovery_point")
-	digest, err := clusterSSHPreparationDigest([]any{op.TargetSHA, op.TargetRelease, payload})
+	digest, err := updateApprovalDigest(op)
 	if err != nil {
 		return nativeJobObservation{}, err
 	}
 	c := nativeJobCharge{Cluster: u.writer.origin.Installation, Phase: u.step, Owner: u.owner, Node: u.node, NodeUID: u.nodeUID, Action: verb, Approval: digest}
 	nativeJobDefaults(manifest)
 	return c.previous(ctx, u.startup.pendingDB, manifest)
+}
+
+func updateApprovalDigest(op clusterControllerOperation) (string, error) {
+	payload := copyMap(op.Payload)
+	delete(payload, snapshotReceiptKey) // independently read back for this operation
+	return clusterSSHPreparationDigest([]any{op.TargetSHA, op.TargetRelease, payload})
 }

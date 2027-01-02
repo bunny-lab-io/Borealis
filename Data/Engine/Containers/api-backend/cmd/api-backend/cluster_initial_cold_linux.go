@@ -384,7 +384,8 @@ WHERE s.id=1 AND s.enabled=1 AND s.cluster_id=$1 AND n.membership_state='Active'
 	if candidate || application != "active" || reason != "" || n.ReleaseTag != release || n.ReleaseSHA != base || rev != base {
 		update = privateUpdate{writer: expansionWriter{origin: a.Origin}, startup: &initialControllerStartup{pendingDB: db}, name: name, address: m.Address}
 		op, err := update.read(call)
-		if err != nil || !update.target(op, []clusterControllerNode{n}) || !update.maintenanceStep() || update.source.SHA != base || update.source.Release != release ||
+		sourceResume := !candidate && rev == base && n.ReleaseSHA == base && n.ReleaseTag == release && application == "drained" && update.sourceMaintenance()
+		if err != nil || !update.target(op, []clusterControllerNode{n}) || !(update.maintenanceStep() || sourceResume) || update.source.SHA != base || update.source.Release != release ||
 			!(application == "drained" && reason == firstText(cleanText(op.Payload["reason"]), op.Kind) || application == "active" && reason == "") ||
 			!(rev == update.sha || !candidate && rev == base) {
 			return update, errors.Join(errBootstrapPassive, err)

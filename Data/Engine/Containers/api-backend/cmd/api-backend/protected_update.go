@@ -290,6 +290,13 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 	if err = u.bound(ctx, tx, op); err != nil {
 		return err
 	}
+	if !u.observing && (!e.KeysVerified || !e.Unlocked) {
+		// Only the original drain can explain an absent source API. Never
+		// issue a new drain, infer success from absence, or reopen on this proof.
+		if err := u.verifyDrain(ctx, tx, op, e, job != nil); err != nil {
+			return err
+		}
+	}
 	if err = settledExpansionIntents(ctx, tx, f.Installation); err != nil {
 		return err
 	}
@@ -357,12 +364,75 @@ func (u privateUpdate) completedRollout(jobs nativeJobHistory) bool {
 	return staged && promoted && verified && released
 }
 
+func (u privateUpdate) enteringDrain() bool { return u.step == "node:"+u.node+":enter_drain" }
+
+// Only the selected predecessor can continue before a candidate exists.
+// This window ends at promotion, before health checks or exit from drain.
+func (u privateUpdate) sourceMaintenance() bool {
+	action, ok := strings.CutPrefix(u.step, "node:"+u.node+":")
+	return u.state == "running" && (u.step == "expand_schema" || ok && textInSet(action, "wait_endpoint_withdrawal", "fetch_release", "stage_revision_images", "redeploy_revision", "inspect_candidate_health", "minimum_candidate_soak", "promote_candidate"))
+}
+
+func (u privateUpdate) verifyDrain(ctx context.Context, tx *sql.Tx, op clusterControllerOperation, e topologyEvidence, issuing bool) error {
+	if issuing && u.enteringDrain() {
+		return errExpansionHeld
+	}
+	jobs, err := readNativeJobs(ctx, tx, u.writer.origin.Installation, op.ID, "")
+	if err != nil || !u.drainEvidence(op, e, jobs) {
+		return errors.Join(errExpansionHeld, err)
+	}
+	var match bool
+	state, reason := "drained", firstText(cleanText(op.Payload["reason"]), op.Kind)
+	if u.enteringDrain() {
+		state, reason = "active", ""
+	}
+	err = tx.QueryRowContext(ctx, `SELECT application_state=$2 AND COALESCE(drain_reason,'')=$3 AND release_tag=$4 AND release_sha=$5
+ FROM engine.cluster_nodes WHERE id=$1 AND membership_state='Active' FOR SHARE NOWAIT`, u.node, state, reason, u.source.Release, u.source.SHA).Scan(&match)
+	if err != nil || !match {
+		return errors.Join(errExpansionHeld, err)
+	}
+	return nil
+}
+
+func (u privateUpdate) drainEvidence(op clusterControllerOperation, e topologyEvidence, jobs nativeJobHistory) bool {
+	receipt := nestedMap(op.Payload, snapshotReceiptKey)
+	if !u.matches(op) || u.state != "running" || !(u.enteringDrain() || u.sourceMaintenance()) || !e.RecoveryVerified || !pairRecoverySource(e.Database.initial, u.writer.origin, u.node, receipt) ||
+		!vipScopeUUID(cleanText(receipt["backup_uid"])) || !sourceJSONEqual(receipt["attempt"], u.attempt) {
+		return false
+	}
+	phase := "node:" + u.node + ":enter_drain"
+	digest, err := updateApprovalDigest(op)
+	if err != nil {
+		return false
+	}
+	for _, o := range jobs {
+		c := o.Charge
+		if c.Phase != phase {
+			continue
+		}
+		if c.Step != phase || c.Cluster != u.writer.origin.Installation || c.Node != u.node || c.NodeUID != u.nodeUID || c.Action != "EnterApplicationDrain" || c.Approval != digest || !c.permits(u.owner) {
+			return false
+		}
+		// Only an in-progress drain can read its existing unresolved Job.
+		return u.enteringDrain() && o.Result == "" || o.terminal() && o.Result == "complete"
+	}
+	return false
+}
+
 func (u *privateUpdate) eligible(e topologyEvidence, now time.Time, complete bool) bool {
 	v := projectTopology(e, now)
 	s := e.State
+	// Missing live keys can only reach a passive candidate check or the
+	// separately locked predecessor drain receipt check in verify.
+	if !e.KeysVerified || !e.Unlocked {
+		predecessor := e.ServingSHA == u.source.SHA && e.ServingRelease == u.source.Release && u.state == "running" && (u.enteringDrain() || u.sourceMaintenance())
+		if complete || !(u.observing && u.maintenanceStep() || !u.observing && predecessor) {
+			return false
+		}
+	}
 	if v.Phase != topologyTransition || !v.DatabaseReady || !e.Quorum || v.Votes != 1 || e.CurrentOwner != e.ExpectedOwner ||
 		e.CurrentOwner.Holder != u.holder || e.CurrentOwner.ID != u.id || e.CurrentOwner.Attempt != u.attempt || !now.Before(e.LeaseUntil) ||
-		e.Operation.State != u.state || e.Operation.CurrentStep != u.step || !e.RecoveryVerified || !e.Fenced || ((!u.observing || complete || !u.maintenanceStep()) && (!e.KeysVerified || !e.Unlocked)) ||
+		e.Operation.State != u.state || e.Operation.CurrentStep != u.step || !e.RecoveryVerified || !e.Fenced ||
 		!s.Enabled || s.HMRState != "inactive" || s.ActiveSize != 1 || s.DesiredSize != 1 || s.ClusterID != u.writer.origin.Installation ||
 		s.BaselineSHA != u.source.SHA || s.BaselineRelease != u.source.Release || e.ProjectionUID != u.writer.origin.Projection ||
 		e.Database.ClusterUID != u.writer.origin.Database || e.Database.SystemID != u.writer.origin.System ||

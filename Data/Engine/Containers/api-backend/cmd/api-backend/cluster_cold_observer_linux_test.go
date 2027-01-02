@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -355,4 +356,61 @@ func TestProtectedLeaseObservationCannotServe(t *testing.T) {
 	if _, ok := s.acquire(ctx); ok {
 		t.Fatal("lease without quorum")
 	}
+}
+
+func TestUpdateSourceKeyObservationWhileUnready(t *testing.T) {
+	exercisePlacementObjects(t, []string{"all"}, func(t *testing.T, _ string, p initialControllerPlan, _ initialRead, objects map[string]map[string]any, launch map[string]protectedLaunchTarget) {
+		const role = "api-backend"
+		target := launch[role]
+		q := testSQLInspection()
+		a := initialAuthority{initialIntent: q.Intent, Member: p.member, Images: p.images, WireGuard: initialWireGuardBinding{Read: observationPresent, UID: newClusterUUID(), PublicDigest: q.Intent.ManifestDigest}}
+		b := coldRuntime{a: a, controller: p, revision: a.Seed.SourceSHA, api: &coldAPIStatus{node: p.member.Name}}
+		get := func(path string) (map[string]any, error) {
+			key, _, _ := strings.Cut(path, "?")
+			v := objects[key]
+			if key == maintenanceAPIOwnerPrefix+"deployments" || key == "/api/v1/namespaces/borealis/pods" {
+				// Match the controller's labelSelector for permanent non-controller roles.
+				items := []any{}
+				for _, i := range anySlice(v["items"]) {
+					if nestedMap(nestedMap(i.(map[string]any), "metadata"), "labels")["app.kubernetes.io/name"] != initialControllerRole {
+						items = append(items, i)
+					}
+				}
+				v = copyMap(v)
+				v["items"] = items
+			}
+			result, _, err := clusterSSHStorageObject([]byte(expansionWire(v)))
+			return result, err
+		}
+		var pod map[string]any
+		for _, item := range anySlice(objects["/api/v1/namespaces/borealis/pods"]["items"]) {
+			v := item.(map[string]any)
+			if nestedMap(v, "metadata")["uid"] == target.PodUID {
+				pod = v
+			}
+		}
+		status := clusterSSHStorageMap(pod, "status")
+		running := anySlice(status["containerStatuses"])[0].(map[string]any)
+		running["ready"] = false
+		status["conditions"] = []any{map[string]any{"type": "Ready", "status": "False"}}
+		report := protectedObservationRequest{Role: role, Target: target, KeyReported: true, Wire: a.WireGuard, Installation: a.Seed.ClusterID, Revision: b.revision, Expires: time.Now().Add(4 * time.Second).UnixMilli()}
+		check := func(step string, want bool) {
+			t.Helper()
+			b.api = &coldAPIStatus{node: p.member.Name}
+			b.api.record(report, cleanText(status["podIP"]))
+			e := topologyEvidence{ServingRelease: a.Release, ServingSHA: b.revision}
+			e.State.BaselineSHA, e.State.BaselineRelease, e.State.ActiveSize = b.revision, a.Release, 1
+			e.Operation = clusterControllerOperation{ID: newClusterUUID(), Kind: "engine_update", State: "running", CurrentStep: step, Attempt: 1}
+			if err := b.workloads(context.Background(), get, &e, nil); err == nil || e.WorkloadsReady || e.EdgeReady || e.KeysVerified != want || e.Unlocked != want {
+				t.Fatalf("step=%s keys=%t ready=%t err=%v", step, e.KeysVerified, e.WorkloadsReady, err)
+			}
+		}
+		check("pre_change_snapshot", true)
+		check("verify_cluster", false)
+		report.Target.PodUID = newClusterUUID()
+		check("pre_change_snapshot", false)
+		report.Target = target
+		running["state"] = map[string]any{"waiting": map[string]any{}}
+		check("pre_change_snapshot", false)
+	})
 }

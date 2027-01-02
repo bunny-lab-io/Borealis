@@ -6,7 +6,6 @@ import (
 	"database/sql"
 	"fmt"
 	"strconv"
-	"time"
 )
 
 // Match candidate_deployment_name in reconcile-node-workloads.py. Node
@@ -93,9 +92,7 @@ func (p initialControllerPlan) maintenancePlacement(get initialGet, role, revisi
 	if selected, err := p.selectedRole(get, role, revision, dep, pod, false, true, true); err != nil || !selected {
 		return "", errBootstrapPassive
 	}
-	c, _ := anySlice(nestedMap(pod, "status")["containerStatuses"])[0].(map[string]any)
-	live := nestedMap(c, "state")
-	if _, err := time.Parse(time.RFC3339Nano, clusterSSHStorageText(nestedMap(live, "running"), "startedAt")); err != nil || len(live) != 1 {
+	if !liveInitialProcess(pod) {
 		return "", errBootstrapPassive
 	}
 	return did.UID, nil

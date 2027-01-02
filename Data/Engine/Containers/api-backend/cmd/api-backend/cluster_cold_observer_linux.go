@@ -276,13 +276,23 @@ func (b *coldRuntime) workloads(ctx context.Context, get initialGet, e *topology
 	for _, name := range names {
 		p.member.Name = name
 		for _, role := range permanentRoles {
-			ready, err := p.roleOnTarget(get, role, b.revision, deps[name][role], pods[name][role], true)
+			pod := pods[name][role]
+			localAPI := name == local.Member.Name && role == "api-backend"
+			// Revocation can withdraw readiness before a slow backup finishes.
+			// The selected source process can still attest to its live keys. This
+			// evidence never counts as a healthy rollout or permits serving.
+			preDrain := localAPI && e.State.ActiveSize == 1 && e.Operation.Kind == "engine_update" && e.State.BaselineSHA == b.revision &&
+				textInSet(e.Operation.CurrentStep, "preflight", "pre_change_snapshot", "node:"+p.member.NodeID+":transfer_roles", "node:"+p.member.NodeID+":enter_drain")
+			ready, err := p.roleOnTarget(get, role, b.revision, deps[name][role], pod, !preDrain)
 			if err != nil || ready != (name != unavailable) {
 				return errors.Join(errBootstrapPassive, err)
 			}
-			if name == local.Member.Name && role == "api-backend" {
-				e.KeysVerified = b.api.matches(pods[name][role], local, b.revision, time.Now())
+			if localAPI {
+				e.KeysVerified = (!preDrain || liveInitialProcess(pod)) && b.api.matches(pod, local, b.revision, time.Now())
 				e.Unlocked = e.KeysVerified
+				if preDrain {
+					return errBootstrapPassive
+				}
 			}
 		}
 	}
