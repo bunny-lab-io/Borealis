@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,7 +17,7 @@ import (
 
 func testBoundWorker(t *testing.T, ctx context.Context, db *sql.DB, w expansionWriter, g expansionGrant) {
 	t.Run("launch", func(t *testing.T) { testProtectedWorkerLaunch(t, ctx, db, w) })
-	const site int64 = 427
+	site := int64(427)
 	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("fixture-", 8))
 	t.Setenv("BOREALIS_CLUSTER_SITE_WORKER_ROUTES", "1")
 	node := "test-node-3"
@@ -26,7 +27,7 @@ func testBoundWorker(t *testing.T, ctx context.Context, db *sql.DB, w expansionW
 	placement := map[string]any{"version": 1, "worker_guid": guid, "site_id": site, "route_generation": 1, "pod_uid": pod, "pod_name": name, "node_name": node, "profile_rank": 0}
 	meta := map[string]any{"worker_placement": placement}
 	_, err := db.ExecContext(ctx, `INSERT INTO engine.job_scheduler_worker_routes(worker_guid,site_id,container_name,route_name,route_path_prefix,route_file_path,upstream_scheme,upstream_host,upstream_port,status,generation,metadata_json,created_at,updated_at)
- VALUES($1,$2,$3,$3,'/worker','fixture','http','10.43.12.3',60020,'active',1,$4,1,1)`, guid, site, name, mustJSON(meta))
+ VALUES($1,$2,$3,$3,$5,'fixture','http','10.43.12.3',60020,'active',1,$4,1,1)`, guid, site, name, mustJSON(meta), schedulerDefaultRouteRoot+"/"+guid)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,6 +40,40 @@ func testBoundWorker(t *testing.T, ctx context.Context, db *sql.DB, w expansionW
 	pool := sql.OpenDB(protectedConnector{pool: db, writer: w})
 	defer pool.Close()
 	auth := &authService{store: &postgresOperatorStore{db: pool}}
+	// Use the committed route and the current grant. Only the final transport
+	// is synthetic. Replacement cannot inherit a request for a different Pod.
+	route, err := servingWorkerRoute(ctx, pool, &site)
+	if err != nil || route == nil || route.podUID != pod {
+		t.Fatalf("committed route: %v", err)
+	}
+	const destination = "http://10.43.12.3:60020/remote-ops/host-service/event"
+	sends := 0
+	client := &http.Client{Transport: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+		sends++
+		if r.URL.String() != destination || r.Method != http.MethodPost {
+			t.Fatal("wrong worker destination")
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+	})}
+	deliver := func(target agentWorkerRoute) error {
+		req, err := http.NewRequestWithContext(context.WithValue(ctx, protectedRequestGrantKey{}, g), http.MethodPost, destination, nil)
+		if err != nil {
+			return err
+		}
+		resp, err := sendApplicationRequest(client, req, auth, &target)
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return err
+	}
+	if err := deliver(*route); err != nil || sends != 1 {
+		t.Fatal("current route", err, sends)
+	}
+	stale := *route
+	stale.podUID = newClusterUUID()
+	if err := deliver(stale); !errors.Is(err, errExpansionHeld) || sends != 1 {
+		t.Fatal("stale route", err, sends)
+	}
 	h := runtimeAdmission(gatewayConfig{protected: &w}, auth, protectedWorkerAuthority(auth))
 	q := workerEffect{Installation: g.fence.Installation, Site: site, Worker: guid, Pod: pod, Node: node, Generation: 1, Effect: "heartbeat", Challenge: strings.Repeat("e", 32)}
 	send := func(q workerEffect, auth string, want int) {

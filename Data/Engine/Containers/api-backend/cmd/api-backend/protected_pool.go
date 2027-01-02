@@ -316,7 +316,9 @@ func (r *protectedRows) Next(dst []driver.Value) error {
 	}
 	fields := make([]any, len(dst))
 	for i := range fields {
-		fields[i] = &dst[i]
+		// database/sql handles NULL and copies transient bytes for *any.
+		// *driver.Value is a distinct type and rejects SQL NULL.
+		fields[i] = (*any)(&dst[i])
 	}
 	if err := r.rows.Scan(fields...); err != nil {
 		return r.finish(err)

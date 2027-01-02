@@ -78,6 +78,26 @@ func testProtectedRuntimePool(t *testing.T, db *sql.DB, w expansionWriter, grant
 	if err := auth.store.(*postgresOperatorStore).ensureAgentInstallLinkSchema(ctx); err != nil {
 		t.Fatal("runtime install links", err)
 	}
+	// A nullable field must survive the inner driver scan on the same
+	// guarded connection, even after a non-null value in the previous row.
+	nullable, err := pool.QueryContext(ctx, "SELECT v,decode('0102','hex') FROM (VALUES (1,'present'),(2,NULL)) x(i,v) ORDER BY i")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nullable.Close()
+	var value sql.NullString
+	for _, want := range []sql.NullString{{String: "present", Valid: true}, {}} {
+		var raw []byte
+		if !nullable.Next() {
+			t.Fatal("missing nullable row", nullable.Err())
+		}
+		if err := nullable.Scan(&value, &raw); err != nil || value != want || string(raw) != "\x01\x02" {
+			t.Fatalf("nullable row: %v value=%v raw=%x", err, value, raw)
+		}
+	}
+	if nullable.Next() || nullable.Err() != nil {
+		t.Fatal("nullable rows", nullable.Err())
+	}
 	testProtectedSchedulerStartup(t, ctx, cfg, pool)
 	testProtectedAPISends(t, ctx, cfg, pool, grant)
 	testProtectedPeerAuthority(t, db, pool)

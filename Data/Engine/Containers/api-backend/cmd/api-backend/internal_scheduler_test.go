@@ -495,26 +495,28 @@ func TestSchedulerDecryptedCredentialPayloadBlocksResetRequired(t *testing.T) {
 func TestInternalSchedulerHostServiceEventRoutesToWorker(t *testing.T) {
 	var sawEvent bool
 	worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawEvent = true
 		if got := r.Header.Get(internalTokenHeader); got != goInternalToken([]byte("test-secret")) {
-			t.Fatalf("unexpected internal token %q", got)
+			t.Error("unexpected internal token")
+			return
 		}
 		var body map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatalf("worker request body decode failed: %v", err)
+			t.Errorf("worker request body decode failed: %v", err)
+			return
 		}
 		if r.URL.Path != "/remote-ops/host-service/event" {
-			t.Fatalf("unexpected worker path %s", r.URL.Path)
+			t.Errorf("unexpected worker path %s", r.URL.Path)
 		}
-		sawEvent = true
 		if body["hostname"] != "LAB-OPERATOR-01" || body["service_mode"] != "system" || body["event_name"] != "quick_job_run" {
-			t.Fatalf("unexpected event body %#v", body)
+			t.Errorf("unexpected event body %#v", body)
 		}
 		if body["allow_pending"] != true || body["pending_ttl_seconds"].(float64) != 240 {
-			t.Fatalf("pending flags missing %#v", body)
+			t.Errorf("pending flags missing %#v", body)
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"emitted": false, "queued": true})
 	}))
-	defer worker.Close()
+	t.Cleanup(worker.Close)
 
 	store := &fakeProcessStore{
 		profile: operatorProfile{Username: "operator", Role: "Admin"},
@@ -535,6 +537,21 @@ func TestInternalSchedulerHostServiceEventRoutesToWorker(t *testing.T) {
 	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge")
 	request.Header.Set(schedulerCredentialHeader, schedulerEngineProof(request, strconv.FormatInt(time.Now().Add(schedulerCredentialLifetime).Unix(), 10), body))
 	mux.ServeHTTP(recorder, request)
+	worker.Close()
+	// A scheduler proof alone cannot bind the fake store to a current grant.
+	// testBoundWorker exercises delivery under real guarded SQL authority.
+	if protectedBuild {
+		if _, err := verifyProtectedSend(request.Context(), auth, store.snapshot.Route); !errors.Is(err, errExpansionHeld) {
+			t.Fatalf("unbound store: %v", err)
+		}
+		var refusal struct {
+			Error string `json:"error"`
+		}
+		if recorder.Code != http.StatusServiceUnavailable || json.Unmarshal(recorder.Body.Bytes(), &refusal) != nil || refusal.Error != "site_worker_unavailable" || sawEvent {
+			t.Fatalf("unbound event status=%d response=%s contacted=%v", recorder.Code, recorder.Body, sawEvent)
+		}
+		return
+	}
 
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d body=%s", recorder.Code, recorder.Body.String())
