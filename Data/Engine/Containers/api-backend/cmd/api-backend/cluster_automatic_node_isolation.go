@@ -593,6 +593,9 @@ func (c *clusterController) recordIsolationWait(ctx context.Context, s automatic
 // Recovery reads the exact active Deployment. Never follow a redirect with the
 // controller credential or treat a partial/malformed native reply as readiness.
 func (r *kubernetesClusterStepRunner) recoveryDeploymentReady(ctx context.Context, node, app string) (bool, error) {
+	return r.selectedDeploymentReady(ctx, node, app, "")
+}
+func (r *kubernetesClusterStepRunner) selectedDeploymentReady(ctx context.Context, node, app, expectedUID string) (bool, error) {
 	if !clusterControllerNodeRegex.MatchString(node) || !textInSet(app, "wireguard-tunnel", "job-scheduler", "traefik-edge") || r.namespace != "borealis" {
 		return false, errClusterConflict
 	}
@@ -605,12 +608,28 @@ func (r *kubernetesClusterStepRunner) recoveryDeploymentReady(ctx context.Contex
 		}
 		return false, err
 	}
-	id, ok := clusterSSHStorageMetadata(deployment, "apps/v1", "Deployment", r.namespace)
+	id, ok := selectedDeploymentIdentity(deployment, node, app)
+	if !ok || expectedUID != "" && id.UID != expectedUID {
+		return false, errClusterConflict
+	}
+	meta, spec := clusterSSHStorageMap(deployment, "metadata"), clusterSSHStorageMap(deployment, "spec")
+	status := clusterSSHStorageMap(deployment, "status")
+	generation, _ := clusterSSHStorageInteger(meta["generation"])
+	observed, _ := clusterSSHStorageInteger(status["observedGeneration"])
+	replicas, _ := clusterSSHStorageInteger(spec["replicas"])
+	ready, _ := clusterSSHStorageInteger(status["readyReplicas"])
+	available, _ := clusterSSHStorageInteger(status["availableReplicas"])
+	updated, _ := clusterSSHStorageInteger(status["updatedReplicas"])
+	return generation > 0 && generation == observed && replicas == 1 && ready == 1 && available == 1 && updated == 1 && recoverySingleReplica(status), nil
+}
+
+// Check the same selector and scheduling constraints before scaling and on readback.
+func selectedDeploymentIdentity(deployment map[string]any, node, app string) (clusterSSHStorageIdentity, bool) {
+	id, ok := clusterSSHStorageMetadata(deployment, "apps/v1", "Deployment", "borealis")
 	meta := clusterSSHStorageMap(deployment, "metadata")
 	labels := clusterSSHStorageMap(meta, "labels")
-	if !ok || id.Name != name || labels["borealis.io/engine-node"] != node || labels["app.kubernetes.io/name"] != app ||
-		labels["borealis.io/node-workload"] != "true" || labels["borealis.io/update-candidate"] != "false" || labels["borealis.io/traffic-state"] != "active" {
-		return false, errClusterConflict
+	if !ok || id.Name != nodeWorkloadDeploymentName(app, node) || !recoveryApplicationLabels(labels, app, node) {
+		return id, false
 	}
 	spec := clusterSSHStorageMap(deployment, "spec")
 	template := clusterSSHStorageMap(clusterSSHStorageMap(spec, "template"), "spec")
@@ -619,7 +638,7 @@ func (r *kubernetesClusterStepRunner) recoveryDeploymentReady(ctx context.Contex
 	// reconcile-node-workloads.py uses exactly one required hostname term.
 	terms := anySlice(required["nodeSelectorTerms"])
 	if len(terms) != 1 {
-		return false, errClusterConflict
+		return id, false
 	}
 	term, _ := terms[0].(map[string]any)
 	pinned := false
@@ -630,14 +649,7 @@ func (r *kubernetesClusterStepRunner) recoveryDeploymentReady(ctx context.Contex
 		}
 	}
 	if !pinned || (template["nodeName"] != nil && template["nodeName"] != node) {
-		return false, errClusterConflict
+		return id, false
 	}
-	status := clusterSSHStorageMap(deployment, "status")
-	generation, _ := clusterSSHStorageInteger(meta["generation"])
-	observed, _ := clusterSSHStorageInteger(status["observedGeneration"])
-	replicas, _ := clusterSSHStorageInteger(spec["replicas"])
-	ready, _ := clusterSSHStorageInteger(status["readyReplicas"])
-	available, _ := clusterSSHStorageInteger(status["availableReplicas"])
-	updated, _ := clusterSSHStorageInteger(status["updatedReplicas"])
-	return generation > 0 && generation == observed && replicas == 1 && ready == 1 && available == 1 && updated == 1 && recoverySingleReplica(status), nil
+	return id, true
 }

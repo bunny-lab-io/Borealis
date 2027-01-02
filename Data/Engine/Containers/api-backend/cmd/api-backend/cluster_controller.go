@@ -4581,45 +4581,57 @@ func (r *kubernetesClusterStepRunner) scaleNodeWorkload(ctx context.Context, nod
 func (r *kubernetesClusterStepRunner) scaleNodeWorkloadWithReadiness(ctx context.Context, nodeName, appName string, active, waitForReady bool) error {
 	selector := "borealis.io/engine-node=" + nodeName + ",borealis.io/node-workload=true,app.kubernetes.io/name=" + appName
 	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments?labelSelector=%s", r.namespace, url.QueryEscape(selector))
-	var deployments map[string]any
-	if err := r.kube.getJSON(ctx, path, &deployments); err != nil {
-		return err
-	}
-	items := anySlice(deployments["items"])
-	if len(items) != 1 {
-		return fmt.Errorf("expected one %s workload on node %s, found %d", appName, nodeName, len(items))
-	}
-	metadata := nestedMap(items[0].(map[string]any), "metadata")
-	name := cleanText(metadata["name"])
-	if !clusterControllerNodeRegex.MatchString(name) {
-		return errors.New("invalid node workload deployment name")
-	}
-	replicas := int64(0)
-	if active {
-		replicas = 1
-	}
-	var result map[string]any
-	path = fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", r.namespace, name)
-	if err := r.kube.doJSON(ctx, http.MethodPatch, path, map[string]any{"spec": map[string]any{"replicas": replicas}}, "application/merge-patch+json", &result, 30*time.Second); err != nil {
-		return err
-	}
 	if !active || !waitForReady {
-		return nil
+		var deployments map[string]any
+		if err := r.kube.getJSON(ctx, path, &deployments); err != nil {
+			return err
+		}
+		items := anySlice(deployments["items"])
+		if len(items) != 1 {
+			return fmt.Errorf("expected one %s workload on node %s, found %d", appName, nodeName, len(items))
+		}
+		dep, _ := items[0].(map[string]any)
+		name := cleanText(nestedMap(dep, "metadata")["name"])
+		if !clusterControllerNodeRegex.MatchString(name) {
+			return errors.New("invalid node workload deployment name")
+		}
+		replicas := 0
+		if active {
+			replicas = 1
+		}
+		return r.kube.doJSON(ctx, http.MethodPatch, fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments/%s", r.namespace, name), map[string]any{"spec": map[string]any{"replicas": replicas}}, "application/merge-patch+json", new(map[string]any), 30*time.Second)
+	}
+	// Paired admission must activate the selected dormant object. Never follow
+	// its name to a replacement, or carry status over from the PATCH response.
+	if r.namespace != "borealis" || appName != "wireguard-tunnel" || !clusterControllerNodeRegex.MatchString(nodeName) {
+		return errClusterConflict
+	}
+	var list clusterNativeObservationObject
+	if err := r.kube.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, &list); err != nil {
+		return err
+	}
+	items, ok := clusterSSHTypedListItems(list, "apps/v1", "Deployment", 1)
+	if !ok || len(items) != 1 {
+		return errClusterConflict
+	}
+	dep := items[0]
+	id, ok := selectedDeploymentIdentity(dep, nodeName, appName)
+	count, valid := clusterSSHStorageInteger(clusterSSHStorageMap(dep, "spec")["replicas"])
+	if !ok || !valid || count > 1 {
+		return errClusterConflict
+	}
+	if count == 0 {
+		patch := map[string]any{"metadata": map[string]any{"uid": id.UID, "resourceVersion": id.Revision}, "spec": map[string]any{"replicas": 1}}
+		if err := r.kube.clusterSSHPrivateJSON(ctx, http.MethodPatch, maintenanceAPIOwnerPrefix+"deployments/"+id.Name, patch, new(clusterNativeObservationObject)); err != nil {
+			return err
+		}
 	}
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {
-		if err := r.kube.getJSON(ctx, path, &result); err != nil {
+		ready, err := r.selectedDeploymentReady(ctx, nodeName, appName, id.UID)
+		if err != nil || ready {
 			return err
-		}
-		spec := nestedMap(result, "spec")
-		status := nestedMap(result, "status")
-		metadata := nestedMap(result, "metadata")
-		if coerceInt64(status["observedGeneration"]) >= coerceInt64(metadata["generation"]) &&
-			coerceInt64(status["availableReplicas"]) >= coerceInt64(spec["replicas"]) &&
-			coerceInt64(status["readyReplicas"]) >= coerceInt64(spec["replicas"]) &&
-			coerceInt64(status["updatedReplicas"]) >= coerceInt64(spec["replicas"]) {
-			return nil
 		}
 		select {
 		case <-ctx.Done():

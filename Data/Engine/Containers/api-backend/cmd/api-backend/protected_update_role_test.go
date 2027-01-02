@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -23,12 +24,8 @@ func TestProtectedSingletonUpdateRoleRestore(t *testing.T) {
 	nodes := []clusterControllerNode{{ID: member.NodeID, Name: member.Name, ReleaseTag: b.Release, ReleaseSHA: b.SHA}}
 	dep := nodeWorkloadDeploymentName("wireguard-tunnel", member.Name)
 	lists := maintenanceAPIOwnerPrefix + "deployments"
-	expression := map[string]any{"key": "kubernetes.io/hostname", "operator": "In", "values": []string{member.Name}}
-	required := map[string]any{"nodeSelectorTerms": []any{map[string]any{"matchExpressions": []any{expression}}}}
-	labels := map[string]any{"borealis.io/engine-node": member.Name, "app.kubernetes.io/name": "wireguard-tunnel", "borealis.io/node-workload": "true", "borealis.io/update-candidate": "false", "borealis.io/traffic-state": "active"}
-	rollout := map[string]any{"replicas": 1, "observedGeneration": 2, "availableReplicas": 1, "readyReplicas": 1, "updatedReplicas": 1}
-	d := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": dep, "namespace": "borealis", "uid": newClusterUUID(), "generation": 2, "resourceVersion": "5", "labels": labels},
-		"spec": map[string]any{"replicas": 1, "template": map[string]any{"spec": map[string]any{"affinity": map[string]any{"nodeAffinity": map[string]any{"requiredDuringSchedulingIgnoredDuringExecution": required}}}}}, "status": rollout}
+	d, expression := testTunnelDeployment(member.Name)
+	rollout := clusterSSHStorageMap(d, "status")
 	leases, reads, patches := 0, 0, 0
 	k := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(q *http.Request) (*http.Response, error) {
 		code, body := 200, map[string]any{}
@@ -131,5 +128,105 @@ func TestProtectedSingletonUpdateRoleRestore(t *testing.T) {
 	}
 	if err := run(); err == nil || leases != 1 {
 		t.Fatal("retained VIP lost lease verification", err, leases)
+	}
+}
+
+func testTunnelDeployment(node string) (map[string]any, map[string]any) {
+	dep := nodeWorkloadDeploymentName("wireguard-tunnel", node)
+	expression := map[string]any{"key": "kubernetes.io/hostname", "operator": "In", "values": []string{node}}
+	required := map[string]any{"nodeSelectorTerms": []any{map[string]any{"matchExpressions": []any{expression}}}}
+	labels := map[string]any{"borealis.io/engine-node": node, "app.kubernetes.io/name": "wireguard-tunnel", "borealis.io/node-workload": "true", "borealis.io/update-candidate": "false", "borealis.io/traffic-state": "active"}
+	rollout := map[string]any{"replicas": 1, "observedGeneration": 2, "availableReplicas": 1, "readyReplicas": 1, "updatedReplicas": 1}
+	d := map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{"name": dep, "namespace": "borealis", "uid": newClusterUUID(), "generation": 2, "resourceVersion": "5", "labels": labels},
+		"spec": map[string]any{"replicas": 1, "template": map[string]any{"spec": map[string]any{"affinity": map[string]any{"nodeAffinity": map[string]any{"requiredDuringSchedulingIgnoredDuringExecution": required}}}}}, "status": rollout}
+
+	return d, expression
+}
+
+func TestAdmissionTunnelReadback(t *testing.T) {
+	const node = "engine-1"
+	for _, scenario := range []string{"ready", "zero", "missing status", "replaced", "terminating", "surge", "wrong placement", "wrong before scale", "delayed", "already active"} {
+		t.Run(scenario, func(t *testing.T) {
+			d, affinity := testTunnelDeployment(node)
+			m := clusterSSHStorageMap(d, "metadata")
+			id := m["uid"]
+			name := m["name"].(string)
+			spec := clusterSSHStorageMap(d, "spec")
+			if scenario != "already active" {
+				spec["replicas"] = 0
+			}
+			list := maintenanceAPIOwnerPrefix + "deployments"
+			path := list + "/" + name
+			reads, patches := 0, 0
+			bound := false
+			client := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+				obj := d
+				switch req.Method + " " + req.URL.Path {
+				case "GET " + list:
+					if scenario == "wrong before scale" {
+						affinity["values"] = []string{"other"}
+					}
+					obj = map[string]any{"apiVersion": "apps/v1", "kind": "DeploymentList", "metadata": map[string]any{}, "items": []any{d}}
+				case "PATCH " + path:
+					patches++
+					var patch map[string]any
+					if json.NewDecoder(req.Body).Decode(&patch) != nil {
+						t.Fatal("patch")
+					}
+					meta := nestedMap(patch, "metadata")
+					bound = meta["uid"] == id && meta["resourceVersion"] == "5" && nestedMap(patch, "spec")["replicas"] == float64(1)
+					m["generation"], m["resourceVersion"] = 3, "6"
+					clusterSSHStorageMap(d, "status")["observedGeneration"] = 3
+					spec["replicas"] = 1
+				case "GET " + path:
+					reads++
+					switch scenario {
+					case "zero":
+						spec["replicas"] = 0
+						delete(d, "status")
+					case "missing status":
+						delete(d, "status")
+					case "replaced":
+						m["uid"] = newClusterUUID()
+					case "terminating":
+						m["deletionTimestamp"] = "2027-01-02T00:00:00Z"
+					case "surge":
+						clusterSSHStorageMap(d, "status")["replicas"] = 2
+					case "wrong placement":
+						affinity["values"] = []string{"other"}
+					case "delayed":
+						clusterSSHStorageMap(d, "status")["observedGeneration"] = min(3, 1+reads)
+					}
+				default:
+					t.Fatal("unexpected request", req.Method, req.URL.Path)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(expansionWire(obj)))}, nil
+			})}}
+			runner := kubernetesClusterStepRunner{namespace: "borealis", kube: client}
+			limit := 200 * time.Millisecond
+			if scenario == "delayed" {
+				limit = 4 * time.Second
+			}
+			ctx, stop := context.WithTimeout(context.Background(), limit)
+			defer stop()
+			err := runner.scaleNodeWorkload(ctx, node, "wireguard-tunnel", true)
+			if scenario == "wrong before scale" {
+				if !errors.Is(err, errClusterConflict) || patches != 0 || reads != 0 {
+					t.Fatal("misplaced Deployment activated")
+				}
+				return
+			}
+			success := textInSet(scenario, "ready", "delayed", "already active")
+			if (err == nil) != success || reads < 1 || scenario == "delayed" && reads != 2 {
+				t.Fatalf("readback %v, reads %d", err, reads)
+			}
+			if scenario == "already active" {
+				if patches != 0 {
+					t.Fatal("redundant mutation")
+				}
+			} else if !bound || patches != 1 {
+				t.Fatal("missing target preconditions or duplicate scale")
+			}
+		})
 	}
 }
