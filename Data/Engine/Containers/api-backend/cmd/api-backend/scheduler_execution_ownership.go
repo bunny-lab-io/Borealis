@@ -352,7 +352,7 @@ func schedulerRequestScope(ctx context.Context, path string, body map[string]any
 	}
 	s := schedulerSend{route: route}
 	switch path {
-	case "/api/internal/job-scheduler/workflow/start":
+	case schedulerWorkflowStartPath:
 		meta := schedulerAnyMap(body["source_metadata"])
 		run, _ := meta["scheduled_job_run_id"].(int64)
 		if run <= 0 || run != nullInt(item.RunID) || meta["scheduler_execution_id"] != fmt.Sprintf("work:%d:%s", item.ID, schedulerExecutionKey(ctx)) {

@@ -299,6 +299,7 @@ func TestSchedulerPostgresDispatchRecovery(t *testing.T) {
 
 func TestSchedulerPostgresWorkflowDispatchRetainsIdentity(t *testing.T) {
 	t.Run("outgoing identity", testSchedulerPostgresWorkflowDispatchIdentity)
+	t.Run("trigger only", testSchedulerWorkflowOccurrence)
 	for _, status := range []string{workflowStatusPending, workflowStatusRunning, workflowStatusSuccess, workflowStatusSkipped, workflowStatusWarning, workflowStatusFailed, workflowStatusTimedOut} {
 		t.Run("recovery/"+status, func(t *testing.T) {
 			testSchedulerPostgresWorkflowDispatchRecovery(t, status, "matching", 1, false)
@@ -323,40 +324,8 @@ func TestSchedulerPostgresWorkflowDispatchRetainsIdentity(t *testing.T) {
 	}
 }
 
-func testSchedulerPostgresWorkflowDispatchIdentity(t *testing.T) {
-	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge")
-	m, ctx, insert := schedulerOwnershipFixture(t)
-	owner := schedulerTestOwner(t, m, ctx, "scheduler-workflow/"+newClusterUUID())
-	var received map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/internal/job-scheduler/workflow/start" || r.Header.Get(internalTokenHeader) != goInternalToken([]byte("test-secret")) || !validSchedulerEngineProof(r, time.Now()) {
-			t.Error("unexpected workflow dispatch boundary")
-		}
-		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
-			t.Error(err)
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"run_id": 77})
-	}))
-	defer server.Close()
-	m.apiBase, m.secret, m.httpClient = server.URL, []byte("test-secret"), server.Client()
-	id := insert(schedulerKindScheduledWorkflowRun, `{"workflow_component":{"assembly_guid":"wf-123","id":"node-1"},"workflow_site_scope":{"site_id":7}}`)
-	item, err := m.claimNextKindWorkItem(owner, []string{schedulerKindScheduledWorkflowRun})
-	if err != nil || item == nil || item.ID != id {
-		t.Fatalf("workflow claim=%+v err=%v", item, err)
-	}
-	if err := m.runClaimedWork(owner, *item, m.runGlobalWorkItem); err != nil {
-		t.Fatal(err)
-	}
-	metadata := mapStringAny(received["source_metadata"])
-	if received["workflow_guid"] != "wf-123" || metadata["scheduler_execution_id"] != fmt.Sprintf("work:%d:work", id) {
-		t.Fatalf("workflow lost durable identity: %#v", received)
-	}
-}
-
-func testSchedulerPostgresWorkflowDispatchRecovery(t *testing.T, status, identity string, rows int, acknowledged bool) {
+func bindWorkflowOccurrence(t *testing.T, ctx context.Context, m *goSchedulerManager, id int64) (int64, int64) {
 	t.Helper()
-	m, ctx, insert := schedulerOwnershipFixture(t)
-	owner := schedulerTestOwner(t, m, ctx, "scheduler-workflow-recovery/"+newClusterUUID())
 	var jobID, scheduledRunID int64
 	if err := m.store.db.QueryRowContext(ctx, `INSERT INTO engine.scheduled_jobs
 		(name,components_json,targets_json,schedule_type,execution_context)
@@ -373,10 +342,197 @@ func testSchedulerPostgresWorkflowDispatchRecovery(t *testing.T, status, identit
 		(job_id,status,started_ts) VALUES($1,'Running',$2) RETURNING id`, jobID, time.Now().Unix()).Scan(&scheduledRunID); err != nil {
 		t.Fatal(err)
 	}
-	id := insert(schedulerKindScheduledWorkflowRun, `{"workflow_component":{"assembly_guid":"wf-recovery"}}`)
 	if _, err := m.store.db.ExecContext(ctx, `UPDATE engine.job_scheduler_work_items SET run_id=$1,job_id=$2 WHERE id=$3`, scheduledRunID, jobID, id); err != nil {
 		t.Fatal(err)
 	}
+	return jobID, scheduledRunID
+}
+
+func workflowWorkReceipt(t *testing.T, ctx context.Context, m *goSchedulerManager, id int64) (string, string, string) {
+	t.Helper()
+	var workStatus, executionState, resultID string
+	if err := m.store.db.QueryRowContext(ctx, `SELECT status,payload_json::jsonb->'executions'->'work'->>'state',payload_json::jsonb->'executions'->'work'->>'result_id'
+		FROM engine.job_scheduler_work_items WHERE id=$1`, id).Scan(&workStatus, &executionState, &resultID); err != nil {
+		t.Fatal(err)
+	}
+	return workStatus, executionState, resultID
+}
+
+func testSchedulerPostgresWorkflowDispatchIdentity(t *testing.T) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge")
+	m, ctx, insert := schedulerOwnershipFixture(t)
+	owner := schedulerTestOwner(t, m, ctx, "scheduler-workflow/"+newClusterUUID())
+	for _, scenario := range []string{"started", "minimal", "skipped", "missing", "foreign", "fractional", "absent status", "wrong status", "wrong occurrence"} {
+		t.Run(scenario, func(t *testing.T) {
+			id := insert(schedulerKindScheduledWorkflowRun, `{"workflow_component":{"assembly_guid":"wf-123","id":"node-1"},"workflow_site_scope":{"site_id":7}}`)
+			jobID, scheduledID := bindWorkflowOccurrence(t, ctx, m, id)
+			execution := fmt.Sprintf("work:%d:work", id)
+			// Exercise the real internal response envelope and PostgreSQL
+			// acknowledgement. Include an ID beyond float64 precision.
+			const runID = int64(9007199254740993)
+			run := workflowRunPayload(workflowRunRow{
+				ID:                 sql.NullInt64{Int64: runID, Valid: true},
+				Status:             sql.NullString{String: workflowStatusPending, Valid: true},
+				SourceType:         sql.NullString{String: "scheduled_job", Valid: true},
+				WorkflowGUID:       sql.NullString{String: "wf-123", Valid: true},
+				ScheduledJobID:     sql.NullInt64{Int64: jobID, Valid: true},
+				ScheduledJobRunID:  sql.NullInt64{Int64: scheduledID, Valid: true},
+				SourceMetadataJSON: sql.NullString{String: fmt.Sprintf(`{"scheduler_execution_id":%q}`, execution), Valid: true},
+			})
+			switch scenario {
+			case "skipped":
+				run["status"] = workflowStatusSkipped
+			case "missing":
+				delete(run, "id")
+			case "foreign":
+				run["source_metadata"] = map[string]any{"scheduler_execution_id": "foreign"}
+			case "fractional":
+				run["id"] = 1.5
+			case "minimal":
+				run = map[string]any{"id": runID, "status": workflowStatusPending}
+			case "absent status":
+				delete(run, "status")
+			case "wrong status":
+				run["status"] = workflowStatusSkipped
+			case "wrong occurrence":
+				run["scheduled_job_run_id"] = scheduledID + 1
+			}
+			store := &fakeWorkflowStore{startResult: workflowStartResult{
+				RunID: runID, Payload: map[string]any{"started": scenario != "skipped", "run": run},
+			}}
+			item, err := m.claimNextKindWorkItem(owner, []string{schedulerKindScheduledWorkflowRun})
+			if err != nil || item == nil || item.ID != id {
+				t.Fatalf("workflow claim=%+v err=%v", item, err)
+			}
+			auth := testWorkflowAuth(store)
+			mux := http.NewServeMux()
+			mux.HandleFunc("/api/internal/job-scheduler/workflow/start", internalWorkflowStartHandler(auth))
+			server := httptest.NewServer(mux)
+			m.apiBase, m.secret, m.httpClient = server.URL, auth.verifier.secret, server.Client()
+			err = m.runClaimedWork(owner, *item, m.runGlobalWorkItem)
+			server.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if store.startReq.WorkflowGUID != "wf-123" || store.startReq.SourceMetadata["scheduler_execution_id"] != execution {
+				t.Fatal("workflow lost durable identity")
+			}
+			status, state, result := workflowWorkReceipt(t, ctx, m, id)
+			if stringInSet(scenario, "started", "minimal", "skipped") {
+				if status != workStatusSucceeded || state != "acknowledged" || result != fmt.Sprint(runID) {
+					t.Fatalf("workflow acknowledgement status=%s execution=%s result=%s", status, state, result)
+				}
+			} else if status != workStatusFailed || state != "dispatching" || result != fmt.Sprintf("scheduled-run:%d", scheduledID) {
+				t.Fatalf("ambiguous workflow lost uncertainty: status=%s execution=%s result=%s", status, state, result)
+			}
+		})
+	}
+}
+
+// Run a target-free job through tick, dispatch and asynchronous workflow
+// completion. The queue can report dispatch success before either mirror
+// is terminal. A second tick for the same occurrence must have no effect.
+func testSchedulerWorkflowOccurrence(t *testing.T) {
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge")
+	m, ctx, _ := schedulerOwnershipFixture(t)
+	owner := schedulerTestOwner(t, m, ctx, "scheduler-workflow/"+newClusterUUID())
+	profile := operatorProfile{Username: "test-scheduler", Role: "Admin"}
+	auth := testWorkflowAuth(&fakeWorkflowStore{})
+	auth.store = m.store
+	auth.timeout = 5 * time.Second
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/internal/job-scheduler/workflow/start", internalWorkflowStartHandler(auth))
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	m.apiBase, m.secret, m.httpClient = server.URL, auth.verifier.secret, server.Client()
+	name := "trigger-" + newClusterUUID()
+	graph := map[string]any{"nodes": []any{map[string]any{"id": "only", "type": workflowNodeTriggerScheduled, "data": map[string]any{}}}, "edges": []any{}}
+	assembly, status, err := m.store.importAssembly(ctx, map[string]any{
+		"domain": "user", "document": map[string]any{"name": name, "type": "workflow", "workflow": graph},
+	})
+	guid := cleanText(assembly["assembly_guid"])
+	if err != nil || status != http.StatusCreated || guid == "" {
+		t.Fatal("import", status, err)
+	}
+	defer m.store.deleteAssembly(ctx, guid)
+	job, status, err := m.store.createScheduledJob(ctx, profile, map[string]any{
+		"name": name, "schedule_type": "immediately", "targets": []any{}, "enabled": true,
+		"components": []any{map[string]any{"kind": "workflow", "assembly_guid": guid}},
+	})
+	jobID := coerceInt64(schedulerAnyMap(job["job"])["id"])
+	if err != nil || status != http.StatusOK || jobID <= 0 {
+		t.Fatal("create", status, err)
+	}
+	db := m.store.db
+	defer db.ExecContext(ctx, "DELETE FROM engine.scheduled_jobs WHERE id=$1", jobID)
+	defer db.ExecContext(ctx, "DELETE FROM engine.workflow_runs WHERE scheduled_job_id=$1", jobID)
+	defer db.ExecContext(ctx, "DELETE FROM engine.job_scheduler_work_items WHERE job_id=$1", jobID)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows, err := queryScheduledJobRows(ctx, conn, &jobID)
+	conn.Close()
+	if err != nil || len(rows) != 1 || len(parseJSONArray(rows[0].TargetsJSON)) != 0 {
+		t.Fatal("job", err)
+	}
+	now := time.Now().Unix()
+	tick := func() {
+		t.Helper()
+		if err := m.processScheduledJobTick(owner, profile, rows[0], now, schedulerFloorMinute(now), nil); err != nil {
+			t.Fatal("tick", err)
+		}
+		if err := m.processGlobalScheduledWork(owner); err != nil {
+			t.Fatal("dispatch", err)
+		}
+	}
+	tick()
+	var receiptID int64
+	timeout := time.Now().Add(4 * time.Second)
+	for {
+		var terminal bool
+		err = db.QueryRowContext(ctx, `SELECT i.id, r.finished_ts IS NOT NULL FROM engine.job_scheduler_work_items i
+		  JOIN engine.scheduled_job_runs r ON r.id=i.run_id AND r.job_id=i.job_id WHERE i.job_id=$1`, jobID).Scan(&receiptID, &terminal)
+		if err != nil {
+			t.Fatal("work and run", err)
+		}
+		if terminal {
+			break
+		}
+		if time.Now().After(timeout) {
+			status, state, result := workflowWorkReceipt(t, ctx, m, receiptID)
+			t.Fatal("terminal timeout", status, state, result)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	tick()
+	var matched bool
+	err = db.QueryRowContext(ctx, `SELECT (SELECT count(*)=1 FROM engine.job_scheduler_work_items WHERE job_id=$1)
+	   AND (SELECT count(*)=1 FROM engine.scheduled_job_runs WHERE job_id=$1)
+	   AND (SELECT count(*)=1 FROM engine.workflow_runs WHERE scheduled_job_id=$1)
+	   AND (SELECT count(*)=1 FROM engine.workflow_node_runs WHERE workflow_run_id=w.id)
+	   AND NOT EXISTS (SELECT FROM engine.scheduled_job_run_targets WHERE run_id=r.id)
+	   AND i.attempt_count=1 AND i.dedupe_key='scheduled-workflow:'||r.id||':0'
+	   AND i.payload_json::jsonb->'executions'->'work'->>'execution_id'=w.source_metadata_json::jsonb->>'scheduler_execution_id'
+	   AND i.payload_json::jsonb->'executions'->'work'->>'result_id'=w.id::text
+	   AND i.payload_json::jsonb->'executions'->'work'->>'state'='acknowledged'
+	   AND i.status='succeeded' AND w.workflow_guid=$3 AND w.source_type='scheduled_job'
+	   AND w.status='Success' AND r.status='Success' AND w.finished_ts IS NOT NULL AND r.finished_ts IS NOT NULL
+	   AND n.node_id='only' AND n.node_type=$4 AND n.status='Success'
+	   FROM engine.job_scheduler_work_items i JOIN engine.scheduled_job_runs r ON i.run_id=r.id AND i.job_id=r.job_id
+	   JOIN engine.workflow_runs w ON w.id=r.workflow_run_id AND w.scheduled_job_run_id=r.id AND w.scheduled_job_id=r.job_id
+	   JOIN engine.workflow_node_runs n ON n.workflow_run_id=w.id WHERE i.job_id=$1 AND i.id=$2`, jobID, receiptID, guid, workflowNodeTriggerScheduled).Scan(&matched)
+	if err != nil || !matched {
+		t.Fatal("receipt and terminal mirror", err)
+	}
+}
+
+func testSchedulerPostgresWorkflowDispatchRecovery(t *testing.T, status, identity string, rows int, acknowledged bool) {
+	t.Helper()
+	m, ctx, insert := schedulerOwnershipFixture(t)
+	owner := schedulerTestOwner(t, m, ctx, "scheduler-workflow-recovery/"+newClusterUUID())
+	id := insert(schedulerKindScheduledWorkflowRun, `{"workflow_component":{"assembly_guid":"wf-recovery"}}`)
+	jobID, scheduledRunID := bindWorkflowOccurrence(t, ctx, m, id)
 	item, err := m.claimNextKindWorkItem(owner, []string{schedulerKindScheduledWorkflowRun})
 	if err != nil || item == nil || item.ID != id {
 		t.Fatalf("workflow recovery claim=%+v err=%v", item, err)
@@ -467,11 +623,7 @@ func testSchedulerPostgresWorkflowDispatchRecovery(t *testing.T, status, identit
 	if err := m.completeWorkItem(newCtx, *reclaimed, workStatusSucceeded, ""); err != nil {
 		t.Fatal(err)
 	}
-	var workStatus, executionState, resultID string
-	if err := m.store.db.QueryRowContext(ctx, `SELECT status,payload_json::jsonb->'executions'->'work'->>'state',payload_json::jsonb->'executions'->'work'->>'result_id'
-		FROM engine.job_scheduler_work_items WHERE id=$1`, id).Scan(&workStatus, &executionState, &resultID); err != nil {
-		t.Fatal(err)
-	}
+	workStatus, executionState, resultID := workflowWorkReceipt(t, ctx, m, id)
 	if accepted {
 		if workStatus != workStatusSucceeded || executionState != "acknowledged" || resultID != fmt.Sprint(workflowRunID) {
 			t.Fatalf("workflow identity not retained: status=%s execution=%s result=%s", workStatus, executionState, resultID)

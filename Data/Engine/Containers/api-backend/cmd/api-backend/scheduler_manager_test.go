@@ -732,7 +732,7 @@ func TestSchedulerManagerRejectsUnownedScheduledWorkflowWorkItem(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
 			t.Fatalf("decode body: %v", err)
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"run_id": 77})
+		_ = json.NewEncoder(w).Encode(map[string]any{"started": true, "run": map[string]any{"id": 77, "status": workflowStatusPending}})
 	}))
 	defer server.Close()
 

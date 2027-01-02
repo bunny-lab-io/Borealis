@@ -977,6 +977,8 @@ func (m *goSchedulerManager) processGlobalScheduledWork(ctx context.Context) err
 	return m.runClaimedWork(ctx, *item, m.runGlobalWorkItem)
 }
 
+const schedulerWorkflowStartPath = "/api/internal/job-scheduler/workflow/start"
+
 func (m *goSchedulerManager) runGlobalWorkItem(ctx context.Context, item schedulerWorkItem) error {
 	if acknowledged, err := m.resumeSchedulerExecution(ctx); err != nil || acknowledged {
 		return err
@@ -1009,11 +1011,35 @@ func (m *goSchedulerManager) runGlobalWorkItem(ctx context.Context, item schedul
 		if err := m.beginSchedulerDispatch(ctx, fmt.Sprintf("scheduled-run:%d", nullInt(item.RunID))); err != nil {
 			return err
 		}
-		response, err := m.internalJSON(ctx, http.MethodPost, "/api/internal/job-scheduler/workflow/start", body, 30*time.Second)
+		response, err := m.internalJSON(ctx, http.MethodPost, schedulerWorkflowStartPath, body, 30*time.Second)
 		if err != nil {
 			return err
 		}
-		return m.acknowledgeSchedulerDispatch(ctx, cleanText(response["run_id"]))
+		// The reservation names the scheduled occurrence. Only the API's
+		// receipt identifies the workflow run, including an explicit skip.
+		run, _ := response["run"].(map[string]any)
+		number, _ := run["id"].(json.Number)
+		id, err := number.Int64()
+		started, ok := response["started"].(bool)
+		status, _ := run["status"].(string)
+		validStatus := stringInSet(status, workflowStatusPending, workflowStatusRunning, workflowStatusSuccess,
+			workflowStatusWarning, workflowStatusFailed, workflowStatusTimedOut, workflowStatusSkipped)
+		if err != nil || id <= 0 || !ok || !validStatus || started == (status == workflowStatusSkipped) {
+			return errSchedulerOutcomeUnknown
+		}
+		// The producer can return only id and status when the post-insert
+		// read is unavailable. Bind the full response to this occurrence.
+		if _, full := run["source_metadata"]; full || run["workflow_guid"] != nil || run["source_type"] != nil ||
+			run["scheduled_job_id"] != nil || run["scheduled_job_run_id"] != nil {
+			meta, _ := run["source_metadata"].(map[string]any)
+			if meta["scheduler_execution_id"] != sourceMetadata["scheduler_execution_id"] ||
+				run["source_type"] != "scheduled_job" || run["workflow_guid"] != workflowGUID ||
+				run["scheduled_job_id"] != json.Number(strconv.FormatInt(nullInt(item.JobID), 10)) ||
+				run["scheduled_job_run_id"] != json.Number(strconv.FormatInt(nullInt(item.RunID), 10)) {
+				return errSchedulerOutcomeUnknown
+			}
+		}
+		return m.acknowledgeSchedulerDispatch(ctx, number.String())
 	case schedulerKindScheduledRun:
 		return m.failScheduledRun(ctx, nullInt(item.RunID), "No site worker is available for unassigned scheduled run.")
 	default:
@@ -2814,6 +2840,18 @@ func (m *goSchedulerManager) internalJSON(ctx context.Context, method string, pa
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		return nil, fmt.Errorf("internal API redirect rejected (HTTP %d)", resp.StatusCode)
+	}
+	// Preserve BIGINT identities and reject ambiguous or truncated receipts.
+	if path == schedulerWorkflowStartPath && resp.StatusCode < 300 {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, (2<<20)+1))
+		if err != nil {
+			return nil, errSchedulerOutcomeUnknown
+		}
+		payload, err := decodeClusterSSHStorageObject(data)
+		if err != nil {
+			return nil, errSchedulerOutcomeUnknown
+		}
+		return payload, nil
 	}
 	var payload map[string]any
 	_ = json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&payload)
