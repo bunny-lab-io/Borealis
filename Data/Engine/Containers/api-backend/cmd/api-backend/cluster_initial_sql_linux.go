@@ -246,16 +246,35 @@ func (q initialSQLRequest) seedDigest() string {
 	return initialDigest([]any{q.Intent, q.Member, q.Storage})
 }
 
+// Retain only a fixed failure stage in the terminated container status.
+// These are diagnostics, never a receipt or permission to resubmit a Job.
+type initialSQLRejection int
+
+const (
+	initialDBRequest        initialSQLRejection = 20
+	initialDBConnect        initialSQLRejection = 21
+	initialDBPrimary        initialSQLRejection = 22
+	initialDBMembershipLock initialSQLRejection = 23
+	initialDBSchema         initialSQLRejection = 24
+	initialDBTenure         initialSQLRejection = 25
+	initialDBCensus         initialSQLRejection = 26
+	initialDBUnknownCommit  initialSQLRejection = 27
+	initialDBPublication    initialSQLRejection = 28
+)
+
+func (r initialSQLRejection) Error() string { return errBootstrapPassive.Error() }
+func (r initialSQLRejection) Unwrap() error { return errBootstrapPassive }
+
 func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply, error) {
 	bad := func() (initialSQLReply, error) { return initialSQLReply{}, errBootstrapPassive }
 	if !protectedBuild || db == nil || !q.valid(time.Now()) {
-		return bad()
+		return initialSQLReply{}, initialDBRequest
 	}
 	ctx, stop := context.WithDeadline(ctx, time.Unix(q.Expires, 0))
 	defer stop()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return bad()
+		return initialSQLReply{}, initialDBConnect
 	}
 	defer tx.Rollback()
 	current := func() bool {
@@ -267,14 +286,14 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
    WHERE d.datname=current_database() AND r.rolname=current_user`, q.Primary, q.Expires).Scan(&ok) == nil && ok
 	}
 	if !current() || !initialRWMatches(ctx, tx, q.Storage.SystemID) {
-		return bad()
+		return initialSQLReply{}, initialDBPrimary
 	}
 	r := initialSQLReply{Request: initialDigest(q)}
 	if q.Action == initialSQLSchema || (q.Action == initialSQLInspect || q.Action == initialSQLSeed) && q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
 		var schema initialSQLReply
 		created, e := q.reconcileSchema(ctx, tx, &schema)
 		if e != nil || !current() || !q.valid(time.Now()) {
-			return bad()
+			return initialSQLReply{}, initialDBSchema
 		}
 		if q.Action != initialSQLSeed {
 			schema.Request = r.Request
@@ -293,12 +312,14 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 	// Acquire the stronger lock up front for writes to prevent duplicate Jobs
 	// from both observing a vacant slot or upgrading shared locks.
 	s := q.Intent.Seed
-	if q.Action != initialSQLMember && !(q.Action == initialSQLReadback && q.Controller == nil) {
-		if err = lockInitialSeed(ctx, tx); err != nil {
-			return bad()
-		}
-	} else if lockInitialMembership(ctx, tx) != nil {
-		return bad()
+	// Member, readback and tenure can only observe and roll back. Let
+	// them overlap the controller's SHARE lock, never a membership write.
+	lock := lockInitialSeed
+	if q.Action == initialSQLMember || q.Action == initialSQLReadback || q.Action == initialSQLTenure {
+		lock = lockInitialMembership
+	}
+	if lock(ctx, tx) != nil {
+		return initialSQLReply{}, initialDBMembershipLock
 	}
 	var enabled bool
 	var seed, origin, complete, drain sql.NullString
@@ -328,7 +349,7 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 		created, e := q.reconcileSchema(ctx, tx, &r)
 		if e != nil || created || absent || r.Member != observationPresent || r.Schema != observationPresent ||
 			r.Migration != q.migrationDigest() || !current() || !q.valid(time.Now()) {
-			return bad()
+			return initialSQLReply{}, initialDBSchema
 		}
 		observed = r.Member
 	} else {
@@ -374,7 +395,7 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 			inventory := initialRead{WorkerInventory: true, NodeName: q.Member.Name, Serving: *q.Serving}
 			inventory.Sites, err = readClusterSSHWorkerCensus(ctx, tx, q.Window)
 			if err != nil {
-				return bad()
+				return initialSQLReply{}, initialDBCensus
 			}
 			inventory.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, tx)
 			matched := err == nil && inventory.servingSites()
@@ -383,7 +404,7 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 				// restricted broker observations needed for its convergence.
 				r.Census = matched
 			} else if !matched {
-				return bad()
+				return initialSQLReply{}, initialDBCensus
 			}
 		}
 		switch q.Action {
@@ -397,7 +418,7 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 			// attestor may verify it, never issue or extend it on a delayed request.
 			exp, e := pendingMemberLease(ctx, tx, s, q.Intent.Release, q.Member, q.Controller.Holder, false)
 			if e != nil {
-				return bad()
+				return initialSQLReply{}, initialDBTenure
 			}
 			r.Lease = exp.Unix()
 			return r, tx.Rollback()
@@ -411,7 +432,7 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 		}
 	}
 	if !current() || !q.valid(time.Now()) {
-		return bad()
+		return initialSQLReply{}, initialDBRequest
 	}
 	if commitExpansion(tx) != nil {
 		return initialSQLReply{}, clusterbootstrap.ErrMutationUnknown

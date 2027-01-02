@@ -142,6 +142,37 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 				stale.Nonce, stale.Serving = newClusterUUID(), &foreign
 				waiting := stale
 				waiting.Action, waiting.Probes, waiting.Lease, waiting.Ready = initialSQLTenure, nil, 0, ""
+				// A concurrent launch observer holds SHARE until its exact
+				// pending-member readback completes. It is not a competing writer.
+				overlap := func(probe initialSQLRequest, lock func(context.Context, *sql.Tx) error) (initialSQLReply, error) {
+					tx, err := db.BeginTx(call, nil)
+					if err != nil {
+						return initialSQLReply{}, err
+					}
+					defer tx.Rollback()
+					if err := lock(call, tx); err != nil {
+						return initialSQLReply{}, err
+					}
+					probe.Nonce = newClusterUUID()
+					return execute(probe)
+				}
+				if reply, e := overlap(waiting, lockInitialMembership); e != nil || reply.Lease != q.Lease || reply.Census {
+					t.Errorf("compatible pending reader blocked tenure: %v", e)
+				}
+				readback := waiting
+				readback.Action, readback.Serving = initialSQLReadback, &map[string]int64{}
+				if reply, e := overlap(readback, lockInitialMembership); e != nil || reply.Enabled || reply.Completion != "" || reply.Lease != q.Lease {
+					t.Errorf("pending completion readback under shared custody: %v", e)
+				}
+				var exit *exec.ExitError
+				if _, e := overlap(waiting, lockInitialSeed); !errors.As(e, &exit) || exit.ExitCode() != int(initialDBMembershipLock) {
+					t.Errorf("wanted initializer membership lock refusal, got %v", e)
+				}
+				expired := waiting
+				expired.Controller = &c
+				if _, e := overlap(expired, lockInitialMembership); !errors.As(e, &exit) || exit.ExitCode() != int(initialDBTenure) {
+					t.Errorf("wanted wrong holder refusal, got %v", e)
+				}
 				waiting.Nonce = newClusterUUID()
 				if reply, e := execute(waiting); e != nil || reply.Lease != q.Lease || reply.Census {
 					return initialSQLReply{}, errors.New("late Worker suppressed tenure or passed census")

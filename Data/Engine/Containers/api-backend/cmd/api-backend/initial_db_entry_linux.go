@@ -6,29 +6,31 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"syscall"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 // This private site-worker executable has only one entry. In particular,
 // never load the API configuration, start a listener or expose a SQL error.
 func main() {
-	if !runProjectedInitializer() {
-		os.Exit(1)
-	}
+	os.Exit(runProjectedInitializer())
 }
-func runProjectedInitializer() (ok bool) {
+
+func runProjectedInitializer() (status int) {
 	defer func() {
 		if recover() != nil {
-			ok = false
+			status = 1
 		}
 	}()
 	if len(os.Args) != 2 || os.Geteuid() == 0 {
-		return false
+		return int(initialDBRequest)
 	}
 	q, err := decodeInitialSQLRequest(os.Args[1])
 	if err != nil {
-		return false
+		return int(initialDBRequest)
 	}
 	raw := os.Getenv("BOREALIS_DATABASE_URL")
 	// lib/pq also consumes environment settings. No inherited PG*, home
@@ -36,31 +38,40 @@ func runProjectedInitializer() (ok bool) {
 	os.Clearenv()
 	dsn, err := initialSQLRouteURL(raw)
 	if err != nil {
-		return false
+		return int(initialDBConnect)
 	}
 	log, err := os.OpenFile("/dev/termination-log", os.O_WRONLY|syscall.O_NOFOLLOW|os.O_TRUNC, 0)
 	if err != nil {
-		return false
+		return int(initialDBPublication)
 	}
 	defer log.Close()
 	stat, err := log.Stat()
 	if err != nil || !stat.Mode().IsRegular() {
-		return false
+		return int(initialDBPublication)
 	}
 	db := sql.OpenDB(&postgresControlConnector{dsn: dsn})
 	db.SetMaxOpenConns(1)
 	defer db.Close()
 	r, err := q.run(context.Background(), db)
 	if err != nil {
-		return false
+		if rejection, ok := err.(initialSQLRejection); ok {
+			return int(rejection)
+		}
+		if errors.Is(err, clusterbootstrap.ErrMutationUnknown) {
+			return int(initialDBUnknownCommit)
+		}
+		return 1
 	}
 	b, err := json.Marshal(r)
 	if err != nil {
-		return false
+		return int(initialDBPublication)
 	}
 	if _, err = decodeInitialSQLReply(b, q); err != nil {
-		return false
+		return int(initialDBPublication)
 	}
 	n, err := log.Write(b)
-	return err == nil && n == len(b) && log.Sync() == nil
+	if err != nil || n != len(b) || log.Sync() != nil {
+		return int(initialDBPublication)
+	}
+	return 0
 }

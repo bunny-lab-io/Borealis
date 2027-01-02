@@ -76,7 +76,9 @@ func (q initialSQLRequest) reconcileSchema(ctx context.Context, tx *sql.Tx, r *i
 		}
 		created = true
 	}
-	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path=pg_catalog"); err != nil || lockInitialSeed(ctx, tx) != nil {
+	// Tenure reads already hold SHARE on the same membership tables.
+	// Do not upgrade to a writer lock in the middle of a passive read.
+	if _, err = tx.ExecContext(ctx, "SET LOCAL search_path=pg_catalog"); err != nil || (!q.tenureRead() && lockInitialSeed(ctx, tx) != nil) {
 		return false, errBootstrapPassive
 	}
 	var actual string
