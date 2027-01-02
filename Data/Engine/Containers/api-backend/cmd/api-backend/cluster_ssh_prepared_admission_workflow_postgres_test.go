@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
 	"strings"
@@ -63,11 +64,17 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 			}
 			for _, target := range original.receipt.Targets {
 				name := target.Prejoin.Receipt.Node.Hostname
-				deployments[name] = map[string]any{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": map[string]any{
-					"name": "wireguard-tunnel-" + name, "namespace": "borealis", "uid": newClusterUUID(), "resourceVersion": "1", "generation": 1,
-					"labels": map[string]any{"app.kubernetes.io/name": "wireguard-tunnel", "borealis.io/engine-node": name, "borealis.io/node-workload": "true"},
-				}, "spec": map[string]any{"replicas": 0}, "status": map[string]any{"observedGeneration": 1, "availableReplicas": 1, "readyReplicas": 1, "updatedReplicas": 1}}
+				deployment, _ := testTunnelDeployment(name)
+				// Observe the selected slot after promotion. The renderer can
+				// already have requested one replica. Exercise that no-op path
+				// as well as the dormant slot that still needs conditional scale.
+				if mode != "pair completes" {
+					clusterSSHStorageMap(deployment, "spec")["replicas"] = 0
+					deployment["status"] = map[string]any{"observedGeneration": 2}
+				}
+				deployments[name] = deployment
 			}
+			tunnelPatches := map[string]int{}
 			var mu sync.Mutex
 			jobs, pods := map[string]map[string]any{}, map[string]map[string]any{}
 			deleted := map[string]bool{}
@@ -314,7 +321,7 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				case path == deploymentCollection:
 					for name, deployment := range deployments {
 						if strings.Contains(request.URL.Query().Get("labelSelector"), "borealis.io/engine-node="+name+",") {
-							return respond(request, http.StatusOK, map[string]any{"items": []any{deployment}})
+							return respond(request, http.StatusOK, map[string]any{"apiVersion": "apps/v1", "kind": "DeploymentList", "metadata": map[string]any{}, "items": []any{deployment}})
 						}
 					}
 					return nil, errors.New("deployment selection lost exact target")
@@ -325,11 +332,25 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 						return nil, errors.New("foreign deployment mutation")
 					}
 					if method == http.MethodPatch {
-						replicas := coerceInt64(nestedMap(submitted, "spec")["replicas"])
-						if replicas == 0 && (nestedMap(submitted, "metadata")["uid"] != nestedMap(deployment, "metadata")["uid"] || nestedMap(submitted, "metadata")["resourceVersion"] != nestedMap(deployment, "metadata")["resourceVersion"]) {
-							return nil, errors.New("containment lost Deployment UID/version")
+						tunnelPatches[name]++
+						metadata, patch := clusterSSHStorageMap(deployment, "metadata"), nestedMap(submitted, "metadata")
+						replicas, ok := nestedMap(submitted, "spec")["replicas"].(float64)
+						if !ok || (replicas != 0 && replicas != 1) || patch["uid"] != metadata["uid"] || patch["resourceVersion"] != metadata["resourceVersion"] {
+							return nil, errors.New("tunnel scale lost replica or Deployment precondition")
 						}
-						clusterSSHStorageMap(deployment, "spec")["replicas"] = replicas
+						spec := clusterSSHStorageMap(deployment, "spec")
+						if coerceInt64(spec["replicas"]) != int64(replicas) {
+							generation := coerceInt64(metadata["generation"]) + 1
+							metadata["generation"], metadata["resourceVersion"] = generation, fmt.Sprint(generation+3)
+							spec["replicas"] = replicas
+							status := map[string]any{"observedGeneration": generation}
+							if replicas == 1 {
+								for _, key := range []string{"replicas", "updatedReplicas", "readyReplicas", "availableReplicas"} {
+									status[key] = 1
+								}
+							}
+							deployment["status"] = status
+						}
 					}
 					return respond(request, http.StatusOK, deployment)
 				case path == "/apis/discovery.k8s.io/v1/namespaces/borealis/endpointslices":
@@ -445,8 +466,9 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 					if state != "running" || step != "apply_membership" || reason != clusterSSHPreparedAdmissionBlocked || pointer != f.op.ID || activated != wantActivated || failed != wantFailed || reconciled != wantFailed || len(deleted) != wantFailed {
 						t.Fatal("partial activation not durably contained", state, step, reason, activated, failed, reconciled, len(deleted), actions)
 					}
+					before := maps.Clone(tunnelPatches)
 					posts, actionCount, events := n.posts.Load(), len(actions), f.events(t)
-					if err := f.c.runOnce(f.ctx); err != nil || n.posts.Load() != posts || len(actions) != actionCount || f.events(t) != events {
+					if err := f.c.runOnce(f.ctx); err != nil || n.posts.Load() != posts || len(actions) != actionCount || f.events(t) != events || !maps.Equal(before, tunnelPatches) {
 						t.Fatal("blocked controller replayed admission", err)
 					}
 					break
@@ -461,6 +483,15 @@ func TestClusterSSHPreparedAdmissionWorkflowPostgres(t *testing.T) {
 				wantApplication, wantRole, wantReplicas := "active", "true", int64(1)
 				if !completes {
 					wantApplication, wantRole, wantReplicas = "drained", "false", 0
+				}
+				if completes {
+					want := 1
+					if mode == "pair completes" {
+						want = 0
+					}
+					if tunnelPatches[name] != want {
+						t.Fatal("unexpected tunnel scale count", name, tunnelPatches[name], want)
+					}
 				}
 				if labels["borealis.io/application-state"] != wantApplication || coerceInt64(nestedMap(deployments[name], "spec")["replicas"]) != wantReplicas {
 					t.Fatal("pair application/workload state inconsistent", name, labels)
