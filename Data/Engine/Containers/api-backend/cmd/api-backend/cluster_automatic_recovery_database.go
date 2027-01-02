@@ -257,7 +257,9 @@ func recoveryDatabasePod(pod map[string]any, m clusterAutomaticRecoveryDatabaseM
 	runtime, runtimeOK := states[0].(map[string]any)
 	state := clusterSSHStorageMap(runtime, "state")
 	_, startedErr := time.Parse(time.RFC3339Nano, clusterSSHStorageText(clusterSSHStorageMap(state, "running"), "startedAt"))
-	if !ok || !runtimeOK || container["name"] != "postgres" || container["image"] != m.Image || runtime["name"] != "postgres" || runtime["image"] != m.Image || runtime["imageID"] != m.ImageID || runtime["containerID"] != m.ContainerID || runtime["ready"] != true || runtime["started"] != true || len(state) != 1 || startedErr != nil {
+	if !ok || !runtimeOK || container["name"] != "postgres" || container["image"] != m.Image || runtime["name"] != "postgres" || runtime["imageID"] != m.ImageID ||
+		(runtime["image"] != m.Image && !pinnedPostgresConfig(m.Image, m.ImageID, clusterSSHStorageText(runtime, "image"))) ||
+		runtime["containerID"] != m.ContainerID || runtime["ready"] != true || runtime["started"] != true || len(state) != 1 || startedErr != nil {
 		return false
 	}
 	// CNPG's sole sequential bootstrap must be complete, never an active sidecar.

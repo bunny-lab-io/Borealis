@@ -3,6 +3,7 @@ package main
 import (
 	"borealis/api-backend/internal/clusterbootstrap"
 	"context"
+	"os"
 	"strings"
 	"testing"
 )
@@ -224,5 +225,61 @@ func TestClusterSSHVersionedPostgresOperand(t *testing.T) {
 	sshPostgresContainer(f.pod(0), true)["imageID"] = clusterSSHPostgresRepository + "@sha256:" + strings.Repeat("c", 64)
 	if _, ok := observeClusterSSHPostgresImage(spec, f.pod(0), false); ok {
 		t.Fatal("unverified child substituted for pinned index")
+	}
+}
+
+// Read the release lock independently of the compiled controller identity.
+func initialMediaFixture(t *testing.T) map[string]any {
+	t.Helper()
+	pin, err := os.ReadFile("../../../../K3s/cluster/initial-images.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	media, err := decodeClusterSSHStorageObject(pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return media
+}
+func postgresOperandFixture(t *testing.T) (image, index, manifest, config string) {
+	t.Helper()
+	pg := clusterSSHStorageMap(initialMediaFixture(t), "postgres")
+	image = clusterSSHStorageText(pg, "image")
+	_, idx, ok := strings.Cut(image, "@")
+	if !ok {
+		t.Fatal("missing PostgreSQL index")
+	}
+	return image, clusterSSHPostgresRepository + "@" + idx, clusterSSHStorageText(pg, "amd64"), clusterSSHStorageText(pg, "config")
+}
+
+func TestClusterSSHStoragePostgresImageConfig(t *testing.T) {
+	image, index, manifest, config := postgresOperandFixture(t)
+	f := newSSHStorageFixture(t, true)
+	spec := clusterSSHStorageMap(f.objects[clusterSSHStoragePostgresPath], "spec")
+	spec["imageName"] = image
+	for i := range f.a.Source.Members {
+		sshPostgresContainer(f.pod(i), false)["image"] = image
+		st := sshPostgresContainer(f.pod(i), true)
+		st["image"], st["imageID"] = index, index
+	}
+	st := sshPostgresContainer(f.pod(0), true)
+	st["image"] = config
+	got, err := observeClusterSSHStorage(context.Background(), f.a.Source, f.get)
+	if err != nil || got.Requirements.PostgresImage.Configured != image || got.Requirements.PostgresImage.Resolved != index {
+		t.Fatal("config-reported operand lost its verified index", err)
+	}
+	for _, bad := range []struct{ spec, id, status string }{
+		{image, index, manifest}, {image, index, ""}, {image, index, "sha256:" + strings.Repeat("1", 64)},
+		{image, "", config}, {image, clusterSSHPostgresRepository + "@" + manifest, config},
+		{image, strings.Replace(index, clusterSSHPostgresRepository, "foreign.invalid/postgres", 1), config},
+		{strings.Split(image, "@")[0], index, config}, {index, index, config},
+		{clusterSSHPostgresRepository + ":18.4-system-trixie@" + strings.Split(index, "@")[1], index, config},
+		{sshPostgresConfiguredFixture + "@" + strings.Split(sshPostgresResolvedFixture, "@")[1], sshPostgresResolvedFixture, config},
+	} {
+		spec["imageName"], sshPostgresContainer(f.pod(0), false)["image"] = bad.spec, bad.spec
+		st["imageID"], st["image"] = bad.id, bad.status
+		if _, ok := observeClusterSSHPostgresImage(spec, f.pod(0), false); ok {
+			t.Fatalf("accepted unbound config %+v", bad)
+		}
 	}
 }

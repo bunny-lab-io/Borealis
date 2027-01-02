@@ -68,14 +68,7 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 	original := pair
 	// The same typed Cluster document as the authenticated renderer. The
 	// storage fixture supplies the CNPG-managed Pod, PVC, PV and volume.
-	pin, err := os.ReadFile("../../../../K3s/cluster/initial-images.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	media, err := decodeClusterSSHStorageObject(pin)
-	if err != nil {
-		t.Fatal(err)
-	}
+	media := initialMediaFixture(t)
 	operand := clusterSSHStorageText(clusterSSHStorageMap(media, "postgres"), "image")
 	doc := f.objects[clusterSSHStoragePostgresPath]
 	databaseUID := clusterSSHStorageMap(doc, "metadata")["uid"]
@@ -292,9 +285,9 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 	}
 	// The same live objects now satisfy the one-instance storage observer.
 	postgres["status"] = map[string]any{"currentPrimary": "borealis-postgres-1", "targetPrimary": "borealis-postgres-1", "readyInstances": 1, "instances": 1, "systemID": "18446744073709551615"}
-	clusterSSHStorageMap(f.pod(0), "spec")["containers"].([]any)[0].(map[string]any)["image"] = operand
-	clusterSSHStorageMap(f.pod(0), "status")["containerStatuses"].([]any)[0].(map[string]any)["image"] = operand
-	clusterSSHStorageMap(f.pod(0), "status")["containerStatuses"].([]any)[0].(map[string]any)["imageID"] = clusterSSHPostgresRepository + "@" + strings.Split(operand, "@")[1]
+	sshPostgresContainer(f.pod(0), false)["image"] = operand
+	st := sshPostgresContainer(f.pod(0), true)
+	st["image"], st["imageID"] = clusterSSHStorageText(clusterSSHStorageMap(media, "postgres"), "config"), plan.postgresIndex
 	// A retained CNPG initdb job does not compete with the running primary
 	// only when every declared container is observed terminated.
 	job := sshStorageObject("v1", "Pod", "borealis", "borealis-postgres-1-initdb-12345")

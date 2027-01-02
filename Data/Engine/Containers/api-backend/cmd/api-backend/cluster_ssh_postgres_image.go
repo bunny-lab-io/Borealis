@@ -41,6 +41,17 @@ func validClusterPostgresImageReferences(configured, resolved string) bool {
 	return ok && clusterSSHPostgresTagRE.MatchString(tag)
 }
 
+// The offline amd64 import can report its config digest as status.image.
+// Bind this alias to the exact versioned operand and repository@index, never
+// to an observed digest alone. The controller has no host release files.
+// TestClusterSSHStoragePostgresImageConfig checks against initial-images.json.
+func pinnedPostgresConfig(configured, resolved, reported string) bool {
+	const index = "sha256:f8aaa109a07c3bc960eaca31cb91155ef99b8b343c985021463f8417dc780e84"
+	return configured == clusterSSHPostgresRepository+":19.0-system-trixie@"+index &&
+		resolved == clusterSSHPostgresRepository+"@"+index &&
+		reported == "sha256:bbf79d271d5c96f7c9af403c4457733dfc7f4fadfb931ed72896989a2a0553ea"
+}
+
 // The caller proves Pod ownership, placement and Pod readiness. Only the
 // explicitly unavailable standby of a settled deployment may report a failed
 // readiness probe. Its running image and startup evidence are still required.
@@ -81,8 +92,9 @@ func observeClusterSSHPostgresImage(clusterSpec, pod map[string]any, unavailable
 	image := clusterSSHPostgresImage{Bootstrap: bootstrap, Configured: clusterSSHStorageText(clusterSpec, "imageName"), Resolved: clusterSSHStorageText(runtime, "imageID")}
 	// The runtime may normalize tag@digest to repository@digest. Accept
 	// that representation only when the spec independently pins that digest.
-	if clusterSSHStorageText(runtime, "image") != image.Configured && !(clusterSSHStorageText(runtime, "image") == image.Resolved &&
-		strings.Contains(image.Configured, "@sha256:")) {
+	reported := clusterSSHStorageText(runtime, "image")
+	if reported != image.Configured && !(reported == image.Resolved && strings.Contains(image.Configured, "@sha256:")) &&
+		!pinnedPostgresConfig(image.Configured, image.Resolved, reported) {
 		return fail()
 	}
 	if !image.valid() {

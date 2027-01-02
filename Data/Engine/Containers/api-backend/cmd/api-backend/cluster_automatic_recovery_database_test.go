@@ -213,7 +213,7 @@ func TestClusterAutomaticRecoveryDatabaseReplication(t *testing.T) {
 }
 
 func TestClusterAutomaticRecoveryDatabaseNative(t *testing.T) {
-	for _, mode := range []string{"healthy database", "missing failover quorum", "missing namespace", "namespace UID", "CNPG UID", "Node UID", "Node unknown", "primary drift", "target primary drift", "CNPG phase", "CNPG ready count", "CNPG instances", "durability preferred", "sync count", "commit off", "missing Pod", "extra Pod", "duplicate Pod", "continued list", "remaining list", "Pod UID", "Pod owner", "Pod node", "Pod IP", "Pod unready", "container restarted", "image drift", "cluster image changed", "init active", "init sidecar", "aliased init policy", "deleting Pod", "aliased deletion", "ephemeral", "host network", "SQL error", "SQL unknown", "SQL cancellation", "native cancellation", "native timeout", "native forbidden", "redirect", "duplicate JSON", "alias JSON", "trailing JSON", "oversize", "Pod drift after SQL", "CNPG drift after SQL", "Node drift after SQL"} {
+	for _, mode := range []string{"healthy database", "config digest", "wrong config", "wrong index", "missing failover quorum", "missing namespace", "namespace UID", "CNPG UID", "Node UID", "Node unknown", "primary drift", "target primary drift", "CNPG phase", "CNPG ready count", "CNPG instances", "durability preferred", "sync count", "commit off", "missing Pod", "extra Pod", "duplicate Pod", "continued list", "remaining list", "Pod UID", "Pod owner", "Pod node", "Pod IP", "Pod unready", "container restarted", "image drift", "cluster image changed", "init active", "init sidecar", "aliased init policy", "deleting Pod", "aliased deletion", "ephemeral", "host network", "SQL error", "SQL unknown", "SQL cancellation", "native cancellation", "native timeout", "native forbidden", "redirect", "duplicate JSON", "alias JSON", "trailing JSON", "oversize", "Pod drift after SQL", "CNPG drift after SQL", "Node drift after SQL"} {
 		t.Run(mode, func(t *testing.T) {
 			b, objects, rows := automaticRecoveryDatabaseFixture()
 			cluster := objects[clusterSSHStoragePostgresPath]
@@ -227,6 +227,21 @@ func TestClusterAutomaticRecoveryDatabaseNative(t *testing.T) {
 			pstatus := clusterSSHStorageMap(pod, "status")
 			runtime := pstatus["containerStatuses"].([]any)[0].(map[string]any)
 			switch mode {
+			case "config digest", "wrong config", "wrong index":
+				image, index, manifest, config := postgresOperandFixture(t)
+				spec["imageName"] = image
+				for i, item := range pods {
+					b.Members[i].Image, b.Members[i].ImageID = image, index
+					sshPostgresContainer(item.(map[string]any), false)["image"] = image
+					st := sshPostgresContainer(item.(map[string]any), true)
+					st["image"], st["imageID"] = config, index
+				}
+				if mode == "wrong config" {
+					runtime["image"] = manifest
+				}
+				if mode == "wrong index" {
+					runtime["imageID"] = clusterSSHPostgresRepository + "@" + manifest
+				}
 			case "missing failover quorum":
 				delete(policy, "failoverQuorum")
 			case "missing namespace":
@@ -371,7 +386,7 @@ func TestClusterAutomaticRecoveryDatabaseNative(t *testing.T) {
 			health, err := readClusterAutomaticRecoveryDatabase(ctx, func(ctx context.Context, path string, out any) error {
 				return kube.clusterSSHPrivateJSON(ctx, http.MethodGet, path, nil, out)
 			}, read, b)
-			if mode != "healthy database" {
+			if mode != "healthy database" && mode != "config digest" {
 				if err == nil || health != (clusterAutomaticRecoveryHealth{}) {
 					t.Fatal("unknown became health", health, err)
 				}
