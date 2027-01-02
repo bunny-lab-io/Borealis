@@ -76,7 +76,9 @@ func TestInitialSQLPrivateBinding(t *testing.T) {
 
 func TestInitialSQLFinalizingRead(t *testing.T) {
 	q := testSQLInspection()
-	q.Intent.SchemaDigest = clusterbootstrap.InitialSchemaDigest()
+	if protectedBuild {
+		q.Intent.SchemaDigest = clusterbootstrap.InitialSchemaDigest()
+	}
 	q.Action, q.Window, q.Serving = initialSQLReadback, 60, &map[string]int64{}
 	d := q.Intent.ManifestDigest
 	a := &initialAuthority{initialIntent: q.Intent, Member: q.Member, Storage: q.Storage, Origin: q.origin(newClusterUUID()),
@@ -90,6 +92,14 @@ func TestInitialSQLFinalizingRead(t *testing.T) {
 	q.Controller = &clusterbootstrap.InitialRequest{Action: clusterbootstrap.CompleteInitial, Nonce: newClusterUUID(), Binding: initialDigest(*a),
 		Node: q.Member.Name, Deployment: a.Deployment, ControllerPod: newClusterUUID(), Holder: "borealis-cluster-controller-first",
 		Container: strings.TrimPrefix(d, "sha256:"), Expires: q.Expires * 1000}
+	if !protectedBuild {
+		// The ordinary build exposes no schema plan. Even a well-shaped
+		// request with a non-empty digest cannot enter this private path.
+		if clusterbootstrap.InitialSchemaDigest() != "" || q.valid(time.Now()) {
+			t.Fatal("ordinary build admitted private finalization")
+		}
+		return
+	}
 	if !q.valid(time.Now()) {
 		t.Fatal("invalid finalization fixture")
 	}
