@@ -180,6 +180,7 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 		previous.container == container && b.setupWaiting(ctx, s, previous) {
 		return ctx.Err()
 	}
+	deadline, _ := ctx.Deadline()
 	if action != clusterbootstrap.ObserveInitial {
 		// The original controller renews on its own SQL route only after an
 		// authenticated seal observation from this same running container.
@@ -190,11 +191,22 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 			return hold(err)
 		}
 		until, e := a.pendingTenure(ctx, s.pendingDB, b.holder, true)
-		if e != nil || !time.Now().Before(until) {
+		now := time.Now()
+		if e != nil || ctx.Err() != nil || !now.Before(until) || !now.Before(previous.until) {
 			return hold(e)
 		}
+		if until.Before(deadline) {
+			deadline = until
+		}
+		// The Job that established custody can finish near its deadline.
+		// Keep the verified claim and role identities available during this
+		// exchange, only under the just-checked container, projection and
+		// pending SQL tenure. launch rechecks each target and issues its own
+		// short proof. Never renew concurrently with SQL completion.
+		if action == clusterbootstrap.CompleteInitial && !b.continueSetup(previous, deadline) {
+			return hold(errBootstrapPassive)
+		}
 	}
-	deadline, _ := ctx.Deadline()
 	q := clusterbootstrap.InitialRequest{Action: action, Nonce: newClusterUUID(), Binding: initialDigest(a), Node: a.Member.Name, Deployment: a.Deployment,
 		Container: container, ControllerPod: p.podUID, Holder: c.holder, Expires: deadline.UnixMilli()}
 	if action == clusterbootstrap.CompleteInitial {
@@ -212,6 +224,17 @@ func (b *coldInitialController) advance(ctx context.Context, c *clusterControlle
 	}
 	b.last.Store(&coldInitialReport{container: container, apiWitness: q.APIWitness, reply: answer, until: deadline})
 	return ctx.Err()
+}
+
+func (b *coldInitialController) continueSetup(previous *coldInitialReport, until time.Time) bool {
+	if !time.Now().Before(previous.until) || !time.Now().Before(until) {
+		return false
+	}
+	// Do not carry a challenge response or a caller credential forward.
+	next := &coldInitialReport{container: previous.container, apiWitness: previous.apiWitness, until: until,
+		reply: clusterbootstrap.InitialAnswer{Stage: previous.reply.Stage, Receipt: previous.reply.Receipt,
+			Setup: previous.reply.Setup, AwaitingUnlock: previous.reply.AwaitingUnlock}}
+	return b.last.CompareAndSwap(previous, next)
 }
 
 // An authenticated wait retains only the irreversible claim and the
@@ -268,9 +291,13 @@ func (b *coldInitialController) setupWaiting(ctx context.Context, s *initialCont
 	if renewed.Before(until) {
 		until = renewed
 	}
-	return b.last.CompareAndSwap(previous, &coldInitialReport{container: previous.container, reply: clusterbootstrap.InitialAnswer{
-		Stage: previous.reply.Stage, Receipt: previous.reply.Receipt, Setup: map[string]string{"api-backend": previous.reply.Setup["api-backend"]}, AwaitingUnlock: true,
-	}, until: until})
+	return b.continueSetup(previous, until)
+}
+
+func (r *coldInitialReport) sameSetup(next *coldInitialReport, role string, now time.Time) bool {
+	return next != nil && now.Before(r.until) && now.Before(next.until) && next.container == r.container &&
+		next.reply.Stage == r.reply.Stage && next.reply.Receipt == r.reply.Receipt && next.reply.Setup[role] == r.reply.Setup[role] &&
+		(role == "api-backend" || next.apiWitness == r.apiWitness)
 }
 
 func (b *coldInitialController) launch(ctx context.Context, c *clusterController, role string, target protectedLaunchTarget) (protectedLaunchProof, error) {
@@ -283,20 +310,34 @@ func (b *coldInitialController) launch(ctx context.Context, c *clusterController
 	if report == nil || !time.Now().Before(report.until) || !vipScopeUUID(report.reply.Setup[role]) || c.holder != b.holder {
 		return zero, errBootstrapPassive
 	}
-	active, err := p.callerContainer(ctx, c.startup.kube, c.holder, b.a.Seed.SourceSHA, false)
-	if err != nil || active != report.container {
-		return zero, errBootstrapPassive
-	}
-	deployment, err := p.launchPlacement(initialKubeReader(ctx, c.startup.kube), role, b.a.Seed.SourceSHA, target)
-	if err != nil || deployment != report.reply.Setup[role] {
-		return zero, errBootstrapPassive
-	}
-	if err := b.a.pendingProjection(ctx, c.startup.kube); err != nil {
-		return zero, err
-	}
-	exp, err := b.a.pendingTenure(ctx, c.startup.pendingDB, c.holder, false)
-	if err != nil || report != b.last.Load() || c.startup.completed() || !time.Now().Before(exp) || !time.Now().Before(report.until) {
-		return zero, errBootstrapPassive
+	var exp time.Time
+	var deployment string
+	for checked := false; ; checked = true {
+		active, err := p.callerContainer(ctx, c.startup.kube, c.holder, b.a.Seed.SourceSHA, false)
+		if err != nil || active != report.container {
+			return zero, errBootstrapPassive
+		}
+		deployment, err = p.launchPlacement(initialKubeReader(ctx, c.startup.kube), role, b.a.Seed.SourceSHA, target)
+		if err != nil || deployment != report.reply.Setup[role] {
+			return zero, errBootstrapPassive
+		}
+		if err := b.a.pendingProjection(ctx, c.startup.kube); err != nil {
+			return zero, err
+		}
+		exp, err = b.a.pendingTenure(ctx, c.startup.pendingDB, c.holder, false)
+		if err != nil || c.startup.completed() || !time.Now().Before(exp) || !time.Now().Before(report.until) {
+			return zero, errBootstrapPassive
+		}
+		next := b.last.Load()
+		if next == report {
+			break
+		}
+		// A renewal may overtake placement. Retry the read set once,
+		// only for the same verified custody and exact target.
+		if checked || !report.sameSetup(next, role, time.Now()) {
+			return zero, errBootstrapPassive
+		}
+		report = next
 	}
 	if role != "api-backend" {
 		x := c.startup.apiStatus.current(b.a, b.a.Seed.SourceSHA, time.Now())

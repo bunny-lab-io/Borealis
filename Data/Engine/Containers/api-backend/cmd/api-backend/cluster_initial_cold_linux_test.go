@@ -541,6 +541,7 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 		t.Fatal("unexpected historical stage")
 	}
 	waiting := strings.HasPrefix(mode, "await-")
+	var firstDeadline time.Time
 	for i := 0; i < 4; i++ {
 		if mode == "await-renew" && i == 2 {
 			// Model a current locked report from the selected API. Validate
@@ -561,10 +562,78 @@ func coldProcess(t *testing.T, db *sql.DB, mode string) {
 			// unlock. The independently observed native fixture stays locked.
 			s.apiStatus.record(protectedObservationRequest{Target: protectedLaunchTarget{Node: os.Getenv("BOREALIS_ENGINE_NODE_NAME")}, KeyReported: true, Wire: initialWireGuardFixture(), Expires: time.Now().Add(time.Second * 5).UnixMilli()}, "10.10.0.8")
 		}
-		if mode == "await-renew" && i == 1 {
-			short, cancel := context.WithTimeout(ctx, clusterControllerLeaseRenewInterval)
+		if (mode == "await-renew" || mode == "await-key") && i == 1 {
+			window := clusterControllerLeaseRenewInterval
+			if mode == "await-key" {
+				window = 2 * time.Second
+			}
+			short, cancel := context.WithTimeout(ctx, window)
+			firstDeadline, _ = short.Deadline()
 			err = c.runOnce(short)
 			cancel()
+		} else if mode == "await-key" && i == 2 {
+			// Hold the next genuine manager response in transit across the
+			// preceding Job deadline. The authenticated API must still be
+			// able to acquire a new restricted launch on the current lease.
+			pods, e := initialKubeReader(ctx, s.kube).byRole(coldPods, "v1", "Pod", "app.kubernetes.io/name", setupRoles[:])
+			if e != nil {
+				t.Fatal(e)
+			}
+			meta := nestedMap(pods["api-backend"], "metadata")
+			target := protectedLaunchTarget{clusterSSHStorageText(meta, "name"), clusterSSHStorageText(meta, "uid"), os.Getenv("BOREALIS_ENGINE_NODE_NAME")}
+			base := s.kube.httpClient.Transport
+			checked := false
+			s.kube.httpClient.Transport = bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+				reply, e := base.RoundTrip(r)
+				if e == nil && r.Method == http.MethodPost && r.URL.Path == initialJobPath {
+					select {
+					case <-time.After(time.Until(firstDeadline)):
+					case <-r.Context().Done():
+						t.Error("new exchange expired before launch check")
+					}
+					checked = true
+					stage, err := s.stage(ctx)
+					if err != nil || !stage.claimed || stage.completed || s.serving(ctx) {
+						t.Error("lost restricted custody while awaiting next Job", stage, err)
+					}
+					call := context.WithValue(ctx, protectedLaunchTarget{}, target)
+					launch, err := c.protectedLaunch(call, "api-backend")
+					if err != nil || !launch.pendingValid() || launch.Until.After(time.Now().Add(clusterControllerLeaseRenewInterval)) {
+						t.Error("restricted launch unavailable during Job readback", err)
+					}
+					if _, err := c.protectedLaunch(call, "job-scheduler"); err == nil {
+						t.Error("pending API authorized unrelated work")
+					}
+				}
+				return reply, e
+			})
+			err = c.runOnce(ctx)
+			s.kube.httpClient.Transport = base
+			if !checked {
+				t.Fatal("missing manager exchange", err)
+			}
+		} else if mode == "await-renew" && i == 2 {
+			// Let a real, same-custody renewal overtake the placement
+			// GET during launch. Its refreshed proof must be checked.
+			target := s.apiStatus.last.Load().q.Target
+			base := s.kube.httpClient.Transport
+			reads := 0
+			s.kube.httpClient.Transport = bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+				reply, e := base.RoundTrip(r)
+				if r.Method == http.MethodGet && r.URL.Path == coldPods+"/"+target.PodName {
+					reads++
+					if reads == 1 {
+						err = c.runOnce(ctx)
+					}
+				}
+				return reply, e
+			})
+			call := context.WithValue(ctx, protectedLaunchTarget{}, target)
+			launch, e := c.protectedLaunch(call, "api-backend")
+			s.kube.httpClient.Transport = base
+			if e != nil || !launch.pendingValid() || reads != 2 {
+				t.Fatal("overlapping API renewal", reads, e, err)
+			}
 		} else if waiting || mode == "passive" || mode == "lost-claim" || mode == "lost-readback" {
 			err = c.runOnce(ctx)
 		} else {
@@ -995,5 +1064,32 @@ func exerciseVoterRefresh(t *testing.T, ctx context.Context, b *coldRuntime, fac
 	t.Logf("elapsed=%v renewals=8 %+v native=%d tenure reads=%d", time.Since(start), cost, requests-n, count.count-reads)
 	if cost.jobs != 0 || cost.voters != 0 || requests-n < 3 || requests-n > 4 || count.count-reads != 8+requests-n {
 		t.Fatal("unexpected timed renewal cost")
+	}
+}
+
+func TestColdSetupContinuity(t *testing.T) {
+	now := time.Now()
+	role := "job-scheduler"
+	claim := coldInitialReport{container: "controller", apiWitness: "api", until: now.Add(time.Second)}
+	claim.reply.Stage = clusterbootstrap.ClaimedInitial
+	claim.reply.Receipt = initialDigest("receipt")
+	claim.reply.Setup = map[string]string{role: newClusterUUID()}
+	for name, change := range map[string]func(*coldInitialReport){
+		"expired":        func(r *coldInitialReport) { r.until = now },
+		"container":      func(r *coldInitialReport) { r.container = "replaced" },
+		"stage":          func(r *coldInitialReport) { r.reply.Stage = clusterbootstrap.SealedInitial },
+		"receipt":        func(r *coldInitialReport) { r.reply.Receipt = initialDigest("other") },
+		"missing role":   func(r *coldInitialReport) { r.reply.Setup = nil },
+		"replaced":       func(r *coldInitialReport) { r.reply.Setup = map[string]string{role: newClusterUUID()} },
+		"unlock changed": func(r *coldInitialReport) { r.apiWitness = "other" },
+	} {
+		next := claim
+		change(&next)
+		if claim.sameSetup(&next, role, now) {
+			t.Error(name)
+		}
+	}
+	if claim.sameSetup(nil, role, now) || claim.sameSetup(&claim, role, claim.until) {
+		t.Fatal("missing or expired claim revived")
 	}
 }
