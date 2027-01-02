@@ -17,11 +17,14 @@ import (
 // PostgreSQL approval, lost POST response, restart and live backing reader.
 // Only the external kube objects and native voter evidence are fixtures.
 func checkProtectedPairPreparation(t *testing.T) {
-	t.Run("lost submission acknowledgement", func(t *testing.T) { checkPreparedBackup(t, true) })
-	t.Run("lost initial readback", func(t *testing.T) { checkPreparedBackup(t, false) })
+	t.Run("successor cannot restart the worker window", func(t *testing.T) { checkPreparedBackup(t, false, true, pairReadinessWindow) })
+	t.Run("successor after lost submit and readback", func(t *testing.T) { checkPreparedBackup(t, true, true, 0) })
+	t.Run("successor after UID recorded", func(t *testing.T) { checkPreparedBackup(t, false, true, 0) })
+	t.Run("lost submission acknowledgement", func(t *testing.T) { checkPreparedBackup(t, true, false, 0) })
+	t.Run("lost initial readback", func(t *testing.T) { checkPreparedBackup(t, false, false, 0) })
 }
 
-func checkPreparedBackup(t *testing.T, lost bool) {
+func checkPreparedBackup(t *testing.T, lost, successor bool, age time.Duration) {
 	s := newExpansionTrial()
 	s.origin.Epoch = 1
 	f, snap, _, proof := newSSHPreparationApprovalFixture(t, false, &s.origin)
@@ -44,6 +47,22 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 	f.exec(t, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{initial_origin}',to_jsonb($1::text))::text WHERE id=1`,
 		expansionWire(initialAuthority{Origin: s.origin, Storage: d}))
 	f = requestedPairPrejoin(t, f, snap, proof)
+	if age > 0 {
+		// A valid original request older than the automatic worker window but
+		// still inside the normal approval window. No wall clock sleep.
+		at := time.Now().Add(-age).Unix()
+		f.exec(t, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{ssh_qualification,observed_at}',to_jsonb($2::bigint))::text WHERE id=$1`, f.op.ID, at)
+		orig, _, err := f.c.loadClusterSSHPreparationApproval(ctx, f.op)
+		if err != nil {
+			t.Fatal("aged qualification", err)
+		}
+		plan, err := clusterSSHPreparationPlanDigest(orig.work.Authorization)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.exec(t, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(jsonb_set(payload_json::jsonb,'{ssh_preparation_request,confirmed_at}',to_jsonb($2::bigint)),'{ssh_preparation_request,plan_sha256}',to_jsonb($3::text))::text WHERE id=$1`, f.op.ID, at, plan)
+		refreshPreparedFixture(t, &f)
+	}
 	// The actual lease and tenure row must agree. Do not use the worker
 	// inspection generation or a timestamp as controller ownership.
 	f.exec(t, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
@@ -118,7 +137,7 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 			data = s.cr
 		}
 		if req.URL.Path == recoveryBackups+name {
-			if !lost && phase == "pending" {
+			if (!lost || successor) && phase == "pending" {
 				return nil, io.ErrUnexpectedEOF
 			}
 			clusterSSHStorageMap(obj, "status")["phase"] = phase
@@ -150,6 +169,17 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 		return err
 	}
 	before := expansionWire(f.op.Payload["ssh_preparation_request"])
+	if successor && lost {
+		// An unexpected mapping must never become active by adding readiness.
+		for _, key := range []string{"SSH_PAIR_AUTO", "ssh_pair_resume", "ssh_pair_reconciliation"} {
+			f.exec(t, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,ARRAY[$2::text],'{}'::jsonb)::text WHERE id=$1`, f.op.ID, key)
+			_ = tick()
+			if calls != 0 {
+				t.Fatal("submitted with an existing mapping", key)
+			}
+			f.exec(t, `UPDATE engine.cluster_operations SET payload_json=(payload_json::jsonb-$2::text)::text WHERE id=$1`, f.op.ID, key)
+		}
+	}
 	e.CurrentOwner.Generation++
 	if err = tick(); err == nil || calls != 0 {
 		t.Fatal("stale controller")
@@ -161,7 +191,7 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 	}
 	e.Nodes[0] = member
 	want := errBackingPending
-	if !lost {
+	if !lost || successor {
 		want = errExpansionCommit
 	}
 	if err = tick(); !errors.Is(err, want) || calls != 1 {
@@ -181,10 +211,14 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 	if err = settled(); !errors.Is(err, errExpansionHeld) {
 		t.Fatal("pending backup admitted unrelated work", err)
 	}
-	// A new tenure of the very same controller invalidates a cached proof,
-	// but can reconcile the bound request after observing the new tenure.
+	original := f.c.holder
+	gen := s.p.operation.Generation
+	if successor {
+		f.c.holder = "recovered-controller"
+		f.exec(t, `UPDATE engine.cluster_application_leases SET holder=$1 WHERE name=$2`, f.c.holder, clusterControllerLeaseName)
+	}
 	f.exec(t, `INSERT INTO engine.cluster_operation_events(cluster_id,event_type,state,message,details_json,created_at)
-	 SELECT cluster_id,event_type,state,message,details_json,created_at FROM engine.cluster_operation_events WHERE id=$1`, s.p.operation.Generation)
+ SELECT cluster_id,event_type,state,message,jsonb_set(details_json::jsonb,'{holder}',to_jsonb($2::text))::text,created_at FROM engine.cluster_operation_events WHERE id=$1`, gen, f.c.holder)
 	if err = tick(); err == nil || calls != 1 {
 		t.Fatal("expired generation")
 	}
@@ -194,6 +228,27 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 	}
 	e.ExpectedOwner, e.CurrentOwner, s.g.owner = s.p.operation, s.p.operation, s.p.operation
 	phase = "completed"
+	if successor {
+		spoof := func(h string) {
+			f.exec(t, `UPDATE engine.cluster_operation_events SET details_json=jsonb_set(details_json::jsonb,'{holder}',to_jsonb($1::text))::text WHERE id=$2`, h, gen)
+		}
+		spoof("different-signer")
+		_ = tick() // A blocked proposal may record the hold and return nil.
+		refreshPreparedFixture(t, &f)
+		if f.op.State != "waiting" || f.op.Payload[snapshotReceiptKey] != nil || calls != 1 || !errors.Is(settled(), errExpansionHeld) {
+			t.Fatal("unbound submitting tenure")
+		}
+		spoof(original)
+		// If both acknowledgements were lost there is no known UID yet.
+		// Pin only the original object before trying a same-name replacement.
+		if lost {
+			phase = "started"
+			if err = tick(); !errors.Is(err, errBackingPending) || calls != 1 {
+				t.Fatal("recover unobserved submission", err)
+			}
+			phase = "completed"
+		}
+	}
 	metadata["uid"] = newClusterUUID()
 	if err = tick(); err == nil {
 		t.Fatal("replaced backup")
@@ -225,6 +280,14 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 	refreshPreparedFixture(t, &f)
 	if f.op.State != "waiting" || f.op.Payload[snapshotReceiptKey] != nil {
 		t.Fatal("premature release")
+	}
+	if age > 0 {
+		err = tick()
+		refreshPreparedFixture(t, &f)
+		if !errors.Is(err, errClusterConflict) || f.op.State != "waiting" || f.op.Payload[snapshotReceiptKey] != nil || calls != 1 || !errors.Is(settled(), errExpansionHeld) {
+			t.Fatal("published expired worker mapping", err, f.op.State)
+		}
+		return
 	}
 	if err = tick(); err != nil {
 		t.Fatal("recovery", err)
@@ -274,11 +337,24 @@ func checkPreparedBackup(t *testing.T, lost bool) {
 		t.Fatal("missing recovery point downgraded the claim")
 	}
 	f.exec(t, `UPDATE engine.cluster_operations SET payload_json=$2 WHERE id=$1`, f.op.ID, raw)
+	if successor {
+		var count int
+		if err = db.QueryRowContext(ctx, `SELECT count(*) FROM engine.cluster_operation_events WHERE operation_id=$1 AND event_type='ssh_pair_continued' AND details_json::jsonb->>'previous_holder'=$2 AND details_json::jsonb->>'holder'=$3 AND (details_json::jsonb->>'generation')::bigint=$4`, f.op.ID, original, f.c.holder, s.p.operation.Generation).Scan(&count); err != nil || count != 1 {
+			t.Fatal("continuation", count, err)
+		}
+		mapping, ok := automaticPair(raw)
+		if !ok || mapping.Controller != f.c.holder || mapping.Attempt != 0 {
+			t.Fatal("missing successor binding")
+		}
+		if _, err = f.c.store.claimFencedSSHPreparation(ctx, f.op, original, newClusterUUID()); err == nil {
+			t.Fatal("expired holder retained access")
+		}
+	}
 	work, err := f.c.store.claimFencedSSHPreparation(ctx, f.op, f.c.holder, newClusterUUID())
 	if err != nil {
 		t.Fatal("prepared claim", err)
 	}
-	if lost {
+	if lost && !successor {
 		checkJoiningVoters(t, f, s.origin, e, work)
 	}
 }

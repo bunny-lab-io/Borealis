@@ -204,6 +204,33 @@ func pairBackupRequest(f expansionFence, source firstDatabase, name string, conf
 	return sha256HexText(expansionWire([]any{f, source, name, confirmation, generation, holder}))
 }
 
+// Only a previously reserved Backup can bridge an owner change before
+// approval. Resolve its historical signer from the last tenure before the
+// intent. It cannot grant a lease, change the plan or authorize a new POST.
+func (p *pairPreparation) submissionHolder(ctx context.Context, q clusterAutomaticRecoveryReader) (string, error) {
+	f, owner := p.w.origin, p.w.proof.operation
+	var previous string
+	var generation int64
+	err := q.QueryRowContext(ctx, `SELECT t.proof->>'holder', t.id
+ FROM engine.cluster_operation_events b
+ LEFT JOIN LATERAL (SELECT id, state, details_json::jsonb AS proof
+   FROM engine.cluster_operation_events WHERE cluster_id=b.cluster_id AND event_type='controller_tenure'
+   AND id<b.id ORDER BY id DESC LIMIT 1) t ON t.state='succeeded'
+   AND t.id=(b.details_json::jsonb->>'generation')::bigint
+   AND t.proof->>'database'=$3 AND t.proof->>'projection'=$4
+   AND (b.details_json::jsonb->>'attempt')::bigint=$5
+ WHERE b.cluster_id=$1 AND b.operation_id=$2 AND b.event_type='ssh_pair_backup' AND b.state='pending'
+ ORDER BY b.id LIMIT 1`, f.Installation, owner.ID, f.Database, f.Projection, owner.Attempt).Scan(&previous, &generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return owner.Holder, nil
+	}
+	if err != nil || previous == "" || len(previous) > 1024 || generation <= 0 || generation > owner.Generation ||
+		(previous != owner.Holder && generation == owner.Generation) {
+		return "", errors.Join(errExpansionHeld, err)
+	}
+	return previous, nil
+}
+
 // Issue at most once. The operation event precedes the only POST. A restart
 // or response loss can only read that exact request, never infer absence
 // from a missing object or post a second backup. Pin the first observed UID.
@@ -242,10 +269,14 @@ func (c *clusterController) pairSnapshot(ctx context.Context, snapshot clusterSS
 		return nil, errors.Join(errExpansionHeld, err)
 	}
 	first := prior.Request == ""
+	signer := snapshot.work.Authorization.ControllerHolder
+	if signer != owner.Holder && (first || prior.Generation >= owner.Generation) {
+		return nil, errExpansionHeld
+	}
 	if first {
 		prior.Generation = owner.Generation
 	}
-	request := pairBackupRequest(f, p.source, name, confirmation, prior.Generation, owner.Holder)
+	request := pairBackupRequest(f, p.source, name, confirmation, prior.Generation, signer)
 	if !first && request != prior.Request {
 		return nil, errExpansionHeld
 	}

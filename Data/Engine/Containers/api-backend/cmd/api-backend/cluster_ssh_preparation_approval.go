@@ -51,12 +51,16 @@ func (c *clusterController) loadClusterSSHPreparationApproval(ctx context.Contex
 	if c == nil {
 		return clusterSSHPreparationApprovalSnapshot{}, 0, errClusterConflict
 	}
-	return c.store.readClusterSSHPreparationProposal(ctx, operation, c.holder)
+	return c.store.preparationProposal(ctx, operation, c.holder, c.preparing)
 }
 
 // Read-only proposal projection can be shared with the Admin API. Passing the
 // recorded owner to a read grants no controller lease or approval capability.
 func (s *postgresOperatorStore) readClusterSSHPreparationProposal(ctx context.Context, operation clusterControllerOperation, holder string) (clusterSSHPreparationApprovalSnapshot, int64, error) {
+	return s.preparationProposal(ctx, operation, holder, nil)
+}
+
+func (s *postgresOperatorStore) preparationProposal(ctx context.Context, operation clusterControllerOperation, holder string, pair *pairPreparation) (clusterSSHPreparationApprovalSnapshot, int64, error) {
 	fail := func() (clusterSSHPreparationApprovalSnapshot, int64, error) {
 		return clusterSSHPreparationApprovalSnapshot{}, 0, errClusterConflict
 	}
@@ -80,17 +84,37 @@ func (s *postgresOperatorStore) readClusterSSHPreparationProposal(ctx context.Co
 	if w.Baseline.Validate() != nil {
 		return fail()
 	}
-	anchor := clusterSSHTargetLease{OperationID: operation.ID, OperationAttempt: operation.Attempt, ControllerHolder: holder}
+	// The SQL query above always requires the live holder. The original
+	// inspection and the authenticated request continue to use their own holder.
+	signer := holder
+	if pair != nil {
+		owner := pair.w.proof.operation
+		if owner.ID != operation.ID || owner.Attempt != operation.Attempt || owner.Holder != holder || pair.raw != w.Payload {
+			return fail()
+		}
+		var err error
+		if signer, err = pair.submissionHolder(ctx, s.db); err != nil {
+			return fail()
+		}
+	}
+	anchor := clusterSSHTargetLease{OperationID: operation.ID, OperationAttempt: operation.Attempt, ControllerHolder: signer}
 	var version string
 	var err error
 	w.Proof, version, err = parseClusterSSHPreparationInspection([]byte(w.Payload), anchor, w.Baseline)
 	if err != nil {
 		return fail()
 	}
-	var reportRaw, authorizationRaw, confirmationRaw, receiptRaw, recoveryRaw, readinessRaw json.RawMessage
-	if clusterBootstrapObject([]byte(w.Payload), map[string]any{"ssh_qualification": &reportRaw, "ssh_preparation_authorization": &authorizationRaw,
-		"ssh_preparation_confirmation": &confirmationRaw, "ssh_preparation_readiness": &readinessRaw, "ssh_preparation": &receiptRaw, "ssh_identity_recovery": &recoveryRaw}) != nil ||
-		len(authorizationRaw) != 0 || len(confirmationRaw) != 0 || len(readinessRaw) != 0 || len(receiptRaw) != 0 || len(recoveryRaw) != 0 {
+	var reportRaw, forbidden json.RawMessage
+	// These fields belong to the subsequent approval or recovery transaction.
+	// Reject even case aliases before they can become effective on readiness.
+	fields := map[string]any{"ssh_qualification": &reportRaw, "ssh_preparation_authorization": &forbidden,
+		"ssh_preparation_confirmation": &forbidden, "ssh_preparation_readiness": &forbidden, "ssh_preparation": &forbidden, "ssh_identity_recovery": &forbidden}
+	if pair != nil {
+		for _, key := range []string{"ssh_pair_auto", "ssh_pair_reconciliation", "ssh_pair_resume", snapshotReceiptKey} {
+			fields[key] = &forbidden
+		}
+	}
+	if clusterBootstrapObject([]byte(w.Payload), fields) != nil || len(forbidden) != 0 {
 		return fail()
 	}
 	report, err := parseClusterSSHQualificationReport(string(reportRaw), operation.Attempt)
@@ -115,7 +139,7 @@ func (s *postgresOperatorStore) readClusterSSHPreparationProposal(ctx context.Co
 		return fail()
 	}
 	a := &w.Authorization
-	a.Version, a.OperationID, a.Attempt, a.ControllerHolder = 2, operation.ID, operation.Attempt, holder
+	a.Version, a.OperationID, a.Attempt, a.ControllerHolder = 2, operation.ID, operation.Attempt, signer
 	if a.InspectionSHA256, err = clusterSSHPreparationDigest(w.Proof); err != nil {
 		return fail()
 	}
@@ -184,7 +208,8 @@ func (c *clusterController) commitClusterSSHPreparationApproval(ctx context.Cont
 func (c *clusterController) commitSSHInstallation(ctx context.Context, snapshot clusterSSHPreparationApprovalSnapshot, confirmation clusterSSHPreparationConfirmation, readiness clusterSSHPreparationReadinessReceipt, current func() bool) error {
 	w := snapshot.work
 	plan, err := clusterSSHPreparationPlanDigest(w.Authorization)
-	if err != nil || !confirmation.valid(w.Authorization, w.Proof.Source) || c.holder != w.Authorization.ControllerHolder || !current() {
+	successor := c.holder != w.Authorization.ControllerHolder
+	if err != nil || !confirmation.valid(w.Authorization, w.Proof.Source) || (successor && c.preparing == nil) || !current() {
 		return errClusterConflict
 	}
 	var payload map[string]json.RawMessage
@@ -218,12 +243,19 @@ func (c *clusterController) commitSSHInstallation(ctx context.Context, snapshot 
 	// The authenticated request and target plan remain unchanged. Publish
 	// the recovery receipt atomically with authorization, never afterwards.
 	if c.preparing != nil {
-		if readiness.Version != 5 || payload[snapshotReceiptKey] != nil {
+		if readiness.Version != 5 || payload[snapshotReceiptKey] != nil || payload["ssh_pair_auto"] != nil ||
+			payload["ssh_pair_reconciliation"] != nil || payload["ssh_pair_resume"] != nil || c.holder != c.preparing.w.proof.operation.Holder {
 			return errExpansionHeld
 		}
 		payload[snapshotReceiptKey], err = c.pairSnapshot(ctx, snapshot, confirmation, check)
 		if err != nil {
 			return err
+		}
+		if successor {
+			payload["ssh_pair_auto"], err = json.Marshal(pairAutomatic{Controller: c.holder, After: confirmation.ConfirmedAt})
+			if err != nil {
+				return err
+			}
 		}
 	} else if r, ok := c.runner.(*kubernetesClusterStepRunner); ok && r != nil && r.protected != nil {
 		return errExpansionHeld
@@ -254,22 +286,37 @@ func (c *clusterController) commitSSHInstallation(ctx context.Context, snapshot 
 		if err != nil || recorded.UID == "" || recorded != c.preparing.backup {
 			return errExpansionHeld
 		}
+		signer, err := c.preparing.submissionHolder(ctx, tx)
+		if err != nil || signer != w.Authorization.ControllerHolder || pairExecutionHolder(signer, string(updated)) != c.holder {
+			return errExpansionHeld
+		}
 	}
 	var now int64
+	// A successor inherits the original worker deadline, including time
+	// spent waiting for a backup or a row lock. Never restart that window.
+	confirmationWindow := clusterSSHFreshEvidenceSeconds
+	if successor {
+		confirmationWindow = min(confirmationWindow, int64(pairReadinessWindow/time.Second))
+	}
 	// All expiry checks use one fresh database clock after every row-lock wait.
 	if tx.QueryRowContext(ctx, `WITH moment AS MATERIALIZED(SELECT extract(epoch FROM clock_timestamp()) AS now)
  UPDATE engine.cluster_operations o SET state='running',current_step=$2,payload_json=$3,updated_at=floor(moment.now),error_text=CASE WHEN $14 THEN NULL ELSE error_text END
  FROM moment,engine.cluster_state c,engine.cluster_application_leases l
  WHERE o.id=$1 AND o.kind='ssh_onboarding' AND o.state='waiting' AND o.current_step=$4 AND o.attempt=$5 AND o.payload_json=$6
  AND c.id=1 AND c.active_operation_id=o.id AND l.name=$7 AND l.holder=$8 AND l.expires_at>moment.now
- AND $9::bigint>moment.now-$11 AND $9::bigint<=moment.now AND $10::bigint>moment.now-$11 AND $10::bigint<=moment.now
+ AND $9::bigint>moment.now-$11 AND $9::bigint<=moment.now AND $10::bigint>moment.now-$15::bigint AND $10::bigint<=moment.now
  AND $10::bigint>=$9::bigint AND (SELECT count(*) FROM engine.cluster_onboarding_targets WHERE operation_id=o.id)=$12
  AND NOT EXISTS(SELECT 1 FROM engine.cluster_onboarding_targets t LEFT JOIN engine.cluster_onboarding_credentials p ON p.target_id=t.id
  WHERE t.operation_id=o.id AND (t.inspected_at>moment.now-$13 AND t.inspected_at<=moment.now AND p.expires_at>moment.now) IS NOT TRUE)
  RETURNING floor(moment.now)::bigint`, w.Authorization.OperationID, clusterSSHPreparationOperationStep, string(updated), clusterSSHQualificationStep,
 		w.Authorization.Attempt, w.Payload, clusterControllerLeaseName, c.holder, qualification.ObservedAt, confirmation.ConfirmedAt,
-		clusterSSHFreshEvidenceSeconds, len(w.Proof.Cohort.Targets), clusterSSHInspectionLifetimeSeconds, readiness.Version == 5).Scan(&now) != nil || !current() || ctx.Err() != nil {
+		clusterSSHFreshEvidenceSeconds, len(w.Proof.Cohort.Targets), clusterSSHInspectionLifetimeSeconds, readiness.Version == 5, confirmationWindow).Scan(&now) != nil || !current() || ctx.Err() != nil {
 		return errClusterConflict
+	}
+	if successor {
+		if err := recordPairContinuation(ctx, tx, c.preparing.w.proof.operation, w.Source.ClusterID, w.Authorization.ControllerHolder, clusterSSHQualificationStep, now); err != nil {
+			return err
+		}
 	}
 	if insertClusterEvent(ctx, tx, w.Authorization.OperationID, "", w.Source.ClusterID, "ssh_preparation_approved", "running",
 		"Exact SSH preparation plan confirmed; guarded worker dispatch is required.", map[string]any{"attempt": w.Authorization.Attempt,

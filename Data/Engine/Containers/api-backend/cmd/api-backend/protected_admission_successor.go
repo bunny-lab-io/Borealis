@@ -77,8 +77,7 @@ func (b protectedPair) continuePair(ctx context.Context, tx *sql.Tx, now time.Ti
 	if _, err := parseClusterSSHPreparedAuthority(next, a.baseline, a.queue, b.binding.operation, owner.Holder); err != nil {
 		return errors.Join(errExpansionHeld, err)
 	}
-	details := map[string]any{"attempt": owner.Attempt, "generation": owner.Generation, "previous_holder": b.executor, "holder": owner.Holder, "step": b.binding.operation.CurrentStep}
-	if err := insertClusterEvent(ctx, tx, owner.ID, "", b.w.origin.Installation, "ssh_pair_continued", "running", "Reconciled the original paired operation under its fenced successor.", details, now.Unix()); err != nil {
+	if err := recordPairContinuation(ctx, tx, owner, b.w.origin.Installation, b.executor, b.binding.operation.CurrentStep, now.Unix()); err != nil {
 		return err
 	}
 	b.binding.authority.payload = next
@@ -138,4 +137,9 @@ func (c *clusterController) reserveProtectedBoot(ctx context.Context, op cluster
 		return err
 	}
 	return commitExpansion(tx)
+}
+
+func recordPairContinuation(ctx context.Context, tx *sql.Tx, owner operationOwner, cluster, previous, step string, now int64) error {
+	details := map[string]any{"attempt": owner.Attempt, "generation": owner.Generation, "previous_holder": previous, "holder": owner.Holder, "step": step}
+	return insertClusterEvent(ctx, tx, owner.ID, "", cluster, "ssh_pair_continued", "running", "Reconciled the original paired operation under its fenced successor.", details, now)
 }
