@@ -9482,7 +9482,6 @@ write_compose_env() {
   operator_secret="$(read_env_value BOREALIS_OPERATOR_SECRET)"
   [[ -n "${operator_secret}" ]] || operator_secret="$(generate_secret)"
   local operator_base_url
-  operator_base_url="$(resolve_borealis_operator_base_url)"
 
   local db_name
   local db_user
@@ -9560,13 +9559,17 @@ write_compose_env() {
     webui_cpu_limit="${PROFILE_WEBUI_FRONTEND_DEV_CPU_LIMIT}"
   fi
   webui_traffic_owner="$(resolve_webui_traffic_owner "${mode}")"
-  webui_upstream_host="$(resolve_webui_upstream_host "${webui_traffic_owner}")"
   api_backend_traffic_owner="$(resolve_api_backend_traffic_owner)"
   api_backend_upstream_host="$(resolve_api_backend_upstream_host "${api_backend_traffic_owner}")"
   api_backend_upstream_port="$(resolve_api_backend_upstream_port "${api_backend_traffic_owner}")"
   postgres_traffic_owner="$(resolve_postgres_traffic_owner)"
   postgres_storage_class="$(resolve_k3s_postgres_storage_class)"
   if [[ "${7-}" == first-host-projection ]]; then
+    # The Services do not exist when the first environment is frozen.
+    # Traefik uses cluster DNS. The installer binds the numeric operator
+    # URL in both consumer projections after verified Service readback.
+    webui_upstream_host="$(k3s_service_dns_name webui-frontend)"
+    operator_base_url=""
     # No host-side SQL credential. Database consumers have the existing
     # explicit single-key projection and TLS remains required.
     [[ "$BOREALIS_ENGINE_SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]
@@ -9576,6 +9579,8 @@ write_compose_env() {
     final_webui="$DEPLOY_DIR/webui-frontend.env"
     database_settings="BOREALIS_DB_SSLMODE=require"
   else
+    operator_base_url="$(resolve_borealis_operator_base_url)"
+    webui_upstream_host="$(resolve_webui_upstream_host "${webui_traffic_owner}")"
     local existing_cnpg_database_url=""
     existing_cnpg_database_url="$(runtime_cnpg_database_url || true)"
     if [[ -n "${existing_cnpg_database_url}" ]]; then

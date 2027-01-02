@@ -132,7 +132,7 @@ func firstHostRenderFixture(t *testing.T) firstResources {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	settings := "BOREALIS_ENGINE_NETWORK_MODE=local\nTZ=UTC\nBOREALIS_OPERATOR_SECRET=LOCAL_TEST_ONLY\nBOREALIS_SITE_WORKER_CPU_LIMIT=1.50\nBOREALIS_SITE_WORKER_MEMORY_LIMIT=512m\n"
+	settings := "BOREALIS_ENGINE_NETWORK_MODE=local\nTZ=UTC\nBOREALIS_OPERATOR_SECRET=LOCAL_TEST_ONLY\nBOREALIS_OPERATOR_BASE_URL=\nBOREALIS_SITE_WORKER_CPU_LIMIT=1.50\nBOREALIS_SITE_WORKER_MEMORY_LIMIT=512m\n"
 	images := map[string]string{}
 	for _, role := range append(permanentRoles[:len(permanentRoles):len(permanentRoles)], "site-worker") {
 		settings += "BOREALIS_" + strings.ToUpper(strings.ReplaceAll(role, "-", "_")) + "_PIDS_LIMIT=256\n"
@@ -165,7 +165,7 @@ func firstHostRenderFixture(t *testing.T) firstResources {
 func TestFirstHostRenderedResources(t *testing.T) {
 	ctx := t.Context()
 	d := firstHostRenderFixture(t)
-	if len(d.Dependencies) != 16 || len(d.Deployments) != 8 {
+	if len(d.Dependencies) != 17 || len(d.Deployments) != 8 {
 		t.Fatal("first host template coverage")
 	}
 	_, digest, _ := strings.Cut(d.Operand, "@")
@@ -225,7 +225,10 @@ func TestFirstHostRenderedResources(t *testing.T) {
 				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(expansionWire(body)))}, nil
 			})}}
 			guard := func(context.Context) error { return clusterbootstrap.ErrSessionAuthority }
-			call := func(create bool) error { return firstEnsure(ctx, k, doc, "borealis-node-01", owner, create, guard) }
+			call := func(create bool) error {
+				_, err := firstEnsure(ctx, k, doc, "borealis-node-01", owner, create, guard)
+				return err
+			}
 			if call(true) == nil || writes != 0 {
 				t.Fatal("expired authority")
 			}
@@ -243,6 +246,83 @@ func TestFirstHostRenderedResources(t *testing.T) {
 				t.Fatal("foreign ownership")
 			}
 		})
+	}
+}
+
+// Exercise the release producer and pre-seal pass in their real order. Lose
+// every create reply, including the allocated Service, then replay readback.
+func TestFirstHostOperatorProjection(t *testing.T) {
+	const node = "borealis-node-01"
+	const key = "BOREALIS_OPERATOR_BASE_URL"
+	const ip = "10.43.232.70"
+	d := firstHostRenderFixture(t)
+	objects := map[string]map[string]any{}
+	misses := map[string]map[string]any{}
+	for _, doc := range d.Dependencies {
+		target, name, err := firstTarget(doc, node)
+		if err != nil {
+			t.Fatal(err)
+		}
+		misses[target.prefix+name] = map[string]any{"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404, "details": map[string]string{"name": name, "kind": target.plural, "group": target.group}}
+	}
+	httpClient := &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+		path := req.URL.Path
+		if req.Method == http.MethodPost {
+			var obj map[string]any
+			dec := json.NewDecoder(req.Body)
+			dec.UseNumber()
+			if dec.Decode(&obj) != nil {
+				t.Fatal("bad request")
+			}
+			m := clusterSSHStorageMap(obj, "metadata")
+			path += "/" + clusterSSHStorageText(m, "name")
+			if misses[path] == nil || objects[path] != nil {
+				t.Fatal("unexpected or duplicate create", path)
+			}
+			m["uid"], m["resourceVersion"] = newClusterUUID(), "4"
+			if obj["kind"] == "Service" && m["name"] == "borealis-operator" {
+				spec := clusterSSHStorageMap(obj, "spec")
+				spec["clusterIP"], spec["clusterIPs"] = ip, []string{ip}
+			}
+			objects[path] = obj
+			return nil, io.ErrUnexpectedEOF
+		}
+		if req.Method != http.MethodGet || misses[path] == nil {
+			t.Fatal("unexpected request", path)
+		}
+		code, body := 200, objects[path]
+		if body == nil {
+			code, body = 404, misses[path]
+		}
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(expansionWire(body)))}, nil
+	})}
+	k := &kubernetesAPIClient{baseURL: "https://kubernetes.invalid", httpClient: httpClient}
+	check := func() error {
+		return d.ensureDependencies(t.Context(), k, clusterbootstrap.InitialReceipt{}, node, bootstrapDigest("first host"), func(context.Context) error { return nil })
+	}
+	for range 2 {
+		if err := check(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const prefix = "/api/v1/namespaces/borealis/"
+	for _, role := range []string{"api-backend", "job-scheduler"} {
+		data := clusterSSHStorageMap(objects[prefix+"secrets/borealis-"+role+"-runtime-env"], "data")
+		if data[key] != base64.StdEncoding.EncodeToString([]byte("http://"+ip+":8088")) || data["BOREALIS_DATABASE_URL"] != nil ||
+			data["BOREALIS_OPERATOR_SECRET"] != base64.StdEncoding.EncodeToString([]byte("LOCAL_TEST_ONLY")) {
+			t.Fatal("consumer projection", role)
+		}
+	}
+	spec := clusterSSHStorageMap(objects[prefix+"services/borealis-operator"], "spec")
+	spec["clusterIPs"] = []string{"10.43.232.71"}
+	if check() == nil {
+		t.Fatal("ambiguous operator Service address")
+	}
+	for _, value := range []string{"", "None", "127.0.0.1", "10.43.232.71"} {
+		spec["clusterIP"], spec["clusterIPs"] = value, []string{value}
+		if check() == nil {
+			t.Fatal("unusable or conflicting operator address accepted", value)
+		}
 	}
 }
 

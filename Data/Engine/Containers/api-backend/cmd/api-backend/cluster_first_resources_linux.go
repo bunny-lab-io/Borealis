@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -126,7 +127,7 @@ func firstTarget(obj map[string]any, node string) (firstObject, string, error) {
 			plural = "scheduledbackups"
 		}
 	case "Secret":
-		if textInSet(name, "borealis-operator-auth", "borealis-site-worker-runtime-env", "borealis-job-scheduler-runtime-env", "borealis-wireguard-tunnel-runtime-env", "borealis-traefik-edge-runtime-env") && obj["type"] == "Opaque" && len(clusterSSHStorageMap(obj, "data")) != 0 && clusterSSHStorageMap(obj, "data")["BOREALIS_DATABASE_URL"] == nil {
+		if textInSet(name, "borealis-api-backend-runtime-env", "borealis-operator-auth", "borealis-site-worker-runtime-env", "borealis-job-scheduler-runtime-env", "borealis-wireguard-tunnel-runtime-env", "borealis-traefik-edge-runtime-env") && obj["type"] == "Opaque" && len(clusterSSHStorageMap(obj, "data")) != 0 && clusterSSHStorageMap(obj, "data")["BOREALIS_DATABASE_URL"] == nil {
 			plural = "secrets"
 		}
 	case "Service":
@@ -300,19 +301,19 @@ func firstContainerSpec(actual, want map[string]any) bool {
 	return true
 }
 
-func firstEnsure(ctx context.Context, k *kubernetesAPIClient, obj map[string]any, node, owner string, create bool, guard func(context.Context) error) error {
+func firstEnsure(ctx context.Context, k *kubernetesAPIClient, obj map[string]any, node, owner string, create bool, guard func(context.Context) error) (map[string]any, error) {
 	target, name, err := firstTarget(obj, node)
 	if err != nil || !clusterBootstrapDigestPattern.MatchString(owner) {
-		return errInitialNative
+		return nil, errInitialNative
 	}
 	have, err := target.read(ctx, k, name)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var uid string
 	if have == nil {
 		if !create || guard(ctx) != nil {
-			return errInitialNative
+			return nil, errInitialNative
 		}
 		meta := clusterSSHStorageMap(obj, "metadata")
 		if meta["annotations"] == nil {
@@ -323,26 +324,35 @@ func firstEnsure(ctx context.Context, k *kubernetesAPIClient, obj map[string]any
 		if k.clusterSSHPrivateJSON(ctx, http.MethodPost, strings.TrimSuffix(target.prefix, "/")+"?fieldValidation=Strict", obj, &reply) == nil {
 			id, ok := firstBoundContent(reply, obj, owner)
 			if !ok {
-				return clusterbootstrap.ErrMutationUnknown
+				return nil, clusterbootstrap.ErrMutationUnknown
 			}
 			uid = id.UID
 		}
 		have, err = target.read(ctx, k, name)
 		if err != nil || have == nil {
-			return clusterbootstrap.ErrMutationUnknown
+			return nil, clusterbootstrap.ErrMutationUnknown
 		}
 	}
 	id, ok := firstBoundContent(have, obj, owner)
 	if !ok || uid != "" && id.UID != uid {
-		return errInitialNative
+		return nil, errInitialNative
 	}
-	return guard(ctx)
+	return have, guard(ctx)
 }
 
 func (d firstResources) prepare(ctx context.Context, k *kubernetesAPIClient, p clusterbootstrap.InitialReceipt, m topologyMember, owner string, guard func(context.Context) error) error {
 	if err := firstHostLabels(ctx, k, m, !p.Reached(initialWireGuard), guard); err != nil {
 		return errors.Join(err, clusterbootstrap.FirstLabels)
 	}
+	return d.ensureDependencies(ctx, k, p, m.Name, owner, guard)
+}
+
+// The authenticated operator clients consume a numeric Service address. Bind
+// both projections to the same independently verified allocation, including
+// after a lost create response. Never edit or reread the host environment.
+func (d firstResources) ensureDependencies(ctx context.Context, k *kubernetesAPIClient, p clusterbootstrap.InitialReceipt, node, owner string, guard func(context.Context) error) error {
+	const key = "BOREALIS_OPERATOR_BASE_URL"
+	var operatorURL string
 	seen := map[string]bool{}
 	for _, obj := range d.Dependencies {
 		kind := clusterSSHStorageText(obj, "kind")
@@ -354,13 +364,37 @@ func (d firstResources) prepare(ctx context.Context, k *kubernetesAPIClient, p c
 		if kind == "ScheduledBackup" && !p.Reached(bootstrapRecordCR) {
 			continue
 		}
-		if err := firstEnsure(ctx, k, obj, m.Name, owner, !p.Reached(initialWireGuard) || kind == "ScheduledBackup" && !p.Reached(initialController), guard); err != nil {
+		if id == "Secret/borealis-api-backend-runtime-env" || id == "Secret/borealis-job-scheduler-runtime-env" {
+			data := clusterSSHStorageMap(obj, "data")
+			if operatorURL == "" || data[key] != "" {
+				return errInitialNative
+			}
+			obj = maps.Clone(obj)
+			obj["data"] = maps.Clone(data)
+			clusterSSHStorageMap(obj, "data")[key] = operatorURL
+		}
+		create := !p.Reached(initialWireGuard) || kind == "ScheduledBackup" && !p.Reached(initialController)
+		have, err := firstEnsure(ctx, k, obj, node, owner, create, guard)
+		if err != nil {
 			return err
+		}
+		if id == "Service/borealis-operator" {
+			spec := clusterSSHStorageMap(have, "spec")
+			ip, _ := spec["clusterIP"].(string)
+			ports := anySlice(spec["ports"])
+			if !recoveryApplicationIP(ip) || !sourceJSONEqual(spec["clusterIPs"], []string{ip}) || len(ports) != 1 {
+				return errInitialNative
+			}
+			port, _ := ports[0].(map[string]any)
+			if !sourceCount(port["port"], 8088) || port["targetPort"] != "http" {
+				return errInitialNative
+			}
+			operatorURL = base64.StdEncoding.EncodeToString([]byte("http://" + ip + ":8088"))
 		}
 	}
 	required := 2
 	if !p.Reached(initialWireGuard) || p.Reached(bootstrapRecordCR) {
-		required = 16
+		required = 17
 	}
 	if len(seen) != required {
 		return errInitialNative
@@ -551,7 +585,8 @@ func (d firstResources) createController(ctx context.Context, k *kubernetesAPICl
 	if obj["kind"] != "Deployment" {
 		return errInitialNative
 	}
-	return firstEnsure(ctx, k, obj, node, owner, true, guard)
+	_, err := firstEnsure(ctx, k, obj, node, owner, true, guard)
+	return err
 }
 
 func firstHostResolution(ctx context.Context, step bootstrapAction, r initialRead) (observedResource, error) {

@@ -106,12 +106,9 @@ def render(q):
                                                 sealed=q.get("Sealed") is True)
         output["Dependencies"].append(postgres_objects[3])
         for obj in objects:
-            name = obj["metadata"]["name"]
             if q.get("Sealed") and obj["kind"] != "Service":
                 continue
             if obj["kind"] == "Secret":
-                if name == "borealis-api-backend-runtime-env":
-                    continue  # The original installer owns this source.
                 data = obj["data"]
                 if any(data.pop(key, "") for key in INTERNAL) or not data:
                     raise ValueError("unexpected database credential in first-host runtime")

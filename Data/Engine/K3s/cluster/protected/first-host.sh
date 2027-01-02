@@ -136,23 +136,10 @@ prepare_runtime_inputs() {
      "$(read_env_value BOREALIS_DEPLOYMENT_PROFILE_RANK)" == 2 ]]
   ! grep -Eq '^(BOREALIS_DATABASE_URL|POSTGRES_PASSWORD)=' "$RUNTIME_ENV" "$COMPOSE_ENV" || exit 65
   install -d -m 0700 -o root -g root "$RUNTIME_ROOT/Services/wireguard-tunnel/secrets"
-  local secret=borealis-api-backend-runtime-env observed
-  observed="$(k3s_kubectl -n borealis get secret "$secret" --ignore-not-found -o name)" || return 1
-  if [[ -z "$observed" ]]; then
-    k3s_kubectl -n borealis create secret generic "$secret" --from-env-file="$RUNTIME_ENV"
-  fi
-  # Compare exactly the projection, without logging or retaining Secret data.
-  k3s_kubectl -n borealis get secret "$secret" -o json | python3 -I -c '
-import base64,json,pathlib,sys
-obj=json.load(sys.stdin)
-expected={}
-for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
-    if line and not line.startswith("#"):
-        key,sep,value=line.partition("=")
-        if not sep or key in expected: raise SystemExit(1)
-        expected[key]=base64.b64encode(value.encode()).decode()
-if not expected or obj.get("data")!=expected or obj.get("type")!="Opaque": raise SystemExit(1)
-' "$RUNTIME_ENV"
+  # Reject ambiguous input before the shared renderer converts env to YAML.
+  awk -F= '!/^($|#)/ && (NF < 2 || $1 !~ /^[A-Za-z_][A-Za-z0-9_]*$/ || seen[$1]++) {exit 1}' "$RUNTIME_ENV"
+  # The pre-seal dependency pass publishes the API and scheduler
+  # projections together, once the operator Service address is known.
 }
 
 prepare_dependencies() {

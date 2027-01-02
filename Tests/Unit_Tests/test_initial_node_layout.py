@@ -1,4 +1,5 @@
 """Render actual Engine templates in library mode without Kubernetes or host discovery."""
+import base64
 import copy
 import hashlib
 import importlib.util
@@ -83,15 +84,29 @@ class InitialLayoutTests(unittest.TestCase):
             (root / "Engine.sh").write_bytes((ROOT / "Engine.sh").read_bytes())
             deploy = root / "Engine/Deploy"
             deploy.mkdir(parents=True)
-            fields = {"BOREALIS_ENGINE_NETWORK_MODE": "local", "TZ": "America/Denver",
-                      "BOREALIS_OPERATOR_SECRET": "fixture", "BOREALIS_DB_SSLMODE": "require",
-                      "BOREALIS_SITE_WORKER_CPU_LIMIT": "1", "BOREALIS_SITE_WORKER_MEMORY_LIMIT": "512m",
-                      "BOREALIS_SITE_WORKER_PIDS_LIMIT": "512"}
-            for role in ("API_BACKEND", "JOB_SCHEDULER", "WEBUI_FRONTEND", "WIREGUARD_TUNNEL",
-                         "TRAEFIK_EDGE", "REMOTE_DESKTOP_GUACD"):
-                fields[f"BOREALIS_{role}_PIDS_LIMIT"] = "1000"
-            for name in ("runtime.env", "compose.env"):
-                (deploy / name).write_text("".join(f"{k}={v}\n" for k, v in fields.items()))
+            # Generate the actual first environment before Services exist.
+            # An already-populated fixture hid the loopback and empty upstreams.
+            sizing = root / CLUSTER.relative_to(ROOT) / "render-system-upgrade.py"
+            sizing.parent.mkdir(parents=True)
+            sizing.write_bytes((CLUSTER / sizing.name).read_bytes())
+            subprocess.run(["bash", "-c", r"""
+set -euo pipefail
+source ./Engine.sh
+detect_host_vcpu() { echo 16; }
+detect_host_memory_mib() { echo 49152; }
+resolve_host_timezone() { echo UTC; }
+resolve_engine_ip_fallback() { echo 192.168.10.5; }
+local_ca_cert_b64() { echo Zml4dHVyZQ==; }
+generate_secret() { echo fixture; }
+k3s_service_cluster_ip() { echo "$1" >>lookups; }
+k3s_kubectl() { exit 99; }
+write_compose_env prod borealis.c2.test "" "" internal-only borealis.c2.test first-host-projection
+"""], cwd=root, check=True, env={"PATH": os.environ["PATH"], "BOREALIS_ENGINE_LIBRARY_MODE": "1",
+                                "BOREALIS_ENGINE_RUNTIME_OWNER_UID": "64646", "BOREALIS_ENGINE_RUNTIME_OWNER_GID": "64646",
+                                "BOREALIS_ENGINE_SOURCE_SHA": REV, "BOREALIS_SUPPRESS_DEPLOYMENT_PROFILE_LOG": "1"})
+            fields = dict(line.split("=", 1) for line in (deploy / "compose.env").read_text().splitlines()
+                          if line and not line.startswith("#"))
+            self.assertEqual(fields["BOREALIS_DEPLOYMENT_PROFILE_RANK"], "2")
             run, load = subprocess.run, runpy.run_path
             secret_payloads = []
 
@@ -120,6 +135,15 @@ class InitialLayoutTests(unittest.TestCase):
                 with self.assertRaises(subprocess.CalledProcessError):
                     render["render"](dict(query, Sealed=True))
             self.assertEqual(secret_payloads, [True, True, False])
+            objects = {(item["kind"], item["metadata"]["name"]): item for item in expected["Dependencies"]}
+            edge = objects["Secret", "borealis-traefik-edge-runtime-env"]["data"]
+            for key, name in (("WEBUI", "webui-frontend"), ("API_BACKEND", "api-backend")):
+                service = objects["Service", name]
+                host = f"{name}.{service['metadata']['namespace']}.svc.cluster.local"
+                port = str(service["spec"]["ports"][0]["port"])
+                self.assertEqual(base64.b64decode(edge[f"BOREALIS_{key}_UPSTREAM_HOST"]).decode(), host)
+                self.assertEqual(base64.b64decode(edge[f"BOREALIS_{key}_UPSTREAM_PORT"]).decode(), port)
+            self.assertFalse((root / "lookups").exists())
             expected["Dependencies"] = [item for item in expected["Dependencies"]
                                         if item["kind"] in ("StorageClass", "VolumeSnapshotClass", "ScheduledBackup", "Service")]
             self.assertTrue(json.dumps(expected, sort_keys=True) == json.dumps(sealed, sort_keys=True))
