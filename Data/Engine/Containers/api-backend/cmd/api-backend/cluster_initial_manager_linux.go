@@ -175,29 +175,37 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 		confirmed = receipt
 		return call.Err()
 	}
-	if answer.Stage == clusterbootstrap.FinalizingInitial {
-		// A delayed Complete may arrive after another call committed SQL.
-		// Inspect the immutable outcome first. The pending host reader expects
-		// an unenabled installation and must never run on a settled result.
-		req := newInitialSQL(initialSQLReadback, a.initialIntent, a.Member, a.Storage)
-		req.Authority = &a
-		reply, err := native.initialize(ctx, req, verify)
-		if err != nil {
-			return clusterbootstrap.InitialAnswer{}, err
-		}
-		if reply.Enabled || reply.Completion != "" {
-			if confirm(ctx, reply, answer.Receipt) != nil || read() != nil || answer.Stage != clusterbootstrap.ReadyInitial {
-				return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
-			}
-			return answer, ctx.Err()
-		}
-	}
 	// Re-read seal and holder under the original native journal lock. A
 	// racing successor or delayed request cannot operate on the next slot.
 	plan.apiWitness = q.APIWitness
 	bound := plan.pendingPlacement(h.custody, k, q.Holder, claimed, nil)
 	bound.verifyClaim = func(p initialReceipt) bool { return a.matches(p) && initialDigest(p) == answer.Receipt }
 
+	var recovered initialSQLReply
+	settled := errors.New("initial completion already settled")
+	if answer.Stage == clusterbootstrap.FinalizingInitial {
+		// Under the same journal lock, reconcile any delayed SQL commit
+		// before invoking a pending-only reader. The fresh singleton can
+		// have no serving Workers. Match this against placement below.
+		observe := bound.Read
+		bound.Read = func(call context.Context, actor initialActor) (initialRead, initialIdentity, error) {
+			req := newInitialSQL(initialSQLReadback, a.initialIntent, a.Member, a.Storage)
+			req.Authority, req.Controller = &a, &q
+			req.Window, req.Serving = plan.workerWindow, &map[string]int64{}
+			reply, err := native.initialize(call, req, verify)
+			if err != nil {
+				return initialRead{}, initialIdentity{}, err
+			}
+			if reply.Enabled || reply.Completion != "" {
+				if err := confirm(call, reply, answer.Receipt); err != nil {
+					return initialRead{}, initialIdentity{}, err
+				}
+				return initialRead{}, initialIdentity{}, settled
+			}
+			recovered = reply
+			return observe(call, actor)
+		}
+	}
 	owner := native.owner(a.initialIntent, a.Namespace)
 	tenure := func(call context.Context, r *initialRead) (time.Time, error) {
 		req := newInitialSQL(initialSQLTenure, a.initialIntent, a.Member, a.Storage)
@@ -205,7 +213,13 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 		if claimed && r.WorkerInventory && r.Unlocked && r.Keys && r.Scheduler && r.Hosting && r.Edge {
 			req.Window, req.Serving = plan.workerWindow, &r.Serving
 		}
-		reply, err := native.initialize(call, req, verify)
+		reply := recovered
+		var err error
+		if answer.Stage != clusterbootstrap.FinalizingInitial {
+			reply, err = native.initialize(call, req, verify)
+		} else if r.primaryIP != "" && reply.primaryIP != r.primaryIP || req.Serving != nil && (*req.Serving == nil || len(*req.Serving) != 0) {
+			return time.Time{}, errBootstrapPassive
+		}
 		if err != nil || reply.Lease <= time.Now().Unix() {
 			return time.Time{}, errors.Join(errBootstrapPassive, err)
 		}
@@ -284,6 +298,7 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 			return errors.Join(errBootstrapPassive, err)
 		}
 		req := newInitialSQL(initialSQLComplete, a.initialIntent, a.Member, a.Storage)
+		req.Primary = r.primaryIP
 		req.Authority, req.Controller, req.Ready, req.Lease = &a, &q, r.readyDigest, r.LeaseUntil.Unix()
 		req.Window, req.Serving = plan.workerWindow, &r.Serving
 		req.Probes = map[string]string{}
@@ -323,11 +338,14 @@ func (h protectedFirstBootHost) initialExchange(ctx context.Context, k *kubernet
 		}
 		return step
 	})
-	if err != nil {
+	if err != nil && err != settled {
 		return clusterbootstrap.InitialAnswer{}, err
 	}
 	if err := read(); err != nil {
 		return clusterbootstrap.InitialAnswer{}, err
+	}
+	if err == settled && answer.Stage != clusterbootstrap.ReadyInitial {
+		return clusterbootstrap.InitialAnswer{}, errBootstrapPassive
 	}
 	return answer, ctx.Err()
 }

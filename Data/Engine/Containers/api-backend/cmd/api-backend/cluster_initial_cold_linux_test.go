@@ -433,8 +433,9 @@ func TestInitialColdControllerPostgres(t *testing.T) {
 			t.Fatal("final native receipt escaped as completed or ran a helper")
 		}
 		run("lost-completion")
-		if counts()[initialSQLComplete] != 1 {
-			t.Fatal("duplicate completion")
+		if after := counts(); after[initialSQLComplete] != 1 || after[initialSQLTenure] != beforePassive[initialSQLTenure] ||
+			after[initialSQLReadback] != beforePassive[initialSQLReadback]+1 {
+			t.Fatal("finalization requires one combined readback and one completion", beforePassive, after)
 		}
 		if _, e := h.initialManager(ctx, media, native); e != nil {
 			t.Fatal("completion restart", e)

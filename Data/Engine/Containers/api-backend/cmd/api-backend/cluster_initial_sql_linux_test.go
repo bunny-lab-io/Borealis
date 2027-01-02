@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
+
+	"borealis/api-backend/internal/clusterbootstrap"
 )
 
 func testSQLInspection() initialSQLRequest {
@@ -67,6 +70,77 @@ func TestInitialSQLPrivateBinding(t *testing.T) {
 		mutate(&bad)
 		if bad.valid(time.Now()) {
 			t.Fatal("unbound identity accepted")
+		}
+	}
+}
+
+func TestInitialSQLFinalizingRead(t *testing.T) {
+	q := testSQLInspection()
+	q.Intent.SchemaDigest = clusterbootstrap.InitialSchemaDigest()
+	q.Action, q.Window, q.Serving = initialSQLReadback, 60, &map[string]int64{}
+	d := q.Intent.ManifestDigest
+	a := &initialAuthority{initialIntent: q.Intent, Member: q.Member, Storage: q.Storage, Origin: q.origin(newClusterUUID()),
+		VoterName: q.Member.Name + "-abc12345", Deployment: newClusterUUID(), Namespace: newClusterUUID(), ClusterDigest: d,
+		WireGuard: initialWireGuardBinding{Read: observationPresent, UID: newClusterUUID(), PublicDigest: d}, APIServiceUID: newClusterUUID(),
+		WebServiceUID: newClusterUUID(), Bound: d, Images: map[string]string{}}
+	for _, role := range permanentRoles {
+		a.Images[role] = "borealis-engine/" + role + "@" + d
+	}
+	q.Authority = a
+	q.Controller = &clusterbootstrap.InitialRequest{Action: clusterbootstrap.CompleteInitial, Nonce: newClusterUUID(), Binding: initialDigest(*a),
+		Node: q.Member.Name, Deployment: a.Deployment, ControllerPod: newClusterUUID(), Holder: "borealis-cluster-controller-first",
+		Container: strings.TrimPrefix(d, "sha256:"), Expires: q.Expires * 1000}
+	if !q.valid(time.Now()) {
+		t.Fatal("invalid finalization fixture")
+	}
+	pending := initialSQLReply{Request: initialDigest(q), Lease: q.Expires, Census: true, Schema: observationPresent, Member: observationPresent, Migration: q.migrationDigest()}
+	settled := initialSQLReply{Request: pending.Request, Enabled: true, Completion: d}
+	check := func(q initialSQLRequest, r initialSQLReply, want bool) initialSQLReply {
+		t.Helper()
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		v, err := decodeInitialSQLReply(raw, q)
+		if (err == nil) != want {
+			t.Fatalf("unexpected acceptance %t for %+v", err == nil, r)
+		}
+		return v
+	}
+	if v := check(q, pending, true); v.primaryIP != q.Primary || v.Lease != pending.Lease || !v.Census {
+		t.Fatal("lost pending proof")
+	}
+	if v := check(q, settled, true); v.primaryIP != "" || v.Lease != 0 || !v.Enabled {
+		t.Fatal("recovered completion conferred authority")
+	}
+	for _, drift := range []func(*initialSQLReply){
+		func(r *initialSQLReply) { r.Lease = time.Now().Unix() },
+		func(r *initialSQLReply) { r.Member = observationAbsent },
+		func(r *initialSQLReply) { r.Migration = d },
+		func(r *initialSQLReply) { r.Completion = d; r.Enabled = true },
+	} {
+		bad := pending
+		drift(&bad)
+		check(q, bad, false)
+	}
+	plain := q
+	plain.Controller, plain.Serving, plain.Window = nil, nil, 0
+	check(plain, initialSQLReply{Request: initialDigest(plain)}, true)
+	pending.Request = initialDigest(plain)
+	check(plain, pending, false)
+	for _, drift := range []func(*initialSQLRequest){
+		func(r *initialSQLRequest) { r.Controller.Action = clusterbootstrap.ClaimInitial },
+		func(r *initialSQLRequest) { r.Controller.Binding = d },
+		func(r *initialSQLRequest) { r.Controller.Expires-- },
+		func(r *initialSQLRequest) { r.Window, r.Serving = 0, nil },
+		func(r *initialSQLRequest) { r.Serving = &map[string]int64{newClusterUUID(): 1} },
+		func(r *initialSQLRequest) { r.Lease = r.Expires },
+	} {
+		bad, c := q, *q.Controller
+		bad.Controller = &c
+		drift(&bad)
+		if bad.valid(time.Now()) {
+			t.Fatal("accepted changed finalizing scope")
 		}
 	}
 }

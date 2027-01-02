@@ -62,6 +62,8 @@ type initialSQLReply struct {
 	Census     bool             `json:",omitempty"`
 	Completion string           `json:",omitempty"`
 	Lease      int64            `json:",omitempty"`
+	// Local only. Bound by Request and the launcher's independent RW route.
+	primaryIP string
 }
 
 // Resolve the compact identity only on the trusted producer. The helper
@@ -79,6 +81,12 @@ func initialReleaseBound(i initialIntent, identity string) bool {
 		return e.BindsDevelopmentManifest(i.ManifestDigest)
 	}
 	return identity == "" && !strings.HasPrefix(i.Release, "dev-") && validClusterBaselineRelease(i.Release, i.Seed.SourceSHA)
+}
+
+// A delayed completion first reads the immutable outcome. Only if the
+// installation is still pending may that same read observe the holder.
+func (q initialSQLRequest) tenureRead() bool {
+	return q.Action == initialSQLTenure || q.Action == initialSQLReadback && q.Controller != nil
 }
 
 func (q initialSQLRequest) valid(now time.Time) bool {
@@ -104,11 +112,11 @@ func (q initialSQLRequest) valid(now time.Time) bool {
 	if q.Action != initialSQLSeed && q.Action != initialSQLSchema && (q.Before != nil || q.OS != "") ||
 		q.Action != initialSQLClosure && (q.Projection != "" || q.Published) ||
 		q.Action != initialSQLComplete && (q.Ready != "" || q.Probes != nil || q.Lease != 0) ||
-		q.Action != initialSQLTenure && q.Action != initialSQLComplete && q.Controller != nil {
+		!q.tenureRead() && q.Action != initialSQLComplete && q.Controller != nil {
 		return false
 	}
 	if q.Serving != nil {
-		if q.Action != initialSQLTenure && q.Action != initialSQLComplete || q.Window < 60 || q.Window > 3600 || *q.Serving == nil || len(*q.Serving) > clusterSSHSiteWorkerLimit {
+		if !q.tenureRead() && q.Action != initialSQLComplete || q.Window < 60 || q.Window > 3600 || *q.Serving == nil || len(*q.Serving) > clusterSSHSiteWorkerLimit {
 			return false
 		}
 		for uid, gen := range *q.Serving {
@@ -139,12 +147,15 @@ func (q initialSQLRequest) valid(now time.Time) bool {
 	default:
 		return false
 	}
-	if q.Action == initialSQLPublish || q.Action == initialSQLReadback {
+	if q.Action == initialSQLPublish || q.Action == initialSQLReadback && q.Controller == nil {
 		return true
 	}
 	c := q.Controller
 	if c == nil || c.Nonce == q.Nonce || !c.Valid(now) || c.Expires < q.Expires*1000 || c.Binding != initialDigest(*a) || c.Node != m.Name || c.Deployment != a.Deployment || c.Revision != "" {
 		return false
+	}
+	if q.Action == initialSQLReadback {
+		return c.Action == clusterbootstrap.CompleteInitial && q.Serving != nil && len(*q.Serving) == 0 && q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest()
 	}
 	if q.Action == initialSQLTenure {
 		return c.Action == clusterbootstrap.ClaimInitial || c.Action == clusterbootstrap.CompleteInitial
@@ -201,7 +212,12 @@ func decodeInitialSQLReply(raw []byte, q initialSQLRequest) (initialSQLReply, er
 		if r.Enabled && clusterBootstrapDigestPattern.MatchString(r.Completion) {
 			expected.Enabled = true
 			expected.Completion = r.Completion
+			break
 		}
+		if q.Controller == nil {
+			break
+		}
+		fallthrough
 	case initialSQLTenure:
 		if r.Lease <= time.Now().Unix() || r.Lease > time.Now().Unix()+20 {
 			return initialSQLReply{}, errBootstrapPassive
@@ -217,6 +233,9 @@ func decodeInitialSQLReply(raw []byte, q initialSQLRequest) (initialSQLReply, er
 	}
 	if r != expected {
 		return initialSQLReply{}, errBootstrapPassive
+	}
+	if q.Action == initialSQLReadback && r.Lease != 0 {
+		r.primaryIP = q.Primary
 	}
 	return r, nil
 }
@@ -251,18 +270,13 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 		return bad()
 	}
 	r := initialSQLReply{Request: initialDigest(q)}
-	if q.Action == initialSQLSchema || (q.Action == initialSQLInspect || q.Action == initialSQLSeed || q.Action == initialSQLTenure) && q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
+	if q.Action == initialSQLSchema || (q.Action == initialSQLInspect || q.Action == initialSQLSeed) && q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
 		var schema initialSQLReply
 		created, e := q.reconcileSchema(ctx, tx, &schema)
 		if e != nil || !current() || !q.valid(time.Now()) {
 			return bad()
 		}
-		if q.Action == initialSQLTenure {
-			if created || schema.Member != observationPresent || schema.Schema != observationPresent || schema.Migration != q.migrationDigest() {
-				return bad()
-			}
-			r.Member, r.Schema, r.Migration = schema.Member, schema.Schema, schema.Migration
-		} else if q.Action != initialSQLSeed {
+		if q.Action != initialSQLSeed {
 			schema.Request = r.Request
 			if !created {
 				return schema, tx.Rollback()
@@ -279,7 +293,7 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 	// Acquire the stronger lock up front for writes to prevent duplicate Jobs
 	// from both observing a vacant slot or upgrading shared locks.
 	s := q.Intent.Seed
-	if q.Action != initialSQLMember && q.Action != initialSQLReadback && q.Action != initialSQLTenure {
+	if q.Action != initialSQLMember && !(q.Action == initialSQLReadback && q.Controller == nil) {
 		if err = lockInitialSeed(ctx, tx); err != nil {
 			return bad()
 		}
@@ -307,9 +321,21 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 		r.Enabled, r.Completion = true, complete.String
 		return r, tx.Rollback()
 	}
-	observed, err := observeInitialMember(ctx, tx, s, q.Member, q.Intent.Release)
-	if err != nil || absent != (observed == observationAbsent) {
-		return bad()
+	var observed observedResource
+	if q.tenureRead() && q.Intent.SchemaDigest == clusterbootstrap.InitialSchemaDigest() {
+		// The schema reader also verifies pending membership. It must never
+		// be run against an already enabled (settled) installation.
+		created, e := q.reconcileSchema(ctx, tx, &r)
+		if e != nil || created || absent || r.Member != observationPresent || r.Schema != observationPresent ||
+			r.Migration != q.migrationDigest() || !current() || !q.valid(time.Now()) {
+			return bad()
+		}
+		observed = r.Member
+	} else {
+		observed, err = observeInitialMember(ctx, tx, s, q.Member, q.Intent.Release)
+		if err != nil || absent != (observed == observationAbsent) {
+			return bad()
+		}
 	}
 	switch q.Action {
 	case initialSQLMember:
@@ -352,7 +378,7 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 			}
 			inventory.Routes, err = readClusterSSHCurrentWorkerRoutes(ctx, tx)
 			matched := err == nil && inventory.servingSites()
-			if q.Action == initialSQLTenure {
+			if q.tenureRead() {
 				// A late Worker holds readiness only. Do not withhold the
 				// restricted broker observations needed for its convergence.
 				r.Census = matched
@@ -362,7 +388,10 @@ func (q initialSQLRequest) run(ctx context.Context, db *sql.DB) (initialSQLReply
 		}
 		switch q.Action {
 		case initialSQLReadback:
-			return r, tx.Rollback()
+			if q.Controller == nil {
+				return r, tx.Rollback()
+			}
+			fallthrough
 		case initialSQLTenure:
 			// Only the existing pending controller acquires a lease. The native
 			// attestor may verify it, never issue or extend it on a delayed request.
