@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -48,6 +49,11 @@ func exerciseColdReadback(t *testing.T, ctx context.Context, db *sql.DB, a initi
 			Scan(&seen.addresses[0], &seen.primary.history, &seen.flush); err != nil {
 			t.Fatal(err)
 		}
+		timeline, err := strconv.ParseUint(seen.primary.history, 16, 32)
+		if err != nil || timeline != 1 {
+			t.Fatal("fresh database timeline", timeline, err)
+		}
+		seen.primary.timeline = timeline
 		check := func(p coldPrimary, allow bool) {
 			t.Helper()
 			host.sampled.Store(&p)
@@ -61,6 +67,14 @@ func exerciseColdReadback(t *testing.T, ctx context.Context, db *sql.DB, a initi
 			func(v *coldPrimary) { v.owner.Generation++ },
 			func(v *coldPrimary) { v.addresses[0] = "192.0.2.1" },
 			func(v *coldPrimary) { v.primary.history = "00000000" },
+			func(v *coldPrimary) { v.primary.timeline = 0 },
+			func(v *coldPrimary) { v.primary.timeline++ },
+			func(v *coldPrimary) { v.primary.timeline = 2; v.primary.history = "00000001@0/10,00000002" },
+			func(v *coldPrimary) {
+				v.primary.timeline = 2
+				v.primary.history = "00000001@7FFFFFFF/FFFFFFFF,00000002"
+			},
+			func(v *coldPrimary) { v.flush = "0/0" },
 			func(v *coldPrimary) { v.flush = "7FFFFFFF/FFFFFFFF" },
 		} {
 			other := seen

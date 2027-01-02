@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +70,13 @@ func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expa
  AND op.target_release=$7 AND op.target_sha=$8`
 		args = append(args, update.State, update.CurrentStep, update.TargetRelease, update.TargetSHA)
 	} else if primary != nil {
+		// A WAL filename identifies the current timeline, not its ancestry.
+		// Bind the same flush horizon to both the observed history and
+		// the locked connection. The observer still requires genesis.
+		point, ok := recoveryDatabaseWAL(sql.NullString{String: primary.flush, Valid: true})
+		if !ok || !walLineage(primary.primary.history, primary.primary.timeline, point) {
+			return o, time.Time{}, errExpansionHeld
+		}
 		// Consume the matching singleton, prepared pair or admitted cohort.
 		// Recheck the route and WAL on this connection. Hold the actual
 		// lease while consuming its event generation, even across a retry
@@ -79,7 +87,7 @@ func currentTenure(ctx context.Context, q clusterAutomaticRecoveryReader, f expa
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$6
  AND left(pg_catalog.pg_walfile_name(pg_catalog.pg_current_wal_flush_lsn()),8)=$7
  AND pg_catalog.pg_current_wal_flush_lsn()>=$8::pg_lsn`
-		args = append(args, primary.addresses[0], strconv.FormatUint(f.System, 10), primary.primary.history, primary.flush)
+		args = append(args, primary.addresses[0], strconv.FormatUint(f.System, 10), fmt.Sprintf("%08X", primary.primary.timeline), primary.flush)
 		if primary.admission != "" {
 			query += " AND s.active_size=3"
 		} else {
