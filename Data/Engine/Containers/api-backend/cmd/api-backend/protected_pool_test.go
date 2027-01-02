@@ -98,7 +98,10 @@ func testProtectedRuntimePool(t *testing.T, db *sql.DB, w expansionWriter, grant
 	if nullable.Next() || nullable.Err() != nil {
 		t.Fatal("nullable rows", nullable.Err())
 	}
+	// Scheduler and API use independent connections during the HTTP dispatch.
+	pool.SetMaxOpenConns(5)
 	testProtectedSchedulerStartup(t, ctx, cfg, pool)
+	pool.SetMaxOpenConns(1)
 	testProtectedAPISends(t, ctx, cfg, pool, grant)
 	testProtectedPeerAuthority(t, db, pool)
 	conn, err := pool.Conn(ctx)

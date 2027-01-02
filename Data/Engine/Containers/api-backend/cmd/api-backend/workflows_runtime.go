@@ -46,6 +46,7 @@ const (
 )
 
 type workflowStartRequest struct {
+	schedulerReceipt bool
 	WorkflowGUID     string
 	SourceType       string
 	SourceMetadata   map[string]any
@@ -151,19 +152,28 @@ func (s *postgresOperatorStore) startWorkflowRun(ctx context.Context, req workfl
 		skipReason = "workflow_already_running"
 		shouldExecute = false
 	}
-	runID, err := workflowInsertRun(ctx, conn, req.WorkflowGUID, workflowDocumentName(loaded), req.SourceType, sourceMetadata, loaded.Document, status, req.CreatedBy, now, skipReason)
+	receipt, err := workflowInsertRun(ctx, conn, req.WorkflowGUID, workflowDocumentName(loaded), req.SourceType, sourceMetadata, loaded.Document, status, req.CreatedBy, now, skipReason)
 	if err != nil {
 		return workflowStartResult{}, http.StatusInternalServerError, err
 	}
+	runID := receipt.ID.Int64
 	if !shouldExecute {
 		_ = workflowMirrorScheduledRun(ctx, conn, runID, sourceMetadata, workflowStatusSkipped, "A workflow run is already active for this saved workflow.")
 	}
-	run, found, err := s.getWorkflowRun(ctx, runID)
-	if err != nil {
+	// The internal scheduler needs the actual inserted occurrence, not the
+	// full graph or activity. A valid graph can exceed the receipt limit.
+	run := map[string]any{"id": runID, "status": status}
+	if req.schedulerReceipt {
+		run["status"] = nullString(receipt.Status)
+		run["workflow_guid"] = nullString(receipt.WorkflowGUID)
+		run["source_type"] = nullString(receipt.SourceType)
+		run["source_metadata"] = parseJSONObject(receipt.SourceMetadataJSON)
+		run["scheduled_job_id"] = nullableInt(receipt.ScheduledJobID)
+		run["scheduled_job_run_id"] = nullableInt(receipt.ScheduledJobRunID)
+	} else if full, found, err := s.getWorkflowRun(ctx, runID); err != nil {
 		return workflowStartResult{}, http.StatusInternalServerError, err
-	}
-	if !found {
-		run = map[string]any{"id": runID, "status": status}
+	} else if found {
+		run = full
 	}
 	return workflowStartResult{
 		Payload:       map[string]any{"started": shouldExecute, "run": run},
@@ -605,14 +615,14 @@ func workflowActiveRunForWorkflow(ctx context.Context, conn *sql.Conn, workflowG
 	return activeID, err
 }
 
-func workflowInsertRun(ctx context.Context, conn *sql.Conn, workflowGUID string, workflowName string, sourceType string, sourceMetadata map[string]any, graphSnapshot map[string]any, status string, createdBy string, now int64, skipReason string) (int64, error) {
+func workflowInsertRun(ctx context.Context, conn *sql.Conn, workflowGUID string, workflowName string, sourceType string, sourceMetadata map[string]any, graphSnapshot map[string]any, status string, createdBy string, now int64, skipReason string) (workflowRunRow, error) {
 	sourceMetadataJSON, _ := json.Marshal(sourceMetadata)
 	graphJSON, _ := json.Marshal(graphSnapshot)
 	var finished any
 	if workflowTerminal(status) {
 		finished = now
 	}
-	var runID int64
+	var receipt workflowRunRow
 	err := conn.QueryRowContext(ctx, `
 		INSERT INTO engine.workflow_runs(
 			workflow_guid, workflow_name, source_type, source_metadata_json, graph_snapshot_json,
@@ -620,7 +630,9 @@ func workflowInsertRun(ctx context.Context, conn *sql.Conn, workflowGUID string,
 			parent_workflow_run_id, parent_node_id, scheduled_job_id, scheduled_job_run_id, webhook_id,
 			created_by, created_at, started_ts, finished_ts, updated_at
 		) VALUES ($1,$2,$3,$4,$5,$6,'',$7,'','',$8,$9,$10,$11,$12,$13,$14,NULL,$15,$16)
-		RETURNING id
+		RETURNING id,status,workflow_guid,source_type,
+            json_build_object('scheduler_execution_id',source_metadata_json::json->'scheduler_execution_id')::text,
+            scheduled_job_id,scheduled_job_run_id
 	`,
 		workflowGUID,
 		workflowName,
@@ -638,8 +650,8 @@ func workflowInsertRun(ctx context.Context, conn *sql.Conn, workflowGUID string,
 		now,
 		finished,
 		now,
-	).Scan(&runID)
-	return runID, err
+	).Scan(&receipt.ID, &receipt.Status, &receipt.WorkflowGUID, &receipt.SourceType, &receipt.SourceMetadataJSON, &receipt.ScheduledJobID, &receipt.ScheduledJobRunID)
+	return receipt, err
 }
 
 func nullablePositiveIntArg(value int64) any {

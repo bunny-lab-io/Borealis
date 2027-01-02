@@ -298,13 +298,14 @@ func internalWorkflowStartHandler(auth *authService) http.HandlerFunc {
 		ctx, cancel := workflowTimeoutContext(r.Context(), auth)
 		defer cancel()
 		result, status, err := store.startWorkflowRun(ctx, workflowStartRequest{
-			WorkflowGUID:   assemblyCoerceGUID(body["workflow_guid"]),
-			SourceType:     firstText(strings.ToLower(cleanText(body["source_type"])), "scheduled_job"),
-			SourceMetadata: sourceMetadata,
-			CreatedBy:      firstText(cleanText(body["created_by"]), "scheduler"),
-			ExecuteAsync:   true,
-			RunnerProfile:  operatorProfile{Username: "job-scheduler", Role: "Admin"},
-			Auth:           auth,
+			WorkflowGUID:     assemblyCoerceGUID(body["workflow_guid"]),
+			SourceType:       firstText(strings.ToLower(cleanText(body["source_type"])), "scheduled_job"),
+			SourceMetadata:   sourceMetadata,
+			CreatedBy:        firstText(cleanText(body["created_by"]), "scheduler"),
+			ExecuteAsync:     true,
+			schedulerReceipt: true,
+			RunnerProfile:    operatorProfile{Username: "job-scheduler", Role: "Admin"},
+			Auth:             auth,
 		})
 		if err != nil {
 			writeJSON(w, status, workflowErrorPayload(err, status))

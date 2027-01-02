@@ -986,7 +986,7 @@ func (m *goSchedulerManager) runGlobalWorkItem(ctx context.Context, item schedul
 	switch item.Kind {
 	case schedulerKindScheduledWorkflowRun:
 		component := schedulerAnyMap(item.Payload["workflow_component"])
-		workflowGUID := assemblyCoerceGUID(firstNonEmptyAny(component["assembly_guid"], component["assemblyGuid"], component["workflow_guid"], component["workflowGuid"]))
+		workflowGUID := assemblyCoerceGUID(scheduledWorkflowGUID(component))
 		if workflowGUID == "" {
 			return m.failScheduledRun(ctx, nullInt(item.RunID), "Workflow GUID is required.")
 		}
@@ -1027,17 +1027,13 @@ func (m *goSchedulerManager) runGlobalWorkItem(ctx context.Context, item schedul
 		if err != nil || id <= 0 || !ok || !validStatus || started == (status == workflowStatusSkipped) {
 			return errSchedulerOutcomeUnknown
 		}
-		// The producer can return only id and status when the post-insert
-		// read is unavailable. Bind the full response to this occurrence.
-		if _, full := run["source_metadata"]; full || run["workflow_guid"] != nil || run["source_type"] != nil ||
-			run["scheduled_job_id"] != nil || run["scheduled_job_run_id"] != nil {
-			meta, _ := run["source_metadata"].(map[string]any)
-			if meta["scheduler_execution_id"] != sourceMetadata["scheduler_execution_id"] ||
-				run["source_type"] != "scheduled_job" || run["workflow_guid"] != workflowGUID ||
-				run["scheduled_job_id"] != json.Number(strconv.FormatInt(nullInt(item.JobID), 10)) ||
-				run["scheduled_job_run_id"] != json.Number(strconv.FormatInt(nullInt(item.RunID), 10)) {
-				return errSchedulerOutcomeUnknown
-			}
+		// The internal INSERT returns this identity even for an explicit skip.
+		meta, _ := run["source_metadata"].(map[string]any)
+		if meta["scheduler_execution_id"] != sourceMetadata["scheduler_execution_id"] ||
+			run["source_type"] != "scheduled_job" || run["workflow_guid"] != workflowGUID ||
+			run["scheduled_job_id"] != json.Number(strconv.FormatInt(nullInt(item.JobID), 10)) ||
+			run["scheduled_job_run_id"] != json.Number(strconv.FormatInt(nullInt(item.RunID), 10)) {
+			return errSchedulerOutcomeUnknown
 		}
 		return m.acknowledgeSchedulerDispatch(ctx, number.String())
 	case schedulerKindScheduledRun:

@@ -317,6 +317,10 @@ func TestSchedulerPostgresWorkflowDispatchRetainsIdentity(t *testing.T) {
 		{"missing identity", "", 1},
 		{"unrelated identity", "unrelated-execution", 1},
 		{"duplicate identity", "matching", 2},
+		{"wrong job", "foreign job", 1},
+		{"wrong occurrence", "foreign occurrence", 1},
+		{"wrong workflow", "foreign workflow", 1},
+		{"wrong source", "foreign source", 1},
 	} {
 		t.Run("recovery/"+tc.name, func(t *testing.T) {
 			testSchedulerPostgresWorkflowDispatchRecovery(t, workflowStatusFailed, tc.identity, tc.rows, false)
@@ -418,7 +422,7 @@ func testSchedulerPostgresWorkflowDispatchIdentity(t *testing.T) {
 				t.Fatal("workflow lost durable identity")
 			}
 			status, state, result := workflowWorkReceipt(t, ctx, m, id)
-			if stringInSet(scenario, "started", "minimal", "skipped") {
+			if stringInSet(scenario, "started", "skipped") {
 				if status != workStatusSucceeded || state != "acknowledged" || result != fmt.Sprint(runID) {
 					t.Fatalf("workflow acknowledgement status=%s execution=%s result=%s", status, state, result)
 				}
@@ -433,8 +437,13 @@ func testSchedulerPostgresWorkflowDispatchIdentity(t *testing.T) {
 // completion. The queue can report dispatch success before either mirror
 // is terminal. A second tick for the same occurrence must have no effect.
 func testSchedulerWorkflowOccurrence(t *testing.T) {
-	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge")
 	m, ctx, _ := schedulerOwnershipFixture(t)
+	exerciseSchedulerWorkflow(t, ctx, m)
+}
+
+func exerciseSchedulerWorkflow(t *testing.T, ctx context.Context, m *goSchedulerManager) {
+	t.Helper()
+	t.Setenv("BOREALIS_OPERATOR_SECRET", "fixture-bridge")
 	owner := schedulerTestOwner(t, m, ctx, "scheduler-workflow/"+newClusterUUID())
 	profile := operatorProfile{Username: "test-scheduler", Role: "Admin"}
 	auth := testWorkflowAuth(&fakeWorkflowStore{})
@@ -442,11 +451,20 @@ func testSchedulerWorkflowOccurrence(t *testing.T) {
 	auth.timeout = 5 * time.Second
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/internal/job-scheduler/workflow/start", internalWorkflowStartHandler(auth))
-	server := httptest.NewServer(mux)
+	var handler http.Handler = mux
+	if m.cfg.protected != nil {
+		handler = runtimeAdmission(m.cfg, auth, handler)
+	}
+	server := httptest.NewServer(handler)
 	defer server.Close()
 	m.apiBase, m.secret, m.httpClient = server.URL, auth.verifier.secret, server.Client()
 	name := "trigger-" + newClusterUUID()
 	graph := map[string]any{"nodes": []any{map[string]any{"id": "only", "type": workflowNodeTriggerScheduled, "data": map[string]any{}}}, "edges": []any{}}
+	// The real handler must retain the full graph without sending it back
+	// through the smaller scheduler receipt reader.
+	if m.cfg.protected == nil {
+		graph["notes"] = strings.Repeat("x", (2<<20)+1)
+	}
 	assembly, status, err := m.store.importAssembly(ctx, map[string]any{
 		"domain": "user", "document": map[string]any{"name": name, "type": "workflow", "workflow": graph},
 	})
@@ -506,6 +524,12 @@ func testSchedulerWorkflowOccurrence(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 	tick()
+	if m.cfg.protected == nil {
+		var n int
+		if err := db.QueryRowContext(ctx, "SELECT octet_length(graph_snapshot_json) FROM engine.workflow_runs WHERE scheduled_job_id=$1", jobID).Scan(&n); err != nil || n <= 2<<20 {
+			t.Fatal("large snapshot", n, err)
+		}
+	}
 	var matched bool
 	err = db.QueryRowContext(ctx, `SELECT (SELECT count(*)=1 FROM engine.job_scheduler_work_items WHERE job_id=$1)
 	   AND (SELECT count(*)=1 FROM engine.scheduled_job_runs WHERE job_id=$1)
@@ -544,7 +568,7 @@ func testSchedulerPostgresWorkflowDispatchRecovery(t *testing.T, status, identit
 	// Pending can persist before executor launch. A skipped run or execution
 	// progress can also precede acknowledgement. Retain the real mirrored result.
 	metadata := map[string]any{"scheduled_job_id": jobID, "scheduled_job_run_id": scheduledRunID}
-	if identity == "matching" {
+	if identity == "matching" || strings.HasPrefix(identity, "foreign ") {
 		metadata["scheduler_execution_id"] = fmt.Sprintf("work:%d:work", id)
 	} else if identity != "" {
 		metadata["scheduler_execution_id"] = identity
@@ -557,11 +581,11 @@ func testSchedulerPostgresWorkflowDispatchRecovery(t *testing.T, status, identit
 			rowStatus = workflowStatusPending
 		}
 		err := m.store.withWorkflowConn(ctx, func(conn *sql.Conn) error {
-			var err error
-			workflowRunID, err = workflowInsertRun(ctx, conn, "wf-recovery", "Recovery test", "scheduled_job", metadata, map[string]any{}, rowStatus, "scheduler", time.Now().Unix(), "retained skip reason")
+			receipt, err := workflowInsertRun(ctx, conn, "wf-recovery", "Recovery test", "scheduled_job", metadata, map[string]any{}, rowStatus, "scheduler", time.Now().Unix(), "retained skip reason")
 			if err != nil {
 				return err
 			}
+			workflowRunID = receipt.ID.Int64
 			if _, err := conn.ExecContext(ctx, `UPDATE engine.workflow_runs SET error='retained workflow diagnostic' WHERE id=$1`, workflowRunID); err != nil {
 				return err
 			}
@@ -570,6 +594,17 @@ func testSchedulerPostgresWorkflowDispatchRecovery(t *testing.T, status, identit
 			}
 			return workflowMirrorScheduledRun(ctx, conn, workflowRunID, metadata, rowStatus, "retained workflow diagnostic")
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if strings.HasPrefix(identity, "foreign ") {
+		_, err := m.store.db.ExecContext(ctx, `UPDATE engine.workflow_runs SET
+            scheduled_job_id=CASE WHEN $2='foreign job' THEN NULL ELSE scheduled_job_id END,
+            scheduled_job_run_id=CASE WHEN $2='foreign occurrence' THEN NULL ELSE scheduled_job_run_id END,
+            workflow_guid=CASE WHEN $2='foreign workflow' THEN 'wf-other' ELSE workflow_guid END,
+            source_type=CASE WHEN $2='foreign source' THEN 'manual' ELSE source_type END
+            WHERE id=$1`, workflowRunID, identity)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -896,6 +931,10 @@ func testProtectedSchedulerStartup(t *testing.T, ctx context.Context, cfg gatewa
 	if peer == nil || verifyProtectedEffect(ctx, peer) != nil {
 		t.Fatal("scheduler peer missed protected store")
 	}
+	t.Run("protected occurrence", func(t *testing.T) {
+		defer db.ExecContext(ctx, "DELETE FROM engine.cluster_application_leases WHERE name='scheduler-leader'")
+		exerciseSchedulerWorkflow(t, ctx, &m)
+	})
 }
 
 func TestProtectedSchedulerNoBootstrapFallback(t *testing.T) {

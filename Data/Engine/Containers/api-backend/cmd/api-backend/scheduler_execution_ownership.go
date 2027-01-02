@@ -149,7 +149,12 @@ func (m *goSchedulerManager) resumeSchedulerExecution(ctx context.Context) (bool
 		// Pending is persisted before executor launch and may outlive an API crash.
 		// Require progress or a terminal result; multiple matching rows, regardless
 		// of their status, remain ambiguous.
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),MIN(id),MIN(LOWER(status)) FROM engine.workflow_runs WHERE source_metadata_json::jsonb->>'scheduler_execution_id'=$1`, record.ID).Scan(&count, &runID, &state); err != nil {
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),
+            MIN(id) FILTER (WHERE source_type='scheduled_job' AND workflow_guid=$2 AND workflow_guid<>''
+                AND scheduled_job_id=$3 AND scheduled_job_run_id=$4),
+            MIN(LOWER(status)) FROM engine.workflow_runs
+            WHERE source_metadata_json::jsonb->>'scheduler_execution_id'=$1`,
+			record.ID, assemblyCoerceGUID(scheduledWorkflowGUID(schedulerAnyMap(item.Payload["workflow_component"]))), item.JobID, item.RunID).Scan(&count, &runID, &state); err != nil {
 			return false, err
 		}
 		if count == 1 && runID.Valid && stringInSet(state.String, "running", "success", "completed", "succeeded", "skipped", "warning", "failed", "timed out") {
