@@ -457,13 +457,21 @@ func (b *coldRuntime) observeDurability(ctx context.Context, e *topologyEvidence
 	s.protected = true
 	proof := renewalProof{unavailable: s.unavailable, owner: owner, lineup: s.lineup(), addresses: s.addresses, fence: base.transition(history.ID, true), policy: policy, stamp: expansionAnnotation(db, expansionReceiptKey)}
 	e.renewal = &renewalCanary{renewalProof: proof, drain: s.sql, until: e.LeaseUntil, record: &b.canary}
-	if until := e.renewal.replayedUntil(e.ObservedAt, point, s.replicas); !until.IsZero() {
+	s.bindRenewal(e, cr, point)
+	return ctx.Err()
+}
+
+// A saved horizon may still be ahead of replay. Only a positive readback
+// can support a passive restart before the application fleet becomes Ready.
+func (s *coldPrimary) bindRenewal(e *topologyEvidence, cr map[string]any, point uint64) {
+	proof := e.renewal
+	if until := proof.replayedUntil(e.ObservedAt, point, s.replicas); !until.IsZero() {
 		if until.Before(e.ValidUntil) {
 			e.ValidUntil = until
 		}
 		s.canary, s.canaryFence = proof.lineup, proof.fence
+		proof.probeReady = s.admission != "" && s.pairStep == "" && e.runtimeAccess(cr) != ""
 	}
-	return ctx.Err()
 }
 
 // Restore the admitted roster from the original approval and committed Node

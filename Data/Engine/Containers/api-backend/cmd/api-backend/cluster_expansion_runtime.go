@@ -377,6 +377,15 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	return nil
 }
 
+func (e topologyEvidence) runtimeAccess(cluster map[string]any) string {
+	spec := nestedMap(cluster, "spec")
+	if !sourceJSONEqual(spec["activeSize"], e.State.DesiredSize) || !sourceJSONEqual(spec["desiredSize"], e.State.DesiredSize) ||
+		spec["baselineSHA"] != e.ServingSHA || spec["baselineRelease"] != e.ServingRelease {
+		return ""
+	}
+	return protectedProjectionAccess(e.State, spec)
+}
+
 // Match the exact Ready placements and server addresses independently of
 // Kubernetes Ready counts. Unavailable members retain their assigned identity
 // but cannot count as available senders or satisfy an acknowledgement.
@@ -404,10 +413,8 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 	if !sample.matches(row) {
 		return none, false
 	}
-	spec := nestedMap(o.cluster, "spec")
-	sample.access = protectedProjectionAccess(e.State, spec)
-	if sample.access == "" || !sourceJSONEqual(spec["activeSize"], size) || !sourceJSONEqual(spec["desiredSize"], size) ||
-		spec["baselineSHA"] != e.ServingSHA || spec["baselineRelease"] != e.ServingRelease {
+	sample.access = e.runtimeAccess(o.cluster)
+	if sample.access == "" {
 		return none, false
 	}
 	enrolled, ready := map[string]bool{}, map[string]bool{}

@@ -139,31 +139,62 @@ func serveMaintenance(ctx context.Context, cfg gatewayConfig, last *atomic.Point
 	return ctx.Err()
 }
 
-// After initial enablement or a Pod restart there may be no local API key.
-// Keep only the restricted unlock surface reachable under a current lease.
+// Only the singleton can enter restricted unlock. A settled pair can
+// refresh passive probes, but cannot use this path for key delivery.
 func (h protectedFirstBootHost) resumeLaunch(ctx context.Context, c *clusterController, r *kubernetesClusterStepRunner, p protectedLaunchProof, target protectedLaunchTarget) (protectedLaunchProof, error) {
 	var none protectedLaunchProof
 	if c.startup.resume == nil || !p.WireGuard.Bound() {
 		return none, errBootstrapPassive
 	}
 	e, err := c.startup.resume(ctx)
-	if err != nil || e.State.ActiveOperation != "" || e.State.ActiveSize != 1 || e.State.DesiredSize != 1 || len(e.Enrolled) != 1 || e.CurrentOwner.ID != "" ||
-		!e.ReleaseVerified || e.ServingSHA != e.State.BaselineSHA || e.ServingRelease != e.State.BaselineRelease || e.CurrentOwner.Holder != c.holder || e.CurrentOwner != e.ExpectedOwner || !time.Now().Before(e.LeaseUntil) {
+	now := time.Now()
+	view := projectTopology(e, now)
+	if err != nil || !view.probeCandidate || e.CurrentOwner.Holder != c.holder ||
+		e.Seed.ClusterID != p.Origin.Installation || e.Seed.OperationID != p.Origin.Operation ||
+		e.ProjectionUID != p.Origin.Projection || e.Database.ClusterUID != p.Origin.Database || e.Database.SystemID != p.Origin.System {
 		return none, errBootstrapPassive
 	}
-	view := projectTopology(e, time.Now())
-	if view.Phase != topologySettled || !view.DatabaseReady || !e.Fenced || !e.Quorum || !e.State.Enabled || e.State.HMRState != "inactive" || e.ProjectionUID != p.Origin.Projection || e.Database.ClusterUID != p.Origin.Database || e.Database.SystemID != p.Origin.System {
+	get := initialKubeReader(ctx, r.kube)
+	paired := e.State.ActiveSize == 3
+	if paired {
+		proof := e.renewal
+		id, _ := e.State.Config["current_admission_operation_id"].(string)
+		if proof == nil || !proof.probeReady || proof.owner != e.CurrentOwner || !proof.until.Equal(e.LeaseUntil) ||
+			proof.record == nil || proof.before == nil || e.ValidUntil.After(proof.earlier.until) ||
+			!vipScopeUUID(id) || proof.drain.Closed || proof.drain.Operation != id || !now.Before(proof.earlier.until) {
+			return none, errBootstrapPassive
+		}
+		base, ok := p.Origin.cycle(id, proof.drain)
+		if !ok || proof.drain != base.transition(id, false) || proof.fence != base.transition(id, true) {
+			return none, errBootstrapPassive
+		}
+		if p.Role == "api-backend" {
+			report, _ := ctx.Value(apiPresence{}).(*apiPresence)
+			if report == nil || report.q.Target != target || report.q.Wire != p.WireGuard {
+				return none, errBootstrapPassive
+			}
+			// Reuse the exact Pod lookup that launchPlacement validates.
+			read := get
+			get = func(path string) (map[string]any, error) {
+				obj, err := read(path)
+				if path == "/api/v1/namespaces/borealis/pods/"+target.PodName && !report.matchesPod(obj) {
+					return nil, errBootstrapPassive
+				}
+				return obj, err
+			}
+		}
+	} else if view.Phase != topologySettled {
 		return none, errBootstrapPassive
 	}
 	plan := h.controller
-	plan.member = e.Enrolled[0]
+	plan.member = launchMember(e.currentLaunchMembers(), target.Node)
 	if e.ServingSHA != p.Revision {
 		plan.images, err = h.launchState.images(ctx, e.ServingRelease, e.ServingSHA)
 		if err != nil {
 			return none, err
 		}
 	}
-	p.DeploymentUID, err = plan.launchPlacement(initialKubeReader(ctx, r.kube), p.Role, e.ServingSHA, target)
+	p.DeploymentUID, err = plan.launchPlacement(get, p.Role, e.ServingSHA, target)
 	if err != nil {
 		return none, err
 	}
@@ -172,8 +203,11 @@ func (h protectedFirstBootHost) resumeLaunch(ctx context.Context, c *clusterCont
 	if e.LeaseUntil.Before(p.Until) {
 		p.Until = e.LeaseUntil
 	}
+	if end := now.Add(clusterControllerLeaseRenewInterval); end.Before(p.Until) {
+		p.Until = end
+	}
 	p.Resume = true
-	if !p.matches(p.Role, target, time.Now()) {
+	if !p.matches(p.Role, target, time.Now()) || paired && e.renewal.record.Load() != e.renewal.before {
 		return none, errBootstrapPassive
 	}
 	return p, ctx.Err()

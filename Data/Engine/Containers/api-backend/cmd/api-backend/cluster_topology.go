@@ -110,6 +110,7 @@ type topologyView struct {
 
 	DatabaseReady, ApplicationReady bool
 	Redundant, Eligible, CanResume  bool
+	probeCandidate                  bool // current control and database proof, no application grant
 	RuntimeCandidate                bool // ordinary SQL work only, subject to the current write veto and grant
 }
 
@@ -281,10 +282,11 @@ func projectTopology(e topologyEvidence, now time.Time) topologyView {
 			complete = false // no current Node observation for this Ready database
 		}
 	}
-	v.RuntimeCandidate = complete && len(placements) > len(members)/2 && v.ApplicationReady &&
+	v.probeCandidate = complete && len(placements) > len(members)/2 && releaseReady &&
 		e.Fenced && s.HMRState == "inactive" && now.Before(e.LeaseUntil) &&
 		e.ExpectedOwner == e.CurrentOwner && e.CurrentOwner.Holder != "" && e.CurrentOwner.Generation > 0 &&
 		e.CurrentOwner.ID == "" && e.CurrentOwner.Attempt == 0
+	v.RuntimeCandidate = v.probeCandidate && v.ApplicationReady
 	if !complete || v.Nodes != len(members) || len(placements) != len(members) {
 		return v.blocked(topologyDegraded, "degraded membership or database protection")
 	}

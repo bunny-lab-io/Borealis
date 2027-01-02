@@ -21,6 +21,7 @@ func exerciseColdReadback(t *testing.T, ctx context.Context, db *sql.DB, a initi
 	if err != nil || owner.Holder == "" || owner.Generation < 1 || owner.ID != "" || !time.Now().Before(exp) {
 		t.Fatal("enabled tenure", err)
 	}
+	t.Run("paired passive restart", func(t *testing.T) { exercisePairedPassiveRestart(t, db, a, owner) })
 	t.Run("current primary and latest tenure", func(t *testing.T) {
 		call, end := context.WithTimeout(ctx, clusterControllerLeaseAcquireTimeout)
 		defer end()

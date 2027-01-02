@@ -72,6 +72,23 @@ func (h protectedFirstBootHost) rememberReady(ctx context.Context) error {
 	return err
 }
 
+func (e topologyEvidence) currentLaunchMembers() []topologyMember {
+	return slices.DeleteFunc(slices.Clone(e.Enrolled), func(m topologyMember) bool {
+		return !slices.ContainsFunc(e.Nodes, func(n clusterSSHSourceMember) bool {
+			return n.NodeID == m.NodeID && n.NodeUID == m.UID && n.Name == m.Name && n.MachineID == m.MachineID && n.Address == m.Address
+		})
+	})
+}
+
+func launchMember(members []topologyMember, node string) topologyMember {
+	for _, m := range members {
+		if m.Name == node {
+			return m
+		}
+	}
+	return topologyMember{}
+}
+
 // Reuse exactly the runtime read that successfully refreshed the SQL guard.
 // Keep only observed current members. A merely enrolled former or unavailable
 // member cannot inherit a serving process from a matching node name.
@@ -80,11 +97,7 @@ func (l *initialLaunchState) remember(w *expansionWriter, e topologyEvidence) er
 	if current == nil || current.size == 0 || current.grant.owner != e.CurrentOwner || !e.ObservedAt.Equal(current.observed) || !clusterControllerSHARegex.MatchString(e.ServingSHA) {
 		return errBootstrapPassive
 	}
-	members := slices.DeleteFunc(slices.Clone(e.Enrolled), func(m topologyMember) bool {
-		return !slices.ContainsFunc(e.Nodes, func(n clusterSSHSourceMember) bool {
-			return n.NodeID == m.NodeID && n.NodeUID == m.UID && n.Name == m.Name && n.MachineID == m.MachineID && n.Address == m.Address
-		})
-	})
+	members := e.currentLaunchMembers()
 	if len(members) == 0 {
 		return errBootstrapPassive
 	}
@@ -155,12 +168,7 @@ func (h protectedFirstBootHost) launch(ctx context.Context, c *clusterController
 		if live == nil || live.sample != w.runtime.latest.Load() || live.sample.grant != grant {
 			return none, errBootstrapPassive
 		}
-		p.member = topologyMember{}
-		for _, m := range live.members {
-			if m.Name == target.Node {
-				p.member = m
-			}
-		}
+		p.member = launchMember(live.members, target.Node)
 		if live.revision != proof.Revision {
 			p.images, err = h.launchState.images(ctx, live.release, live.revision)
 			if err != nil {

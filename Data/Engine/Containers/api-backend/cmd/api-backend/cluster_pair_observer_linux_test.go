@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -568,4 +570,149 @@ func exerciseSettledRenewal(t *testing.T, s *expansionTrial, r runtimeFixture, p
 	if !next(264, 264, false).IsZero() {
 		t.Fatal("stale owner")
 	}
+}
+
+// An ordinary controller restart can remove every process's grant before
+// the fleet passes its probes. Exercise the real authenticated broker and
+// placement readback with synthetic topology and Kubernetes observations.
+func exercisePairedPassiveRestart(t *testing.T, db *sql.DB, a initialAuthority, owner operationOwner) {
+	secret := strings.Repeat("isolated", 8)
+	t.Setenv("BOREALIS_OPERATOR_SECRET", secret)
+	seal, err := clusterSSHSourceBrokerCipher(secret, "request")
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, err := clusterSSHSourceBrokerCipher(secret, "response")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exercisePlacementObjects(t, []string{"all"}, func(t *testing.T, _ string, plan initialControllerPlan, _ initialRead, objects map[string]map[string]any, roles map[string]protectedLaunchTarget) {
+		k := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(r *http.Request) (*http.Response, error) {
+			data := objects[r.URL.Path]
+			if r.Method != http.MethodGet || data == nil {
+				t.Fatal("unexpected read", r.URL.Path)
+			}
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(expansionWire(data)))}, nil
+		})}}
+		for _, ready := range []int{3, 2} {
+			s := newExpansionTrial()
+			s.origin = a.Origin
+			s.g.owner.Generation, s.g.owner.Holder = owner.Generation, owner.Holder
+			s.p.system, s.p.timeline = a.Origin.System, 1
+			s.testedReplicas()
+			s.g.sql = s.origin.transition(s.p.operation.ID, false)
+			f := runtimeFixtureFor(s, 3, ready)
+			e := f.e
+			e.WorkloadsReady, e.EdgeReady, e.KeysVerified, e.Unlocked = false, false, false, false
+			e.State.Config = map[string]any{"current_admission_operation_id": s.p.operation.ID}
+			e.Enrolled[0] = plan.member
+			e.Nodes[0] = clusterSSHSourceMember{NodeID: plan.member.NodeID, NodeUID: plan.member.UID, Name: plan.member.Name, Address: plan.member.Address, MachineID: plan.member.MachineID}
+			e.Voters[0].Name, e.Voters[0].ID, e.Voters[0].Address = plan.member.Name+"-abcdef01", plan.member.VoterID, plan.member.Address
+			e.Nodes = e.Nodes[:ready]
+			w := &expansionWriter{origin: s.origin, runtime: new(expansionRuntime)}
+			w.runtime.revoke()
+			plan.origin = s.origin
+			host := protectedFirstBootHost{controller: plan, launchState: new(initialLaunchState)}
+			host.custody.Intent.Seed = e.Seed
+			wg := a.WireGuard
+			host.launchState.completed.Store(&wg)
+			runner := &kubernetesClusterStepRunner{kube: k, protected: w, namespace: "borealis", controllerHolder: owner.Holder}
+			startup := &initialControllerStartup{holder: owner.Holder, pendingDB: db, launch: host.launch, apiStatus: &coldAPIStatus{node: plan.member.Name},
+				resume: func(context.Context) (topologyEvidence, error) { return e, nil }}
+			c := &clusterController{holder: owner.Holder, startup: startup, runner: runner}
+			probe := func(role, report string, want bool) {
+				t.Helper()
+				target := roles[role]
+				q := protectedObservationRequest{Target: target, Role: role, Challenge: newClusterUUID(), Installation: e.State.ClusterID, Revision: e.ServingSHA, Expires: time.Now().Add(2 * time.Second).UnixMilli(), KeyReported: report != "" && report != "missing report"}
+				if report != "" && report != "locked" {
+					q.Wire = wg
+				}
+				raw, err := sealInternalObservation(seal, protectedControllerPath, q)
+				if err != nil {
+					t.Fatal(err)
+				}
+				req := httptest.NewRequest("POST", protectedControllerPath, bytes.NewReader(raw))
+				req.Header.Set("Content-Type", "application/octet-stream")
+				if report != "foreign address" {
+					req.RemoteAddr = nestedMap(objects["/api/v1/namespaces/borealis/pods/"+target.PodName], "status")["podIP"].(string) + ":1234"
+				}
+				rw := httptest.NewRecorder()
+				c.serveProtectedObservation(rw, req)
+				if !want {
+					if rw.Code != 503 {
+						t.Fatal("invalid probe", role, rw.Code)
+					}
+					return
+				}
+				var reply protectedObservation
+				if rw.Code != 200 || openInternalObservation(open, protectedControllerPath, rw.Body.Bytes(), &reply) != nil || reply.Request != q || !reply.Launch.Resume || reply.Launch.Setup || reply.Owner != (operationOwner{}) || reply.Size != 0 || reply.adopt(w, w.runtime.latest.Load(), time.Now()) == nil {
+					t.Fatal("missing or operational probe", ready, role, rw.Code)
+				}
+				if _, err := w.observedGrant(true); err == nil {
+					t.Fatal("probe issued a grant")
+				}
+			}
+			var record atomic.Pointer[renewalCanary]
+			now := time.Now()
+			end := now.Add(4 * time.Second)
+			proof := e.renewal.renewalProof
+			proof.stamp = "observed-policy"
+			prev := &renewalCanary{renewalProof: proof, drain: s.g.sql, record: &record, until: end}
+			route := controllerLeaseRoute{origin: s.origin, address: proof.addresses[0], timeline: proof.lineup.primary.timeline, until: end, predecessor: proof.owner, expires: end.Unix(), canary: prev}
+			if ok, err := route.acquire(context.Background(), &testRenewal{}, c.holder); !ok || err != nil {
+				t.Fatal("renewal", err)
+			}
+			read := func(replay uint64) {
+				e.LeaseUntil = end.Add(time.Second)
+				e.ObservedAt, e.ValidUntil = time.Now(), e.LeaseUntil
+				e.renewal = &renewalCanary{renewalProof: proof, drain: s.g.sql, record: &record, until: e.LeaseUntil}
+				primary := coldPrimary{admission: s.p.operation.ID, expansionGate: f.o.gate}
+				for i := 1; i < ready; i++ {
+					primary.replicas[i].replay = replay
+				}
+				primary.bindRenewal(&e, f.o.cluster, 256)
+			}
+			read(255)
+			probe("job-scheduler", "", false)
+			read(256)
+			probe("job-scheduler", "", true)
+			probe("borealis-operator", "", true)
+			probe("api-backend", "unlocked", true)
+			probe("api-backend", "", false)
+			probe("api-backend", "foreign address", false)
+			probe("api-backend", "locked", false)
+			probe("api-backend", "missing report", false)
+			valid := e
+			for _, change := range []func(){
+				func() { e.Nodes = e.Nodes[1:] },
+				func() { e.LeaseUntil = e.LeaseUntil.Add(time.Second) },
+				func() { e.ValidUntil = e.LeaseUntil },
+				func() { e.CurrentOwner.Generation++ },
+				func() { e.LeaseUntil = time.Now() },
+				func() { e.Quorum = false },
+				func() { e.Database.Synchronous = false },
+				func() { e.Database.ReadyNodes = e.Database.ReadyNodes[:1] },
+				func() { e.State.Config = nil },
+				func() { e.State.ActiveOperation = newClusterUUID() },
+			} {
+				change()
+				probe("job-scheduler", "", false)
+				e = valid
+			}
+			spec := clusterSSHStorageMap(f.o.cluster, "spec")
+			spec["clusterVIP"] = "10.99.0.1"
+			read(256)
+			probe("job-scheduler", "", false)
+			spec["clusterVIP"] = e.State.EdgeVIP
+			read(256)
+			probe("job-scheduler", "", true)
+			e.renewal.replayedUntil(time.Now(), 0, [3]expansionReplica{})
+			if e.renewal.probeReady {
+				t.Fatal("stale replay evidence retained")
+			}
+			read(256)
+			record.Store(&renewalCanary{})
+			probe("job-scheduler", "", false)
+		}
+	})
 }

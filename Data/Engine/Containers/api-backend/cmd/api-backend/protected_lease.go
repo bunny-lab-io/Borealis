@@ -185,6 +185,7 @@ type renewalCanary struct {
 	record       *atomic.Pointer[renewalCanary]
 	before       *renewalCanary // acquisition only, never published
 	earlier      renewalHorizon
+	probeReady   bool // current observation only, never copied into the next renewal
 }
 
 // Retain at most one previous post-commit observation for the same settled
@@ -197,7 +198,7 @@ type renewalHorizon struct {
 
 func (p *renewalCanary) replayedUntil(now time.Time, flush uint64, replicas [3]expansionReplica) time.Time {
 	a := p.record.Load()
-	p.before, p.earlier = a, renewalHorizon{}
+	p.before, p.earlier, p.probeReady = a, renewalHorizon{}, false
 	if a == nil || a.renewalProof != p.renewalProof || a.drain != p.drain || a.acknowledged.IsZero() ||
 		!a.acknowledged.Before(now) || !now.Before(a.until) || !a.until.Before(p.until) || flush == 0 || !p.fence.Closed {
 		return time.Time{}

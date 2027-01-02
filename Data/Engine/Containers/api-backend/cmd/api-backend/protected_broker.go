@@ -125,6 +125,10 @@ func (c *clusterController) sendProtectedObservation(w http.ResponseWriter, r *h
 	if q.Role == "api-backend" && c != nil && c.startup != nil && c.startup.apiStatus != nil && q.Expires <= time.Now().Add(clusterControllerLeaseRenewInterval).UnixMilli() && vipScopeUUID(q.Challenge) {
 		if address, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && recoveryApplicationIP(address) && vipScopeUUID(q.Target.PodUID) {
 			c.startup.apiStatus.record(q, address)
+			// Never substitute the latest local key report for this caller.
+			if q.KeyReported {
+				ctx = context.WithValue(ctx, apiPresence{}, &apiPresence{q, address})
+			}
 		}
 	}
 	p, err := c.protectedLaunch(ctx, q.Role)
@@ -282,7 +286,7 @@ func (w *expansionWriter) followReply(ctx context.Context, launch protectedLaunc
 	valid := err == nil && ctx.Err() == nil && launch.sameProcess(o.Launch)
 	// A restarted controller can establish passive readiness independently of
 	// a serving grant. Retain only this process's authenticated, unlocked
-	// report and the corresponding unexpired singleton resume response.
+	// report and the corresponding unexpired resume response.
 	maintenance := launch.Maintenance != nil && sameMaintenance(launch.Maintenance, o.Launch.Maintenance)
 	resume := o.Launch.Resume && o.Launch.Maintenance == nil && o.Launch.pendingValid() &&
 		o.Request.KeyReported && o.Request.Wire == launch.WireGuard && o.Request.valid(o.Launch, time.Now())
