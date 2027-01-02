@@ -134,7 +134,7 @@ func (l initialSQLLauncher) run(ctx context.Context, req initialSQLRequest, chec
 		return none, err
 	}
 	if err != nil || req.Primary != "" && route.address != req.Primary {
-		return none, fmt.Errorf("initializer RW route: %w", errInitialNative)
+		return none, errors.Join(errInitialNative, clusterbootstrap.FirstSQLRoute)
 	}
 	req.Primary = route.address
 	name, want, err := l.job(req, route.credential)
@@ -145,7 +145,7 @@ func (l initialSQLLauncher) run(ctx context.Context, req initialSQLRequest, chec
 	defer cancel()
 	obj, err := l.lookup(ctx, name)
 	if err != nil {
-		return none, fmt.Errorf("initializer Job observation: %w", errInitialNative)
+		return none, errors.Join(errInitialNative, clusterbootstrap.FirstSQLJob)
 	}
 	var uid string
 	if obj == nil {
@@ -157,7 +157,7 @@ func (l initialSQLLauncher) run(ctx context.Context, req initialSQLRequest, chec
 		var dry clusterNativeObservationObject
 		if l.kube.clusterSSHPrivateJSON(ctx, http.MethodPost, initialJobPath+"?dryRun=All&fieldValidation=Strict", want, &dry) != nil ||
 			!initialSQLJobMatches(dry, want, clusterSSHStorageText(clusterSSHStorageMap(dry, "metadata"), "uid")) {
-			return none, fmt.Errorf("initializer Job admission: %w", errInitialNative)
+			return none, errors.Join(errInitialNative, clusterbootstrap.FirstSQLAdmission)
 		}
 		// Admission may have stalled across a rotation or owner change. A
 		// resourceVersion binds the exact object inspected before dry-run.

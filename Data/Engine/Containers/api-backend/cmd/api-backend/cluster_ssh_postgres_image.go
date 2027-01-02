@@ -9,6 +9,7 @@ import (
 // Only the supported CNPG runtime repository may become a future registry
 // input. A configured tag is context, never an immutable artifact identity.
 const clusterSSHPostgresRepository = clusterbootstrap.PostgresImageRepository
+const postgresImageFailure = "PostgreSQL image identity"
 
 var clusterSSHPostgresTagRE = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$`)
 

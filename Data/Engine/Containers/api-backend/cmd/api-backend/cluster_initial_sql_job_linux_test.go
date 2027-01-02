@@ -349,6 +349,16 @@ func TestInitialSQLJob(t *testing.T) {
 			}
 			got, err := l.run(ctx, q, check)
 			switch fault {
+			case "redirected service", "stale endpoint":
+				if !errors.Is(err, clusterbootstrap.FirstSQLRoute) {
+					t.Fatal("missing route diagnostic", err)
+				}
+			case "denied", "admission expansion":
+				if !errors.Is(err, clusterbootstrap.FirstSQLAdmission) {
+					t.Fatal("missing admission diagnostic", err)
+				}
+			}
+			switch fault {
 			case "success", "lost response":
 				if err != nil || got.Request != initialDigest(f.req) || f.writes != 1 || f.observations != 1 || f.dry != 1 {
 					t.Fatalf("readback %v %d %d %d", err, f.writes, f.observations, f.dry)

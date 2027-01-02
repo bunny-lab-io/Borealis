@@ -309,6 +309,12 @@ func TestInitialNativeCreateAndRecover(t *testing.T) {
 	}
 	memberID := topologyMember{NodeID: host.Intent.Seed.OriginalNodeID, Name: m.Name}
 	clusterSSHStorageMap(f.pod(0), "status")["podIP"] = "10.62.0.4"
+	reported := st["image"]
+	st["image"] = "sha256:" + strings.Repeat("b", 64)
+	if err := run(); !errors.Is(err, clusterbootstrap.FirstDatabaseImage) || !errors.Is(err, errInitialNative) || posts != 2 {
+		t.Fatal("lost image refusal before SQL", err, posts)
+	}
+	st["image"] = reported
 	storage, ip, err := plan.firstPlacement(ctx, live, memberID)
 	if err != nil || ip != "10.62.0.4" || storage.SystemID != ^uint64(0) || storage.ClusterUID != databaseUID || storage.ClaimUID != clusterSSHStorageMap(f.claim(1), "metadata")["uid"] {
 		t.Fatal("verified storage rejected", err)

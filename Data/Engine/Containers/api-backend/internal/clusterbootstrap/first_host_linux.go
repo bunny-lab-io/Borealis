@@ -39,6 +39,14 @@ const (
 	FirstDeadline
 	FirstJournal
 	FirstEffect
+	FirstPrimaryStatus
+	FirstDatabasePlacement
+	FirstDatabaseImage
+	FirstDatabaseStorage
+	FirstSQLRoute
+	FirstSQLJob
+	FirstSQLAdmission
+	FirstReconcile
 )
 
 func (c FirstHostCheck) Error() string {
@@ -48,6 +56,10 @@ func (c FirstHostCheck) Error() string {
 		"workload quiescence", "artifact volume binding", "Node identity, readiness and labels",
 		"pinned resource creation or readback", "WireGuard identity", "initial signing custody",
 		"child deadline", "journal consistency", "external effect settlement",
+		"CNPG primary identity and status", "CNPG Pod placement and readiness",
+		"PostgreSQL image identity", "CNPG claim and volume binding",
+		"initializer writable route and credential provenance", "initializer Job observation",
+		"initializer Job admission", "initial custody reconciliation",
 	}
 	if i := int(c - FirstKubeClient); i >= 0 && i < len(names) {
 		return names[i]

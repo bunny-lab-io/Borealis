@@ -466,7 +466,7 @@ func observePostgresPlacements(source clusterSSHSourceCohort, cluster map[string
 		}
 		image, ok := observeClusterSSHPostgresImage(spec, pod, degraded && id.Name == pg.unavailable)
 		if !ok || (pg.Image != (clusterSSHPostgresImage{}) && pg.Image != image) {
-			return fail("PostgreSQL image identity")
+			return fail(postgresImageFailure)
 		}
 		resources, resourcesOK := observeClusterSSHPostgresResources(spec, pod)
 		if !resourcesOK || (pg.Resources != (clusterSSHApplicationResource{}) && pg.Resources != resources) {

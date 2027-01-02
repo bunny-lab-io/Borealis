@@ -96,8 +96,11 @@ func (p initialNativePlan) observeDatabase(ctx context.Context, owner string, re
 		return nil
 	}
 	storage, ip, err := p.firstPlacement(ctx, obj, m)
-	if err != nil || ip == "" {
-		return errInitialNative
+	if err != nil {
+		return err
+	}
+	if ip == "" {
+		return errors.Join(errInitialNative, clusterbootstrap.FirstDatabasePlacement)
 	}
 	// After seal only the current controller can request a tenure check.
 	// Bind its one helper to this independently selected live primary. Do
@@ -173,14 +176,16 @@ func (p initialNativePlan) firstStorage(ctx context.Context, obj map[string]any,
 // instead supply a replacement's address. The address is ephemeral and is
 // never part of the durable storage receipt.
 func (p initialNativePlan) firstPlacement(ctx context.Context, obj map[string]any, m topologyMember) (firstDatabase, string, error) {
-	fail := func() (firstDatabase, string, error) { return firstDatabase{}, "", errInitialNative }
+	fail := func(check clusterbootstrap.FirstHostCheck) (firstDatabase, string, error) {
+		return firstDatabase{}, "", errors.Join(errInitialNative, check)
+	}
 	status := clusterSSHStorageMap(obj, "status")
 	primary := clusterSSHStorageText(status, "currentPrimary")
 	system := clusterSSHStorageText(status, "systemID")
 	number, err := strconv.ParseUint(system, 10, 64)
 	if err != nil || number == 0 || strconv.FormatUint(number, 10) != system || !clusterSSHStorageInstanceRE.MatchString(primary) ||
 		status["targetPrimary"] != primary || status["instances"] != json.Number("1") {
-		return fail()
+		return fail(clusterbootstrap.FirstPrimaryStatus)
 	}
 	read := func(path string) map[string]any {
 		var obj clusterNativeObservationObject
@@ -193,17 +198,20 @@ func (p initialNativePlan) firstPlacement(ctx context.Context, obj map[string]an
 	// retained CNPG bootstrap Job or all its init containers have exited.
 	pods, ok := clusterSSHStorageList(read(clusterSSHStoragePodsPath), "Pod", "borealis", 128)
 	if !ok {
-		return fail()
+		return fail(clusterbootstrap.FirstDatabasePlacement)
 	}
 	pods = slices.DeleteFunc(pods, initialCompletedPod)
 	runtime, why := clusterSSHPostgresRuntimeFor(clusterSSHSourceCohort{Members: []clusterSSHSourceMember{{Name: m.Name}}}, obj, pods)
+	if why == postgresImageFailure {
+		return fail(clusterbootstrap.FirstDatabaseImage)
+	}
 	if why != "" || runtime.Claims[primary] != m.Name || runtime.Instances != 1 {
-		return fail()
+		return fail(clusterbootstrap.FirstDatabasePlacement)
 	}
 	ip := clusterSSHStorageText(clusterSSHStorageMap(pods[0], "status"), "podIP")
 	d, err := verifiedLocalPlacement(ctx, read, runtime, m, primary, number)
 	if err != nil {
-		return fail()
+		return fail(clusterbootstrap.FirstDatabaseStorage)
 	}
 	return d, ip, nil
 }

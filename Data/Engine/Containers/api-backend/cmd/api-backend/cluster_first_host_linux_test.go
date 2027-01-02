@@ -489,6 +489,11 @@ func TestFirstHostDiagnosticBoundary(t *testing.T) {
 		want int
 	}{
 		{secret, 1},
+		{errors.Join(secret, clusterbootstrap.FirstReconcile), int(clusterbootstrap.FirstReconcile)},
+		{errors.Join(secret, clusterbootstrap.FirstDatabaseImage, clusterbootstrap.FirstReconcile), int(clusterbootstrap.FirstDatabaseImage)},
+		{errors.Join(clusterbootstrap.FirstSQLRoute, errInitialProvisioning), 75},
+		{errors.Join(clusterbootstrap.FirstSQLAdmission, clusterbootstrap.ErrMutationUnknown), int(clusterbootstrap.FirstEffect)},
+		{clusterbootstrap.FirstReconcile + 1, 1},
 		{node, int(clusterbootstrap.FirstLabels)},
 		{errors.Join(node, errInitialProvisioning), 75},
 		{errors.Join(node, errInitialProvisioning, clusterbootstrap.ErrMutationUnknown), int(clusterbootstrap.FirstEffect)},

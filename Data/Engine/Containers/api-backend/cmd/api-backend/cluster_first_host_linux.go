@@ -74,7 +74,7 @@ func firstHostExit(err error) int {
 		return int(clusterbootstrap.FirstDeadline)
 	case errors.Is(err, errInitialProvisioning):
 		return 75
-	case errors.As(err, &check) && check >= clusterbootstrap.FirstKubeClient && check <= clusterbootstrap.FirstEffect:
+	case errors.As(err, &check) && check >= clusterbootstrap.FirstKubeClient && check <= clusterbootstrap.FirstReconcile:
 		return int(check)
 	}
 	return 1
@@ -325,7 +325,11 @@ func firstHostStep(ctx context.Context, s clusterbootstrap.FirstHostSample, p cl
 		}
 		return resources.createController(call, k, s.Node.Hostname, owner, guard)
 	}
-	return reconcileProtectedFirstBoot(ctx, host, media, plan)
+	if err := reconcileProtectedFirstBoot(ctx, host, media, plan); err != nil {
+		// Preserve the innermost allowlisted check before the phase fallback.
+		return errors.Join(err, clusterbootstrap.FirstReconcile)
+	}
+	return nil
 }
 
 func firstNative(k *kubernetesAPIClient, s clusterbootstrap.FirstHostSample, resources firstResources, check func(context.Context) error) initialNativePlan {
