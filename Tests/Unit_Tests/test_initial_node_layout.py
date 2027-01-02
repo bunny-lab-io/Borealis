@@ -92,13 +92,37 @@ class InitialLayoutTests(unittest.TestCase):
                 fields[f"BOREALIS_{role}_PIDS_LIMIT"] = "1000"
             for name in ("runtime.env", "compose.env"):
                 (deploy / name).write_text("".join(f"{k}={v}\n" for k, v in fields.items()))
-            run = subprocess.run
+            run, load = subprocess.run, runpy.run_path
+            secret_payloads = []
+
             def isolated(cmd, **kwargs):
                 kwargs["env"].update(BOREALIS_ENGINE_RUNTIME_OWNER_UID="64646", BOREALIS_ENGINE_RUNTIME_OWNER_GID="64646")
                 kwargs["cwd"] = root
-                return run(cmd, **kwargs)
-            with patch.object(subprocess, "run", side_effect=isolated):
-                templates, _ = render["workload_templates"](self.images, release, REV, "v1.36.3+k3s1")
+                reply = run(cmd, **kwargs)
+                # Check inside the shell boundary, before render() drops Secrets.
+                secret_payloads.append(any(any((item.get("data") or {}).values())
+                                           for item in yaml.safe_load_all(reply.stdout) if item["kind"] == "Secret"))
+                return reply
+
+            def local(path):
+                return vars(layout) if Path(path) == CLUSTER / "reconcile-node-workloads.py" else load(path)
+
+            query = dict(Images=self.images, Release=release, Revision=REV, K3s="v1.36.3+k3s1", Workloads=True,
+                         Node="borealis-node-01", Installation=HOST["installation"], Address=HOST["direct_ip"])
+            with (patch.object(subprocess, "run", side_effect=isolated),
+                  patch.object(runpy, "run_path", side_effect=local),
+                  patch.object(layout, "development_catalog_enabled", return_value=True)):
+                templates, _ = render["workload_templates"](self.images, release, REV, query["K3s"])
+                expected = render["render"](query)
+                sealed = render["render"](dict(query, Sealed=True))
+                (deploy / "compose.env").write_text("".join(f"{k}={v}\n" for k, v in fields.items()
+                                                            if k != "BOREALIS_OPERATOR_SECRET"))
+                with self.assertRaises(subprocess.CalledProcessError):
+                    render["render"](dict(query, Sealed=True))
+            self.assertEqual(secret_payloads, [True, True, False])
+            expected["Dependencies"] = [item for item in expected["Dependencies"]
+                                        if item["kind"] in ("StorageClass", "VolumeSnapshotClass", "ScheduledBackup", "Service")]
+            self.assertTrue(json.dumps(expected, sort_keys=True) == json.dumps(sealed, sort_keys=True))
             self.assertEqual(set(templates), set(layout.DEPLOYMENT_SERVICES))
             api = templates["api-backend"]["spec"]["template"]["spec"]["containers"][0]
             self.assertEqual([e["value"] for e in api["env"] if e["name"] == "TZ"], [fields["TZ"]])

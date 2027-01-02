@@ -18,7 +18,7 @@ INTERNAL = ("BOREALIS_DATABASE_URL", "BOREALIS_POSTGRES_PASSWORD", "POSTGRES_PAS
             "PGPASSWORD", "PGSERVICE", "PGPASSFILE")
 
 
-def workload_sources(images, release, revision, k3s):
+def workload_sources(images, release, revision, k3s, *, sealed=False):
     """Render inert templates only. No cluster lookup, generic replicas or SQL URL."""
     # Existing Engine.sh producers own their runtime Secret audiences. The
     # fresh projection supplies the database URI directly, never via envFrom.
@@ -37,7 +37,15 @@ done
 operator="$(read_env_value BOREALIS_OPERATOR_SECRET)"
 [[ -n "$operator" ]]
 rev="$1"; release="$2"; k3s="$3"; allow="$4"
-shift 4
+# Sealed requests retain only Services and Deployments. Keep the same
+# release producers, input checks and Site Worker configuration hash.
+if [[ "$5" == sealed ]]; then
+    operator=""
+    borealis_site_worker_runtime_secret_data() { :; }
+    borealis_runtime_env_secret_data() { :; }
+    borealis_traefik_runtime_secret_data() { :; }
+fi
+shift 5
 render_borealis_operator_manifest "$1" "$operator" "$rev" "$allow" "$2" "$(borealis_site_worker_runtime_secret_hash)"
 echo ---
 render_k3s_api_backend_bridge_manifest "$3" "$rev" 64646 64646 5001 2Gi 4 k3s "$release" "$rev" true "$k3s" true
@@ -55,16 +63,17 @@ render_k3s_traefik_edge_manifest "$8" "$rev" 64646 8082 1Gi 2
     names = ("borealis-operator", "site-worker", "api-backend", "job-scheduler",
              "webui-frontend", "remote-desktop-guacd", "wireguard-tunnel", "traefik-edge")
     allowed = ",".join(f"{key}={images[key]}" for key in names if key != "site-worker")
-    cmd = ["/bin/bash", "-c", script, "render", revision, release, k3s, allowed, *(images[n] for n in names)]
+    cmd = ["/bin/bash", "-c", script, "render", revision, release, k3s, allowed,
+           "sealed" if sealed else "full", *(images[n] for n in names)]
     result = subprocess.run(cmd, check=True, cwd=HERE.parents[3], timeout=20,
                             env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "BOREALIS_ENGINE_LIBRARY_MODE": "1"},
                             capture_output=True, stdin=subprocess.DEVNULL)
     return list(yaml.safe_load_all(result.stdout))
 
 
-def workload_templates(images, release, revision, k3s):
+def workload_templates(images, release, revision, k3s, *, sealed=False):
     """Only release Deployment recipes are eligible on a joining node."""
-    objects = workload_sources(images, release, revision, k3s)
+    objects = workload_sources(images, release, revision, k3s, sealed=sealed)
     objects.extend(obj for obj in yaml.safe_load_all((HERE / "controller.yaml").read_bytes())
                    if obj and obj["kind"] in ("Deployment", "Service"))
     templates = {}
@@ -93,7 +102,8 @@ def render(q):
     if q["Workloads"]:
         layout = runpy.run_path(str(HERE / "reconcile-node-workloads.py"))
         images = q["Images"]
-        templates, objects = workload_templates(images, q["Release"], q["Revision"], q["K3s"])
+        templates, objects = workload_templates(images, q["Release"], q["Revision"], q["K3s"],
+                                                sealed=q.get("Sealed") is True)
         output["Dependencies"].append(postgres_objects[3])
         for obj in objects:
             name = obj["metadata"]["name"]
