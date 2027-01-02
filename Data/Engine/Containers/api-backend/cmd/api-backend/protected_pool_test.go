@@ -80,7 +80,7 @@ func testProtectedRuntimePool(t *testing.T, db *sql.DB, w expansionWriter, grant
 	}
 	testProtectedSchedulerStartup(t, ctx, cfg, pool)
 	testProtectedAPISends(t, ctx, cfg, pool, grant)
-	testProtectedPeerAuthority(t, pool)
+	testProtectedPeerAuthority(t, db, pool)
 	conn, err := pool.Conn(ctx)
 	if err != nil {
 		t.Fatal(err)

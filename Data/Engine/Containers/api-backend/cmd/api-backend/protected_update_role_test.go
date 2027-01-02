@@ -64,6 +64,7 @@ func TestProtectedSingletonUpdateRoleRestore(t *testing.T) {
 	spec["releaseChannel"], spec["baselineSHA"], spec["baselineRelease"] = "development", b.SHA, b.Release
 	project := func() error { return u.project(ctx, x.e, x.o, false) }
 	run := func() error { return r.Run(ctx, op, step, nodes) }
+	delete(spec, "accessMode") // Remove the valid fixture field for the missing-mode control.
 	if project() == nil || run() == nil || patches != 0 {
 		t.Fatal("missing Direct configuration")
 	}

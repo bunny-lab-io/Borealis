@@ -81,7 +81,7 @@ func TestProtectedWorkerAPIProcess(t *testing.T) {
 	}
 	s.address = addr // UNIX socket inside the isolated fixture.
 	exec("INSERT INTO engine.cluster_application_leases(name,holder,expires_at,updated_at) VALUES ($1,$2,$3,$4)", clusterControllerLeaseName, s.grant.owner.Holder, s.expiry, s.renewal)
-	exec(`UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($2::text))::text WHERE cluster_id=$1`, id, expansionWire(trial.origin))
+	exec(`UPDATE engine.cluster_state SET control_plane_vip=NULL,edge_vip=NULL,config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($2::text))::text WHERE cluster_id=$1`, id, expansionWire(trial.origin))
 	publish := func(closed bool, deadline time.Time) {
 		snapshot := s
 		snapshot.settlement = closed

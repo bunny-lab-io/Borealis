@@ -476,12 +476,19 @@ func protectedPeerFixture(t *testing.T, pool *sql.DB) (*vpnTunnelService, string
 }
 
 // Exercise the actual installed SQL shape under the current singleton grant.
-func testProtectedPeerAuthority(t *testing.T, pool *sql.DB) {
+func testProtectedPeerAuthority(t *testing.T, source, pool *sql.DB) {
 	t.Helper()
 	s, _ := protectedPeerFixture(t, pool)
-	// The historical fixture seeds a control-plane address only. It must
-	// not be mistaken for the deliberately unconfigured singleton.
+	// Deliberately split the SQL addresses after an otherwise valid Direct grant.
 	ctx := t.Context()
+	if _, err := source.ExecContext(ctx, "UPDATE engine.cluster_state SET control_plane_vip='192.168.90.248' WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := source.ExecContext(ctx, "UPDATE engine.cluster_state SET control_plane_vip=NULL WHERE id=1"); err != nil {
+			t.Error(err)
+		}
+	}()
 	if _, err := s.verifyProtectedEdge(ctx, pool); !errors.Is(err, errProtectedWireGuard) {
 		t.Fatal("split VIP accepted", err)
 	}

@@ -107,3 +107,23 @@ func (r *kubernetesClusterStepRunner) reconcileProtectedProjection(ctx context.C
 	}
 	return nil
 }
+
+// Bind the observed access mode before issuing a runtime grant or advancing
+// an update. A singleton may retain its VIP after shrink. Only initial pair
+// preparation may reconcile a still-Direct projection with a pending VIP.
+func protectedProjectionAccess(s clusterControllerState, spec map[string]any) string {
+	vip := s.EdgeVIP
+	if s.ControlPlaneVIP != vip {
+		return ""
+	}
+	if vip == "" {
+		if s.ActiveSize == 1 && s.DesiredSize == 1 && spec["accessMode"] == "Direct" && spec["clusterVIP"] == nil {
+			return "Direct"
+		}
+		return ""
+	}
+	if spec["accessMode"] != nil || spec["clusterVIP"] != vip || len(validateClusterIP("cluster_vip", vip)) != 0 {
+		return ""
+	}
+	return vip
+}

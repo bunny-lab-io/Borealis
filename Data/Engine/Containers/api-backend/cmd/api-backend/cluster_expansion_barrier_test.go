@@ -282,7 +282,7 @@ func exerciseExpansionTransactions(t *testing.T, ctx context.Context, db *sql.DB
 		}
 	}()
 	held(w.receipt(ctx, db, false)) // no receipt is not proof of pristine state
-	_, err = db.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($2::text))::text WHERE cluster_id=$1`, id, expansionWire(s.origin))
+	_, err = db.ExecContext(ctx, `UPDATE engine.cluster_state SET control_plane_vip=NULL,edge_vip=NULL,config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($2::text))::text WHERE cluster_id=$1`, id, expansionWire(s.origin))
 	must(err)
 	scheduler, schedCtx, enqueue := schedulerOwnershipFixture(t)
 	exerciseSingleRuntime(t, ctx, db, w, s)

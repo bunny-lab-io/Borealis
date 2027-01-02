@@ -391,19 +391,8 @@ func (u *privateUpdate) project(ctx context.Context, e topologyEvidence, o expan
 	// No VIP lease exists on a Direct installation. Absence of a lease is
 	// never proof of that configuration. Bind both independent observations
 	// before dispatch and again before committing the step.
-	access := s.EdgeVIP
-	if access != s.ControlPlaneVIP {
-		return errExpansionHeld
-	}
-	if access == "" {
-		if spec["accessMode"] != "Direct" || spec["clusterVIP"] != nil {
-			return errExpansionHeld
-		}
-		access = "Direct"
-	} else if len(validateClusterIP("cluster_vip", access)) != 0 || spec["clusterVIP"] != access || spec["accessMode"] != nil {
-		return errExpansionHeld
-	}
-	if u.access != "" && access != u.access {
+	access := protectedProjectionAccess(s, spec)
+	if access == "" || u.access != "" && access != u.access {
 		return errExpansionHeld
 	}
 	u.access = access

@@ -32,6 +32,10 @@ func exerciseProtectedQueue(t *testing.T) {
 			f.e.ServingRelease, f.e.State.BaselineRelease = source.Release, source.Release
 			spec := clusterSSHStorageMap(s.cr, "spec")
 			spec["baselineSHA"], spec["baselineRelease"] = source.SHA, source.Release
+			// sshQueueFixture starts with an existing VIP, not direct access.
+			f.e.State.ControlPlaneVIP, f.e.State.EdgeVIP = source.ControlVIP, source.EdgeVIP
+			delete(spec, "accessMode")
+			spec["clusterVIP"] = source.EdgeVIP
 			if _, err := db.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($1::text))::text WHERE id=1`, expansionWire(s.origin)); err != nil {
 				t.Fatal(err)
 			}

@@ -18,15 +18,15 @@ type expansionRuntime struct {
 	latest atomic.Pointer[expansionSample]
 }
 type expansionSample struct {
-	policyStamp           string
-	historical            expansionProof // Immutable acknowledged data only. Never an execution grant.
-	roster                map[string]admittedVoter
-	grant                 expansionGrant
-	observed, until       time.Time
-	address, policy       string
-	settlement, pairReady bool
-	continuity            string // Opaque continuity marker for process boundaries, never an authorization.
-	size, renewal, expiry int64
+	policyStamp             string
+	historical              expansionProof // Immutable acknowledged data only. Never an execution grant.
+	roster                  map[string]admittedVoter
+	grant                   expansionGrant
+	observed, until         time.Time
+	address, policy, access string
+	settlement, pairReady   bool
+	continuity              string // Opaque continuity marker for process boundaries, never an authorization.
+	size, renewal, expiry   int64
 }
 type expansionMember struct{ nodeID, member, address string }
 
@@ -74,7 +74,7 @@ func (s expansionSample) continues(old *expansionSample, now time.Time) bool {
 	return old != nil && s.historical == old.historical && s.policyStamp == old.policyStamp && maps.Equal(s.roster, old.roster) && s.settlement == old.settlement && old.grant.scope != nil && now.Before(old.until) &&
 		!s.observed.Before(old.observed) && s.grant.owner == old.grant.owner &&
 		s.grant.fence == old.grant.fence && s.grant.lineup == old.grant.lineup &&
-		s.size == old.size && s.address == old.address && s.policy == old.policy &&
+		s.size == old.size && s.access == old.access && s.address == old.address && s.policy == old.policy &&
 		s.renewal >= old.renewal && s.renewal < old.expiry && s.expiry >= old.expiry
 }
 
@@ -380,7 +380,8 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 		return none, false
 	}
 	spec := nestedMap(o.cluster, "spec")
-	if !sourceJSONEqual(spec["activeSize"], size) || !sourceJSONEqual(spec["desiredSize"], size) ||
+	sample.access = protectedProjectionAccess(e.State, spec)
+	if sample.access == "" || !sourceJSONEqual(spec["activeSize"], size) || !sourceJSONEqual(spec["desiredSize"], size) ||
 		spec["baselineSHA"] != e.ServingSHA || spec["baselineRelease"] != e.ServingRelease {
 		return none, false
 	}

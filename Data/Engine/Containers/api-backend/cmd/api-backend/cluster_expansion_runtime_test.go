@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"strings"
@@ -80,6 +81,13 @@ func runtimeFixtureFor(s *expansionTrial, size, ready int) runtimeFixture {
 	g.replicas = [3]expansionReplica{}
 	s.db["status"] = map[string]any{"currentPrimary": g.primary.member, "targetPrimary": g.primary.member, "readyInstances": ready}
 	s.cr["spec"] = map[string]any{"activeSize": size, "desiredSize": size, "baselineSHA": e.ServingSHA, "baselineRelease": e.ServingRelease}
+	spec := clusterSSHStorageMap(s.cr, "spec")
+	if size == 1 {
+		spec["accessMode"] = "Direct"
+	} else {
+		spec["clusterVIP"] = e.State.EdgeVIP
+	}
+
 	row := expansionSQL{updated: now.Unix(), expires: expires, now: now, active: int64(size), desired: int64(size),
 		idle: true, receipt: expansionAnnotation(s.cr, expansionClosureKey), address: "10.22.0.1"}
 	var members []expansionMember
@@ -165,6 +173,24 @@ func exerciseSingleRuntime(t *testing.T, ctx context.Context, db *sql.DB, w expa
 	testProtectedRuntimePool(t, db, w, grant)
 	if observations != 1 {
 		t.Fatal("ordinary work repeated controller discovery", observations)
+	}
+	// An inconsistent access projection revokes the previous grant.
+	spec := clusterSSHStorageMap(f.o.cluster, "spec")
+	delete(spec, "accessMode")
+	spec["clusterVIP"] = "10.0.0.9"
+	if err := refresh(); !errors.Is(err, errExpansionHeld) {
+		t.Fatal("conflicting projection", err)
+	}
+	if _, err := w.currentRuntimeGrant(); !errors.Is(err, errExpansionHeld) {
+		t.Fatal("retained mismatched grant", err)
+	}
+	delete(spec, "clusterVIP")
+	spec["accessMode"] = "Direct"
+	if err := refresh(); err != nil {
+		t.Fatal("restored projection", err)
+	}
+	if next, err := w.currentRuntimeGrant(); err != nil || next.scope == grant.scope {
+		t.Fatal("grant continuity across projection disagreement", err)
 	}
 	f.o.gate.settled = false
 	if refresh() == nil {
@@ -349,12 +375,50 @@ func TestExpansionRuntimeObservationContinuity(t *testing.T) {
 		"lease shortened":   func(n *expansionSample) { n.expiry = old.expiry - 1 },
 		"stale observation": func(n *expansionSample) { n.observed = old.observed.Add(-time.Second) },
 		"policy":            func(n *expansionSample) { n.policy = "different" },
+		"access":            func(n *expansionSample) { n.access = "10.0.0.8" },
 		"address":           func(n *expansionSample) { n.address = "different" },
 	} {
 		altered := next
 		change(&altered)
 		if altered.continues(&old, next.observed) {
 			t.Fatal("preserved stale grant", label)
+		}
+	}
+}
+
+func checkRuntimeAccess(t *testing.T, w expansionWriter, f runtimeFixture) {
+	t.Helper()
+	f.o.cluster = maps.Clone(f.o.cluster)
+	original := clusterSSHStorageMap(f.o.cluster, "spec")
+	spec := maps.Clone(original)
+	f.o.cluster["spec"] = spec
+	for _, id := range []string{"missing", "wrong VIP", "both"} {
+		delete(spec, "accessMode")
+		delete(spec, "clusterVIP")
+		switch id {
+		case "wrong VIP":
+			spec["clusterVIP"] = "10.0.0.9"
+		case "both":
+			spec["accessMode"], spec["clusterVIP"] = "Direct", "10.0.0.8"
+		}
+		if _, ok := f.sample(w); ok {
+			t.Errorf("accepted %s at %d/%d", id, len(f.e.Database.ReadyNodes), f.e.State.DesiredSize)
+		}
+	}
+	f.o.cluster["spec"] = original
+	if _, ok := f.sample(w); !ok {
+		t.Fatal("matching projection did not recover")
+	}
+	if f.e.State.EdgeVIP == "" {
+		f.e.State.EdgeVIP, f.e.State.ControlPlaneVIP = "10.0.0.8", "10.0.0.8"
+		if _, ok := f.sample(w); ok {
+			t.Error("discarded retained VIP")
+		}
+		delete(spec, "accessMode")
+		spec["clusterVIP"] = f.e.State.EdgeVIP
+		f.o.cluster["spec"] = spec
+		if _, ok := f.sample(w); !ok {
+			t.Fatal("retained singleton VIP refused")
 		}
 	}
 }
@@ -370,6 +434,7 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 	if _, ok := runtimeFixtureFor(s, 1, 1).sample(w); !ok {
 		t.Fatal("1/1 unavailable")
 	}
+	checkRuntimeAccess(t, w, runtimeFixtureFor(s, 1, 1))
 	for _, stage := range []string{"close quorum", "protect replicas", "open quorum"} {
 		m, ok := s.plan()
 		if !ok || m.Action != stage {
@@ -409,6 +474,7 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 		if _, ok := f.sample(w); !ok {
 			t.Fatal("healthy runtime held", ready)
 		}
+		checkRuntimeAccess(t, w, f)
 		for _, changed := range []string{"", newClusterUUID()} {
 			moved := f
 			moved.sql.admission = changed
