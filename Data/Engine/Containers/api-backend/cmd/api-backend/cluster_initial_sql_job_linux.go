@@ -14,6 +14,8 @@ import (
 	"borealis/api-backend/internal/clusterbootstrap"
 )
 
+const initialSQLReadOnlyLabel = "borealis.io/initial-read-only"
+
 // Constructed by the original host from its authenticated revision inventory.
 // Neither the image nor the launcher is a parameter of the SQL wire protocol.
 type initialSQLLauncher struct {
@@ -66,7 +68,7 @@ func (l initialSQLLauncher) job(req initialSQLRequest, credential clusterSSHStor
 	// (including all previously submitted work) remain in that inventory.
 	if textInSet(req.Action, initialSQLInspect, initialSQLTenure, initialSQLReadback, initialSQLMember) {
 		for _, obj := range []map[string]any{job, nestedMap(nestedMap(job, "spec"), "template")} {
-			clusterSSHStorageMap(obj, "metadata")["labels"].(map[string]string)["borealis.io/initial-read-only"] = "true"
+			clusterSSHStorageMap(obj, "metadata")["labels"].(map[string]string)[initialSQLReadOnlyLabel] = "true"
 		}
 	}
 	return name, job, nil
@@ -95,11 +97,27 @@ func initialSQLPodLocked(p map[string]any) bool {
 		c["stdin"] == nil && c["tty"] == nil
 }
 
+// sealedInitializerIdle uses these two labels to find possible writers.
+// Bind the Job, template and actual Pod separately to the original request.
+// Preserve Kubernetes-added labels and distinguish an absent marker from null.
+func initialSQLInventoryLabels(obj, want map[string]any) bool {
+	const app = "app.kubernetes.io/name"
+	labels := clusterSSHStorageMap(clusterSSHStorageMap(obj, "metadata"), "labels")
+	expected, ok := clusterSSHStorageMap(want, "metadata")["labels"].(map[string]string)
+	value, present := labels[initialSQLReadOnlyLabel]
+	marker, readOnly := expected[initialSQLReadOnlyLabel]
+	return ok && expected[app] == "borealis-initial-db" && labels[app] == expected[app] &&
+		clusterNativeObservationFieldNames(labels, app, initialSQLReadOnlyLabel) &&
+		present == readOnly && (!readOnly || marker == "true" && value == marker)
+}
+
 func initialSQLJobMatches(obj, want map[string]any, uid string) bool {
 	meta := clusterSSHStorageMap(obj, "metadata")
-	return vipScopeUUID(uid) && clusterSSHStorageEmptyList(meta["ownerReferences"]) &&
+	template := clusterSSHStorageMap(clusterSSHStorageMap(obj, "spec"), "template")
+	return initialSQLInventoryLabels(obj, want) && initialSQLInventoryLabels(template, want) &&
+		vipScopeUUID(uid) && clusterSSHStorageEmptyList(meta["ownerReferences"]) &&
 		recoveryApplicationExactFields(obj) && validClusterSSHSourceJob(obj, want, uid) &&
-		initialSQLPodLocked(clusterSSHStorageMap(clusterSSHStorageMap(clusterSSHStorageMap(obj, "spec"), "template"), "spec"))
+		initialSQLPodLocked(clusterSSHStorageMap(template, "spec"))
 }
 
 func (l initialSQLLauncher) lookup(ctx context.Context, name string) (map[string]any, error) {
@@ -239,7 +257,7 @@ func (l initialSQLLauncher) observe(ctx context.Context, req initialSQLRequest, 
 	p := pods[0]
 	id, ok := clusterSSHStorageMetadata(p, "v1", "Pod", "borealis")
 	if !ok || clusterSSHStorageMap(clusterSSHStorageMap(p, "metadata"), "labels")["batch.kubernetes.io/job-name"] != name ||
-		!recoveryApplicationExactFields(p) || !initialSQLPodLocked(clusterSSHStorageMap(p, "spec")) {
+		!initialSQLInventoryLabels(p, want) || !recoveryApplicationExactFields(p) || !initialSQLPodLocked(clusterSSHStorageMap(p, "spec")) {
 		return fail()
 	}
 	msg, done, err := clusterSSHSourcePodMessage(p, want, req.Nonce, uid)

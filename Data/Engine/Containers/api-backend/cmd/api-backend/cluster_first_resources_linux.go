@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"os/exec"
 	"strings"
@@ -234,6 +235,34 @@ func firstControllerSpec(actual, want map[string]any) bool {
 	}
 	return firstContainerSpec(actual, want) && sourceJSONEqual(actual["securityContext"], want["securityContext"]) && sourceJSONEqual(actual["volumes"], want["volumes"]) && sourceJSONEqual(actual["affinity"], want["affinity"])
 }
+
+// A Pod admission decision can differ from its verified Deployment. Compare
+// the running process with the release recipe, accounting only for the bound
+// node, the default service links setting and Kubernetes' projected token.
+func firstControllerPod(actual, want map[string]any, node string) bool {
+	containers := anySlice(actual["containers"])
+	if len(containers) != 1 || node == "" || actual["nodeName"] != node {
+		return false
+	}
+	c, ok := containers[0].(map[string]any)
+	base := len(anySlice(want["volumes"]))
+	if !ok || len(anySlice(actual["volumes"])) != base+1 {
+		return false
+	}
+	mounts, volumes, ok := clusterSSHServiceAccountMounts(c["volumeMounts"], actual["volumes"], base, true)
+	if !ok {
+		return false
+	}
+	pod, container := maps.Clone(actual), maps.Clone(c)
+	delete(pod, "nodeName")
+	if pod["enableServiceLinks"] == true && want["enableServiceLinks"] == nil {
+		delete(pod, "enableServiceLinks")
+	}
+	container["volumeMounts"] = mounts
+	pod["volumes"], pod["containers"] = volumes, []any{container}
+	return postSealPodSpec(pod, want, initialControllerRole)
+}
+
 func firstContainerSpec(actual, want map[string]any) bool {
 	ca, cw := anySlice(actual["containers"]), anySlice(want["containers"])
 	if len(ca) != 1 || len(cw) != 1 {
@@ -508,6 +537,10 @@ func (d firstResources) controller(ctx context.Context, k *kubernetesAPIClient, 
 	state, _ := states[0].(map[string]any)
 	if state["started"] != true {
 		return errInitialProvisioning
+	}
+	template := clusterSSHStorageMap(clusterSSHStorageMap(expected, "spec"), "template")
+	if !firstControllerPod(clusterSSHStorageMap(pod, "spec"), clusterSSHStorageMap(template, "spec"), m.Name) {
+		return errInitialNative
 	}
 	r.ControllerStarted = true
 	return ctx.Err()

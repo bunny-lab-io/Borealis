@@ -103,6 +103,14 @@ func (f *initialSQLFacility) transport(r *http.Request) (*http.Response, error) 
 				clusterSSHStorageMap(f.objects[initialAppPath], "metadata")["uid"] = newClusterUUID()
 			case "denied":
 				return reply(403, "sensitive admission text")
+			case "job app":
+				delete(clusterSSHStorageMap(meta, "labels"), "app.kubernetes.io/name")
+			case "template app":
+				clusterSSHStorageMap(clusterSSHStorageMap(template, "metadata"), "labels")["app.kubernetes.io/name"] = "foreign"
+			case "job selector":
+				clusterSSHStorageMap(meta, "labels")["borealis.io/initial-read-only"] = "true"
+			case "template selector":
+				clusterSSHStorageMap(clusterSSHStorageMap(template, "metadata"), "labels")["borealis.io/initial-read-only"] = "true"
 			case "admission expansion":
 				c["envFrom"] = []any{map[string]any{"secretRef": map[string]string{"name": "extra"}}}
 			case "mount":
@@ -128,7 +136,10 @@ func (f *initialSQLFacility) transport(r *http.Request) (*http.Response, error) 
 		}
 		f.job = job
 		f.pod = sshStorageObject("v1", "Pod", "borealis", meta["name"].(string)+"-abc23")
-		clusterSSHStorageMap(f.pod, "metadata")["labels"] = map[string]any{"batch.kubernetes.io/controller-uid": meta["uid"], "batch.kubernetes.io/job-name": meta["name"]}
+		// The Job controller preserves template labels and adds its own.
+		podLabels := copyMap(clusterSSHStorageMap(clusterSSHStorageMap(template, "metadata"), "labels"))
+		podLabels["batch.kubernetes.io/controller-uid"], podLabels["batch.kubernetes.io/job-name"] = meta["uid"], meta["name"]
+		clusterSSHStorageMap(f.pod, "metadata")["labels"] = podLabels
 		clusterSSHStorageMap(f.pod, "metadata")["ownerReferences"] = []any{map[string]any{"apiVersion": "batch/v1", "kind": "Job", "name": meta["name"], "controller": true, "uid": meta["uid"]}}
 		f.pod["spec"] = spec
 		arg := anySlice(c["args"])[0].(string)
@@ -382,6 +393,79 @@ func TestInitialSQLJob(t *testing.T) {
 			}
 			if err != nil && strings.Contains(err.Error(), "sensitive") {
 				t.Fatal("response body escaped")
+			}
+		})
+	}
+}
+
+func TestInitialSQLInventoryLabels(t *testing.T) {
+	if !protectedBuild {
+		return
+	}
+	ctx := context.Background()
+	const app = "app.kubernetes.io/name"
+	const marker = "borealis.io/initial-read-only"
+	current := func(context.Context) error { return nil }
+	mutation := func() initialSQLRequest {
+		q := testSQLInspection()
+		q.Action, q.Projection = initialSQLClosure, newClusterUUID()
+		return q
+	}
+	for _, mode := range []string{"job app", "template app", "job selector", "template selector"} {
+		t.Run("admission/"+mode, func(t *testing.T) {
+			q := mutation()
+			l, f := testSQLLauncher(t, q)
+			f.fault = mode
+			if _, err := l.run(ctx, q, current); !errors.Is(err, clusterbootstrap.FirstSQLAdmission) || f.dry != 1 || f.writes != 0 {
+				t.Fatalf("unexpected admission %v, writes %d", err, f.writes)
+			}
+		})
+	}
+	for _, readOnly := range []bool{false, true} {
+		q := mutation()
+		if readOnly {
+			q = testSQLInspection()
+		}
+		t.Run(q.Action, func(t *testing.T) {
+			l, f := testSQLLauncher(t, q)
+			f.fault = "lost response"
+			receipt, err := l.run(ctx, q, current)
+			if err != nil || receipt.Request != initialDigest(q) || f.writes != 1 {
+				t.Fatal("lost response", err)
+			}
+			template := clusterSSHStorageMap(clusterSSHStorageMap(f.job, "spec"), "template")
+			for name, obj := range map[string]map[string]any{"job": f.job, "template": template, "pod": f.pod} {
+				t.Run(name, func(t *testing.T) {
+					labels := clusterSSHStorageMap(clusterSSHStorageMap(obj, "metadata"), "labels")
+					_, marked := labels[marker]
+					if labels[app] != "borealis-initial-db" || marked != readOnly || marked && labels[marker] != "true" {
+						t.Fatal("incorrect inventory class")
+					}
+					labels["example.org/extra"] = "unrelated"
+					check := func() {
+						t.Helper()
+						if _, err := l.run(ctx, q, current); !errors.Is(err, clusterbootstrap.ErrMutationUnknown) || f.writes != 1 || f.dry != 1 {
+							t.Fatal("accepted changed initializer inventory or resubmitted", err)
+						}
+					}
+					delete(labels, app)
+					check()
+					labels[app] = "borealis-initial-db"
+					if readOnly {
+						delete(labels, marker)
+					} else {
+						labels[marker] = "true"
+					}
+					check()
+					if readOnly {
+						labels[marker] = "true"
+					} else {
+						delete(labels, marker)
+					}
+					if again, err := l.run(ctx, q, current); err != nil || again != receipt || f.writes != 1 || f.dry != 1 {
+						t.Fatal("matching readback", err)
+					}
+				})
 			}
 		})
 	}
