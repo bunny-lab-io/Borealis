@@ -442,8 +442,13 @@ func (w expansionWriter) runtimeSample(e topologyEvidence, members []expansionMe
 		proof.unavailable != unavailable || proof.stamp != expansionAnnotation(o.database, expansionReceiptKey) {
 		return none, false
 	}
+	point := proof.earlier
+	if point.flush < w.proof.flush || point.acknowledged.IsZero() || !point.acknowledged.Before(e.ObservedAt) ||
+		!row.now.Before(point.until) || point.until.Before(until) {
+		return none, false
+	}
 	eligible, ok := publishedExpansionStandbys(o.database, o.publication, f, g.primary.member, len(ready))
-	if !ok || eligible[unavailable] || !synchronousExpansion(row.policy, g.primary.member, eligible, assigned, send, senders, w.proof.flush) {
+	if !ok || eligible[unavailable] || !synchronousExpansion(row.policy, g.primary.member, eligible, assigned, send, senders, w.proof.flush, point.flush) {
 		return none, false
 	}
 	return sample, true
@@ -457,15 +462,18 @@ type expansionSender struct {
 // These are sender-side observations of one receiver. A successful flush
 // proves durable receipt, while replay can legitimately trail the flush.
 // Neither proves timeline ancestry or replaces the independent marker.
-func (s expansionSender) coverage(witness uint64) (durable, replayed bool) {
+func (s expansionSender) coverage(witness uint64) (durable bool, applied uint64) {
 	sent, sOK := recoveryDatabaseWAL(s.sent)
 	written, wOK := recoveryDatabaseWAL(s.written)
 	flush, fOK := recoveryDatabaseWAL(s.flush)
 	if witness == 0 || !sOK || !wOK || !fOK || sent < written || written < flush || flush < witness {
-		return false, false
+		return false, 0
 	}
 	replay, ok := recoveryDatabaseWAL(s.replay)
-	return true, ok && replay <= flush && replay >= witness
+	if !ok || replay > flush {
+		return true, 0
+	}
+	return true, replay
 }
 
 func readExpansionSenders(ctx context.Context, tx *sql.Tx) ([]expansionSender, error) {
@@ -487,7 +495,10 @@ func readExpansionSenders(ctx context.Context, tx *sql.Tx) ([]expansionSender, e
 	return out, rows.Err()
 }
 
-func synchronousExpansion(policy, primary string, eligible map[string]bool, assigned, ready map[string]string, senders []expansionSender, witness uint64) bool {
+// Every ready sender must cover the expansion witness. For ordinary
+// runtime also require at least one of those senders to retain replay
+// through the selected synchronous renewal at the final locked read.
+func synchronousExpansion(policy, primary string, eligible map[string]bool, assigned, ready map[string]string, senders []expansionSender, witness, canary uint64) bool {
 	if len(policy) > 512 || len(ready) < 1 || len(senders) < len(ready) || len(senders) > 2 || witness == 0 {
 		return false
 	}
@@ -515,6 +526,7 @@ func synchronousExpansion(policy, primary string, eligible map[string]bool, assi
 	}
 	seen := map[string]bool{}
 	valid := 0
+	var replay uint64
 	for _, s := range senders {
 		if s.address == "" || assigned[s.name] != s.address || s.name == primary || seen[s.name] {
 			return false
@@ -527,10 +539,11 @@ func synchronousExpansion(policy, primary string, eligible map[string]bool, assi
 		}
 		durable, replayed := s.coverage(witness)
 		if !effective[s.name] || ready[s.name] != s.address ||
-			s.state != "streaming" || s.sync != "quorum" || !durable || !replayed {
+			s.state != "streaming" || s.sync != "quorum" || !durable || replayed < witness {
 			return false
 		}
+		replay = max(replay, replayed)
 		valid++
 	}
-	return valid == len(ready)
+	return valid == len(ready) && replay >= canary
 }

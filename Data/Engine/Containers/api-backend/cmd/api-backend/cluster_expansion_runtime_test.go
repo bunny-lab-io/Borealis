@@ -114,9 +114,11 @@ func runtimeFixtureFor(s *expansionTrial, size, ready int) runtimeFixture {
 		for i := range members {
 			g.addresses[i] = members[i].address
 		}
-		e.renewal = &renewalCanary{drain: g.sql, until: e.LeaseUntil, renewalProof: renewalProof{
-			unavailable: unavailable, owner: g.owner, fence: g.canaryFence, lineup: g.canary,
-			policy: row.policy, addresses: g.addresses, stamp: expansionAnnotation(s.db, expansionReceiptKey)}}
+		e.renewal = &renewalCanary{drain: g.sql, until: e.LeaseUntil,
+			earlier: renewalHorizon{e.ObservedAt.Add(-time.Second), e.LeaseUntil, s.p.flush},
+			renewalProof: renewalProof{
+				unavailable: unavailable, owner: g.owner, fence: g.canaryFence, lineup: g.canary,
+				policy: row.policy, addresses: g.addresses, stamp: expansionAnnotation(s.db, expansionReceiptKey)}}
 	}
 	return runtimeFixture{e, expansionObservation{g, s.cr, s.db, s.published}, members, row, senders}
 }
@@ -418,6 +420,20 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 			t.Fatal(view)
 		}
 	}
+	// ANY 1 permits replay lag on the other healthy standby. Only the
+	// original expansion checkpoint is mandatory on both of them.
+	full := runtimeFixtureFor(s, 3, 3)
+	point := s.p.flush + 552
+	full.e.renewal.earlier.flush = point
+	if _, ok := full.sample(w); ok {
+		t.Fatal("neither sender covers the renewal")
+	}
+	later := sql.NullString{String: fmt.Sprintf("%X/%X", point>>32, uint32(point)), Valid: true}
+	fast := &full.senders[1]
+	fast.sent, fast.written, fast.flush, fast.replay = later, later, later, later
+	if _, ok := full.sample(w); !ok {
+		t.Fatal("required both senders to replay an ANY 1 renewal")
+	}
 	// A concurrent policy reload can change both the publication and SQL
 	// between the lease observation and the final grant. Even if those two
 	// agree, neither can add the unavailable standby to this canary.
@@ -472,6 +488,8 @@ func TestExpansionOrdinaryRuntimeTransition(t *testing.T) {
 		"stale observation": func(f *runtimeFixture) { f.e.ObservedAt = f.sql.now.Add(-time.Minute) },
 		"unknown effect":    func(f *runtimeFixture) { f.o.gate.settled = false },
 		"delayed close":     func(f *runtimeFixture) { f.o.gate.pending = &expansionMutation{} },
+		"expired horizon":   func(f *runtimeFixture) { f.e.renewal.earlier.until = f.sql.now },
+		"missing horizon":   func(f *runtimeFixture) { f.e.renewal.earlier.flush = 0 },
 		"missing renewal":   func(f *runtimeFixture) { f.e.renewal = nil },
 		"renewal owner":     func(f *runtimeFixture) { f.e.renewal.owner.Generation++ },
 		"renewal epoch":     func(f *runtimeFixture) { f.e.renewal.fence.Epoch += 2 },
@@ -614,19 +632,19 @@ func TestExpansionReceiverWAL(t *testing.T) {
 		return sql.NullString{String: fmt.Sprintf("%X/%X", n>>32, uint32(n)), Valid: true}
 	}
 	s := expansionSender{sent: position(marker + 23), written: position(marker + 19), flush: position(marker), replay: position(marker - 552)}
-	if durable, applied := s.coverage(marker); !durable || applied {
+	if durable, applied := s.coverage(marker); !durable || applied != marker-552 {
 		t.Fatal("replay lag misclassified as loss or readiness")
 	}
 	s.replay = s.flush
-	if durable, applied := s.coverage(marker); !durable || !applied {
+	if durable, applied := s.coverage(marker); !durable || applied != marker {
 		t.Fatal("caught-up standby rejected")
 	}
 	s.flush = position(marker - 1)
-	if durable, applied := s.coverage(marker); durable || applied {
+	if durable, applied := s.coverage(marker); durable || applied != 0 {
 		t.Fatal("replay proved an unflushed commit")
 	}
 	s.flush, s.written = position(marker), position(marker+24)
-	if durable, applied := s.coverage(marker); durable || applied {
+	if durable, applied := s.coverage(marker); durable || applied != 0 {
 		t.Fatal("receipt beyond the sent position")
 	}
 }

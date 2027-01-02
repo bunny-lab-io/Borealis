@@ -154,7 +154,10 @@ func (t controllerLeaseRoute) acquire(ctx context.Context, executor leaseExecuto
 	rows, err := result.RowsAffected()
 	ok := err == nil && rows == 1 && ctx.Err() == nil && time.Now().Before(t.until)
 	if ok && p != nil && time.Now().Before(p.until) {
-		p.record.Store(&renewalCanary{renewalProof: p.renewalProof, drain: p.drain, acknowledged: time.Now(), until: p.until})
+		// Discard a delayed response if the observer invalidated or replaced
+		// this proof during the lease statement. Never chain old records.
+		p.record.CompareAndSwap(p.before, &renewalCanary{renewalProof: p.renewalProof, drain: p.drain,
+			acknowledged: time.Now(), until: p.until, earlier: p.earlier})
 	}
 	return ok, err
 }
@@ -180,21 +183,44 @@ type renewalCanary struct {
 	until        time.Time
 	post         atomic.Uint64
 	record       *atomic.Pointer[renewalCanary]
+	before       *renewalCanary // acquisition only, never published
+	earlier      renewalHorizon
 }
 
-func (p *renewalCanary) covers(proof renewalProof, now, lease time.Time, flush uint64, replicas [3]expansionReplica) bool {
-	if p == nil || p.renewalProof != proof || p.acknowledged.IsZero() || !p.acknowledged.Before(now) || !now.Before(p.until) || !p.until.Before(lease) || flush == 0 || !proof.fence.Closed {
-		return false
+// Retain at most one previous post-commit observation for the same settled
+// open epoch. A standby can be durably synchronous while replay trails the
+// newest renewal. Never move the earlier ACK or extend its original deadline.
+type renewalHorizon struct {
+	acknowledged, until time.Time
+	flush               uint64
+}
+
+func (p *renewalCanary) replayedUntil(now time.Time, flush uint64, replicas [3]expansionReplica) time.Time {
+	a := p.record.Load()
+	p.before, p.earlier = a, renewalHorizon{}
+	if a == nil || a.renewalProof != p.renewalProof || a.drain != p.drain || a.acknowledged.IsZero() ||
+		!a.acknowledged.Before(now) || !now.Before(a.until) || !a.until.Before(p.until) || flush == 0 || !p.fence.Closed {
+		return time.Time{}
 	}
-	p.post.CompareAndSwap(0, flush)
-	horizon := p.post.Load()
-	if flush < horizon {
-		return false
+	a.post.CompareAndSwap(0, flush)
+	point := renewalHorizon{a.acknowledged, a.until, a.post.Load()}
+	if flush < point.flush {
+		return time.Time{}
 	}
+	var replay uint64
 	for _, r := range replicas {
-		if r.member != proof.lineup.primary.member && r.replay >= horizon {
-			return true
+		if r.member != p.lineup.primary.member && r.member != p.unavailable && r.replay > replay {
+			replay = r.replay
 		}
 	}
-	return false
+	if p.owner.ID == "" && !p.drain.Closed {
+		if replay < point.flush && now.Before(a.earlier.until) {
+			point = a.earlier
+		}
+		p.earlier = point
+	}
+	if replay < point.flush || flush < point.flush {
+		return time.Time{}
+	}
+	return point.until
 }

@@ -165,8 +165,9 @@ func TestColdExpandedPlacements(t *testing.T) {
 }
 
 type testRenewal struct {
-	sent int
-	lost bool
+	sent        int
+	lost        bool
+	beforeReply func()
 }
 
 func (r *testRenewal) ExecContext(_ context.Context, stmt string, args ...any) (sql.Result, error) {
@@ -174,6 +175,9 @@ func (r *testRenewal) ExecContext(_ context.Context, stmt string, args ...any) (
 		return nil, errors.New("unbound lease")
 	}
 	r.sent++
+	if r.beforeReply != nil {
+		r.beforeReply()
+	}
 	if r.lost {
 		return nil, errExpansionCommit
 	}
@@ -243,6 +247,9 @@ func TestColdPairRenewalAndReplay(t *testing.T) {
 		t.Fatal("async sender")
 	}
 	r.senders[0].sync = "quorum"
+	t.Run("settled renewal across delayed replay", func(t *testing.T) {
+		exerciseSettledRenewal(t, s, r, degraded, m, only)
+	})
 	status["readyInstances"] = json.Number("3")
 	publication["standbyNames"] = []any{g.replicas[1].member, g.replicas[2].member}
 	old := sample
@@ -264,32 +271,48 @@ func TestColdPairRenewalAndReplay(t *testing.T) {
 	if ok, _ := route.acquire(ctx, lease, proof.owner.Holder); ok || slot.Load() != nil {
 		t.Fatal("lost response armed canary")
 	}
+	t.Run("first renewal invalidated before reply", func(t *testing.T) {
+		b := coldRuntime{}
+		stale := route
+		stale.canary = &renewalCanary{renewalProof: proof, drain: proof.fence, record: &b.canary, until: future}
+		stale.canary.replayedUntil(time.Now(), 0x100, sample.replicas)
+		l := &testRenewal{beforeReply: b.discardRenewal}
+		if _, err := stale.acquire(ctx, l, proof.owner.Holder); err != nil || l.sent != 1 {
+			t.Fatal("lease acknowledgement", err)
+		}
+		if a := b.canary.Load(); a != nil && !a.acknowledged.IsZero() {
+			t.Fatal("delayed first reply revived an invalidated proof")
+		}
+	})
 	before := time.Now()
 	lease.lost = false
 	if ok, err := route.acquire(ctx, lease, proof.owner.Holder); !ok || err != nil {
 		t.Fatal(err)
 	}
-	post := slot.Load()
+	covered := func(proof renewalProof, now, lease time.Time, flush uint64, replicas [3]expansionReplica) bool {
+		read := &renewalCanary{renewalProof: proof, drain: ack.drain, until: lease, record: &slot}
+		return !read.replayedUntil(now, flush, replicas).IsZero()
+	}
 	next := future.Add(time.Minute)
-	if post.covers(proof, before, next, 0xF0, sample.replicas) || post.covers(proof, time.Now(), future, 0xF0, sample.replicas) {
+	if covered(proof, before, next, 0xF0, sample.replicas) || covered(proof, time.Now(), future, 0xF0, sample.replicas) {
 		t.Fatal("no acknowledged renewal readback")
 	}
-	if post.covers(proof, time.Now(), next, 0x101, sample.replicas) {
+	if covered(proof, time.Now(), next, 0x101, sample.replicas) {
 		t.Fatal("canary not replayed")
 	}
 	sample.replicas[2].replay = 0x101
-	if !post.covers(proof, time.Now(), next, 0x102, sample.replicas) {
+	if !covered(proof, time.Now(), next, 0x102, sample.replicas) {
 		t.Fatal("lost original horizon")
 	}
 	for _, drift := range []func(*renewalProof){
 		func(p *renewalProof) { p.unavailable = "borealis-postgres-3" }, func(p *renewalProof) { p.owner.Generation++ }, func(p *renewalProof) { p.fence.Epoch += 2 }, func(p *renewalProof) { p.lineup.primary.timeline++ }, func(p *renewalProof) { p.addresses[1] = "10.10.0.1" }, func(p *renewalProof) { p.stamp = "" }, func(p *renewalProof) { p.policy = "" }} {
 		x := proof
 		drift(&x)
-		if post.covers(x, time.Now(), next, 0x200, sample.replicas) {
+		if covered(x, time.Now(), next, 0x200, sample.replicas) {
 			t.Fatal("proof survived drift")
 		}
 	}
-	if post.covers(proof, future, next, 0x102, sample.replicas) {
+	if covered(proof, future, next, 0x102, sample.replicas) {
 		t.Fatal("expired proof")
 	}
 }
@@ -451,5 +474,98 @@ func TestColdAdmittedVoterIdentity(t *testing.T) {
 	b.controller.deploymentUID = b.a.Deployment
 	if _, _, ok := b.voterIdentity(&e); ok {
 		t.Fatal("founder Deployment reused")
+	}
+}
+
+// Keep the real lease and sample checks connected. The SQL executor returns
+// a synthetic affected-row count. The two Kubernetes objects are fixtures.
+func exerciseSettledRenewal(t *testing.T, s *expansionTrial, r runtimeFixture, primary coldPrimary, m expansionMutation, policy string) {
+	open := expansionMutation{Target: clusterSSHStorageIdentity{"borealis", trialCR, "cr-2"}, Owner: m.Owner, From: s.origin, Action: "open quorum", Before: "prepared"}
+	if !s.deliver(t, r.o.cluster, open.patch(false)) {
+		t.Fatal("open fixture")
+	}
+	r.sql.policy, r.sql.receipt = policy, expansionWire(open.closure())
+	r.e.Database.ReadyNodes = r.e.Database.ReadyNodes[:2]
+	r.e.Database.Timeline = primary.primary.timeline
+	r.senders = r.senders[:1]
+	w := expansionWriter{origin: s.origin, proof: s.p}
+	w.readPolicyWAL(r.o)
+	proof := renewalProof{owner: r.e.CurrentOwner, unavailable: primary.unavailable, lineup: primary.lineup(), addresses: primary.addresses, policy: policy, fence: s.origin.transition(m.Owner.ID, true), stamp: expansionWire(m)}
+	var store atomic.Pointer[renewalCanary]
+	first := time.Now().Add(10 * time.Second).Truncate(time.Second)
+	end := first
+	next := func(flush, replay uint64, submit bool) time.Time {
+		t.Helper()
+		now := time.Now()
+		read := &renewalCanary{renewalProof: proof, drain: open.closure(), record: &store, until: end}
+		primary.replicas[0].replay = flush
+		sender := &r.senders[0]
+		sender.sent.String = fmt.Sprintf("0/%X", flush)
+		sender.written, sender.flush = sender.sent, sender.sent
+		sender.replay.String = fmt.Sprintf("0/%X", replay)
+		if !primary.bindReplay(w, r.o, policy, r.senders) {
+			t.Fatal("unbound replay")
+		}
+		until := read.replayedUntil(now, flush, primary.replicas)
+		if submit {
+			route := controllerLeaseRoute{origin: s.origin, address: proof.addresses[0], timeline: 1, until: end, predecessor: proof.owner, expires: end.Unix(), canary: read}
+			if yes, err := route.acquire(context.Background(), &testRenewal{}, proof.owner.Holder); !yes || err != nil {
+				t.Fatal("lease", err)
+			}
+			end = end.Add(time.Second)
+			return until
+		}
+		r.e.renewal, r.e.ObservedAt, r.e.LeaseUntil = read, now, end
+		r.sql.updated, r.sql.expires, r.sql.now = now.Unix(), end.Unix(), now
+		r.o.gate = primary.expansionGate
+		r.o.gate.until, r.e.ValidUntil = end, end
+		r.o.gate.canary = expansionLineup{}
+		if !until.IsZero() {
+			r.e.ValidUntil = until
+			r.o.gate.canary, r.o.gate.canaryFence = proof.lineup, proof.fence
+		}
+		sample, ok := r.sample(w)
+		if ok == until.IsZero() {
+			t.Fatal("grant disagrees with replay", ok, until)
+		}
+		if ok {
+			if _, err := sample.verifiedGrant(s.origin, false); err != nil || sample.until.After(until) {
+				t.Fatal("unbounded runtime grant", err)
+			}
+			// The final locked read may still cover the expansion marker
+			// while losing the newer post-acknowledgement replay point.
+			saved := sender.replay
+			sender.replay.String = "0/F0"
+			if _, accepted := r.sample(w); accepted {
+				t.Error("grant survived regression to the historical WAL marker")
+			}
+			sender.replay = saved
+		}
+		return until
+	}
+	if !next(256, 255, true).IsZero() || !next(257, 256, false).IsZero() {
+		t.Fatal("premature canary")
+	}
+	// A lease-only read can see proof A, then acknowledge B before the
+	// first full serving read. The survivor is always one sample behind.
+	if !next(258, 257, true).Equal(first) || !next(259, 258, false).Equal(first) {
+		t.Fatal("discarded or extended first proof")
+	}
+	if !next(260, 259, true).Equal(first.Add(time.Second)) || !next(261, 260, false).Equal(first.Add(time.Second)) {
+		t.Fatal("failed to advance to second proof")
+	}
+	if !next(262, 256, false).IsZero() {
+		t.Fatal("regressed replay")
+	}
+	primary.replicas[1].replay = 259 // covers only the retained horizon
+	for _, at := range []time.Time{first.Add(time.Second), end} {
+		q := &renewalCanary{renewalProof: proof, drain: open.closure(), record: &store, until: end}
+		if !q.replayedUntil(at, 263, primary.replicas).IsZero() {
+			t.Fatal("expired fallback")
+		}
+	}
+	proof.owner.Generation++
+	if !next(264, 264, false).IsZero() {
+		t.Fatal("stale owner")
 	}
 }

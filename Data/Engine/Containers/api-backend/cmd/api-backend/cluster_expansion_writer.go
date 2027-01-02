@@ -401,7 +401,7 @@ func alignedExpansionSenders(g expansionGate, row expansionSQL, senders []expans
 			ready[r.member] = address
 		}
 	}
-	return len(ready) == 2 && synchronousExpansion(row.policy, g.primary.member, eligible, ready, ready, senders, flush)
+	return len(ready) == 2 && synchronousExpansion(row.policy, g.primary.member, eligible, ready, ready, senders, flush, 0)
 }
 
 // An advanced epoch is not a receipt. Only an applied, target-bound re-close

@@ -276,7 +276,7 @@ func (b *coldRuntime) observePair(ctx context.Context, e *topologyEvidence, peer
 	e.Fenced = true
 	if e.CurrentOwner.Holder == b.holder && time.Now().Before(e.LeaseUntil) {
 		if err := b.observeDurability(ctx, e, cr, db, sample, policy, point, base); err != nil {
-			b.canary.Store(nil)
+			b.discardRenewal()
 			// Unfinished policy publication or a lost policy reply must
 			// remain observable. Never infer a completed expansion.
 			sample.protected = false
@@ -387,7 +387,7 @@ func (s *coldPrimary) bindReplay(w expansionWriter, o expansionObservation, poli
 				ready[name] = s.addresses[i]
 			}
 		}
-		if len(assigned) != 2 || len(ready) != 1 || !synchronousExpansion(policy, s.primary.member, eligible, assigned, ready, senders, m.WAL.Flush) {
+		if len(assigned) != 2 || len(ready) != 1 || !synchronousExpansion(policy, s.primary.member, eligible, assigned, ready, senders, m.WAL.Flush, 0) {
 			return false
 		}
 	}
@@ -412,6 +412,12 @@ func (s *coldPrimary) bindReplay(w expansionWriter, o expansionObservation, poli
 		r.replay, r.acknowledged, r.fencedOldPrimary = replay, p.marker, true
 	}
 	return true
+}
+
+func (b *coldRuntime) discardRenewal() {
+	// A new identity invalidates even an in-flight first acknowledgement
+	// whose expected predecessor was nil.
+	b.canary.Store(&renewalCanary{})
 }
 
 func (b *coldRuntime) observeDurability(ctx context.Context, e *topologyEvidence, cr, db map[string]any, s *coldPrimary, policy string, point uint64, base expansionFence) error {
@@ -450,13 +456,13 @@ func (b *coldRuntime) observeDurability(ctx context.Context, e *topologyEvidence
 	}
 	s.protected = true
 	proof := renewalProof{unavailable: s.unavailable, owner: owner, lineup: s.lineup(), addresses: s.addresses, fence: base.transition(history.ID, true), policy: policy, stamp: expansionAnnotation(db, expansionReceiptKey)}
-	if prior := b.canary.Load(); prior.covers(proof, e.ObservedAt, e.LeaseUntil, point, s.replicas) {
-		if prior.until.Before(e.ValidUntil) {
-			e.ValidUntil = prior.until
+	e.renewal = &renewalCanary{renewalProof: proof, drain: s.sql, until: e.LeaseUntil, record: &b.canary}
+	if until := e.renewal.replayedUntil(e.ObservedAt, point, s.replicas); !until.IsZero() {
+		if until.Before(e.ValidUntil) {
+			e.ValidUntil = until
 		}
 		s.canary, s.canaryFence = proof.lineup, proof.fence
 	}
-	e.renewal = &renewalCanary{renewalProof: proof, drain: s.sql, until: e.LeaseUntil, record: &b.canary}
 	return ctx.Err()
 }
 
