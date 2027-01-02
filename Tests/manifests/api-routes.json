@@ -749,7 +749,7 @@
   {
     "pattern": "GET /api/bootstrap/state",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/protected_resume.go",
-    "line": 54,
+    "line": 68,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_cold_observer_linux_test.go",
@@ -1352,7 +1352,7 @@
   {
     "pattern": "POST /api/bootstrap/aegis/unlock",
     "source": "Data/Engine/Containers/api-backend/cmd/api-backend/protected_resume.go",
-    "line": 55,
+    "line": 69,
     "class": "public-bootstrap",
     "authentication": "bootstrap-contract",
     "test": "Data/Engine/Containers/api-backend/cmd/api-backend/cluster_cold_observer_linux_test.go",
