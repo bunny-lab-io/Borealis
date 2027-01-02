@@ -44,8 +44,12 @@ const observationChildKey = "BOREALIS_BROKER_TEST_CHILD"
 func TestProtectedObservationProcess(t *testing.T) {
 	src, p := testLaunchObservation(t)
 	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("isolated", 8))
-	if mode := os.Getenv(observationChildKey); mode == "normal" || mode == "maintenance" || mode == "resume" {
+	if mode := os.Getenv(observationChildKey); mode == "normal" || mode == "vip" || mode == "maintenance" || mode == "resume" {
 		p.Resume = mode == "resume"
+		if mode == "vip" {
+			sample := src.runtime.latest.Load()
+			sample.pairReady, sample.access = true, "10.251.0.5"
+		}
 		if mode == "maintenance" {
 			p.Maintenance = &maintenanceProof{Operation: "aaaaaaaa-aaaa-4aaa-baaa-aaaaaaaaaaaa", Attempt: 2,
 				Predecessor: "dev-" + strings.Repeat("a", 64), SourceSHA: strings.Repeat("a", 40),
@@ -79,6 +83,9 @@ func TestProtectedObservationProcess(t *testing.T) {
 		t.Fatal("wrong observation")
 	}
 	before := dst.runtime.latest.Load()
+	if before.access != "Direct" || before.pairReady {
+		t.Fatal("lost singleton access mode in authenticated observation")
+	}
 	dst.runtime.revoke()
 	if o.adopt(dst, before, time.Now()) == nil {
 		t.Fatal("delayed response crossed revoke")
@@ -105,6 +112,39 @@ func TestProtectedObservationProcess(t *testing.T) {
 	var other protectedObservation
 	if openClusterSSHSourceBroker(c.responseCipher, wire, &other) == nil {
 		t.Fatal("wrong purpose")
+	}
+}
+
+func TestProtectedPairAccessObservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	t.Setenv("BOREALIS_OPERATOR_SECRET", strings.Repeat("isolated", 8))
+	_, p := testLaunchObservation(t)
+	c, stop := startObservationChild(t, ctx, p, "vip")
+	defer stop()
+	o, err := c.protectedObservation(ctx, p.Role)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.Access != "10.251.0.5" || !o.PairReady {
+		t.Fatal("broker lost the verified singleton VIP")
+	}
+	dst := &expansionWriter{runtime: new(expansionRuntime), origin: p.Origin}
+	// Hold every other field constant, including the continuity string.
+	// Only an unchanged VIP may carry an outstanding reservation forward.
+	for _, access := range []string{o.Access, o.Access, "10.251.0.6", "", "Direct", "192.0.2.7"} {
+		next, before, now := o, dst.runtime.latest.Load(), time.Now()
+		next.Access = access
+		if err := next.adopt(dst, before, now); err != nil {
+			t.Fatal(err)
+		}
+		s := dst.runtime.latest.Load()
+		if s.access != access || s.pairReady != (access == o.Access || access == "10.251.0.6") {
+			t.Fatal("unexpected pair capability", access)
+		}
+		if before != nil && s.grant.coversGrant(before.grant, now) != (before.access == access) {
+			t.Fatal("incorrect grant continuity across access change", before.access, access)
+		}
 	}
 }
 

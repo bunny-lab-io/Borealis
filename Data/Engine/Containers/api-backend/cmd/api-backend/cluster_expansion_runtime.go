@@ -328,9 +328,9 @@ func (w expansionWriter) refreshRuntime(ctx context.Context, db *sql.DB, e topol
 	// work can remain in flight under the same independently verified owner.
 	sample.historical, sample.policyStamp = w.proof, stamp
 	sample.roster = roster
-	// A locally refreshed sample and its authenticated wire projection must
-	// agree about whether this controller can take on a new pair.
-	sample.pairReady = sample.size == 1 && w.selectProof != nil && w.witness != nil
+	// Inspection requires the shared VIP verified by runtimeSample.
+	// A Direct singleton can serve while it waits for VIP configuration.
+	sample.pairReady = sample.size == 1 && e.State.EdgeVIP != "" && w.selectProof != nil && w.witness != nil
 	continuous := sample.continues(previous, row.now)
 	// Only uninterrupted grant continuity permits reuse of the historical
 	// SQL readback. Always recheck the current lineage and replica evidence.

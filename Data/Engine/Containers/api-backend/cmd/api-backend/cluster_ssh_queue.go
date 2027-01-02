@@ -217,7 +217,7 @@ func queueSSHInspections(ctx context.Context, db *sql.DB, guard *expansionWriter
 		return nil, errClusterConflict
 	}
 	current, err := readClusterSSHQueueSource(ctx, tx)
-	if err != nil || !queueSourceMatches(source, current, guard != nil) {
+	if err != nil || !queueSourceMatches(source, current, guard) {
 		return nil, errClusterConflict
 	}
 	for _, target := range targets {

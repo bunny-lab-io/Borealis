@@ -87,10 +87,12 @@ type protectedObservation struct {
 	Owner                                                  operationOwner
 	Fence                                                  expansionFence
 	Primary, Storage, History, Address, Policy, Continuity string
-	Timeline                                               uint64
-	Placements                                             [3][2]string
-	Size, Renewal, Expiry                                  int64
-	Observed, Until                                        time.Time
+	// Older controllers omit access on maintenance and passive replies.
+	Access                string `json:",omitempty"`
+	Timeline              uint64
+	Placements            [3][2]string
+	Size, Renewal, Expiry int64
+	Observed, Until       time.Time
 }
 
 func (q protectedObservationRequest) valid(p protectedLaunchProof, now time.Time) bool {
@@ -159,7 +161,7 @@ func (c *clusterController) sendProtectedObservation(w http.ResponseWriter, r *h
 func (o *protectedObservation) bind(s *expansionSample) {
 	g := s.grant
 	l := g.lineup
-	o.Settlement, o.PairReady = s.settlement, s.pairReady
+	o.Settlement, o.PairReady, o.Access = s.settlement, s.pairReady, s.access
 	o.Owner, o.Fence = g.owner, g.fence
 	o.Primary, o.Storage, o.History, o.Timeline = l.primary.member, l.primary.storage, l.primary.history, l.primary.timeline
 	for i, p := range l.placements {
@@ -187,7 +189,7 @@ func (o protectedObservation) adopt(w *expansionWriter, previous *expansionSampl
 		end = p.Until
 	}
 	s := expansionSample{grant: expansionGrant{owner: o.Owner, fence: f, until: end, lineup: l, scope: new(byte)}, observed: o.Observed, until: end,
-		address: o.Address, policy: o.Policy, size: o.Size, renewal: o.Renewal, expiry: o.Expiry, continuity: o.Continuity, settlement: o.Settlement, pairReady: o.PairReady && !o.Settlement && o.Size == 1}
+		address: o.Address, access: o.Access, policy: o.Policy, size: o.Size, renewal: o.Renewal, expiry: o.Expiry, continuity: o.Continuity, settlement: o.Settlement, pairReady: o.PairReady && !o.Settlement && o.Size == 1 && len(validateClusterIP("cluster_vip", o.Access)) == 0}
 	if s.continues(previous, now) && previous.continuity == s.continuity {
 		s.grant.scope = previous.grant.scope
 	}

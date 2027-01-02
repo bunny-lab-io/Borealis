@@ -27,9 +27,15 @@ func (c protectedConnector) enqueuePair(ctx context.Context, actor string, sourc
 	return queueSSHInspections(ctx, c.pool, &c.writer, actor, source, targets)
 }
 
-func queueSourceMatches(before, locked clusterSSHQueueSource, protected bool) bool {
-	if !protected {
+func queueSourceMatches(before, locked clusterSSHQueueSource, guard *expansionWriter) bool {
+	if guard == nil {
 		return before == locked
+	}
+	// A positive broker sample can predate both source reads. Confirm
+	// the shared VIP required for inspection under the cluster state lock.
+	sample := guard.runtime.latest.Load()
+	if sample == nil || !sample.pairReady || locked.ControlVIP != locked.EdgeVIP || sample.access != locked.EdgeVIP {
+		return false
 	}
 	// Only the verified v2 projection may drop the independently validated
 	// database health report. Unknown fields and the system ID stay bound.

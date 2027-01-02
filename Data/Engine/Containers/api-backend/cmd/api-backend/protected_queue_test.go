@@ -9,7 +9,7 @@ import (
 )
 
 func exerciseProtectedQueue(t *testing.T) {
-	for _, mode := range []string{"committed", "lost response"} {
+	for _, mode := range []string{"direct", "committed", "lost response"} {
 		t.Run(mode, func(t *testing.T) {
 			store, _, ctx, source, pair, _ := sshQueueFixture(t)
 			schedulerOwnershipFixture(t)
@@ -32,10 +32,15 @@ func exerciseProtectedQueue(t *testing.T) {
 			f.e.ServingRelease, f.e.State.BaselineRelease = source.Release, source.Release
 			spec := clusterSSHStorageMap(s.cr, "spec")
 			spec["baselineSHA"], spec["baselineRelease"] = source.SHA, source.Release
-			// sshQueueFixture starts with an existing VIP, not direct access.
-			f.e.State.ControlPlaneVIP, f.e.State.EdgeVIP = source.ControlVIP, source.EdgeVIP
-			delete(spec, "accessMode")
-			spec["clusterVIP"] = source.EdgeVIP
+			if mode == "direct" {
+				if _, err := db.ExecContext(ctx, `UPDATE engine.cluster_state SET control_plane_vip=NULL,edge_vip=NULL WHERE id=1`); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.e.State.ControlPlaneVIP, f.e.State.EdgeVIP = source.ControlVIP, source.EdgeVIP
+				delete(spec, "accessMode")
+				spec["clusterVIP"] = source.EdgeVIP
+			}
 			if _, err := db.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{expansion_drain}',to_jsonb($1::text))::text WHERE id=1`, expansionWire(s.origin)); err != nil {
 				t.Fatal(err)
 			}
@@ -73,7 +78,7 @@ func exerciseProtectedQueue(t *testing.T) {
 			denyPair := func() {
 				t.Helper()
 				if _, err := guarded.queueClusterSSHInspections(ctx, actor, source, pair); !errors.Is(err, errExpansionHeld) {
-					t.Fatal("queued without a complete proof provider", err)
+					t.Fatal("queued without pair readiness", err)
 				}
 			}
 			denyPair()
@@ -90,8 +95,50 @@ func exerciseProtectedQueue(t *testing.T) {
 			refresh()
 			var reply protectedObservation
 			reply.bind(w.runtime.latest.Load())
-			if !reply.PairReady || reply.Settlement {
+			if mode == "direct" {
+				if reply.PairReady || reply.Settlement {
+					t.Fatal("expected ordinary direct service without pair readiness")
+				}
+				denyPair()
+				// Read through the protected pool after refusal and check
+				// independently that no reservation was committed.
+				current, err := readClusterSSHQueueSource(ctx, pool)
+				if err != nil || current.ClusterID != source.ClusterID || current.ControlVIP != "" || current.EdgeVIP != "" || current.ActiveOperationID != "" {
+					t.Fatal("direct singleton unavailable or changed", err)
+				}
+				var untouched bool
+				err = db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT FROM engine.cluster_operations WHERE id=$1)
+ AND NOT EXISTS(SELECT FROM engine.cluster_onboarding_targets WHERE operation_id=$1)`, id).Scan(&untouched)
+				if err != nil || !untouched {
+					t.Fatal("reserved a pair before VIP setup", err)
+				}
+				return
+			}
+			if !reply.PairReady || reply.Settlement || reply.Access != source.EdgeVIP {
 				t.Fatal("lost pair capability at the broker")
+			}
+			if mode == "committed" {
+				// Keep the positive observation while both SQL reads see the
+				// same changed source. Snapshot equality alone cannot catch it.
+				setVIP := func(control, edge string) {
+					t.Helper()
+					if _, err := db.ExecContext(ctx, `UPDATE engine.cluster_state SET control_plane_vip=NULLIF($1,''),edge_vip=NULLIF($2,'') WHERE id=1`, control, edge); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, vip := range [][2]string{{"", ""}, {source.ControlVIP, "10.250.0.91"}, {"192.0.2.7", "192.0.2.7"}, {"10.251.0.92", "10.251.0.92"}} {
+					setVIP(vip[0], vip[1])
+					current, err := guarded.sshInspectionSource(ctx)
+					if err != nil || current.ControlVIP != vip[0] || current.EdgeVIP != vip[1] || current.ActiveOperationID != "" {
+						t.Fatal("unexpected source under cached pair readiness", err)
+					}
+					if _, err := guarded.queueClusterSSHInspections(ctx, actor, current, pair); !errors.Is(err, errClusterConflict) {
+						t.Fatal("expected locked VIP refusal", vip, err)
+					}
+				}
+				// The same reservation must still succeed after recovery.
+				setVIP(source.ControlVIP, source.EdgeVIP)
+				refresh()
 			}
 			stale := source
 			stale.databaseSystemID = ""

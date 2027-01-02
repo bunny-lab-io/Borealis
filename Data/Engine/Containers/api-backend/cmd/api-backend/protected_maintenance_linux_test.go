@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -41,6 +42,11 @@ func TestProtectedMaintenanceBrokerRestart(t *testing.T) {
 		m := o.Launch.Maintenance
 		if m == nil || o.Launch.Setup || o.Launch.Pending != nil || o.Owner != (operationOwner{}) || o.Fence != (expansionFence{}) || o.Size != 0 || o.Continuity != "" || o.Address != "" || o.Settlement {
 			t.Fatal("maintenance leaked ordinary admission")
+		}
+		// Cross-revision maintenance must retain the predecessor field set.
+		raw, err := json.Marshal(o)
+		if err != nil || bytes.Contains(raw, []byte(`"Access":`)) {
+			t.Fatal("changed maintenance wire contract", err)
 		}
 		if earlier.Launch.Maintenance != nil && *m != *earlier.Launch.Maintenance {
 			t.Fatal("operation changed on restart")
