@@ -254,7 +254,7 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 	ctx, cancel := context.WithTimeout(parent, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
 	w := u.writer
-	if u.observing && (complete || job != nil || !u.maintenanceStep()) {
+	if u.observing && (complete || job != nil || backup != nil || !(u.maintenanceStep() || u.preDrain())) {
 		return errExpansionHeld
 	}
 	if !u.matches(op) || w.origin.Epoch != 1 || w.origin.Closed || w.observe == nil || u.startup == nil || u.startup.resume == nil || u.kube == nil {
@@ -291,6 +291,11 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 	if err = u.bound(ctx, tx, op); err != nil {
 		return err
 	}
+	if u.observing && u.preDrain() {
+		if err := u.activePredecessor(ctx, tx); err != nil {
+			return err
+		}
+	}
 	if !u.observing && (u.sourceMaintenance() || !e.KeysVerified || !e.Unlocked) {
 		// Only the original drain can explain an absent source API. Never
 		// issue a new drain, infer success from absence, or reopen on this proof.
@@ -299,7 +304,7 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 		}
 	}
 	reconcile := ""
-	if !u.observing && !complete && job == nil && u.state == "running" && u.step == "pre_change_snapshot" {
+	if !complete && job == nil && u.state == "running" && u.step == "pre_change_snapshot" {
 		reconcile = u.id
 	}
 	if backup != nil && reconcile == "" {
@@ -381,6 +386,31 @@ func (u privateUpdate) completedRollout(jobs nativeJobHistory) bool {
 	return staged && promoted && verified && released
 }
 
+// A predecessor may regain only its restricted unlock listener before
+// the first drain submission. An outstanding charge already owns the effect.
+func (u privateUpdate) preDrain() bool {
+	return u.state == "queued" && u.step == "preflight" || u.state == "running" && textInSet(u.step, "preflight", "pre_change_snapshot", "node:"+u.node+":transfer_roles", "node:"+u.node+":enter_drain")
+}
+
+func (u privateUpdate) activePredecessor(ctx context.Context, tx *sql.Tx) error {
+	var active bool
+	err := tx.QueryRowContext(ctx, `SELECT application_state='active' AND COALESCE(drain_reason,'')='' AND release_tag=$2 AND release_sha=$3
+ FROM engine.cluster_nodes WHERE id=$1 AND membership_state='Active'`, u.node, u.source.Release, u.source.SHA).Scan(&active)
+	if err != nil || !active {
+		return errors.Join(errExpansionHeld, err)
+	}
+	jobs, err := readNativeJobs(ctx, tx, u.writer.origin.Installation, u.id, "")
+	if err != nil {
+		return err
+	}
+	for _, o := range jobs {
+		if o.Charge.Phase == "node:"+u.node+":enter_drain" || o.Charge.Action == "EnterApplicationDrain" {
+			return errExpansionHeld
+		}
+	}
+	return nil
+}
+
 func (u privateUpdate) enteringDrain() bool { return u.step == "node:"+u.node+":enter_drain" }
 
 // Only the selected predecessor can continue before a candidate exists.
@@ -445,12 +475,12 @@ func (u *privateUpdate) eligible(e topologyEvidence, now time.Time, complete boo
 	s := e.State
 	// Missing live keys can only reach a passive candidate check or the
 	// separately locked predecessor drain receipt check in verify.
-	if !u.observing && (u.sourceMaintenance() || u.enteringDrain()) && e.ServingSHA != u.source.SHA {
+	if (u.preDrain() || !u.observing && u.sourceMaintenance()) && e.ServingSHA != u.source.SHA {
 		return false
 	}
 	if !e.KeysVerified || !e.Unlocked {
 		predecessor := e.ServingSHA == u.source.SHA && e.ServingRelease == u.source.Release && u.state == "running" && (u.enteringDrain() || u.sourceMaintenance())
-		if complete || !(u.observing && u.maintenanceStep() || !u.observing && predecessor) {
+		if complete || !(u.observing && (u.maintenanceStep() || u.preDrain()) || !u.observing && predecessor) {
 			return false
 		}
 	}

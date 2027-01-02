@@ -220,7 +220,19 @@ func setupObserver(initial protectedLaunchProof, writer *expansionWriter, read f
 			return last, errBootstrapPassive
 		}
 		if p.Resume {
-			if p.pendingValid() && sameMaintenance(initial.Maintenance, p.Maintenance) {
+			if !p.pendingValid() {
+				return last, errBootstrapPassive
+			}
+			// A pre-drain refresh can cross the first verified backup receipt.
+			// Pin it once and reject rollback, substitution or operation changes.
+			if m, next := initial.Maintenance, p.Maintenance; m != nil && m.PreDrainTargetSHA != "" && m.Backup == "" && next != nil && clusterBootstrapDigestPattern.MatchString(next.Backup) {
+				pinned := *m
+				pinned.Backup = next.Backup
+				if pinned == *next {
+					initial.Maintenance = &pinned
+				}
+			}
+			if sameMaintenance(initial.Maintenance, p.Maintenance) {
 				// Enabling membership is irreversible. Unlock can still
 				// be required after the SQL transition or controller restart.
 				resumed = true

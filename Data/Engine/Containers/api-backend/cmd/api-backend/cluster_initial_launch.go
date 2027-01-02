@@ -14,6 +14,9 @@ type protectedLaunchTarget struct{ PodName, PodUID, Node string }
 // No authentication material or mutable journal is disclosed to consumers.
 // An observed setup process cannot turn this response into a runtime grant.
 type maintenanceProof struct {
+	// Present only on a restarted predecessor API. Candidate proofs retain
+	// their existing wire representation and mandatory recovery receipt.
+	PreDrainTargetSHA                                 string `json:",omitempty"`
 	Operation, Predecessor, SourceSHA, Target, Backup string
 	Attempt                                           int64
 }
@@ -42,7 +45,14 @@ func (p protectedLaunchProof) matches(role string, target protectedLaunchTarget,
 	}
 	ids := map[string]bool{}
 	if m := p.Maintenance; m != nil {
-		if p.Setup || p.Pending != nil || !vipScopeUUID(m.Operation) || m.Attempt < 1 || !clusterSnapshotReleaseRE.MatchString(m.Predecessor) || !clusterControllerSHARegex.MatchString(m.SourceSHA) || m.SourceSHA == p.Revision || !clusterSnapshotReleaseRE.MatchString(m.Target) || m.Predecessor == m.Target || !clusterBootstrapDigestPattern.MatchString(m.Backup) {
+		if p.Setup || p.Pending != nil || !vipScopeUUID(m.Operation) || m.Attempt < 1 || !clusterSnapshotReleaseRE.MatchString(m.Predecessor) || !clusterControllerSHARegex.MatchString(m.SourceSHA) || !clusterSnapshotReleaseRE.MatchString(m.Target) || m.Predecessor == m.Target {
+			return false
+		}
+		if m.PreDrainTargetSHA != "" {
+			if !p.Resume || p.Role != "api-backend" || m.SourceSHA != p.Revision || !clusterControllerSHARegex.MatchString(m.PreDrainTargetSHA) || m.PreDrainTargetSHA == p.Revision || m.Backup != "" && !clusterBootstrapDigestPattern.MatchString(m.Backup) {
+				return false
+			}
+		} else if m.SourceSHA == p.Revision || !clusterBootstrapDigestPattern.MatchString(m.Backup) {
 			return false
 		}
 		ids[m.Operation] = true

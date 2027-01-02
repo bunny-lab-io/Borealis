@@ -62,11 +62,16 @@ func (h protectedFirstBootHost) maintenanceLaunch(ctx context.Context, c *cluste
 	if errors.Is(err, sql.ErrNoRows) {
 		return h.resumeLaunch(ctx, c, r, p, target)
 	}
-	if err != nil || !u.maintenanceStep() || !p.WireGuard.Bound() {
+	source := u.preDrain() && p.Role == "api-backend"
+	if err != nil || !(source || u.maintenanceStep()) || !p.WireGuard.Bound() {
 		return none, errBootstrapPassive
 	}
 	plan := h.controller
-	plan.images, err = h.launchState.images(ctx, u.release, u.sha)
+	release, revision := u.release, u.sha
+	if source {
+		release, revision = u.source.Release, u.source.SHA
+	}
+	plan.images, err = h.launchState.images(ctx, release, revision)
 	if err != nil {
 		return none, err
 	}
@@ -77,19 +82,30 @@ func (h protectedFirstBootHost) maintenanceLaunch(ctx context.Context, c *cluste
 	}
 	plan.member.Name = u.name
 	get := initialKubeReader(ctx, r.kube)
-	p.DeploymentUID, err = plan.maintenancePlacement(func(path string) (map[string]any, error) {
-		v, e := get(path)
-		if path == maintenanceAPIOwnerPrefix+"deployments/"+nodeWorkloadDeploymentName(p.Role, target.Node) && e == nil {
-			p.Resume = true
-		}
-		return v, e
-	}, p.Role, u.sha, target)
+	if source {
+		p.Resume = true
+		p.DeploymentUID, err = plan.launchPlacement(get, p.Role, revision, target)
+	} else {
+		p.DeploymentUID, err = plan.maintenancePlacement(func(path string) (map[string]any, error) {
+			v, e := get(path)
+			if path == maintenanceAPIOwnerPrefix+"deployments/"+nodeWorkloadDeploymentName(p.Role, target.Node) && e == nil {
+				p.Resume = true
+			}
+			return v, e
+		}, p.Role, revision, target)
+	}
 	if err != nil || ctx.Err() != nil {
 		return none, errBootstrapPassive
 	}
-	p.NodeID, p.Generation, p.Revision = u.node, u.owner.Generation, u.sha
+	p.NodeID, p.Generation, p.Revision = u.node, u.owner.Generation, revision
 	p.Until = u.validUntil
 	p.Maintenance = &maintenanceProof{Operation: u.id, Attempt: u.attempt, Predecessor: u.source.Release, SourceSHA: u.source.SHA, Target: u.release, Backup: initialDigest(nestedMap(op.Payload, snapshotReceiptKey))}
+	if source {
+		p.Maintenance.PreDrainTargetSHA = u.sha
+		if op.Payload[snapshotReceiptKey] == nil {
+			p.Maintenance.Backup = ""
+		}
+	}
 	if !p.matches(p.Role, target, time.Now()) {
 		return none, errBootstrapPassive
 	}

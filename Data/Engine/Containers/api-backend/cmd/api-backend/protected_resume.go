@@ -23,22 +23,36 @@ func (p protectedLaunchProof) checkResume(ctx context.Context, tx *sql.Tx) error
 	if err != nil || owner.Holder != p.Holder || owner.Generation != p.Generation || p.Until.After(until) {
 		return errors.Join(errBootstrapPassive, err)
 	}
-	var source, sha, target, raw string
-	err = tx.QueryRowContext(ctx, `SELECT s.baseline_sha,coalesce(o.target_sha,''),coalesce(o.target_release,''),coalesce((o.payload_json::jsonb->'verified_recovery_point')::text,'')
+	var source, sha, target, raw, baseline, state, step string
+	err = tx.QueryRowContext(ctx, `SELECT s.baseline_release,coalesce(o.state,''),coalesce(o.current_step,''),s.baseline_sha,coalesce(o.target_sha,''),coalesce(o.target_release,''),coalesce((o.payload_json::jsonb->'verified_recovery_point')::text,'')
  FROM engine.cluster_state s JOIN engine.cluster_nodes n ON n.id=$3 AND n.membership_state='Active'
- LEFT JOIN engine.cluster_operations o ON o.id=s.active_operation_id AND o.kind='engine_update' AND o.state='running'
+ LEFT JOIN engine.cluster_operations o ON o.id=s.active_operation_id AND o.kind='engine_update' AND o.state IN ('queued','running') AND o.finished_at IS NULL
  WHERE s.id=1 AND s.enabled=1 AND s.active_size=1 AND s.desired_size=1 AND s.hmr_state='inactive' AND s.cluster_id=$1
  AND s.config_json::jsonb->>'expansion_drain'=$2 AND s.config_json::jsonb ? 'initial_completion'
  AND coalesce(s.active_operation_id,'')=$4 AND (s.active_operation_id IS NULL OR o.attempt=$5)
  AND current_setting('transaction_read_only')='on' AND current_setting('synchronous_commit')='on' AND NOT pg_is_in_recovery()
  AND current_database()='borealis' AND current_user='borealis'
  AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system())=$6 AND clock_timestamp()<$7`,
-		p.Origin.Installation, expansionWire(p.Origin), p.NodeID, owner.ID, owner.Attempt, strconv.FormatUint(p.Origin.System, 10), p.Until).Scan(&source, &sha, &target, &raw)
+		p.Origin.Installation, expansionWire(p.Origin), p.NodeID, owner.ID, owner.Attempt, strconv.FormatUint(p.Origin.System, 10), p.Until).Scan(&baseline, &state, &step, &source, &sha, &target, &raw)
 	if err != nil || !time.Now().Before(p.Until) {
 		return errors.Join(errBootstrapPassive, err)
 	}
 	if m := p.Maintenance; m != nil {
-		if owner.ID != m.Operation || owner.Attempt != m.Attempt || source != m.SourceSHA || target != m.Target || sha != p.Revision || raw == "" || initialDigest(parseClusterJSON(raw)) != m.Backup {
+		if owner.ID != m.Operation || owner.Attempt != m.Attempt || source != m.SourceSHA || baseline != m.Predecessor || target != m.Target {
+			return errBootstrapPassive
+		}
+		if m.PreDrainTargetSHA != "" {
+			u := privateUpdate{node: p.NodeID, step: step, state: state, id: m.Operation, source: privatePredecessor{Release: baseline, SHA: source}, writer: expansionWriter{origin: p.Origin}}
+			if !u.preDrain() || p.Role != "api-backend" || source != p.Revision || sha == source || sha != m.PreDrainTargetSHA || u.activePredecessor(ctx, tx) != nil {
+				return errBootstrapPassive
+			}
+			if raw == "" && m.Backup == "" && textInSet(step, "preflight", "pre_change_snapshot") {
+				return ctx.Err()
+			}
+		} else if sha != p.Revision || state != "running" {
+			return errBootstrapPassive
+		}
+		if raw == "" || initialDigest(parseClusterJSON(raw)) != m.Backup {
 			return errBootstrapPassive
 		}
 	} else if owner.ID != "" || source != p.Revision {

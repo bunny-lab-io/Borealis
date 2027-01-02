@@ -145,3 +145,48 @@ func TestProtectedMaintenanceSteps(t *testing.T) {
 		t.Fatal("settled maintenance")
 	}
 }
+
+func TestProtectedMaintenancePreDrainRestart(t *testing.T) {
+	w, p := testLaunchObservation(t)
+	p.Resume = true
+	m := maintenanceProof{Operation: newClusterUUID(), Attempt: 1, SourceSHA: p.Revision, Predecessor: "dev-" + strings.Repeat("b", 64), Target: "dev-" + strings.Repeat("c", 64), PreDrainTargetSHA: strings.Repeat("c", 40)}
+	p.Maintenance = &m
+	target := protectedLaunchTarget{"api", p.PodUID, "borealis-node-01"}
+	if !p.matches(p.Role, target, time.Now()) {
+		t.Fatal("refused pre-drain restart")
+	}
+	for _, change := range []func(*protectedLaunchProof){
+		func(q *protectedLaunchProof) { q.Role = "job-scheduler" },
+		func(q *protectedLaunchProof) { q.Resume = false },
+		func(q *protectedLaunchProof) { q.Revision = m.PreDrainTargetSHA },
+		func(q *protectedLaunchProof) { q.Maintenance.PreDrainTargetSHA = q.Revision },
+		func(q *protectedLaunchProof) { q.Maintenance.PreDrainTargetSHA = "" },
+	} {
+		q, c := p, m
+		q.Maintenance = &c
+		change(&q)
+		if q.matches(q.Role, target, time.Now()) {
+			t.Fatal("ambiguous source proof")
+		}
+	}
+	reply := p
+	_, refresh, normal := setupObserver(p, w, func(context.Context, string) (protectedObservation, error) {
+		return protectedObservation{Launch: reply}, nil
+	})
+	for _, step := range []struct {
+		digest string
+		ok     bool
+	}{{"", true}, {initialDigest("one"), true}, {"", false}, {initialDigest("two"), false}, {initialDigest("one"), true}} {
+		next := m
+		next.Backup = step.digest
+		reply.Maintenance = &next
+		if _, err := refresh(context.Background()); (err == nil) != step.ok {
+			t.Fatal("backup transition", step, err)
+		}
+		select {
+		case <-normal:
+			t.Fatal("ordinary grant")
+		default:
+		}
+	}
+}

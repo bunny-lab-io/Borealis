@@ -418,6 +418,8 @@ func exercisePrivateBackup(t *testing.T, ctx context.Context, db *sql.DB, op clu
 		e.CurrentOwner, e.ExpectedOwner, o.gate.owner = owner, owner, owner
 		must(tx.Commit())
 	}
+	_, err := db.ExecContext(ctx, "UPDATE engine.cluster_nodes SET release_tag=$2,release_sha=$3,application_state='active',drain_reason=NULL WHERE id=$1", member.NodeID, b.Release, b.SHA)
+	must(err)
 	tenure()
 	posts := 0
 	hidden, denied := true, true
@@ -463,7 +465,61 @@ func exercisePrivateBackup(t *testing.T, ctx context.Context, db *sql.DB, op clu
 	if err := run(); err == nil || posts != 1 || settled() {
 		t.Fatal("lost acknowledgement treated as settled", err, posts)
 	}
+	// Restart after the backup submission lost its acknowledgement. Only
+	// the active source API may regain restricted admission, even while
+	// the original Backup is missing. No write or second POST is allowed.
+	observer := u
+	observer.observing = true
+	e.KeysVerified, e.Unlocked = false, false
+	must(observer.checkpoint(ctx, op, false))
+	if observer.verify(ctx, op, false, nil, &updateBackup{}) == nil || observer.verify(ctx, op, true, nil, nil) == nil {
+		t.Fatal("passive update mutation")
+	}
+	_, p := testLaunchObservation(t)
+	p.Origin, p.Generation, p.Holder, p.Revision, p.NodeID, p.Resume, p.Until = f, e.CurrentOwner.Generation, e.CurrentOwner.Holder, b.SHA, member.NodeID, true, observer.validUntil
+	p.Maintenance = &maintenanceProof{Operation: op.ID, Predecessor: b.Release, SourceSHA: b.SHA, Target: op.TargetRelease, Attempt: op.Attempt, PreDrainTargetSHA: op.TargetSHA}
+	target := protectedLaunchTarget{PodName: "borealis-api-test", PodUID: p.PodUID, Node: member.Name}
+	if !p.matches("api-backend", target, time.Now()) {
+		t.Fatal("missing restricted predecessor proof", member.Name)
+	}
+	check := func() error {
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		must(err)
+		defer tx.Rollback()
+		return p.checkResume(ctx, tx)
+	}
+	// This fixture normally completes only the membership transaction.
+	// Model the separately committed host receipt, never an SQL role bypass.
+	var installed bool
+	must(db.QueryRowContext(ctx, "SELECT current_user='borealis' AND current_database()='borealis'").Scan(&installed))
+	_, err = db.ExecContext(ctx, `UPDATE engine.cluster_state SET config_json=jsonb_set(config_json::jsonb,'{initial_completion}',to_jsonb($1::text))::text WHERE id=1 AND NOT (config_json::jsonb ? 'initial_completion')`, initialDigest(f))
+	must(err)
+	checkRole := func() {
+		t.Helper()
+		if err := check(); (err == nil) != installed {
+			t.Fatal("restricted predecessor SQL", installed, err)
+		}
+	}
+	t.Logf("predecessor checks with installed database role = %v", installed)
+	checkRole()
+	p.Maintenance.PreDrainTargetSHA = strings.Repeat("d", 40)
+	if check() == nil {
+		t.Fatal("wrong target")
+	}
+	p.Maintenance.PreDrainTargetSHA = op.TargetSHA
+	_, err = db.ExecContext(ctx, "UPDATE engine.cluster_nodes SET application_state='drained' WHERE id=$1", member.NodeID)
+	must(err)
+	if check() == nil || observer.checkpoint(ctx, op, false) == nil {
+		t.Fatal("drained predecessor restarted")
+	}
+	_, err = db.ExecContext(ctx, "UPDATE engine.cluster_nodes SET application_state='active' WHERE id=$1", member.NodeID)
+	must(err)
+	checkRole()
+	e.KeysVerified, e.Unlocked = true, true
 	tenure()
+	if check() == nil {
+		t.Fatal("stale restart tenure")
+	}
 	if err := run(); err == nil || posts != 1 || settled() {
 		t.Fatal("missing Backup was replayed", err, posts)
 	}
