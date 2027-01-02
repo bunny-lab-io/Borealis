@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -244,12 +245,12 @@ func (u *privateUpdate) beforeJob(ctx context.Context, op clusterControllerOpera
 		op.Payload = copyMap(op.Payload)
 		delete(op.Payload, "schema_phase")
 	}
-	return u.verify(ctx, op, false, job)
+	return u.verify(ctx, op, false, job, nil)
 }
 func (u *privateUpdate) checkpoint(ctx context.Context, op clusterControllerOperation, complete bool) error {
-	return u.verify(ctx, op, complete, nil)
+	return u.verify(ctx, op, complete, nil, nil)
 }
-func (u *privateUpdate) verify(parent context.Context, op clusterControllerOperation, complete bool, job *nativeJobCharge) error {
+func (u *privateUpdate) verify(parent context.Context, op clusterControllerOperation, complete bool, job *nativeJobCharge, backup *updateBackup) error {
 	ctx, cancel := context.WithTimeout(parent, clusterControllerLeaseAcquireTimeout)
 	defer cancel()
 	w := u.writer
@@ -290,14 +291,21 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 	if err = u.bound(ctx, tx, op); err != nil {
 		return err
 	}
-	if !u.observing && (!e.KeysVerified || !e.Unlocked) {
+	if !u.observing && (u.sourceMaintenance() || !e.KeysVerified || !e.Unlocked) {
 		// Only the original drain can explain an absent source API. Never
 		// issue a new drain, infer success from absence, or reopen on this proof.
 		if err := u.verifyDrain(ctx, tx, op, e, job != nil); err != nil {
 			return err
 		}
 	}
-	if err = settledExpansionIntents(ctx, tx, f.Installation); err != nil {
+	reconcile := ""
+	if !u.observing && !complete && job == nil && u.state == "running" && u.step == "pre_change_snapshot" {
+		reconcile = u.id
+	}
+	if backup != nil && reconcile == "" {
+		return errExpansionHeld
+	}
+	if err = checkExpansionIntents(ctx, tx, f.Installation, reconcile, updateBackupEvent); err != nil {
 		return err
 	}
 	if err = settledExpansionEffects(ctx, tx, f.Installation); err != nil {
@@ -333,7 +341,16 @@ func (u *privateUpdate) verify(parent context.Context, op clusterControllerOpera
 			u.validUntil = until
 		}
 	}
-	return u.project(ctx, e, o, complete)
+	if err = u.project(ctx, e, o, complete); err != nil {
+		return err
+	}
+	if backup != nil {
+		if g.primary.storage != e.Database.initial.VolumeUID || !e.KeysVerified || !e.Unlocked {
+			return errExpansionHeld
+		}
+		return backup.record(ctx, tx, u, op, e.Database.initial)
+	}
+	return nil
 }
 
 // An empty event stream is not evidence of an upgrade. In addition to
@@ -405,18 +422,22 @@ func (u privateUpdate) drainEvidence(op clusterControllerOperation, e topologyEv
 	if err != nil {
 		return false
 	}
+	matched := false
 	for _, o := range jobs {
 		c := o.Charge
 		if c.Phase != phase {
 			continue
 		}
-		if c.Step != phase || c.Cluster != u.writer.origin.Installation || c.Node != u.node || c.NodeUID != u.nodeUID || c.Action != "EnterApplicationDrain" || c.Approval != digest || !c.permits(u.owner) {
+		if matched || c.Step != phase || c.Cluster != u.writer.origin.Installation || c.Node != u.node || c.NodeUID != u.nodeUID || c.Action != "EnterApplicationDrain" || c.Approval != digest || !c.permits(u.owner) {
 			return false
 		}
 		// Only an in-progress drain can read its existing unresolved Job.
-		return u.enteringDrain() && o.Result == "" || o.terminal() && o.Result == "complete"
+		if !(u.enteringDrain() && o.Result == "" || o.terminal() && o.Result == "complete") {
+			return false
+		}
+		matched = true
 	}
-	return false
+	return matched
 }
 
 func (u *privateUpdate) eligible(e topologyEvidence, now time.Time, complete bool) bool {
@@ -424,6 +445,9 @@ func (u *privateUpdate) eligible(e topologyEvidence, now time.Time, complete boo
 	s := e.State
 	// Missing live keys can only reach a passive candidate check or the
 	// separately locked predecessor drain receipt check in verify.
+	if !u.observing && (u.sourceMaintenance() || u.enteringDrain()) && e.ServingSHA != u.source.SHA {
+		return false
+	}
 	if !e.KeysVerified || !e.Unlocked {
 		predecessor := e.ServingSHA == u.source.SHA && e.ServingRelease == u.source.Release && u.state == "running" && (u.enteringDrain() || u.sourceMaintenance())
 		if complete || !(u.observing && u.maintenanceStep() || !u.observing && predecessor) {
@@ -528,4 +552,87 @@ func (w expansionWriter) pendingSingleton(ctx context.Context, tx *sql.Tx, e top
 		return expansionObservation{}, expansionSQL{}, errors.Join(errExpansionHeld, err)
 	}
 	return o, row, nil
+}
+
+const updateBackupEvent = "private_update_backup"
+
+type updateBackup struct {
+	pairBackup
+	source firstDatabase
+	submit bool
+}
+
+// Reserve once under the same installation lock, lease and checkpoint as
+// native effects. A new holder may bind a result, never repeat the POST.
+func (b *updateBackup) record(ctx context.Context, tx *sql.Tx, u *privateUpdate, op clusterControllerOperation, d firstDatabase) error {
+	f := u.writer.origin
+	if d.ClusterUID != f.Database || d.SystemID != f.System || d.NodeID != u.node || !vipScopeUUID(d.ClaimUID) || !vipScopeUUID(d.PVUID) || !vipScopeUUID(d.VolumeUID) || d.VolumeHandle != "pvc-"+d.ClaimUID || op.Payload[snapshotReceiptKey] != nil {
+		return errExpansionHeld
+	}
+	prior, err := readBackupEvents(ctx, tx, f.Installation, op.ID, op.Attempt, updateBackupEvent)
+	if err != nil || prior.Generation > u.owner.Generation {
+		return errors.Join(errExpansionHeld, err)
+	}
+	first := prior.Request == ""
+	holder := u.owner.Holder
+	if first {
+		prior.Generation, prior.Attempt = u.owner.Generation, u.attempt
+	} else {
+		holder, err = backupSubmissionHolder(ctx, tx, f, u.owner, updateBackupEvent)
+		if err != nil {
+			return err
+		}
+	}
+	approval, err := updateApprovalDigest(op)
+	if err != nil {
+		return err
+	}
+	request := sha256HexText(expansionWire([]any{f, d, op.ID, op.Attempt, approval, u.nodeUID, prior.Generation, holder}))
+	if !first && request != prior.Request {
+		return errExpansionHeld
+	}
+	state := "pending"
+	if b.UID == "" {
+		prior.Request = request
+		b.source, b.pairBackup, b.submit = d, prior, first
+		if !first {
+			return nil
+		}
+	} else {
+		if first || !vipScopeUUID(b.UID) || b.Request != request || b.source != d || prior.UID != "" || b.Generation != prior.Generation {
+			return errExpansionHeld
+		}
+		state = "observed"
+	}
+	if err := insertClusterEvent(ctx, tx, op.ID, "", f.Installation, updateBackupEvent, state, "Managed update recovery point "+state+".", map[string]any{"request": request, "attempt": op.Attempt, "generation": prior.Generation, "backup_uid": b.UID}, time.Now().Unix()); err != nil {
+		return err
+	}
+	if !time.Now().Before(u.validUntil) {
+		return errExpansionHeld
+	}
+	return commitExpansion(tx)
+}
+
+func (u *privateUpdate) snapshot(ctx context.Context, r *kubernetesClusterStepRunner, op clusterControllerOperation) error {
+	var b updateBackup
+	if err := u.verify(ctx, op, false, nil, &b); err != nil {
+		return err
+	}
+	if !time.Now().Before(u.validUntil) || ctx.Err() != nil {
+		return errExpansionHeld
+	}
+	name := clusterActionJobName(op.ID, fmt.Sprintf("attempt:%d:snapshot", op.Attempt))
+	pin := func(uid string) error {
+		if !vipScopeUUID(uid) {
+			return errExpansionHeld
+		}
+		b.UID = uid
+		return u.verify(ctx, op, false, nil, &b)
+	}
+	receipt, err := r.protectedSnapshot(ctx, op, name, b.Request, b.UID, b.submit, pin)
+	if err != nil || receipt["backup_uid"] != b.UID || !pairRecoverySource(b.source, u.writer.origin, u.node, receipt) {
+		return errors.Join(errExpansionHeld, err)
+	}
+	op.Payload[snapshotReceiptKey] = receipt
+	return nil
 }

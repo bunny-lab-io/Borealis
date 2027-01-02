@@ -96,7 +96,7 @@ func (c *clusterController) advancePairInspection(ctx context.Context, r *kubern
 	if op.CurrentStep == clusterSSHQualificationStep {
 		reconcile = op.ID
 	}
-	if err = checkExpansionIntents(ctx, tx, f.Installation, reconcile); err != nil {
+	if err = checkExpansionIntents(ctx, tx, f.Installation, reconcile, "ssh_pair_backup"); err != nil {
 		return err
 	}
 	until := o.gate.until
@@ -160,9 +160,13 @@ type pairBackup struct {
 }
 
 func readPairBackup(ctx context.Context, db clusterAutomaticRecoveryReader, cluster, operation string, attempt int64) (pairBackup, error) {
+	return readBackupEvents(ctx, db, cluster, operation, attempt, "ssh_pair_backup")
+}
+
+func readBackupEvents(ctx context.Context, db clusterAutomaticRecoveryReader, cluster, operation string, attempt int64, event string) (pairBackup, error) {
 	rows, err := db.QueryContext(ctx, `SELECT state,CASE WHEN octet_length(details_json)<=1024 THEN details_json END
- FROM engine.cluster_operation_events WHERE cluster_id=$1 AND operation_id=$2 AND event_type='ssh_pair_backup'
- ORDER BY id LIMIT 3`, cluster, operation)
+ FROM engine.cluster_operation_events WHERE cluster_id=$1 AND operation_id=$2 AND event_type=$3
+ ORDER BY id LIMIT 3`, cluster, operation, event)
 	if err != nil {
 		return pairBackup{}, errors.Join(errExpansionHeld, err)
 	}
@@ -208,7 +212,9 @@ func pairBackupRequest(f expansionFence, source firstDatabase, name string, conf
 // approval. Resolve its historical signer from the last tenure before the
 // intent. It cannot grant a lease, change the plan or authorize a new POST.
 func (p *pairPreparation) submissionHolder(ctx context.Context, q clusterAutomaticRecoveryReader) (string, error) {
-	f, owner := p.w.origin, p.w.proof.operation
+	return backupSubmissionHolder(ctx, q, p.w.origin, p.w.proof.operation, "ssh_pair_backup")
+}
+func backupSubmissionHolder(ctx context.Context, q clusterAutomaticRecoveryReader, f expansionFence, owner operationOwner, event string) (string, error) {
 	var previous string
 	var generation int64
 	err := q.QueryRowContext(ctx, `SELECT t.proof->>'holder', t.id
@@ -219,8 +225,8 @@ func (p *pairPreparation) submissionHolder(ctx context.Context, q clusterAutomat
    AND t.id=(b.details_json::jsonb->>'generation')::bigint
    AND t.proof->>'database'=$3 AND t.proof->>'projection'=$4
    AND (b.details_json::jsonb->>'attempt')::bigint=$5
- WHERE b.cluster_id=$1 AND b.operation_id=$2 AND b.event_type='ssh_pair_backup' AND b.state='pending'
- ORDER BY b.id LIMIT 1`, f.Installation, owner.ID, f.Database, f.Projection, owner.Attempt).Scan(&previous, &generation)
+ WHERE b.cluster_id=$1 AND b.operation_id=$2 AND b.event_type=$6 AND b.state='pending'
+ ORDER BY b.id LIMIT 1`, f.Installation, owner.ID, f.Database, f.Projection, owner.Attempt, event).Scan(&previous, &generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return owner.Holder, nil
 	}
@@ -331,6 +337,22 @@ func (c *clusterController) pairSnapshot(ctx context.Context, snapshot clusterSS
 		if ctx.Err() != nil || !time.Now().Before(p.until) {
 			return nil, errExpansionHeld
 		}
+	} else if err = tx.Rollback(); err != nil {
+		return nil, err
+	}
+	receipt, err := r.protectedSnapshot(ctx, op, name, request, pinned, first, pin)
+	if err != nil || !pairRecoverySource(p.source, f, confirmation.IdentitySource.SourceID, receipt) {
+		return nil, errors.Join(errExpansionHeld, err)
+	}
+	p.backup = pairBackup{Request: request, Attempt: op.Attempt, Generation: prior.Generation, UID: cleanText(receipt["backup_uid"])}
+	return json.Marshal(receipt)
+}
+
+// The exclusive reservation, not a Kubernetes NotFound, determines whether
+// submission is permitted. Both flows use the same API and CSI proof.
+func (r *kubernetesClusterStepRunner) protectedSnapshot(ctx context.Context, op clusterControllerOperation, name, request, pinned string, first bool, pin func(string) error) (map[string]any, error) {
+	var err error
+	if first {
 		// Save an acknowledged UID before readback. Never adopt a
 		// same-name replacement after a delayed or failed GET.
 		pinned, err = r.submitCNPGBackup(ctx, op, request)
@@ -341,8 +363,6 @@ func (c *clusterController) pairSnapshot(ctx context.Context, snapshot clusterSS
 		} else {
 			pinned = ""
 		}
-	} else if err = tx.Rollback(); err != nil {
-		return nil, err
 	}
 	backup, getErr := r.backingObject(ctx, recoveryBackups+name)
 	if getErr != nil {
@@ -362,15 +382,10 @@ func (c *clusterController) pairSnapshot(ctx context.Context, snapshot clusterSS
 	}
 	switch nestedMap(backup, "status")["phase"] {
 	case "failed":
-		return nil, errors.New("protected pair pre-change PostgreSQL backup failed")
+		return nil, errors.New("protected pre-change PostgreSQL backup failed")
 	case "completed":
 	default:
 		return nil, errBackingPending
 	}
-	receipt, err := r.proveRecoveryPoint(ctx, op, backup, nil, nil, nil)
-	if err != nil || !pairRecoverySource(p.source, f, confirmation.IdentitySource.SourceID, receipt) {
-		return nil, errors.Join(errExpansionHeld, err)
-	}
-	p.backup = pairBackup{Request: request, Attempt: op.Attempt, Generation: prior.Generation, UID: uid}
-	return json.Marshal(receipt)
+	return r.proveRecoveryPoint(ctx, op, backup, nil, nil, nil)
 }

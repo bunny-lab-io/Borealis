@@ -45,7 +45,7 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET baseline_release=$1,baseline_sha=$2 WHERE cluster_id=$3`, b.Release, b.SHA, seed.ClusterID)
 	must(err)
 	must(b.pin(ctx, tx, seed.ClusterID))
-	_, err = tx.ExecContext(ctx, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,target_release,target_sha,requested_by,payload_json,created_at,updated_at) VALUES($1,'engine_update','running','expand_schema',$2,$3,'isolated',$4,1,1)`, op.ID, op.TargetRelease, op.TargetSHA, marshalClusterJSON(op.Payload))
+	_, err = tx.ExecContext(ctx, `INSERT INTO engine.cluster_operations(id,kind,state,current_step,target_release,target_sha,requested_by,payload_json,created_at,updated_at) VALUES($1,'engine_update','running','pre_change_snapshot',$2,$3,'isolated',$4,1,1)`, op.ID, op.TargetRelease, op.TargetSHA, marshalClusterJSON(op.Payload))
 	must(err)
 	must(insertClusterEvent(ctx, tx, id, "", f.Installation, "operation_queued", "queued", "isolated", op.Payload, 1))
 	_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_state SET active_operation_id=$1 WHERE cluster_id=$2`, id, seed.ClusterID)
@@ -114,6 +114,86 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 		phase.Payload["schema_phase"] = "expand"
 		return runner.nodeActionJobOnce(context.WithValue(ctx, privateUpdateKey{}, &u), phase, clusterControllerStep{Name: op.CurrentStep, NodeID: m.NodeID}, clusterControllerNode{ID: m.NodeID, Name: m.Name}, "RunSchemaPhase")
 	}
+	e.Database.initial = exercisePrivateBackup(t, ctx, db, op, b, f, e, x.o)
+	// Exercise the real SQL receipt parser and the release boundary before
+	// using the committed drain in the interrupted schema action below.
+	t.Run("drained source", func(t *testing.T) {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		exec := func(query string, args ...any) {
+			t.Helper()
+			if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+				t.Fatal(err)
+			}
+		}
+		op := op
+		op.Payload = copyMap(op.Payload)
+		e := e
+		e.KeysVerified, e.Unlocked, e.WorkloadsReady, e.EdgeReady = false, false, false, false
+		d := e.Database.initial
+		receipt := nestedMap(op.Payload, snapshotReceiptKey)
+		op.Payload[snapshotReceiptKey] = receipt
+		u := privateUpdate{writer: expansionWriter{origin: f}, source: b, attempt: op.Attempt, id: id, holder: holder, node: m.NodeID, nodeUID: m.UID, state: "running", owner: e.CurrentOwner, sha: op.TargetSHA, release: op.TargetRelease}
+		node := "node:" + m.NodeID + ":"
+		check := func(step string, issuing, expected bool) {
+			t.Helper()
+			op.CurrentStep, u.step = step, step
+			e.Operation = op
+			ok := u.eligible(e, s.now, false) && u.verifyDrain(ctx, tx, op, e, issuing) == nil
+			if ok != expected || u.eligible(e, s.now, true) {
+				t.Fatalf("%s issuing=%t accepted=%t", step, issuing, ok)
+			}
+		}
+		phase := node + "enter_drain"
+		exec("UPDATE engine.cluster_nodes SET release_tag=$2,release_sha=$3,application_state='active',drain_reason=NULL WHERE id=$1", m.NodeID, b.Release, b.SHA)
+		check(phase, false, false)
+		e.KeysVerified, e.Unlocked = true, true
+		check(node+"fetch_release", false, false)
+		e.KeysVerified, e.Unlocked = false, false
+		digest, err := updateApprovalDigest(op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := nativeJobObservation{Charge: nativeJobCharge{Cluster: f.Installation, Phase: phase, Step: phase, Node: m.NodeID, NodeUID: m.UID, Owner: operationOwner{ID: id, Holder: holder, Attempt: 1, Generation: 9}, Job: clusterActionJobName(id, "attempt:1:"+phase), Action: "EnterApplicationDrain", Request: strings.Repeat("a", 64), Submission: newClusterUUID(), Approval: digest}}
+		if err := o.event(ctx, tx, "private_job_submission", o.Charge.Owner, 1); err != nil {
+			t.Fatal(err)
+		}
+		check(phase, true, false)
+		check(phase, false, true)
+		check(node+"fetch_release", false, false)
+		o.JobUID, o.PodUID, o.Result = newClusterUUID(), newClusterUUID(), "complete"
+		if err := o.event(ctx, tx, "native_job_outcome", u.owner, 2); err != nil {
+			t.Fatal(err)
+		}
+		check(phase, false, true)
+		check(node+"fetch_release", false, false)
+		exec("UPDATE engine.cluster_nodes SET application_state='drained',drain_reason='engine_update' WHERE id=$1", m.NodeID)
+		for _, step := range []string{"wait_endpoint_withdrawal", "fetch_release", "stage_revision_images", "redeploy_revision", "inspect_candidate_health", "minimum_candidate_soak", "promote_candidate"} {
+			check(node+step, true, true)
+		}
+		check("expand_schema", true, true)
+		check(node+"inspect_health", false, false)
+		check("verify_cluster", false, false)
+		e.ServingSHA, e.ServingRelease = u.sha, u.release
+		check("expand_schema", true, false)
+		e.ServingSHA, e.ServingRelease = b.SHA, b.Release
+		receipt["claim_uid"] = newClusterUUID()
+		check("expand_schema", true, false)
+		receipt["claim_uid"] = d.ClaimUID
+		exec("UPDATE engine.cluster_nodes SET drain_reason='different' WHERE id=$1", m.NodeID)
+		check("expand_schema", true, false)
+		exec("UPDATE engine.cluster_nodes SET drain_reason='engine_update' WHERE id=$1", m.NodeID)
+		u.nodeUID = newClusterUUID()
+		check(node+"redeploy_revision", true, false)
+		exec("UPDATE engine.cluster_operations SET payload_json=$2 WHERE id=$1", id, marshalClusterJSON(op.Payload))
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	// An interrupted pre-dispatch check leaves no issuance or network call.
 	e.Fenced = false
 	if invoke() == nil || queries != 0 {
@@ -135,7 +215,7 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 		defer tx.Rollback()
 		jobs, err := readNativeJobs(ctx, tx, f.Installation, id, "")
 		must(err)
-		if len(jobs) != 1 {
+		if len(jobs) != 2 {
 			t.Fatal("issuance missing")
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET attempt=2 WHERE id=$1`, id)
@@ -195,73 +275,6 @@ func exerciseNativeUpdateReceipt(t *testing.T, ctx context.Context, db *sql.DB, 
 	must(err)
 	defer tx.Rollback()
 
-	// Replay the post-drain boundary under the successor with SQL-backed
-	// charges. No proof may be inferred from missing Kubernetes history.
-	t.Run("drained source", func(t *testing.T) {
-		exec := func(query string, args ...any) {
-			t.Helper()
-			if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-				t.Fatal(err)
-			}
-		}
-		exec("SAVEPOINT drain")
-		defer exec("ROLLBACK TO SAVEPOINT drain")
-		op := op
-		op.Payload = copyMap(op.Payload)
-		e := e
-		e.KeysVerified, e.Unlocked, e.WorkloadsReady, e.EdgeReady = false, false, false, false
-		d := testSQLInspection().Storage
-		d.VolumeHandle, d.ClusterUID, d.SystemID, d.NodeID = "pvc-"+d.ClaimUID, f.Database, f.System, m.NodeID
-		e.Database.initial = d
-		receipt := map[string]any{"backup_uid": newClusterUUID(), "attempt": 1, "claim_uid": d.ClaimUID, "volume_uid": d.VolumeUID, "pv_uid": d.PVUID, "cluster_uid": d.ClusterUID}
-		op.Payload[snapshotReceiptKey] = receipt
-		u := privateUpdate{writer: expansionWriter{origin: f}, source: b, attempt: op.Attempt, id: id, holder: successor, node: m.NodeID, nodeUID: m.UID, state: "running", owner: e.CurrentOwner, sha: op.TargetSHA, release: op.TargetRelease}
-		node := "node:" + m.NodeID + ":"
-		check := func(step string, issuing, expected bool) {
-			t.Helper()
-			op.CurrentStep, u.step = step, step
-			e.Operation = op
-			ok := u.eligible(e, s.now, false) && u.verifyDrain(ctx, tx, op, e, issuing) == nil
-			if ok != expected || u.eligible(e, s.now, true) {
-				t.Fatalf("%s issuing=%t accepted=%t", step, issuing, ok)
-			}
-		}
-		phase := node + "enter_drain"
-		exec("UPDATE engine.cluster_nodes SET release_tag=$2,release_sha=$3,application_state='active',drain_reason=NULL WHERE id=$1", m.NodeID, b.Release, b.SHA)
-		check(phase, false, false)
-		digest, err := updateApprovalDigest(op)
-		if err != nil {
-			t.Fatal(err)
-		}
-		o := nativeJobObservation{Charge: nativeJobCharge{Cluster: f.Installation, Phase: phase, Step: phase, Node: m.NodeID, NodeUID: m.UID, Owner: operationOwner{ID: id, Holder: holder, Attempt: 1, Generation: 9}, Job: clusterActionJobName(id, "attempt:1:"+phase), Action: "EnterApplicationDrain", Request: strings.Repeat("a", 64), Submission: newClusterUUID(), Approval: digest}}
-		if err := o.event(ctx, tx, "private_job_submission", o.Charge.Owner, 1); err != nil {
-			t.Fatal(err)
-		}
-		check(phase, true, false)
-		check(phase, false, true)
-		check(node+"fetch_release", false, false)
-		o.JobUID, o.PodUID, o.Result = newClusterUUID(), newClusterUUID(), "complete"
-		if err := o.event(ctx, tx, "native_job_outcome", u.owner, 2); err != nil {
-			t.Fatal(err)
-		}
-		check(phase, false, true)
-		check(node+"fetch_release", false, false)
-		exec("UPDATE engine.cluster_nodes SET application_state='drained',drain_reason='engine_update' WHERE id=$1", m.NodeID)
-		for _, step := range []string{"wait_endpoint_withdrawal", "fetch_release", "stage_revision_images", "redeploy_revision", "inspect_candidate_health", "minimum_candidate_soak", "promote_candidate"} {
-			check(node+step, true, true)
-		}
-		check("expand_schema", true, true)
-		check(node+"inspect_health", false, false)
-		check("verify_cluster", false, false)
-		e.ServingSHA, e.ServingRelease = u.sha, u.release
-		check("expand_schema", true, false)
-		e.ServingSHA, e.ServingRelease = b.SHA, b.Release
-		receipt["claim_uid"] = newClusterUUID()
-		check("expand_schema", true, false)
-		receipt["claim_uid"] = d.ClaimUID
-		u.nodeUID = newClusterUUID()
-		check(node+"redeploy_revision", true, false)
-	})
 	must(settledNativePredecessors(ctx, tx, f.Installation, id))
 	if settledNativePredecessors(ctx, tx, f.Installation, "") == nil {
 		t.Fatal("forgot unowned running operation")
@@ -366,4 +379,133 @@ func TestProtectedNativeJobOutcome(t *testing.T) {
 	if prove(retry).Result != "" {
 		t.Fatal("foreign submission")
 	}
+}
+
+// Real operation, receipt, tenure and checkpoint SQL. Only the API server,
+// current workload observations and CSI backing are supplied by fixtures.
+func exercisePrivateBackup(t *testing.T, ctx context.Context, db *sql.DB, op clusterControllerOperation, b privatePredecessor, f expansionFence, e topologyEvidence, o expansionObservation) firstDatabase {
+	t.Helper()
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	op.CurrentStep = "pre_change_snapshot"
+	e.Operation = op
+	member := e.Enrolled[0]
+	name := clusterActionJobName(op.ID, "attempt:1:snapshot")
+	_, objects, _, engine := recoveryFixtureFor(t, op.ID)
+	uid := func(path string) string { return cleanText(nestedMap(objects[path], "metadata")["uid"]) }
+	// The recovery fixture uses its own random Cluster UID; correlate all of
+	// its references with the singleton initialized by this SQL test.
+	previous := uid(clusterSSHStoragePostgresPath)
+	if !vipScopeUUID(previous) {
+		t.Fatal("missing cluster fixture")
+	}
+	must(json.Unmarshal([]byte(strings.ReplaceAll(expansionWire(objects), previous, f.Database)), &objects))
+	volume := strings.TrimSuffix(engine, "-e-0")
+	d := firstDatabase{ClusterUID: f.Database, SystemID: f.System, NodeID: member.NodeID, VolumeUID: uid(clusterSSHStorageVolumePrefix + volume), PVUID: uid(clusterSSHStoragePVPrefix + volume), VolumeHandle: volume, ClaimUID: strings.TrimPrefix(volume, "pvc-")}
+	e.Database.initial = d
+	o.gate.primary.storage = d.VolumeUID
+	tenure := func() {
+		tx, err := db.BeginTx(ctx, nil)
+		must(err)
+		defer tx.Rollback()
+		must(insertClusterEvent(ctx, tx, op.ID, "", f.Installation, "controller_tenure", "succeeded", "fixture", map[string]any{"holder": e.CurrentOwner.Holder, "database": f.Database, "projection": f.Projection}, time.Now().Unix()))
+		owner, _, err := readTenure(ctx, tx, f)
+		must(err)
+		e.CurrentOwner, e.ExpectedOwner, o.gate.owner = owner, owner, owner
+		must(tx.Commit())
+	}
+	tenure()
+	posts := 0
+	hidden, denied := true, true
+	meta := clusterSSHStorageMap(objects[recoveryBackups+name], "metadata")
+	original := meta["uid"]
+	k := &kubernetesAPIClient{baseURL: "https://kube.test", httpClient: &http.Client{Transport: bootstrapRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.Method == "POST" {
+			posts++
+			if posts != 1 || req.URL.Path != strings.TrimSuffix(recoveryBackups, "/") {
+				t.Fatal("duplicate or wrong POST")
+			}
+			var submitted map[string]any
+			must(json.NewDecoder(req.Body).Decode(&submitted))
+			meta["annotations"] = nestedMap(nestedMap(submitted, "metadata"), "annotations")
+			return nil, io.ErrUnexpectedEOF
+		}
+		if req.Method != "GET" {
+			t.Fatal(req.Method)
+		}
+		x := objects[req.URL.RequestURI()]
+		code := 200
+		if hidden || x == nil {
+			code = 404
+		} else if denied && strings.HasPrefix(req.URL.Path, recoveryContents) {
+			code = 403
+		}
+		return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(expansionWire(x)))}, nil
+	})}}
+	w := expansionWriter{origin: f, observe: func(context.Context, *sql.Tx) (expansionObservation, error) { return o, nil }}
+	r := kubernetesClusterStepRunner{db: db, controllerHolder: e.CurrentOwner.Holder, namespace: "borealis", kube: k, protected: &w}
+	c := clusterController{holder: r.controllerHolder, store: &postgresOperatorStore{db: db}, now: time.Now}
+	var u privateUpdate
+	run := func() error {
+		u = privateUpdate{source: b, writer: w, attempt: op.Attempt, id: op.ID, step: op.CurrentStep, state: op.State, sha: op.TargetSHA, release: op.TargetRelease, holder: r.controllerHolder, node: member.NodeID, kube: k, startup: &initialControllerStartup{pendingDB: db, resume: func(context.Context) (topologyEvidence, error) { return e, nil }}}
+		return r.Run(context.WithValue(ctx, privateUpdateKey{}, &u), op, clusterControllerStep{Name: op.CurrentStep}, nil)
+	}
+	settled := func() bool {
+		tx, err := db.BeginTx(ctx, nil)
+		must(err)
+		defer tx.Rollback()
+		return settledExpansionIntents(ctx, tx, f.Installation) == nil
+	}
+	if err := run(); err == nil || posts != 1 || settled() {
+		t.Fatal("lost acknowledgement treated as settled", err, posts)
+	}
+	tenure()
+	if err := run(); err == nil || posts != 1 || settled() {
+		t.Fatal("missing Backup was replayed", err, posts)
+	}
+	hidden = false
+	if run() == nil || settled() {
+		t.Fatal("unreadable backing accepted")
+	}
+	seen, err := readBackupEvents(ctx, db, f.Installation, op.ID, op.Attempt, updateBackupEvent)
+	must(err)
+	if seen.UID != original || seen.Generation >= e.CurrentOwner.Generation {
+		t.Fatal("original ownership not retained")
+	}
+	denied = false
+	meta["uid"] = newClusterUUID()
+	if run() == nil || settled() {
+		t.Fatal("replacement accepted")
+	}
+	meta["uid"] = original
+	must(run())
+	must(u.checkpoint(ctx, op, false))
+	if settled() || posts != 1 || nestedMap(op.Payload, snapshotReceiptKey)["backup_uid"] != original {
+		t.Fatal("uncommitted receipt or repeated POST")
+	}
+	advance := func() error {
+		return c.advanceOperation(context.WithValue(ctx, privateUpdateKey{}, &u), op, "expand_schema")
+	}
+	deadline := u.validUntil
+	u.validUntil = time.Now()
+	if !errors.Is(advance(), errClusterControllerLeaseLost) {
+		t.Fatal("expired observation")
+	}
+	u.validUntil = deadline
+	tenure()
+	if !errors.Is(advance(), errClusterControllerLeaseLost) {
+		t.Fatal("same holder, new tenure")
+	}
+	delete(op.Payload, snapshotReceiptKey)
+	must(run())
+	must(u.checkpoint(ctx, op, false))
+	must(advance())
+	if !settled() || posts != 1 {
+		t.Fatal("verified recovery not attached")
+	}
+	return d
 }

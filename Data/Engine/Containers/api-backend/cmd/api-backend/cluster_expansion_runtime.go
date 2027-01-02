@@ -209,12 +209,12 @@ func settledExpansionEffects(ctx context.Context, tx *sql.Tx, installation strin
 // The admission runner holds the exclusive installation lock when appending
 // these events. It must still be able to reconcile a pending request.
 func settledExpansionIntents(ctx context.Context, tx *sql.Tx, installation string) error {
-	return checkExpansionIntents(ctx, tx, installation, "")
+	return checkExpansionIntents(ctx, tx, installation, "", "")
 }
 
-// Only waiting preparation can reconcile its own request. Other callers
-// need the observed UID and the verified receipt committed at approval.
-func checkExpansionIntents(ctx context.Context, tx *sql.Tx, installation, reconciling string) error {
+// Only the exact pending backup step can reconcile its own request. All
+// other callers require the observed UID and committed recovery receipt.
+func checkExpansionIntents(ctx context.Context, tx *sql.Tx, installation, reconciling, event string) error {
 	var settled bool
 	err := tx.QueryRowContext(ctx, `SELECT NOT EXISTS (
  SELECT FROM engine.cluster_operation_events p
@@ -226,13 +226,14 @@ func checkExpansionIntents(ctx context.Context, tx *sql.Tx, installation, reconc
    AND r.details_json::jsonb->>'intent'=NULLIF(p.details_json::jsonb->>'intent','')))))
  AND NOT EXISTS (
  SELECT FROM engine.cluster_operation_events p
- WHERE p.cluster_id=$1 AND p.event_type='ssh_pair_backup' AND p.operation_id IS DISTINCT FROM NULLIF($2,'')
+ WHERE p.cluster_id=$1 AND p.event_type IN ('ssh_pair_backup','private_update_backup')
+ AND (p.operation_id IS DISTINCT FROM NULLIF($2,'') OR p.event_type<>$3)
  AND p.state='pending' AND NOT EXISTS (
    SELECT FROM engine.cluster_operation_events r JOIN engine.cluster_operations o ON o.id=r.operation_id
    WHERE r.operation_id=p.operation_id AND r.id>p.id AND r.cluster_id=p.cluster_id
    AND r.event_type=p.event_type AND r.state='observed'
    AND r.details_json::jsonb->>'request'=NULLIF(p.details_json::jsonb->>'request','')
-   AND o.payload_json::jsonb#>>'{verified_recovery_point,backup_uid}'=NULLIF(r.details_json::jsonb->>'backup_uid','')))`, installation, reconciling).Scan(&settled)
+   AND o.payload_json::jsonb#>>'{verified_recovery_point,backup_uid}'=NULLIF(r.details_json::jsonb->>'backup_uid','')))`, installation, reconciling, event).Scan(&settled)
 	if err != nil || !settled {
 		return errors.Join(errExpansionHeld, err)
 	}

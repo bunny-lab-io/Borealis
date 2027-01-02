@@ -1712,6 +1712,15 @@ func (c *clusterController) requireLeaseOwnership(ctx context.Context, tx *sql.T
 	if holder != c.holder || expiresAt < now {
 		return fmt.Errorf("%w: holder=%q expires_at=%d", errClusterControllerLeaseLost, holder, expiresAt)
 	}
+	if u, ok := ctx.Value(privateUpdateKey{}).(*privateUpdate); ok {
+		if u == nil || u.holder != holder || u.owner.Holder != holder || u.owner.ID != u.id || u.owner.Attempt != u.attempt || expiresAt <= now {
+			return errClusterControllerLeaseLost
+		}
+		owner, until, err := readTenure(ctx, tx, u.writer.origin)
+		if err != nil || owner != u.owner || until.Before(u.validUntil) || !time.Now().Before(u.validUntil) {
+			return errors.Join(errClusterControllerLeaseLost, err)
+		}
+	}
 	if c.preparing != nil {
 		return c.preparing.current(ctx, tx)
 	}
@@ -1895,8 +1904,14 @@ func (c *clusterController) advanceOperation(ctx context.Context, operation clus
 	// Bind the verified identity atomically to step advancement. Never replace
 	// other operation fields or treat this receipt as live storage evidence.
 	if operation.CurrentStep == "pre_change_snapshot" && operation.Payload[snapshotReceiptKey] != nil {
-		if _, err = tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{verified_recovery_point}',$1::jsonb)::text WHERE id=$2 AND attempt=$3 AND current_step='pre_change_snapshot'`, marshalClusterJSON(operation.Payload[snapshotReceiptKey]), operation.ID, operation.Attempt); err != nil {
+		result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET payload_json=jsonb_set(payload_json::jsonb,'{verified_recovery_point}',$1::jsonb)::text
+ WHERE id=$2 AND attempt=$3 AND current_step='pre_change_snapshot'
+ AND (NOT (payload_json::jsonb ? 'verified_recovery_point') OR payload_json::jsonb->'verified_recovery_point'=$1::jsonb)`, marshalClusterJSON(operation.Payload[snapshotReceiptKey]), operation.ID, operation.Attempt)
+		if err != nil {
 			return err
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			return errors.Join(errClusterConflict, err)
 		}
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE engine.cluster_operations SET current_step=$1, updated_at=$2
@@ -2394,6 +2409,12 @@ func (r *kubernetesClusterStepRunner) Run(ctx context.Context, operation cluster
 			if err := r.nodeActionJob(ctx, operation, clusterControllerStep{Name: "pre_change_snapshot:etcd", NodeID: ordered[0].ID}, ordered[0], "CreateEtcdSnapshot"); err != nil {
 				return err
 			}
+		}
+		if u, protected := ctx.Value(privateUpdateKey{}).(*privateUpdate); protected {
+			if u == nil || u.kube != r.kube || r.protected == nil || r.namespace != "borealis" || r.db == nil || u.startup == nil || r.db != u.startup.pendingDB {
+				return errExpansionHeld
+			}
+			return u.snapshot(ctx, r, operation)
 		}
 		return r.createCNPGBackup(ctx, operation)
 	}
